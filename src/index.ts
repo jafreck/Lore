@@ -215,6 +215,8 @@ export type { PollerOptions } from './discovery/poller.js';
 // ── MCP server ────────────────────────────────────────────────────────────────
 export { createLoreMcpServer } from './server/server.js';
 export type { LoreServerOptions } from './server/server.js';
+export { LoreHttpServer } from './server/http-server.js';
+export type { LoreHttpServerOptions, LoreHttpMcpConfig } from './server/http-server.js';
 export type { SearchObservation, SearchObserver } from './server/tools/search.js';
 export { registerTools } from './server/tool-registry.js';
 export type { ToolModule, ToolDefinition } from './server/tool-registry.js';

@@ -139,6 +139,29 @@ export async function runServeCommand(args: string[], log: LoreLogger): Promise<
     commitCount,
   });
 
+  const httpMode = parsedArgs.has('--http');
+  const portRaw = parsedArgs.value('--port');
+  const port = portRaw !== undefined ? Number(portRaw) : 0;
+
+  if (httpMode) {
+    db.close();
+    const { LoreHttpServer } = await import('../../server/http-server.js');
+    const httpServer = new LoreHttpServer(dbPath, embedder, undefined, undefined, { port });
+    await httpServer.start();
+    log.startup('mcp server ready', { transport: 'http', url: httpServer.url });
+    process.stdout.write(JSON.stringify(httpServer.mcpConfig, null, 2) + '\n');
+    process.stderr.write('READY\n');
+
+    const shutdown = () => {
+      void httpServer.stop().finally(() => {
+        void runtime.shutdown().finally(() => process.exit(0));
+      });
+    };
+    process.once('SIGINT', shutdown);
+    process.once('SIGTERM', shutdown);
+    return;
+  }
+
   const server = await createLoreMcpServer(db, dbPath, embedder, { logger: log });
 
   const transport = new StdioServerTransport();
