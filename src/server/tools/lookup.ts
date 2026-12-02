@@ -13,7 +13,7 @@ import {
 } from '../../db/queries/symbols.js';
 import { semanticSearchSymbols, type SemanticSymbolRow } from '../../db/queries/semantic.js';
 import type { FileRow } from '../../db/queries/files.js';
-import { escapeLikeWildcards, filesTable } from '../../db/queries/helpers.js';
+import { escapeLikeWildcards } from '../../db/queries/helpers.js';
 import type { EmbeddingProvider } from '../../embeddings/embedder.js';
 import { resolveIndexedFile, toIndexedPathPrefix } from '../path-resolution.js';
 
@@ -195,7 +195,6 @@ function listFilteredFiles(
     offset: number;
   },
 ): FileRow[] {
-  const ft = filesTable(db);
   const where: string[] = [];
   const params: Array<string | number> = [];
 
@@ -216,7 +215,7 @@ function listFilteredFiles(
   return db
     .prepare(
       `SELECT id, path, branch, language, size_bytes, last_hash, indexed_at
-         FROM ${ft}
+         FROM effective_files
          ${whereSql}
         ORDER BY path ASC, branch ASC
         LIMIT ? OFFSET ?`,

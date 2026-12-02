@@ -5,10 +5,6 @@ import {
   escapeLikeWildcards,
   clampLimit,
   MAX_RESULT_LIMIT,
-  resetEffectiveViewsCache,
-  hasEffectiveViews,
-  filesTable,
-  symbolsTable,
 } from '../../src/db/queries/helpers.js';
 import {
   getSymbolById,
@@ -186,51 +182,6 @@ describe('queries/helpers', () => {
 
     it('accepts custom default', () => {
       expect(clampLimit(undefined, 500)).toBe(500);
-    });
-  });
-
-  describe('hasEffectiveViews / filesTable / symbolsTable', () => {
-    let db: Database.Database;
-
-    afterEach(() => {
-      db?.close();
-    });
-
-    it('returns true for db created by openDb (has views)', () => {
-      db = openDb(':memory:');
-      resetEffectiveViewsCache(db);
-      expect(hasEffectiveViews(db)).toBe(true);
-    });
-
-    it('filesTable returns effective_files for db with views', () => {
-      db = openDb(':memory:');
-      resetEffectiveViewsCache(db);
-      expect(filesTable(db)).toBe('effective_files');
-    });
-
-    it('caches effective views result on second call', () => {
-      db = openDb(':memory:');
-      resetEffectiveViewsCache(db);
-      // First call populates cache
-      expect(hasEffectiveViews(db)).toBe(true);
-      // Second call uses cache — exercises the cached path
-      expect(hasEffectiveViews(db)).toBe(true);
-    });
-
-    it('resetEffectiveViewsCache with string path works', () => {
-      db = openDb(':memory:');
-      // Populate cache
-      hasEffectiveViews(db);
-      // Reset by path string
-      resetEffectiveViewsCache(db.name);
-      // Should re-check since cache was cleared
-      expect(hasEffectiveViews(db)).toBe(true);
-    });
-
-    it('symbolsTable returns effective_symbols for db with views', () => {
-      db = openDb(':memory:');
-      resetEffectiveViewsCache(db);
-      expect(symbolsTable(db)).toBe('effective_symbols');
     });
   });
 });

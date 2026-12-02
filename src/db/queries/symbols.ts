@@ -5,7 +5,7 @@
  */
 
 import type Database from 'better-sqlite3';
-import { escapeLikeWildcards, filesTable, symbolsTable } from './helpers.js';
+import { escapeLikeWildcards } from './helpers.js';
 import {
   nullableStorageCharacterToPresentation,
   nullableStorageLineToPresentation,
@@ -173,7 +173,11 @@ export function presentSymbolRow<T extends SymbolRow>(row: T): T {
 export function getSymbolById(db: Database.Database, id: number): SymbolRow | undefined {
   const row = db
     .prepare(
-      `SELECT s.*, sp.name AS parent_name, f.path AS file_path, f.branch AS file_branch FROM ${symbolsTable(db)} s JOIN ${filesTable(db)} f ON f.id = s.file_id LEFT JOIN ${symbolsTable(db)} sp ON sp.id = s.parent_symbol_id WHERE s.id = ?`
+      `SELECT s.*, sp.name AS parent_name, f.path AS file_path, f.branch AS file_branch
+         FROM effective_symbols s
+         JOIN effective_files f ON f.id = s.file_id
+    LEFT JOIN effective_symbols sp ON sp.id = s.parent_symbol_id
+        WHERE s.id = ?`,
     )
     .get(id) as SymbolRow | undefined;
   return row ? presentSymbolRow(row) : undefined;
@@ -211,8 +215,8 @@ export function listSymbolRangesByName(
               s.end_character,
               s.selection_line,
               s.selection_character
-         FROM ${symbolsTable(db)} s
-         JOIN ${filesTable(db)} f ON f.id = s.file_id
+         FROM effective_symbols s
+         JOIN effective_files f ON f.id = s.file_id
         WHERE ${where.join(' AND ')}
         ORDER BY f.path ASC, f.branch ASC, s.start_line ASC, s.end_line ASC, s.id ASC`,
     )
@@ -277,9 +281,9 @@ export function getSymbolsByName(
   const rows = db
     .prepare(
       `SELECT s.*, sp.name AS parent_name, f.path AS file_path, f.branch AS file_branch
-       FROM ${symbolsTable(db)} s
-       JOIN ${filesTable(db)} f ON s.file_id = f.id
-      LEFT JOIN ${symbolsTable(db)} sp ON sp.id = s.parent_symbol_id
+       FROM effective_symbols s
+       JOIN effective_files f ON s.file_id = f.id
+      LEFT JOIN effective_symbols sp ON sp.id = s.parent_symbol_id
        WHERE ${where.join(' AND ')}`,
     )
     .all(...params) as SymbolRow[];
@@ -310,9 +314,9 @@ export function listSymbols(
   const rows = db
     .prepare(
       `SELECT s.*, sp.name AS parent_name, f.path AS file_path, f.branch AS file_branch
-       FROM ${symbolsTable(db)} s
-       JOIN ${filesTable(db)} f ON s.file_id = f.id
-      LEFT JOIN ${symbolsTable(db)} sp ON sp.id = s.parent_symbol_id
+       FROM effective_symbols s
+       JOIN effective_files f ON s.file_id = f.id
+      LEFT JOIN effective_symbols sp ON sp.id = s.parent_symbol_id
        ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''}
        ORDER BY f.path ASC, f.branch ASC, s.name COLLATE NOCASE ASC, s.kind ASC, s.start_line ASC, s.end_line ASC, s.id ASC
        ${paginationClause}`,

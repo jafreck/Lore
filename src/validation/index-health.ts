@@ -317,15 +317,6 @@ interface SpanRow {
   selection_character: number | null;
 }
 
-interface Relations {
-  files: string;
-  symbols: string;
-  calls: string;
-  types: string;
-  relationships: string;
-  imports: string;
-}
-
 /** Validate an index file or an already-open database handle. */
 export function validateIndex(
   target: IndexValidationTarget,
@@ -384,11 +375,10 @@ function validateOpenDatabase(
   };
   const policy = resolveIndexValidationPolicy({}, explicitPolicy);
   const maxSamples = normalizeSampleLimit(options.maxSamples);
-  const relations = resolveRelations(db);
   let provenance = readProvenance(db, options.branch);
   const branch = options.branch
     ?? provenance.latestRun?.branch
-    ?? readOnlyBranch(db, relations.files);
+    ?? readOnlyBranch(db);
   if (options.branch === undefined && branch !== undefined) {
     provenance = readProvenance(db, branch);
   }
@@ -397,7 +387,7 @@ function validateOpenDatabase(
     ? resolve(options.rootDir)
     : provenance.latestRun?.rootDir ?? provenance.latestBaselineRun?.rootDir ?? null;
 
-  const rows = readFileCoverage(db, relations, branch).map((row): InternalFileCoverageRow => ({
+  const rows = readFileCoverage(db, branch).map((row): InternalFileCoverageRow => ({
     ...row,
     extension: extname(row.path).toLowerCase() || '(none)',
     relativePath: relativeIndexPath(rootDir, row.path),
@@ -427,10 +417,10 @@ function validateOpenDatabase(
   const symbolLessRows = selected.filter((row) => row.symbols === 0);
   const symbolLessSamples = symbolLessRows.slice(0, maxSamples).map(toFileSample);
 
-  const allSpanRows = readSpanRows(db, relations, branch)
+  const allSpanRows = readSpanRows(db, branch)
     .filter((row) => selectedIds.has(row.file_id));
   const spanFileIds = new Set(allSpanRows.map((row) => row.file_id));
-  const utf16LineLengths = readUtf16LineLengths(db, relations, branch, spanFileIds);
+  const utf16LineLengths = readUtf16LineLengths(db, branch, spanFileIds);
   const invalidReasons = new Map<SpanRow, string | null>();
   for (const row of allSpanRows) {
     invalidReasons.set(row, invalidSpanReason(row, utf16LineLengths.get(row.file_id)));
@@ -443,9 +433,9 @@ function validateOpenDatabase(
   });
   const spansByEntity = buildSpanEntityMetrics(allSpanRows, invalidSpanRows);
 
-  const pathDuplicates = readDuplicatePaths(db, relations, branch)
+  const pathDuplicates = readDuplicatePaths(db, branch)
     .filter((duplicate) => selectedPaths.has(duplicate.path));
-  const symbolDuplicates = readDuplicateSymbols(db, relations, branch)
+  const symbolDuplicates = readDuplicateSymbols(db, branch)
     .filter((duplicate) => selectedIds.has(duplicate.file_id));
   const duplicateSymbolSamples = symbolDuplicates.slice(0, maxSamples).flatMap((duplicate) => {
     const file = byId.get(duplicate.file_id);
@@ -459,14 +449,14 @@ function validateOpenDatabase(
     }] : [];
   });
 
-  const methodRows = readResolutionMethods(db, relations, branch)
+  const methodRows = readResolutionMethods(db, branch)
     .filter((row) => selectedIds.has(row.file_id));
   const resolutionMethods = aggregateResolutionMethods(methodRows);
   const relationshipCoverage = aggregateRelationshipCoverage(methodRows);
 
-  const internalUnresolved = readInternalUnresolved(db, relations, branch)
+  const internalUnresolved = readInternalUnresolved(db, branch)
     .filter((row) => selectedIds.has(row.file_id));
-  internalUnresolved.push(...classifyInternalImports(db, relations, branch, selected, rows));
+  internalUnresolved.push(...classifyInternalImports(db, branch, selected, rows));
   const unresolvedSamples = internalUnresolved.slice(0, maxSamples).flatMap((item) => {
     const file = byId.get(item.file_id);
     return file ? [{
@@ -481,7 +471,6 @@ function validateOpenDatabase(
 
   const freshness = readFreshness(
     db,
-    relations,
     branch,
     options.candidateGeneration,
   );
@@ -511,7 +500,7 @@ function validateOpenDatabase(
   evaluateRequiredGlobs(policy, selected, issues);
   try {
     const recordedPolicy = detailObject(provenance.latestBaselineRun?.config, 'validation') ?? {};
-    evaluateRequiredFacts(db, relations, selected, resolveIndexValidationPolicy(recordedPolicy, policy), issues);
+    evaluateRequiredFacts(db, selected, resolveIndexValidationPolicy(recordedPolicy, policy), issues);
   } catch (error) {
     issues.push({
       severity: 'error', code: 'REQUIRED_FACTS_INVALID',
@@ -1081,25 +1070,24 @@ function evaluateThresholds(
 
 function readFileCoverage(
   db: Database.Database,
-  relations: Relations,
   branch: string | undefined,
 ): FileCoverageRow[] {
   const sql = `
     WITH symbol_counts AS (
-      SELECT file_id, COUNT(*) AS total FROM ${relations.symbols} GROUP BY file_id
+      SELECT file_id, COUNT(*) AS total FROM effective_symbols GROUP BY file_id
     ), call_counts AS (
           SELECT r.file_id, COUNT(*) AS total,
             SUM(CASE WHEN target.id IS NOT NULL THEN 1 ELSE 0 END) AS resolved,
             SUM(CASE WHEN r.resolution_method = 'external_definition' THEN 1 ELSE 0 END) AS external
-          FROM ${relations.calls} r
-          LEFT JOIN ${relations.symbols} target ON target.id = r.callee_id
+          FROM effective_symbol_refs r
+          LEFT JOIN effective_symbols target ON target.id = r.callee_id
           WHERE r.file_id IS NOT NULL GROUP BY r.file_id
     ), type_counts AS (
           SELECT r.file_id, COUNT(*) AS total,
             SUM(CASE WHEN target.id IS NOT NULL THEN 1 ELSE 0 END) AS resolved,
             SUM(CASE WHEN r.resolution_method = 'external_definition' THEN 1 ELSE 0 END) AS external
-          FROM ${relations.types} r
-          LEFT JOIN ${relations.symbols} target ON target.id = r.type_id
+          FROM effective_type_refs r
+          LEFT JOIN effective_symbols target ON target.id = r.type_id
           GROUP BY r.file_id
     ), import_counts AS (
           SELECT r.file_id, COUNT(*) AS total,
@@ -1112,8 +1100,8 @@ function readFileCoverage(
         SUM(CASE WHEN target.id IS NOT NULL
           AND r.resolution_method LIKE 'include_%'
               THEN 1 ELSE 0 END) AS heuristic
-          FROM ${relations.imports} r
-          LEFT JOIN ${relations.files} target ON target.id = r.resolved_id
+          FROM effective_file_imports r
+          LEFT JOIN effective_files target ON target.id = r.resolved_id
           GROUP BY r.file_id
     )
     SELECT f.id, f.path, f.branch, f.language, f.indexed_at, f.layer, f.generation,
@@ -1128,7 +1116,7 @@ function readFileCoverage(
            COALESCE(ic.internal_resolved, 0) AS imports_internal_resolved,
            COALESCE(ic.external_resolved, 0) AS imports_external_resolved,
            COALESCE(ic.heuristic, 0) AS imports_heuristic
-    FROM ${relations.files} f
+    FROM effective_files f
     LEFT JOIN symbol_counts sc ON sc.file_id = f.id
     LEFT JOIN call_counts cc ON cc.file_id = f.id
     LEFT JOIN type_counts tc ON tc.file_id = f.id
@@ -1140,7 +1128,6 @@ function readFileCoverage(
 
 function readSpanRows(
   db: Database.Database,
-  relations: Relations,
   branch: string | undefined,
 ): SpanRow[] {
   const branchWhere = branch !== undefined ? 'WHERE branch = ?' : '';
@@ -1148,26 +1135,26 @@ function readSpanRows(
   return db.prepare(`
     WITH file_bounds AS MATERIALIZED (
       SELECT id
-      FROM ${relations.files}
+      FROM effective_files
       ${branchWhere}
     )
     SELECT 'symbol' AS entity, s.id, s.file_id,
            s.start_line, s.start_character, s.end_line, s.end_character,
       s.selection_line, s.selection_character
-    FROM ${relations.symbols} s JOIN file_bounds f ON f.id = s.file_id
+    FROM effective_symbols s JOIN file_bounds f ON f.id = s.file_id
     UNION ALL
     SELECT 'call', r.id, r.file_id, r.call_line, r.call_character,
       r.call_line, r.call_character, NULL, NULL
-    FROM ${relations.calls} r JOIN file_bounds f ON f.id = r.file_id
+    FROM effective_symbol_refs r JOIN file_bounds f ON f.id = r.file_id
     WHERE r.file_id IS NOT NULL
     UNION ALL
     SELECT 'type', r.id, r.file_id, r.ref_line, r.ref_character,
       r.ref_line, r.ref_character, NULL, NULL
-    FROM ${relations.types} r JOIN file_bounds f ON f.id = r.file_id
+    FROM effective_type_refs r JOIN file_bounds f ON f.id = r.file_id
     UNION ALL
     SELECT 'relationship', r.id, r.file_id, r.line, r.character,
       r.line, r.character, NULL, NULL
-    FROM ${relations.relationships} r JOIN file_bounds f ON f.id = r.file_id
+    FROM effective_symbol_relationships r JOIN file_bounds f ON f.id = r.file_id
     WHERE r.line IS NOT NULL
     ORDER BY 1, 3, 2
   `).all(...params) as SpanRow[];
@@ -1175,11 +1162,10 @@ function readSpanRows(
 
 function readUtf16LineLengths(
   db: Database.Database,
-  relations: Relations,
   branch: string | undefined,
   selectedIds: ReadonlySet<number>,
 ): Map<number, number[]> {
-  const sql = `SELECT id, source FROM ${relations.files}`
+  const sql = 'SELECT id, source FROM effective_files'
     + (branch !== undefined ? ' WHERE branch = ?' : '')
     + ' ORDER BY id';
   const rows = (branch !== undefined ? db.prepare(sql).iterate(branch) : db.prepare(sql).iterate()) as
@@ -1259,10 +1245,9 @@ function invalidSpanReason(row: SpanRow, lineLengths: readonly number[] | undefi
 
 function readDuplicatePaths(
   db: Database.Database,
-  relations: Relations,
   branch: string | undefined,
 ): Array<{ path: string; branch: string; count: number }> {
-  const sql = `SELECT path, branch, COUNT(*) AS count FROM ${relations.files}
+  const sql = `SELECT path, branch, COUNT(*) AS count FROM effective_files
     ${branch !== undefined ? 'WHERE branch = ?' : ''}
     GROUP BY path, branch HAVING COUNT(*) > 1 ORDER BY count DESC, path`;
   return (branch !== undefined ? db.prepare(sql).all(branch) : db.prepare(sql).all()) as Array<{
@@ -1281,12 +1266,11 @@ interface DuplicateSymbolRow {
 
 function readDuplicateSymbols(
   db: Database.Database,
-  relations: Relations,
   branch: string | undefined,
 ): DuplicateSymbolRow[] {
   const sql = `
     SELECT s.file_id, s.name, s.kind, s.start_line, s.start_character, COUNT(*) AS count
-    FROM ${relations.symbols} s JOIN ${relations.files} f ON f.id = s.file_id
+    FROM effective_symbols s JOIN effective_files f ON f.id = s.file_id
     ${branch !== undefined ? 'WHERE f.branch = ?' : ''}
     GROUP BY s.file_id, s.name, s.kind, s.start_line, COALESCE(s.start_character, -1),
              s.end_line, COALESCE(s.end_character, -1),
@@ -1308,7 +1292,6 @@ interface ResolutionMethodRow {
 
 function readResolutionMethods(
   db: Database.Database,
-  relations: Relations,
   branch: string | undefined,
 ): ResolutionMethodRow[] {
   const branchAnd = branch !== undefined ? 'AND f.branch = ?' : '';
@@ -1317,24 +1300,24 @@ function readResolutionMethods(
     SELECT 'call' AS entity, r.file_id, r.resolution_method AS method, COUNT(*) AS count,
           SUM(CASE WHEN target.id IS NOT NULL THEN 1 ELSE 0 END) AS resolved,
            SUM(CASE WHEN r.resolution_method = 'external_definition' THEN 1 ELSE 0 END) AS external
-    FROM ${relations.calls} r JOIN ${relations.files} f ON f.id = r.file_id
-        LEFT JOIN ${relations.symbols} target ON target.id = r.callee_id
+    FROM effective_symbol_refs r JOIN effective_files f ON f.id = r.file_id
+        LEFT JOIN effective_symbols target ON target.id = r.callee_id
     WHERE r.file_id IS NOT NULL ${branchAnd}
     GROUP BY r.file_id, r.resolution_method
     UNION ALL
     SELECT 'type', r.file_id, r.resolution_method, COUNT(*),
           SUM(CASE WHEN target.id IS NOT NULL THEN 1 ELSE 0 END),
            SUM(CASE WHEN r.resolution_method = 'external_definition' THEN 1 ELSE 0 END)
-    FROM ${relations.types} r JOIN ${relations.files} f ON f.id = r.file_id
-        LEFT JOIN ${relations.symbols} target ON target.id = r.type_id
+    FROM effective_type_refs r JOIN effective_files f ON f.id = r.file_id
+        LEFT JOIN effective_symbols target ON target.id = r.type_id
     WHERE 1 = 1 ${branchAnd}
     GROUP BY r.file_id, r.resolution_method
     UNION ALL
     SELECT 'relationship', r.file_id, r.resolution_method, COUNT(*),
           SUM(CASE WHEN target.id IS NOT NULL THEN 1 ELSE 0 END),
            SUM(CASE WHEN r.resolution_method = 'external_definition' THEN 1 ELSE 0 END)
-    FROM ${relations.relationships} r JOIN ${relations.files} f ON f.id = r.file_id
-        LEFT JOIN ${relations.symbols} target ON target.id = r.target_symbol_id
+    FROM effective_symbol_relationships r JOIN effective_files f ON f.id = r.file_id
+        LEFT JOIN effective_symbols target ON target.id = r.target_symbol_id
     WHERE 1 = 1 ${branchAnd}
     GROUP BY r.file_id, r.resolution_method
     UNION ALL
@@ -1344,8 +1327,8 @@ function readResolutionMethods(
                     THEN 1 ELSE 0 END),
            SUM(CASE WHEN r.resolution_method IN ('external_dependency', 'external_definition')
                     THEN 1 ELSE 0 END)
-    FROM ${relations.imports} r JOIN ${relations.files} f ON f.id = r.file_id
-    LEFT JOIN ${relations.files} target ON target.id = r.resolved_id
+    FROM effective_file_imports r JOIN effective_files f ON f.id = r.file_id
+    LEFT JOIN effective_files target ON target.id = r.resolved_id
     WHERE 1 = 1 ${branchAnd}
     GROUP BY r.file_id, r.resolution_method
   `).all(...params) as ResolutionMethodRow[];
@@ -1383,25 +1366,24 @@ interface InternalUnresolvedRow {
 
 function readInternalUnresolved(
   db: Database.Database,
-  relations: Relations,
   branch: string | undefined,
 ): InternalUnresolvedRow[] {
   const branchWhere = branch !== undefined ? 'WHERE branch = ?' : '';
   const params = branch !== undefined ? [branch] : [];
   return db.prepare(`
     WITH scoped_files AS MATERIALIZED (
-      SELECT id, path FROM ${relations.files} ${branchWhere}
+      SELECT id, path FROM effective_files ${branchWhere}
     ), internal_symbol_names AS MATERIALIZED (
       SELECT DISTINCT lower(s.name) AS name
-      FROM ${relations.symbols} s JOIN scoped_files f ON f.id = s.file_id
+      FROM effective_symbols s JOIN scoped_files f ON f.id = s.file_id
     )
     SELECT 'call' AS entity, r.id, r.file_id, r.callee_name AS target,
            CASE WHEN r.definition_path IS NOT NULL AND EXISTS (
              SELECT 1 FROM scoped_files candidate_file
              WHERE candidate_file.path = r.definition_path
            ) THEN 'indexed-definition-path' ELSE 'indexed-symbol-name' END AS reason
-    FROM ${relations.calls} r JOIN scoped_files f ON f.id = r.file_id
-    LEFT JOIN ${relations.symbols} target_symbol ON target_symbol.id = r.callee_id
+    FROM effective_symbol_refs r JOIN scoped_files f ON f.id = r.file_id
+    LEFT JOIN effective_symbols target_symbol ON target_symbol.id = r.callee_id
     WHERE target_symbol.id IS NULL AND r.resolution_method != 'external_definition'
       AND ((r.definition_path IS NOT NULL AND EXISTS (
              SELECT 1 FROM scoped_files candidate_file
@@ -1416,8 +1398,8 @@ function readInternalUnresolved(
              SELECT 1 FROM scoped_files candidate_file
              WHERE candidate_file.path = r.definition_path
            ) THEN 'indexed-definition-path' ELSE 'indexed-symbol-name' END
-    FROM ${relations.types} r JOIN scoped_files f ON f.id = r.file_id
-    LEFT JOIN ${relations.symbols} target_symbol ON target_symbol.id = r.type_id
+    FROM effective_type_refs r JOIN scoped_files f ON f.id = r.file_id
+    LEFT JOIN effective_symbols target_symbol ON target_symbol.id = r.type_id
     WHERE target_symbol.id IS NULL AND r.resolution_method != 'external_definition'
       AND ((r.definition_path IS NOT NULL AND EXISTS (
              SELECT 1 FROM scoped_files candidate_file
@@ -1432,8 +1414,8 @@ function readInternalUnresolved(
              SELECT 1 FROM scoped_files candidate_file
              WHERE candidate_file.path = r.definition_path
            ) THEN 'indexed-definition-path' ELSE 'indexed-symbol-name' END
-    FROM ${relations.relationships} r JOIN scoped_files f ON f.id = r.file_id
-    LEFT JOIN ${relations.symbols} target_symbol ON target_symbol.id = r.target_symbol_id
+    FROM effective_symbol_relationships r JOIN scoped_files f ON f.id = r.file_id
+    LEFT JOIN effective_symbols target_symbol ON target_symbol.id = r.target_symbol_id
     WHERE target_symbol.id IS NULL AND r.resolution_method != 'external_definition'
       AND ((r.definition_path IS NOT NULL AND EXISTS (
              SELECT 1 FROM scoped_files candidate_file
@@ -1448,15 +1430,14 @@ function readInternalUnresolved(
 
 function classifyInternalImports(
   db: Database.Database,
-  relations: Relations,
   branch: string | undefined,
   selected: InternalFileCoverageRow[],
   allFiles: InternalFileCoverageRow[],
 ): InternalUnresolvedRow[] {
   const selectedIds = new Set(selected.map((row) => row.id));
   const sql = `SELECT i.id, i.file_id, i.raw_import
-    FROM ${relations.imports} i JOIN ${relations.files} f ON f.id = i.file_id
-    LEFT JOIN ${relations.files} target_file ON target_file.id = i.resolved_id
+    FROM effective_file_imports i JOIN effective_files f ON f.id = i.file_id
+    LEFT JOIN effective_files target_file ON target_file.id = i.resolved_id
     WHERE target_file.id IS NULL AND i.resolution_method = 'unresolved'
       ${branch !== undefined ? 'AND f.branch = ?' : ''}
     ORDER BY f.path, i.id`;
@@ -1503,7 +1484,6 @@ function readProvenance(
       supplementation: [],
     },
   } satisfies IndexHealthReport['provenance'];
-  if (!objectExists(db, 'index_runs') || !objectExists(db, 'indexer_runs')) return empty;
 
   const branchClause = branch !== undefined ? 'WHERE branch = ?' : '';
   const latestRaw = (branch !== undefined
@@ -1655,7 +1635,6 @@ function mapIndexerRun(row: IndexerRunDbRow): IndexerRunInfo {
 
 function readFreshness(
   db: Database.Database,
-  relations: Relations,
   branch: string | undefined,
   candidateGeneration?: number,
 ): IndexHealthReport['freshness'] {
@@ -1677,24 +1656,21 @@ function readFreshness(
             AND f.generation = ? ${branchClause}`,
       ).get(candidateGeneration, ...queryArgs) as { latest: number | null };
   const latest = db.prepare(
-    `SELECT MAX(f.indexed_at) AS latest FROM ${relations.files} f WHERE 1 = 1 ${branchClause}`,
+    `SELECT MAX(f.indexed_at) AS latest FROM effective_files f WHERE 1 = 1 ${branchClause}`,
   ).get(...queryArgs) as { latest: number | null };
   const overlays = db.prepare(
     `SELECT COUNT(*) AS files,
             COALESCE((SELECT COUNT(*)
-                        FROM ${relations.symbols} s
-                        JOIN ${relations.files} sf ON sf.id = s.file_id
+                        FROM effective_symbols s
+                        JOIN effective_files sf ON sf.id = s.file_id
                        WHERE sf.layer = 'overlay' ${branch !== undefined ? 'AND sf.branch = ?' : ''}), 0) AS symbols
-       FROM ${relations.files} f
+       FROM effective_files f
       WHERE f.layer = 'overlay' ${branchClause}`,
   ).get(...(branch !== undefined ? [branch, branch] : [])) as { files: number; symbols: number };
-  let dirty = { count: 0, oldest: null as number | null };
-  if (objectExists(db, 'dirty_files')) {
-    dirty = db.prepare(
-      `SELECT COUNT(*) AS count, MIN(dirty_since) AS oldest FROM dirty_files
-       ${branch !== undefined ? 'WHERE branch = ?' : ''}`,
-    ).get(...queryArgs) as { count: number; oldest: number | null };
-  }
+  const dirty = db.prepare(
+    `SELECT COUNT(*) AS count, MIN(dirty_since) AS oldest FROM dirty_files
+     ${branch !== undefined ? 'WHERE branch = ?' : ''}`,
+  ).get(...queryArgs) as { count: number; oldest: number | null };
   const now = Math.floor(Date.now() / 1000);
   const pendingRaw = getLoreMeta(db, 'generation_pending');
   return {
@@ -1803,28 +1779,8 @@ function buildSpanEntityMetrics(
   }]));
 }
 
-function resolveRelations(db: Database.Database): Relations {
-  const effective = objectExists(db, 'effective_files');
-  return {
-    files: effective ? 'effective_files' : 'files',
-    symbols: effective && objectExists(db, 'effective_symbols') ? 'effective_symbols' : 'symbols',
-    calls: effective && objectExists(db, 'effective_symbol_refs') ? 'effective_symbol_refs' : 'symbol_refs',
-    types: effective && objectExists(db, 'effective_type_refs') ? 'effective_type_refs' : 'type_refs',
-    relationships: effective && objectExists(db, 'effective_symbol_relationships')
-      ? 'effective_symbol_relationships' : 'symbol_relationships',
-    imports: effective && objectExists(db, 'effective_file_imports') ? 'effective_file_imports' : 'file_imports',
-  };
-}
-
-function objectExists(db: Database.Database, name: string): boolean {
-  return db.prepare(
-    `SELECT 1 AS found FROM sqlite_master
-     WHERE name = ? AND type IN ('table', 'view') LIMIT 1`,
-  ).get(name) !== undefined;
-}
-
-function readOnlyBranch(db: Database.Database, filesRelation: string): string | undefined {
-  const rows = db.prepare(`SELECT DISTINCT branch FROM ${filesRelation} ORDER BY branch LIMIT 2`)
+function readOnlyBranch(db: Database.Database): string | undefined {
+  const rows = db.prepare('SELECT DISTINCT branch FROM effective_files ORDER BY branch LIMIT 2')
     .all() as Array<{ branch: string }>;
   return rows.length === 1 ? rows[0]!.branch : undefined;
 }

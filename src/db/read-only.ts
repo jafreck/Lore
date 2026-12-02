@@ -71,35 +71,15 @@ export interface FreshnessInfo {
  * Call this to include with MCP tool responses.
  */
 export function getFreshness(db: Database.Database): FreshnessInfo {
-  let dirtyCount = 0;
-  try {
-    const row = db.prepare('SELECT COUNT(*) AS cnt FROM dirty_files').get() as { cnt: number } | undefined;
-    dirtyCount = row?.cnt ?? 0;
-  } catch (e: unknown) {
-    // dirty_files table may not exist in old databases
-    if (e instanceof Error && e.message.includes('no such table')) {
-      dirtyCount = 0;
-    } else {
-      throw e;
-    }
-  }
+  const dirtyRow = db.prepare('SELECT COUNT(*) AS cnt FROM dirty_files').get() as { cnt: number } | undefined;
+  const dirtyCount = dirtyRow?.cnt ?? 0;
 
-  let baselineAgeS = 0;
-  try {
-    const row = db.prepare(
-      "SELECT MAX(indexed_at) AS latest FROM effective_files WHERE layer = 'baseline'",
-    ).get() as { latest: number | null } | undefined;
-    if (row?.latest) {
-      baselineAgeS = Math.max(0, Math.floor(Date.now() / 1000) - row.latest);
-    }
-  } catch (e: unknown) {
-    // layer column may not exist in old databases
-    if (e instanceof Error && (e.message.includes('no such table') || e.message.includes('no such column'))) {
-      baselineAgeS = 0;
-    } else {
-      throw e;
-    }
-  }
+  const baselineRow = db.prepare(
+    "SELECT MAX(indexed_at) AS latest FROM effective_files WHERE layer = 'baseline'",
+  ).get() as { latest: number | null } | undefined;
+  const baselineAgeS = baselineRow?.latest
+    ? Math.max(0, Math.floor(Date.now() / 1000) - baselineRow.latest)
+    : 0;
 
   const source: FreshnessInfo['source'] = dirtyCount === 0 ? 'baseline' : 'mixed';
   return { source, baseline_age_s: baselineAgeS, dirty_file_count: dirtyCount };

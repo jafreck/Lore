@@ -187,26 +187,8 @@ function escapeLikeWildcards(value: string): string {
   return value.replace(/[%_]/g, (ch) => `\\${ch}`);
 }
 
-function symbolEnrichmentProjection(db: Database.Database): string {
-  let columns = new Set<string>();
-  try {
-    const rows = db.prepare('PRAGMA table_info(symbols)').all() as Array<{ name: string }>;
-    columns = new Set(rows.map((row) => row.name));
-  } catch {
-    columns = new Set<string>();
-  }
-
-  const column = (name: string): string => (
-    columns.has(name) ? `s.${name} AS ${name}` : `NULL AS ${name}`
-  );
-
-  return [
-    column('resolved_type_signature'),
-    column('resolved_return_type'),
-    column('definition_uri'),
-    column('definition_path'),
-  ].join(',\n                ');
-}
+const SYMBOL_ENRICHMENT_COLUMNS =
+  's.resolved_type_signature, s.resolved_return_type, s.definition_uri, s.definition_path';
 
 /** Filters for structural/symbol search. */
 interface SymbolSearchFilters {
@@ -248,12 +230,11 @@ function structuralSearch(
   if (filters?.language) { extraClauses.push('f.language = ?'); extraParams.push(filters.language); }
   if (filters?.kind) { extraClauses.push('s.kind = ?'); extraParams.push(filters.kind); }
   const extraSql = extraClauses.length > 0 ? ` AND ${extraClauses.join(' AND ')}` : '';
-  const enrichmentProjection = symbolEnrichmentProjection(db);
   const ftsSql = `SELECT 'symbol' AS result_type,
                 s.id AS symbol_id, s.name, s.kind, f.path AS file_path, f.language,
                 s.start_line, s.start_character, s.end_line, s.end_character,
                 s.selection_line, s.selection_character,
-                ${enrichmentProjection},
+                ${SYMBOL_ENRICHMENT_COLUMNS},
                 bm25(symbols_fts) AS score,
                 f.branch AS branch
            FROM symbols_fts
@@ -278,7 +259,7 @@ function structuralSearch(
                 s.id AS symbol_id, s.name, s.kind, f.path AS file_path, f.language,
                 s.start_line, s.start_character, s.end_line, s.end_character,
                 s.selection_line, s.selection_character,
-                ${enrichmentProjection},
+                ${SYMBOL_ENRICHMENT_COLUMNS},
                 0.0 AS score,
                 f.branch AS branch
            FROM effective_symbols s
@@ -319,12 +300,11 @@ function semanticSymbolSearch(
   if (filters?.kind) { extraClauses.push('s.kind = ?'); extraParams.push(filters.kind); }
   const extraSql = extraClauses.length > 0 ? ` AND ${extraClauses.join(' AND ')}` : '';
 
-  const enrichment = symbolEnrichmentProjection(db);
   const sql = `SELECT 'symbol' AS result_type,
               s.id AS symbol_id, s.name, s.kind, f.path AS file_path, f.language,
               s.start_line, s.start_character, s.end_line, s.end_character,
               s.selection_line, s.selection_character,
-              ${enrichment},
+              ${SYMBOL_ENRICHMENT_COLUMNS},
               distance AS score,
               f.branch AS branch
          FROM symbol_embeddings

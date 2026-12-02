@@ -5,16 +5,16 @@ import type { IndexHealthIssue } from './index-health.js';
 
 export function evaluateRequiredFacts(
   db: Database.Database,
-  relations: { symbols: string; calls: string },
   files: readonly { id: number; relativePath: string }[],
   policy: IndexValidationPolicy,
   issues: IndexHealthIssue[],
 ): void {
   if (!policy.requiredSymbols?.length && !policy.requiredCalls?.length) return;
   const selectedFiles = new Map(files.map(file => [file.id, file.relativePath]));
-  const findSymbols = db.prepare(`SELECT id, file_id, kind FROM ${relations.symbols} WHERE name = ?`);
-  const findCalls = db.prepare(`SELECT file_id, callee_id, resolution_method FROM ${relations.calls}
-    WHERE caller_id = ? AND callee_id IS NOT NULL`);
+  const findSymbols = db.prepare('SELECT id, file_id, kind FROM effective_symbols WHERE name = ?');
+  const findCalls = db.prepare(
+    'SELECT file_id, callee_id, resolution_method FROM effective_symbol_refs WHERE caller_id = ? AND callee_id IS NOT NULL',
+  );
   const matchingSymbols = (required: RequiredIndexSymbol): number[] => {
     const rows = findSymbols.all(required.name) as Array<{ id: number; file_id: number; kind: string }>;
     return rows.filter(row => selectedFiles.has(row.file_id)

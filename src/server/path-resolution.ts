@@ -14,7 +14,7 @@ import { realpathSync } from 'node:fs';
 import { isAbsolute, posix, resolve } from 'node:path';
 import type { Database } from '../db/read-only.js';
 import { getFileByPath, type FileRow } from '../db/queries/files.js';
-import { escapeLikeWildcards, filesTable } from '../db/queries/helpers.js';
+import { escapeLikeWildcards } from '../db/queries/helpers.js';
 
 /** Normalize path separators to POSIX `/` and strip trailing slashes (except root `/`). */
 function toPosix(value: string): string {
@@ -206,13 +206,12 @@ export function resolveIndexedFile(
 
     // Fallback for DBs with absolute paths but no index_runs row: accept a
     // unique '/<relPath>' suffix match only when unambiguous.
-    const ft = filesTable(db);
     const suffixPattern = `%/${escapeLikeWildcards(normalizedRel)}`;
     const matches = (
       branch !== undefined
         ? db
             .prepare(
-              `SELECT * FROM ${ft}
+              `SELECT * FROM effective_files
                 WHERE branch = ? AND path LIKE ? ESCAPE '\\'
                 ORDER BY indexed_at DESC, id DESC
                 LIMIT 2`,
@@ -220,7 +219,7 @@ export function resolveIndexedFile(
             .all(branch, suffixPattern)
         : db
             .prepare(
-              `SELECT * FROM ${ft}
+              `SELECT * FROM effective_files
                 WHERE path LIKE ? ESCAPE '\\'
                 ORDER BY indexed_at DESC, id DESC
                 LIMIT 2`,
@@ -252,15 +251,14 @@ export function toIndexedPathPrefix(
     return trimmed;
   }
 
-  const ft = filesTable(db);
   const directPattern = `${escapeLikeWildcards(trimmed)}%`;
   const directHit = (
     branch !== undefined
       ? db
-          .prepare(`SELECT 1 AS ok FROM ${ft} WHERE branch = ? AND path LIKE ? ESCAPE '\\' LIMIT 1`)
+          .prepare(`SELECT 1 AS ok FROM effective_files WHERE branch = ? AND path LIKE ? ESCAPE '\\' LIMIT 1`)
           .get(branch, directPattern)
       : db
-          .prepare(`SELECT 1 AS ok FROM ${ft} WHERE path LIKE ? ESCAPE '\\' LIMIT 1`)
+          .prepare(`SELECT 1 AS ok FROM effective_files WHERE path LIKE ? ESCAPE '\\' LIMIT 1`)
           .get(directPattern)
   ) as { ok: number } | undefined;
   if (directHit?.ok === 1) {
@@ -283,10 +281,10 @@ export function toIndexedPathPrefix(
       const hit = (
         branch !== undefined
           ? db
-              .prepare(`SELECT 1 AS ok FROM ${ft} WHERE branch = ? AND path LIKE ? ESCAPE '\\' LIMIT 1`)
+              .prepare(`SELECT 1 AS ok FROM effective_files WHERE branch = ? AND path LIKE ? ESCAPE '\\' LIMIT 1`)
               .get(branch, pattern)
           : db
-              .prepare(`SELECT 1 AS ok FROM ${ft} WHERE path LIKE ? ESCAPE '\\' LIMIT 1`)
+              .prepare(`SELECT 1 AS ok FROM effective_files WHERE path LIKE ? ESCAPE '\\' LIMIT 1`)
               .get(pattern)
       ) as { ok: number } | undefined;
       if (hit?.ok === 1) {

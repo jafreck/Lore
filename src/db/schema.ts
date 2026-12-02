@@ -8,7 +8,6 @@
  */
 
 import Database from 'better-sqlite3';
-import { resetEffectiveViewsCache } from './queries/helpers.js';
 import {
   assertLoreSchemaCompatible,
   CURRENT_LORE_SCHEMA_VERSION,
@@ -854,11 +853,6 @@ function ensureIncrementalSchema(
     END;
   `);
   })();
-
-  // Invalidate cached view-existence checks so any read-only handles
-  // sharing this underlying db re-detect the newly created views.
-  resetEffectiveViewsCache(db);
-
 }
 
 /**
