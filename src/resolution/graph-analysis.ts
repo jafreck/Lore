@@ -520,8 +520,20 @@ export function clusterSymbols(
   const edges = loadSymbolEdges(db, options);
   const validEdges = edges.filter(e => symbolById.has(e.source) && symbolById.has(e.target));
 
-  // Step 1: SCC contraction — assign each symbol to an initial cluster
-  const sccs = detectSymbolCycles(db, options);
+  // Step 1: SCC contraction — compute SCCs from already-loaded validEdges
+  const edgeAdj = new Map<number, number[]>();
+  const edgeNodes = new Set<number>();
+  for (const { source, target } of validEdges) {
+    edgeNodes.add(source);
+    edgeNodes.add(target);
+    let list = edgeAdj.get(source);
+    if (!list) {
+      list = [];
+      edgeAdj.set(source, list);
+    }
+    list.push(target);
+  }
+  const sccs = findStronglyConnectedComponents(edgeNodes, edgeAdj, { includeSelfLoops: true });
   const clusterOf = new Map<number, number>(); // symbol → initial cluster id
   let nextCluster = 0;
 
@@ -838,22 +850,12 @@ export function buildCodebaseSummary(
         ).all()
   ) as Array<{ id: number; fileId: number; name: string; endLine: number }>;
 
-  const totalEdges = (
-    branch !== undefined
-      ? db.prepare(
-          `SELECT COUNT(*) AS cnt FROM effective_symbol_refs sr
-           JOIN effective_symbols s ON s.id = sr.caller_id
-           JOIN effective_symbols target ON target.id = sr.callee_id
-           JOIN effective_files f ON f.id = s.file_id
-           WHERE sr.callee_id IS NOT NULL AND f.branch = ?`,
-        ).get(branch)
-      : db.prepare(
-          `SELECT COUNT(*) AS cnt
-             FROM effective_symbol_refs sr
-             JOIN effective_symbols target ON target.id = sr.callee_id
-            WHERE sr.callee_id IS NOT NULL`,
-        ).get()
-  ) as { cnt: number };
+  const loadedEdges = loadSymbolEdges(db, options);
+  const symbolDegree = new Map<number, number>();
+  for (const { source, target } of loadedEdges) {
+    symbolDegree.set(source, (symbolDegree.get(source) ?? 0) + 1);
+    symbolDegree.set(target, (symbolDegree.get(target) ?? 0) + 1);
+  }
 
   const filePathById = new Map<number, string>();
   for (const f of fileRows) filePathById.set(f.id, f.path);
@@ -891,7 +893,7 @@ export function buildCodebaseSummary(
     return {
       totalFiles: fileRows.length,
       totalSymbols: symbolRows.length,
-      totalEdges: totalEdges.cnt,
+      totalEdges: loadedEdges.length,
       totalLines,
       fileMetrics,
       modules: [],
@@ -917,7 +919,8 @@ export function buildCodebaseSummary(
     id: c.id,
     files: c.fileIds.map(fid => filePathById.get(fid) ?? `file:${fid}`).sort(),
     symbolCount: c.symbolIds.length,
-    symbols: c.symbolIds
+    symbols: [...c.symbolIds]
+      .sort((a, b) => (symbolDegree.get(b) ?? 0) - (symbolDegree.get(a) ?? 0) || a - b)
       .slice(0, 20)
       .map(sid => symbolNameById.get(sid))
       .filter((name): name is string => name !== undefined),
@@ -933,7 +936,7 @@ export function buildCodebaseSummary(
   return {
     totalFiles: fileRows.length,
     totalSymbols: symbolRows.length,
-    totalEdges: totalEdges.cnt,
+    totalEdges: loadedEdges.length,
     totalLines,
     fileMetrics,
     modules,

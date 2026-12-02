@@ -15,8 +15,9 @@
 
 Lore stores recognized source snapshots and compiler/language-server facts in a
 SQLite knowledge base. It resolves calls, type references, relationships, and
-imports; can add Git history and vector embeddings; and exposes effective index
-state through 11 MCP tools over stdio.
+imports; computes symbol export visibility and complexity metrics; can add Git
+history and vector embeddings; and exposes effective index state through 13 MCP
+tools over stdio or Streamable HTTP.
 
 Lore is an index, not a compiler or source-search replacement. Structural facts
 come from SCIP and LSP. There is no tree-sitter fallback, documentation corpus,
@@ -452,17 +453,19 @@ The production registry contains exactly these tools:
 
 | Tool | Purpose |
 |---|---|
-| `lore_lookup` | File lookup or exact, semantic, and fused symbol lookup with branch/name/kind/path/language filters |
-| `lore_search` | Symbol-only FTS5 BM25, vector, or reciprocal-rank-fused retrieval |
+| `lore_architecture` | Codebase overview (modules, hubs, entry points, languages, directories), bounded symbol clusters, symbol SCC cycles, and connected components |
+| `lore_lookup` | File lookup or exact, semantic, and fused symbol lookup with branch/name/kind/path/language and pagination controls |
+| `lore_search` | Symbol-only FTS5 BM25 (doc comments + camelCase/snake_case splitting, multi-term AND→OR), vector, or reciprocal-rank-fused retrieval |
 | `lore_graph` | Stored call, import, inheritance, or type-dependency edges by ID or name/path; configurable depth (1–5) with per-edge `hop` distance |
 | `lore_snippet` | Persisted source lines for an indexed path (repo-relative or absolute) or `symbol_id`, using an optional range or unambiguous symbol |
 | `lore_blame` | Live Git blame, line history, or ownership, optionally targeted by an indexed symbol |
 | `lore_history` | Indexed commits by file, SHA, author, ref, semantic message, or recency |
 | `lore_trace` | Forward or point-to-point resolved call paths with stored-source snippets |
-| `lore_diff` | Added, removed, and signature-changed exported symbols between indexed branches |
+| `lore_diff` | Added, removed, and signature-changed symbols between indexed branches (`exported_only` defaults to `true`) |
 | `lore_cohesion` | Repo-relative directory cohesion and instability ranking with optional branch/path filters |
 | `lore_structure` | Repo-relative directory import cycles, DFS back edges, and weak-link outliers |
 | `lore_dependents` | Callers, importers, and subclasses up to `depth` (1–5) hops with per-item `hop` distance and path/`symbol_id` disambiguation, plus direct type references |
+| `lore_metrics` | Complexity ranking (`cyclomatic`, `line_count`, `max_nesting`, `param_count`) for callable symbols with branch/path filters |
 
 Every result is serialized as JSON in one MCP text item. Object results receive
 freshness metadata when possible: `source`, `baseline_age_s`, and
@@ -479,8 +482,11 @@ Current limits:
   against the live checkout and can differ from the stored snapshot.
 - Exact lookup may read existing `external_symbols`, but indexing does not
   create them. `--index-deps` does not populate dependency APIs.
-- `lore_metrics` is not yet registered as an MCP tool (complexity metrics are
-  populated in `symbol_metrics` by `MetricsStage`).
+- `lore_metrics` ranks persisted `symbol_metrics` computed by `MetricsStage` for
+  callable symbols (`function`, `method`, `constructor`). `annotations` are not
+  populated by the active pipeline.
+- All MCP tools accept either repo-relative or absolute paths and normalize them
+  against the recorded `index_runs.root_dir`.
 - Graph traversal is capped at five hops and 1,000 total edges. Dependent
   traversal uses five hops and a 1,000-row query cap for each dependent
   category. Cohesion and structure inspect at most 10,000 relevant edges.

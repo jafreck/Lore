@@ -15,7 +15,11 @@ indexing, and serving internals.
 - `LoreRuntime` owns long-lived embedding and watch/poll resources. Index-time
     LSP coordinators remain stage-owned.
 - `createLoreMcpServer()` opens no writers. It requires a schema-compatible
-    read-only database and registers a fixed list of 11 tool modules.
+    read-only database, reports `LORE_VERSION` and agent usage `instructions`,
+    and registers a fixed list of 13 tool modules.
+- `src/server/path-resolution.ts` bridges canonical absolute `files.path`
+    entries, repo-relative `commit_files.file_path` entries, and caller-supplied
+    repo-relative paths using recorded `index_runs.root_dir`.
 - `LoreHttpServer` hosts `createLoreMcpServer()` over multi-session Streamable
     HTTP (`127.0.0.1`) backed by a single shared read-only SQLite connection and
     optional embedder, enforcing `Host` validation, payload limits, session caps,
@@ -44,11 +48,11 @@ disagreeing is incompatible rather than a repair candidate. A marker newer
 than this build is rejected before WAL mode or another mutating pragma is
 applied.
 
-The 0.4.2 release keeps this schema and migration sequence unchanged. Scoped
-file manifests, filtered-compdb identities, compiler diagnostics, and required
-semantic facts use existing run-provenance JSON columns. Schema compatibility
-does not certify those facts: native baselines written before diagnostic
-capture need rebuilding to pass strict or migration-grade validation in 0.4.2.
+Scoped file manifests, filtered-compdb identities, compiler diagnostics, and
+required semantic facts use existing run-provenance JSON columns without
+requiring a schema version bump. Schema compatibility does not certify those
+facts: native baselines written without diagnostic capture need rebuilding to
+pass strict or migration-grade validation.
 
 Writable `openDb()` calls apply the ordered migration sequence `[1, 2, 3]` and
 then run capability inspection. The sequence is contiguous:
@@ -476,17 +480,19 @@ object results when available.
 
 | Tool | Current behavior |
 |---|---|
-| `lore_lookup` | File lookup or exact/semantic/fused symbol lookup with branch, name, kind, path, language, and browse controls |
-| `lore_search` | Symbol-only FTS5 BM25, vector, or reciprocal-rank-fused search |
+| `lore_architecture` | Codebase overview (modules, hubs, entry points, languages, directories), bounded symbol clusters, symbol SCC cycles, and file/symbol connected components |
+| `lore_lookup` | File lookup or exact/semantic/fused symbol lookup with branch, name, kind, path, language, and browse/pagination controls |
+| `lore_search` | Symbol-only FTS5 BM25 (doc comments + identifier splitting, multi-term AND→OR), vector, or reciprocal-rank-fused search |
 | `lore_graph` | Call, import, inheritance, or type-dependency edges by ID or name/path; configurable depth (1–5) with per-edge `hop` distance, up to 1,000 edges |
 | `lore_snippet` | Lines from persisted source snapshots for an indexed path (repo-relative or absolute) or `symbol_id`, with an optional range or unambiguous symbol |
 | `lore_blame` | Live Git blame, line history, or ownership, optionally targeted by an indexed symbol |
 | `lore_history` | Indexed commits by file, SHA, author, ref, semantic message, or recency |
-| `lore_trace` | Forward DFS or shortest point-to-point paths over resolved calls with bounded stored-source snippets |
-| `lore_diff` | Added, removed, and signature-changed exported symbols between two indexed branches |
+| `lore_trace` | Forward DFS (bounded by `max_nodes`) or shortest point-to-point paths over branch-filtered resolved calls with stored-source snippets |
+| `lore_diff` | Added, removed, and signature-changed symbols between two indexed branches (`exported_only` defaults to `true`) |
 | `lore_cohesion` | Branch- and path-filterable repo-relative directory cohesion/instability over at most 10,000 resolved call edges |
 | `lore_structure` | Branch-filterable repo-relative directory import cycles, DFS back edges, and weak-link outliers over at most 10,000 imports |
 | `lore_dependents` | Callers, importers, and subclasses with configurable `depth` (1–5) hops, per-item `hop` distance, and path/`symbol_id` disambiguation, plus direct target type references; each category has a 1,000-row query cap |
+| `lore_metrics` | Complexity ranking (`cyclomatic`, `line_count`, `max_nesting`, `param_count`) over `effective_symbol_metrics` with branch and path filters |
 
 Current serving limits:
 
@@ -494,8 +500,8 @@ Current serving limits:
 - Exact `lore_lookup` can return pre-existing `external_symbols`; indexing does
     not create them. `--index-deps` does not activate a crawler; it only adds
     TypeScript to active LSP-enrichment server selection.
-- `lore_metrics` is not yet registered on the MCP server, though `MetricsStage`
-    populates `symbol_metrics`.
+- `lore_metrics` ranks persisted `symbol_metrics` populated by `MetricsStage` for
+    callable symbols (`function`, `method`, `constructor`).
 - `lore_diff` defaults to `exported_only: true` (`is_exported = 1`, populated by
     SCIP and LSP indexing) and accepts `exported_only: false` to compare all
     symbols across two indexed branches.

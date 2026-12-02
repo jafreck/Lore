@@ -471,11 +471,12 @@ export class IndexBuilder {
     const pipeline = new IndexPipeline(stages);
 
     // ── Pipeline context ─────────────────────────────────────────────────
+    const canonicalRootDir = resolvePath(this.walkerConfig.rootDir);
     const context: PipelineContext = {
       db,
       runId,
       dbPath: this.dbPath,
-      walkerConfig: this.walkerConfig,
+      walkerConfig: { ...this.walkerConfig, rootDir: canonicalRootDir },
       branch,
       lsp: lspSettings,
       scip: scipSettings,

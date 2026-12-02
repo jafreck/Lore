@@ -10,6 +10,7 @@
  * database has no `index_runs` records).
  */
 
+import { realpathSync } from 'node:fs';
 import { isAbsolute, posix, resolve } from 'node:path';
 import type { Database, FileRow } from '../db/read-only.js';
 import { getFileByPath } from '../db/read-only.js';
@@ -22,6 +23,24 @@ function toPosix(value: string): string {
     return normalized.replace(/\/+$/u, '');
   }
   return normalized;
+}
+
+/**
+ * Return both the recorded root and its canonical realpath (when available on
+ * disk and distinct, e.g. macOS `/var/folders/...` → `/private/var/folders/...`).
+ */
+function expandRootCandidates(rootDir?: string): string[] {
+  if (!rootDir) return [];
+  const candidates = [toPosix(rootDir)];
+  try {
+    const canonical = toPosix(realpathSync(rootDir));
+    if (canonical && !candidates.includes(canonical)) {
+      candidates.push(canonical);
+    }
+  } catch {
+    // Root may not exist on disk (e.g. unit test fixture or relocated DB).
+  }
+  return candidates;
 }
 
 /** True when a path looks absolute (POSIX `/...` or Windows drive `C:/...`). */
@@ -112,13 +131,28 @@ export function inferCommonRootFromPaths(paths: Iterable<string>): string | unde
  */
 export function toRepoRelativePath(filePath: string, rootDir?: string): string {
   const posixPath = toPosix(filePath);
-  if (rootDir) {
-    const posixRoot = toPosix(rootDir);
+  const roots = expandRootCandidates(rootDir);
+  for (const posixRoot of roots) {
     if (posixPath === posixRoot) {
       return '.';
     }
     if (posixPath.startsWith(`${posixRoot}/`)) {
       return posixPath.slice(posixRoot.length + 1);
+    }
+  }
+  if (roots.length > 0 && isAbsoluteLikePath(filePath)) {
+    try {
+      const canonicalFile = toPosix(realpathSync(filePath));
+      for (const posixRoot of roots) {
+        if (canonicalFile === posixRoot) {
+          return '.';
+        }
+        if (canonicalFile.startsWith(`${posixRoot}/`)) {
+          return canonicalFile.slice(posixRoot.length + 1);
+        }
+      }
+    } catch {
+      // File may not exist on disk in synthetic tests.
     }
   }
   return posixPath.replace(/^\.\//u, '');
@@ -158,12 +192,12 @@ export function resolveIndexedFile(
   const normalizedRel = posix.normalize(trimmed.replace(/\\/gu, '/')).replace(/^\.\//u, '');
   if (!isAbsoluteLikePath(trimmed) && normalizedRel && !normalizedRel.startsWith('..')) {
     const rootDir = getIndexRootDir(db, branch);
-    if (rootDir) {
-      const candidate = resolve(rootDir, normalizedRel);
+    for (const rootCandidate of expandRootCandidates(rootDir)) {
+      const candidate = resolve(rootCandidate, normalizedRel);
       const byRoot = getFileByPath(db, candidate, branch);
       if (byRoot) return byRoot;
 
-      const posixCandidate = `${toPosix(rootDir)}/${normalizedRel}`;
+      const posixCandidate = `${rootCandidate}/${normalizedRel}`;
       if (posixCandidate !== candidate) {
         const byPosixRoot = getFileByPath(db, posixCandidate, branch);
         if (byPosixRoot) return byPosixRoot;
@@ -240,9 +274,26 @@ export function toIndexedPathPrefix(
   }
 
   const rootDir = getIndexRootDir(db, branch);
-  if (rootDir) {
-    const base = toPosix(rootDir);
-    return `${base}/${normalizedRel}${hasTrailingSlash ? '/' : ''}`;
+  const rootCandidates = expandRootCandidates(rootDir);
+  if (rootCandidates.length > 0) {
+    // Prefer whichever root candidate actually matches stored effective_files paths
+    for (const base of rootCandidates) {
+      const candidatePrefix = `${base}/${normalizedRel}${hasTrailingSlash ? '/' : ''}`;
+      const pattern = `${escapeLikeWildcards(candidatePrefix)}%`;
+      const hit = (
+        branch !== undefined
+          ? db
+              .prepare(`SELECT 1 AS ok FROM ${ft} WHERE branch = ? AND path LIKE ? ESCAPE '\\' LIMIT 1`)
+              .get(branch, pattern)
+          : db
+              .prepare(`SELECT 1 AS ok FROM ${ft} WHERE path LIKE ? ESCAPE '\\' LIMIT 1`)
+              .get(pattern)
+      ) as { ok: number } | undefined;
+      if (hit?.ok === 1) {
+        return candidatePrefix;
+      }
+    }
+    return `${rootCandidates[0]!}/${normalizedRel}${hasTrailingSlash ? '/' : ''}`;
   }
 
   return trimmed;

@@ -91,6 +91,7 @@ const IMPORTANT_OPTIONS: ReadonlyArray<{
 ];
 
 const MCP_TOOL_NAMES = [
+  'lore_architecture',
   'lore_lookup',
   'lore_graph',
   'lore_search',
@@ -102,6 +103,7 @@ const MCP_TOOL_NAMES = [
   'lore_cohesion',
   'lore_structure',
   'lore_dependents',
+  'lore_metrics',
 ] as const;
 
 describe('documentation contracts', () => {
@@ -165,7 +167,6 @@ describe('documentation contracts', () => {
       expect(readme).toContain(`| \`${name}\` |`);
       expect(architecture).toContain(`| \`${name}\` |`);
     }
-    expect(registered).not.toContain('lore_metrics');
   });
 
   it('documents the current schema markers and complete migration chain', () => {

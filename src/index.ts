@@ -223,6 +223,8 @@ export type { SearchObservation, SearchObserver } from './server/tools/search.js
 export { registerTools } from './server/tool-registry.js';
 export type { ToolModule, ToolDefinition } from './server/tool-registry.js';
 export type { CohesionArgs, CohesionResult } from './server/tools/cohesion.js';
+export type { ArchitectureArgs, ArchitectureResult } from './server/tools/architecture.js';
+export type { MetricsArgs, MetricsResult, ComplexitySymbolRow } from './server/tools/metrics.js';
 export {
   openReadOnly,
   getSymbolById,

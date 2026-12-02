@@ -242,6 +242,7 @@ export function registerTools(
 export async function buildToolModules(): Promise<ToolModule[]> {
   // Dynamic imports so the registry can be tree-shaken independently.
   const [
+    architecture,
     lookup,
     graph,
     search,
@@ -253,7 +254,9 @@ export async function buildToolModules(): Promise<ToolModule[]> {
     cohesion,
     structure,
     dependents,
+    metrics,
   ] = await Promise.all([
+    import('./tools/architecture.js'),
     import('./tools/lookup.js'),
     import('./tools/graph.js'),
     import('./tools/search.js'),
@@ -265,9 +268,14 @@ export async function buildToolModules(): Promise<ToolModule[]> {
     import('./tools/cohesion.js'),
     import('./tools/structure.js'),
     import('./tools/dependents.js'),
+    import('./tools/metrics.js'),
   ]);
 
   return [
+    {
+      def: architecture.toolDef,
+      handlerFactory: (deps) => (args) => architecture.handler(deps.db, args ?? {}),
+    },
     {
       def: lookup.toolDef,
       handlerFactory: (deps) => (args) => lookup.handler(deps.db, args, deps.embedder),
@@ -311,6 +319,10 @@ export async function buildToolModules(): Promise<ToolModule[]> {
     {
       def: dependents.toolDef,
       handlerFactory: (deps) => (args) => dependents.handler(deps.db, args),
+    },
+    {
+      def: metrics.toolDef,
+      handlerFactory: (deps) => (args) => metrics.handler(deps.db, args ?? {}),
     },
   ];
 }
