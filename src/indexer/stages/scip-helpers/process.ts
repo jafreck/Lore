@@ -7,13 +7,14 @@
 import * as fs from 'node:fs';
 import * as crypto from 'node:crypto';
 import { tmpdir } from 'node:os';
-import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, delimiter, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { readFileSync, existsSync } from 'node:fs';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import {
   DEFAULT_SCIP_INDEXER_REGISTRY,
   SCIP_SUPPORTED_LANGUAGES,
+  collectHoistedBinDirs,
   resolveScipIndexerRegistry,
 } from '../../../scip/registry.js';
 import {
@@ -112,9 +113,18 @@ export function createDefaultScipProcessIO(): ScipProcessIO {
     realpathSync: (p) => fs.realpathSync.native(p),
     readFileSync: (p) => readFileSync(p),
     unlinkSync: (p) => { try { fs.unlinkSync(p); } catch { /* best effort */ } },
-    execFile: (cmd, args, opts) => execFileAsync(cmd, args, {
-      ...opts, encoding: 'utf8', maxBuffer: MAX_SCIP_PROCESS_OUTPUT_BYTES,
-    }),
+    execFile: (cmd, args, opts) => {
+      const hoistedBins = collectHoistedBinDirs();
+      const currentPath = process.env.PATH ?? '';
+      const pathEntries = currentPath.split(delimiter).filter(Boolean);
+      const mergedPath = [...new Set([...hoistedBins, ...pathEntries])].join(delimiter);
+      return execFileAsync(cmd, args, {
+        ...opts,
+        env: { ...process.env, PATH: mergedPath },
+        encoding: 'utf8',
+        maxBuffer: MAX_SCIP_PROCESS_OUTPUT_BYTES,
+      });
+    },
     installScipIndexer: (spec) => installScipIndexer(spec),
     ensureCompilationDatabase: (
       rootDir,

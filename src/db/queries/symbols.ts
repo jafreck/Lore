@@ -98,7 +98,8 @@ export interface ListSymbolsOptions {
   kind?: string;
   pathPrefix?: string;
   language?: string;
-  limit?: number;
+  /** Maximum rows to return. Defaults to `100`; pass `null` to return all matching symbols. */
+  limit?: number | null;
   offset?: number;
 }
 
@@ -309,9 +310,18 @@ export function listSymbols(
   const where: string[] = [];
   const params: Array<string | number> = [];
   applySymbolFilters(where, params, options);
-  const limit = options.limit ?? 100;
+  const limit = options.limit === undefined ? 100 : options.limit;
   const offset = options.offset ?? 0;
-  params.push(limit, offset);
+  let paginationClause = '';
+  if (limit === null) {
+    if (offset > 0) {
+      paginationClause = 'LIMIT -1 OFFSET ?';
+      params.push(offset);
+    }
+  } else {
+    paginationClause = 'LIMIT ? OFFSET ?';
+    params.push(limit, offset);
+  }
 
   const rows = db
     .prepare(
@@ -321,7 +331,7 @@ export function listSymbols(
       LEFT JOIN ${symbolsTable(db)} sp ON sp.id = s.parent_symbol_id
        ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''}
        ORDER BY f.path ASC, f.branch ASC, s.name COLLATE NOCASE ASC, s.kind ASC, s.start_line ASC, s.end_line ASC, s.id ASC
-       LIMIT ? OFFSET ?`,
+       ${paginationClause}`,
     )
     .all(...params) as SymbolRow[];
   return rows.map(presentSymbolRow);

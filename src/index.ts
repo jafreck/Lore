@@ -83,6 +83,11 @@ export {
   resolveEffectiveScipSettings,
 } from './scip/config.js';
 export type { EffectiveScipSettings, ScipSettingsOverrides } from './scip/config.js';
+export {
+  collectHoistedBinDirs,
+  resolveScipExecutablePath,
+} from './scip/registry.js';
+export type { CollectHoistedBinDirsOptions } from './scip/registry.js';
 export type {
   ScipScope,
   ResolvedScipScope,
@@ -169,6 +174,21 @@ export type {
   RequiredIndexSymbol,
   RequiredIndexCall,
 } from './validation/config.js';
+export {
+  LORE_VERSION,
+  COMPILATION_DATABASE_PATHS,
+  SCIP_CONFIGURATION_PATHS,
+  resolveSourceRevision,
+  executableCandidates,
+  computeIndexFingerprints,
+  computeIndexFingerprint,
+  hasPersistedEmbeddings,
+} from './validation/fingerprint.js';
+export type {
+  SourceRevision,
+  IndexFingerprintOptions,
+  IndexInputFingerprints,
+} from './validation/fingerprint.js';
 
 // ── Pipeline (composable indexing stages) ─────────────────────────────────────
 export { IndexPipeline } from './indexer/pipeline.js';
