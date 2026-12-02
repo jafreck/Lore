@@ -18,6 +18,7 @@
 import type { Database } from '../db/schema.js';
 import type { ResolutionMethod } from './resolution-method.js';
 import { RESOLVED_METHODS } from './resolution-method.js';
+import { storageLineToPresentation } from '../source-coordinates.js';
 
 // ─── Shared types ─────────────────────────────────────────────────────────────
 
@@ -30,6 +31,144 @@ export interface GraphAnalysisOptions {
   methods?: ResolutionMethod[];
   /** Branch filter. */
   branch?: string;
+}
+
+export interface LineSpan {
+  fileId: number;
+  startLine: number;
+  endLine: number;
+}
+
+// ─── Generic Graph Primitives ─────────────────────────────────────────────────
+
+/**
+ * Compute total non-overlapping line count across a set of symbol spans,
+ * merging overlapping/nested ranges within the same file so nested symbols
+ * (e.g. methods inside classes) are never double-counted.
+ */
+export function computeNonOverlappingLines(spans: Iterable<LineSpan>): number {
+  const byFile = new Map<number, Array<{ start: number; end: number }>>();
+  for (const s of spans) {
+    let list = byFile.get(s.fileId);
+    if (!list) {
+      list = [];
+      byFile.set(s.fileId, list);
+    }
+    list.push({ start: s.startLine, end: s.endLine });
+  }
+
+  let total = 0;
+  for (const ranges of byFile.values()) {
+    if (ranges.length === 0) continue;
+    ranges.sort((a, b) => a.start - b.start || a.end - b.end);
+    let mergedStart = ranges[0]!.start;
+    let mergedEnd = ranges[0]!.end;
+    for (let i = 1; i < ranges.length; i++) {
+      const r = ranges[i]!;
+      if (r.start <= mergedEnd + 1) {
+        mergedEnd = Math.max(mergedEnd, r.end);
+      } else {
+        total += mergedEnd - mergedStart + 1;
+        mergedStart = r.start;
+        mergedEnd = r.end;
+      }
+    }
+    total += mergedEnd - mergedStart + 1;
+  }
+
+  return total;
+}
+
+/**
+ * Generic Tarjan's strongly connected components algorithm over arbitrary node
+ * keys. Returns SCCs with 2+ members (plus 1-member self-loops when
+ * `includeSelfLoops` is true).
+ */
+export function findStronglyConnectedComponents<T>(
+  nodes: Iterable<T>,
+  adjacency: Map<T, Iterable<T>>,
+  options: { includeSelfLoops?: boolean } = {},
+): T[][] {
+  const includeSelfLoops = options.includeSelfLoops ?? false;
+  let index = 0;
+  const indices = new Map<T, number>();
+  const lowlink = new Map<T, number>();
+  const onStack = new Set<T>();
+  const stack: T[] = [];
+  const sccs: T[][] = [];
+
+  function strongConnect(v: T): void {
+    indices.set(v, index);
+    lowlink.set(v, index);
+    index++;
+    stack.push(v);
+    onStack.add(v);
+
+    const neighbors = adjacency.get(v);
+    if (neighbors) {
+      for (const w of neighbors) {
+        if (!indices.has(w)) {
+          strongConnect(w);
+          lowlink.set(v, Math.min(lowlink.get(v)!, lowlink.get(w)!));
+        } else if (onStack.has(w)) {
+          lowlink.set(v, Math.min(lowlink.get(v)!, indices.get(w)!));
+        }
+      }
+    }
+
+    if (lowlink.get(v) === indices.get(v)) {
+      const scc: T[] = [];
+      let w: T;
+      do {
+        w = stack.pop()!;
+        onStack.delete(w);
+        scc.push(w);
+      } while (w !== v);
+
+      if (scc.length > 1) {
+        sccs.push(scc);
+      } else if (includeSelfLoops) {
+        const selfNeighbors = adjacency.get(scc[0]!);
+        if (selfNeighbors) {
+          for (const n of selfNeighbors) {
+            if (n === scc[0]!) {
+              sccs.push(scc);
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+
+  for (const node of nodes) {
+    if (!indices.has(node)) {
+      strongConnect(node);
+    }
+  }
+
+  return sccs;
+}
+
+/**
+ * Generic Union-Find undirected connected components over arbitrary node keys.
+ * Returns components with at least `minSize` members (default: 1).
+ */
+export function findUndirectedConnectedComponents<T>(
+  nodes: Iterable<T>,
+  adjacency: Map<T, Iterable<T>>,
+  options: { minSize?: number } = {},
+): T[][] {
+  const minSize = options.minSize ?? 1;
+  const uf = new UnionFind<T>();
+  for (const node of nodes) uf.makeSet(node);
+  for (const [node, neighbors] of adjacency) {
+    uf.makeSet(node);
+    for (const neighbor of neighbors) {
+      uf.union(node, neighbor);
+    }
+  }
+  return uf.components().filter(c => c.length >= minSize);
 }
 
 // ─── Edge loading (shared) ────────────────────────────────────────────────────
@@ -130,56 +269,7 @@ export function detectSymbolCycles(
     list.push(target);
   }
 
-  // Tarjan's SCC
-  let index = 0;
-  const indices = new Map<number, number>();
-  const lowlink = new Map<number, number>();
-  const onStack = new Set<number>();
-  const stack: number[] = [];
-  const sccs: number[][] = [];
-
-  function strongConnect(v: number): void {
-    indices.set(v, index);
-    lowlink.set(v, index);
-    index++;
-    stack.push(v);
-    onStack.add(v);
-
-    for (const w of adjacency.get(v) ?? []) {
-      if (!indices.has(w)) {
-        strongConnect(w);
-        lowlink.set(v, Math.min(lowlink.get(v)!, lowlink.get(w)!));
-      } else if (onStack.has(w)) {
-        lowlink.set(v, Math.min(lowlink.get(v)!, indices.get(w)!));
-      }
-    }
-
-    if (lowlink.get(v) === indices.get(v)) {
-      const scc: number[] = [];
-      let w: number;
-      do {
-        w = stack.pop()!;
-        onStack.delete(w);
-        scc.push(w);
-      } while (w !== v);
-
-      if (scc.length > 1) {
-        sccs.push(scc);
-      } else {
-        // Single-node SCC — only report if self-loop exists
-        const selfLoop = (adjacency.get(scc[0]!) ?? []).includes(scc[0]!);
-        if (selfLoop) sccs.push(scc);
-      }
-    }
-  }
-
-  for (const node of allNodes) {
-    if (!indices.has(node)) {
-      strongConnect(node);
-    }
-  }
-
-  return sccs;
+  return findStronglyConnectedComponents(allNodes, adjacency, { includeSelfLoops: true });
 }
 
 // ─── findConnectedComponents ──────────────────────────────────────────────────
@@ -322,29 +412,73 @@ class UnionFind<T> {
 // ─── clusterSymbols ───────────────────────────────────────────────────────────
 
 export interface ClusterOptions extends GraphAnalysisOptions {
-  /** Maximum total line span per cluster. Default: 500. */
+  /** Maximum non-overlapping line count per cluster. Default: 500. */
   maxLinesPerCluster?: number;
+  /** Minimum line count below which undersized clusters fold into neighbors. Default: 30. */
+  minClusterLines?: number;
+  /** Prevent merges that would introduce cycles in the condensed cluster DAG. Default: true. */
+  preserveAcyclicity?: boolean;
 }
 
 export interface SymbolCluster {
-  /** Cluster index (0-based). */
+  /** Cluster index (0-based, ordered deterministically by size descending). */
   id: number;
   /** Symbol IDs belonging to this cluster. */
   symbolIds: number[];
-  /** Total line count across all symbols. */
+  /** Total non-overlapping line count across all symbols in the cluster. */
   totalLines: number;
   /** File IDs that have at least one symbol in this cluster. */
   fileIds: number[];
+  /** Cluster IDs this cluster depends on (outbound edges). */
+  dependsOn: number[];
   /** Number of internal edges (edges within the cluster). */
   internalEdges: number;
   /** Number of external edges (edges crossing cluster boundaries). */
   externalEdges: number;
 }
 
-interface SymbolInfo {
+interface SymbolRowInfo extends LineSpan {
   id: number;
-  fileId: number;
-  lines: number;
+  name: string;
+}
+
+/**
+ * Returns true if contracting nodes `rootA` and `rootB` in `adj` would
+ * introduce a directed cycle (i.e. `rootA` can reach `rootB` via another
+ * node, or `rootB` can reach `rootA` via another node).
+ */
+function wouldMergeCreateCycle(
+  rootA: number,
+  rootB: number,
+  adj: Map<number, Set<number>>,
+): boolean {
+  const canReachIndirectly = (start: number, target: number): boolean => {
+    const startNeighbors = adj.get(start);
+    if (!startNeighbors || startNeighbors.size === 0) return false;
+    const visited = new Set<number>([start]);
+    const queue: number[] = [];
+    for (const next of startNeighbors) {
+      if (next === target) continue; // direct edge is absorbed by merge
+      visited.add(next);
+      queue.push(next);
+    }
+    let head = 0;
+    while (head < queue.length) {
+      const curr = queue[head++]!;
+      const neighbors = adj.get(curr);
+      if (!neighbors) continue;
+      for (const next of neighbors) {
+        if (next === target) return true;
+        if (!visited.has(next)) {
+          visited.add(next);
+          queue.push(next);
+        }
+      }
+    }
+    return false;
+  };
+
+  return canReachIndirectly(rootA, rootB) || canReachIndirectly(rootB, rootA);
 }
 
 /**
@@ -352,8 +486,8 @@ interface SymbolInfo {
  *
  * Algorithm:
  * 1. Contract SCCs (mutually dependent symbols → same cluster)
- * 2. Merge same-file symbols into one cluster per file
- * 3. Greedy merge by edge weight (respecting maxLines)
+ * 2. Merge same-file symbols into one cluster per file (respecting maxLines & acyclicity)
+ * 3. Greedy merge by edge weight (respecting maxLines & acyclicity)
  * 4. Fold undersized clusters into their heaviest-edge neighbor
  */
 export function clusterSymbols(
@@ -361,46 +495,135 @@ export function clusterSymbols(
   options: ClusterOptions = {},
 ): SymbolCluster[] {
   const maxLines = options.maxLinesPerCluster ?? 500;
+  const minClusterLines = options.minClusterLines ?? 30;
+  const preserveAcyclicity = options.preserveAcyclicity ?? true;
   const branch = options.branch;
 
-  // Load all symbols with line spans
+  // Load all symbols with exact line spans
   const symbolRows = (
     branch !== undefined
       ? db.prepare(
-          `SELECT s.id, s.file_id AS fileId, (s.end_line - s.start_line + 1) AS lines
+          `SELECT s.id, s.file_id AS fileId, s.name, s.start_line AS startLine, s.end_line AS endLine
              FROM effective_symbols s JOIN effective_files f ON f.id = s.file_id
             WHERE f.branch = ?`,
         ).all(branch)
       : db.prepare(
-          'SELECT id, file_id AS fileId, (end_line - start_line + 1) AS lines FROM effective_symbols',
+          'SELECT id, file_id AS fileId, name, start_line AS startLine, end_line AS endLine FROM effective_symbols',
         ).all()
-  ) as SymbolInfo[];
+  ) as SymbolRowInfo[];
 
   if (symbolRows.length === 0) return [];
 
-  const symbolById = new Map<number, SymbolInfo>();
+  const symbolById = new Map<number, SymbolRowInfo>();
   for (const s of symbolRows) symbolById.set(s.id, s);
 
   const edges = loadSymbolEdges(db, options);
-
-  // Filter edges to only include symbols we loaded
   const validEdges = edges.filter(e => symbolById.has(e.source) && symbolById.has(e.target));
 
-  // Step 1: SCC contraction — assign each symbol to a cluster
+  // Step 1: SCC contraction — assign each symbol to an initial cluster
   const sccs = detectSymbolCycles(db, options);
-  const clusterOf = new Map<number, number>(); // symbol → cluster representative
+  const clusterOf = new Map<number, number>(); // symbol → initial cluster id
   let nextCluster = 0;
 
   for (const scc of sccs) {
     const cid = nextCluster++;
-    for (const sid of scc) clusterOf.set(sid, cid);
+    for (const sid of scc) {
+      if (symbolById.has(sid)) clusterOf.set(sid, cid);
+    }
   }
-  // Assign singletons
   for (const s of symbolRows) {
     if (!clusterOf.has(s.id)) {
       clusterOf.set(s.id, nextCluster++);
     }
   }
+
+  // Track live cluster members and live directed adjacency across merges
+  const clusterMembers = new Map<number, SymbolRowInfo[]>();
+  const clusterAdj = new Map<number, Set<number>>();
+  const clusterRevAdj = new Map<number, Set<number>>();
+  const clusterUf = new UnionFind<number>();
+
+  for (const s of symbolRows) {
+    const cid = clusterOf.get(s.id)!;
+    clusterUf.makeSet(cid);
+    let members = clusterMembers.get(cid);
+    if (!members) {
+      members = [];
+      clusterMembers.set(cid, members);
+      clusterAdj.set(cid, new Set());
+      clusterRevAdj.set(cid, new Set());
+    }
+    members.push(s);
+  }
+
+  for (const { source, target } of validEdges) {
+    const ca = clusterUf.find(clusterOf.get(source)!);
+    const cb = clusterUf.find(clusterOf.get(target)!);
+    if (ca === cb) continue;
+    clusterAdj.get(ca)!.add(cb);
+    clusterRevAdj.get(cb)!.add(ca);
+  }
+
+  const canMerge = (a: number, b: number): boolean => {
+    const rootA = clusterUf.find(a);
+    const rootB = clusterUf.find(b);
+    if (rootA === rootB) return false;
+    const membersA = clusterMembers.get(rootA)!;
+    const membersB = clusterMembers.get(rootB)!;
+    if (computeNonOverlappingLines([...membersA, ...membersB]) > maxLines) {
+      return false;
+    }
+    if (preserveAcyclicity && wouldMergeCreateCycle(rootA, rootB, clusterAdj)) {
+      return false;
+    }
+    return true;
+  };
+
+  const mergeRoots = (a: number, b: number): number => {
+    const rootA = clusterUf.find(a);
+    const rootB = clusterUf.find(b);
+    if (rootA === rootB) return rootA;
+
+    clusterUf.union(rootA, rootB);
+    const newRoot = clusterUf.find(rootA);
+    const absorbed = newRoot === rootA ? rootB : rootA;
+
+    // Merge member lists
+    const keptMembers = clusterMembers.get(newRoot)!;
+    const absorbedMembers = clusterMembers.get(absorbed)!;
+    keptMembers.push(...absorbedMembers);
+    clusterMembers.delete(absorbed);
+
+    // Rewire outbound edges: absorbed → t becomes newRoot → t
+    const absorbedOut = clusterAdj.get(absorbed)!;
+    const newOut = clusterAdj.get(newRoot)!;
+    for (const t of absorbedOut) {
+      clusterRevAdj.get(t)?.delete(absorbed);
+      if (t !== newRoot) {
+        newOut.add(t);
+        clusterRevAdj.get(t)?.add(newRoot);
+      }
+    }
+    newOut.delete(absorbed);
+    newOut.delete(newRoot);
+    clusterAdj.delete(absorbed);
+
+    // Rewire inbound edges: f → absorbed becomes f → newRoot
+    const absorbedIn = clusterRevAdj.get(absorbed)!;
+    const newIn = clusterRevAdj.get(newRoot)!;
+    for (const f of absorbedIn) {
+      clusterAdj.get(f)?.delete(absorbed);
+      if (f !== newRoot) {
+        clusterAdj.get(f)?.add(newRoot);
+        newIn.add(f);
+      }
+    }
+    newIn.delete(absorbed);
+    newIn.delete(newRoot);
+    clusterRevAdj.delete(absorbed);
+
+    return newRoot;
+  };
 
   // Step 2: Same-file merge — merge clusters whose symbols share a file
   const fileToClusterIds = new Map<number, Set<number>>();
@@ -414,27 +637,16 @@ export function clusterSymbols(
     set.add(cid);
   }
 
-  // Use union-find for merging
-  const clusterUf = new UnionFind<number>();
-  for (const cid of new Set(clusterOf.values())) clusterUf.makeSet(cid);
-
   for (const clusterIds of fileToClusterIds.values()) {
     const ids = [...clusterIds];
     for (let i = 1; i < ids.length; i++) {
-      // Only merge if combined size stays within bounds
-      const rootA = clusterUf.find(ids[0]!);
-      const rootB = clusterUf.find(ids[i]!);
-      if (rootA !== rootB) {
-        const sizeA = clusterLineCount(rootA, clusterOf, clusterUf, symbolById);
-        const sizeB = clusterLineCount(rootB, clusterOf, clusterUf, symbolById);
-        if (sizeA + sizeB <= maxLines) {
-          clusterUf.union(rootA, rootB);
-        }
+      if (canMerge(ids[0]!, ids[i]!)) {
+        mergeRoots(ids[0]!, ids[i]!);
       }
     }
   }
 
-  // Step 3: Greedy merge by edge weight
+  // Step 3: Greedy merge by inter-cluster edge weight
   const crossEdgeWeights = new Map<string, number>();
   for (const { source, target } of validEdges) {
     const ca = clusterUf.find(clusterOf.get(source)!);
@@ -444,149 +656,136 @@ export function clusterSymbols(
     crossEdgeWeights.set(key, (crossEdgeWeights.get(key) ?? 0) + 1);
   }
 
-  // Sort by edge weight descending and greedily merge
-  const sortedPairs = [...crossEdgeWeights.entries()]
-    .sort((a, b) => b[1] - a[1]);
-
+  const sortedPairs = [...crossEdgeWeights.entries()].sort((a, b) => b[1] - a[1]);
   for (const [key] of sortedPairs) {
     const [aStr, bStr] = key.split(':');
-    const ca = clusterUf.find(Number(aStr));
-    const cb = clusterUf.find(Number(bStr));
-    if (ca === cb) continue;
-    const sizeA = clusterLineCount(ca, clusterOf, clusterUf, symbolById);
-    const sizeB = clusterLineCount(cb, clusterOf, clusterUf, symbolById);
-    if (sizeA + sizeB <= maxLines) {
-      clusterUf.union(ca, cb);
+    const ca = Number(aStr);
+    const cb = Number(bStr);
+    if (canMerge(ca, cb)) {
+      mergeRoots(ca, cb);
     }
   }
 
-  // Step 4: Fold undersized clusters (<30 lines) into heaviest neighbor
-  const MIN_CLUSTER_LINES = 30;
-  const finalClusters = new Map<number, number[]>(); // root → symbol ids
-  for (const s of symbolRows) {
-    const root = clusterUf.find(clusterOf.get(s.id)!);
-    let list = finalClusters.get(root);
-    if (!list) {
-      list = [];
-      finalClusters.set(root, list);
-    }
-    list.push(s.id);
-  }
+  // Step 4: Fold undersized clusters (< minClusterLines) into heaviest neighbor
+  for (const root of [...clusterMembers.keys()]) {
+    const currentRoot = clusterUf.find(root);
+    const members = clusterMembers.get(currentRoot);
+    if (!members) continue;
+    const totalLines = computeNonOverlappingLines(members);
+    if (totalLines >= minClusterLines) continue;
 
-  // Find undersized clusters and their best merge target
-  for (const [root, symbolIds] of finalClusters) {
-    const totalLines = symbolIds.reduce((sum, id) => sum + (symbolById.get(id)?.lines ?? 0), 0);
-    if (totalLines >= MIN_CLUSTER_LINES) continue;
-
-    // Find the neighbor cluster with the most edges
-    let bestNeighbor: number | undefined;
-    let bestWeight = 0;
+    // Count undirected edge weight to each live neighbor
+    const neighborWeights = new Map<number, number>();
     for (const { source, target } of validEdges) {
       const cs = clusterUf.find(clusterOf.get(source)!);
       const ct = clusterUf.find(clusterOf.get(target)!);
-      if (cs === root && ct !== root) {
-        const neighborLines = clusterLineCount(ct, clusterOf, clusterUf, symbolById);
-        if (neighborLines + totalLines <= maxLines) {
-          const key = root < ct ? `${root}:${ct}` : `${ct}:${root}`;
-          const w = crossEdgeWeights.get(key) ?? 1;
-          if (w > bestWeight) {
-            bestWeight = w;
-            bestNeighbor = ct;
-          }
-        }
-      } else if (ct === root && cs !== root) {
-        const neighborLines = clusterLineCount(cs, clusterOf, clusterUf, symbolById);
-        if (neighborLines + totalLines <= maxLines) {
-          const key = root < cs ? `${root}:${cs}` : `${cs}:${root}`;
-          const w = crossEdgeWeights.get(key) ?? 1;
-          if (w > bestWeight) {
-            bestWeight = w;
-            bestNeighbor = cs;
-          }
-        }
+      if (cs === currentRoot && ct !== currentRoot) {
+        neighborWeights.set(ct, (neighborWeights.get(ct) ?? 0) + 1);
+      } else if (ct === currentRoot && cs !== currentRoot) {
+        neighborWeights.set(cs, (neighborWeights.get(cs) ?? 0) + 1);
+      }
+    }
+
+    let bestNeighbor: number | undefined;
+    let bestWeight = 0;
+    for (const [neighbor, weight] of neighborWeights) {
+      if (weight > bestWeight && canMerge(currentRoot, neighbor)) {
+        bestWeight = weight;
+        bestNeighbor = neighbor;
       }
     }
 
     if (bestNeighbor !== undefined) {
-      clusterUf.union(root, bestNeighbor);
+      mergeRoots(currentRoot, bestNeighbor);
     }
   }
 
-  // Build final result
-  const resultMap = new Map<number, { symbolIds: number[]; fileIds: Set<number>; totalLines: number }>();
-  for (const s of symbolRows) {
-    const root = clusterUf.find(clusterOf.get(s.id)!);
-    let entry = resultMap.get(root);
-    if (!entry) {
-      entry = { symbolIds: [], fileIds: new Set(), totalLines: 0 };
-      resultMap.set(root, entry);
-    }
-    entry.symbolIds.push(s.id);
-    entry.fileIds.add(s.fileId);
-    entry.totalLines += s.lines;
+  // Build sorted final entries and assign deterministic sequential IDs 0..N-1
+  const entries = [...clusterMembers.entries()].map(([root, members]) => {
+    const symbolIds = members.map(m => m.id).sort((a, b) => a - b);
+    const fileIds = [...new Set(members.map(m => m.fileId))].sort((a, b) => a - b);
+    const totalLines = computeNonOverlappingLines(members);
+    return { root, symbolIds, fileIds, totalLines };
+  });
+
+  entries.sort((a, b) =>
+    b.totalLines - a.totalLines || (a.symbolIds[0] ?? 0) - (b.symbolIds[0] ?? 0),
+  );
+
+  const rootToFinalId = new Map<number, number>();
+  for (let i = 0; i < entries.length; i++) {
+    rootToFinalId.set(entries[i]!.root, i);
   }
 
-  // Count internal/external edges per cluster
   const results: SymbolCluster[] = [];
-  let idx = 0;
-  for (const entry of resultMap.values()) {
+  for (let i = 0; i < entries.length; i++) {
+    const entry = entries[i]!;
     const memberSet = new Set(entry.symbolIds);
     let internalEdges = 0;
     let externalEdges = 0;
+    const dependsOnSet = new Set<number>();
+
     for (const { source, target } of validEdges) {
       const sIn = memberSet.has(source);
       const tIn = memberSet.has(target);
-      if (sIn && tIn) internalEdges++;
-      else if (sIn || tIn) externalEdges++;
+      if (sIn && tIn) {
+        internalEdges++;
+      } else if (sIn) {
+        externalEdges++;
+        const targetFinalId = rootToFinalId.get(clusterUf.find(clusterOf.get(target)!));
+        if (targetFinalId !== undefined && targetFinalId !== i) {
+          dependsOnSet.add(targetFinalId);
+        }
+      } else if (tIn) {
+        externalEdges++;
+      }
     }
+
     results.push({
-      id: idx++,
+      id: i,
       symbolIds: entry.symbolIds,
       totalLines: entry.totalLines,
-      fileIds: [...entry.fileIds],
+      fileIds: entry.fileIds,
+      dependsOn: [...dependsOnSet].sort((a, b) => a - b),
       internalEdges,
       externalEdges,
     });
   }
 
-  return results.sort((a, b) => b.totalLines - a.totalLines);
-}
-
-function clusterLineCount(
-  clusterRoot: number,
-  clusterOf: Map<number, number>,
-  uf: UnionFind<number>,
-  symbolById: Map<number, SymbolInfo>,
-): number {
-  let total = 0;
-  for (const [symId, cid] of clusterOf) {
-    if (uf.find(cid) === clusterRoot) {
-      total += symbolById.get(symId)?.lines ?? 0;
-    }
-  }
-  return total;
+  return results;
 }
 
 // ─── buildCodebaseSummary ─────────────────────────────────────────────────────
 
 export interface CodebaseSummaryOptions extends GraphAnalysisOptions {
-  /** Maximum lines per module for clustering. Default: 500. */
+  /** Maximum non-overlapping lines per module for clustering. Default: 500. */
   maxLinesPerModule?: number;
+  /** Prevent merges that would introduce module-level cycles. Default: true. */
+  preserveAcyclicity?: boolean;
 }
 
 export interface ModuleSummary {
-  /** Module index. */
+  /** Module index (matches SymbolCluster.id). */
   id: number;
   /** File paths in this module. */
   files: string[];
   /** Total symbol count. */
   symbolCount: number;
-  /** Total line span. */
+  /** Representative symbol names (up to 20). */
+  symbols: string[];
+  /** Total non-overlapping line span. */
   totalLines: number;
   /** IDs of modules this module depends on. */
   dependsOn: number[];
   /** IDs of modules that depend on this module. */
   dependedOnBy: number[];
+}
+
+export interface FileMetrics {
+  /** 1-based presentation max line covered by symbols in this file (0 if none). */
+  lines: number;
+  /** Number of effective symbols in this file. */
+  symbolCount: number;
 }
 
 export interface CodebaseSummary {
@@ -596,6 +795,10 @@ export interface CodebaseSummary {
   totalSymbols: number;
   /** Total resolved edges. */
   totalEdges: number;
+  /** Total lines across indexed files (sum of per-file max symbol lines). */
+  totalLines: number;
+  /** Per-file line and symbol count metrics keyed by file path. */
+  fileMetrics: Record<string, FileMetrics>;
   /** Modules grouped by clustering. */
   modules: ModuleSummary[];
   /** Connected component groups (module IDs). */
@@ -608,8 +811,8 @@ export interface CodebaseSummary {
  * Produces a condensed dependency summary of the codebase — the "30-second
  * architecture overview."
  *
- * Combines symbol clustering with inter-module edge analysis and SCC/CC
- * detection at the module level.
+ * Combines symbol clustering with inter-module edge analysis, per-file metrics,
+ * and SCC/CC detection at the module level.
  */
 export function buildCodebaseSummary(
   db: Database.Database,
@@ -617,18 +820,23 @@ export function buildCodebaseSummary(
 ): CodebaseSummary {
   const branch = options.branch;
 
-  // Counts
-  const totalFiles = (
+  const fileRows = (
     branch !== undefined
-      ? db.prepare('SELECT COUNT(*) AS cnt FROM effective_files WHERE branch = ?').get(branch)
-      : db.prepare('SELECT COUNT(*) AS cnt FROM effective_files').get()
-  ) as { cnt: number };
+      ? db.prepare('SELECT id, path FROM effective_files WHERE branch = ?').all(branch)
+      : db.prepare('SELECT id, path FROM effective_files').all()
+  ) as Array<{ id: number; path: string }>;
 
-  const totalSymbols = (
+  const symbolRows = (
     branch !== undefined
-      ? db.prepare('SELECT COUNT(*) AS cnt FROM effective_symbols s JOIN effective_files f ON f.id = s.file_id WHERE f.branch = ?').get(branch)
-      : db.prepare('SELECT COUNT(*) AS cnt FROM effective_symbols').get()
-  ) as { cnt: number };
+      ? db.prepare(
+          `SELECT s.id, s.file_id AS fileId, s.name, s.end_line AS endLine
+             FROM effective_symbols s JOIN effective_files f ON f.id = s.file_id
+            WHERE f.branch = ?`,
+        ).all(branch)
+      : db.prepare(
+          'SELECT id, file_id AS fileId, name, end_line AS endLine FROM effective_symbols',
+        ).all()
+  ) as Array<{ id: number; fileId: number; name: string; endLine: number }>;
 
   const totalEdges = (
     branch !== undefined
@@ -647,6 +855,32 @@ export function buildCodebaseSummary(
         ).get()
   ) as { cnt: number };
 
+  const filePathById = new Map<number, string>();
+  for (const f of fileRows) filePathById.set(f.id, f.path);
+
+  const symbolNameById = new Map<number, string>();
+  const symbolsByFileId = new Map<number, Array<{ endLine: number }>>();
+  for (const s of symbolRows) {
+    symbolNameById.set(s.id, s.name);
+    let list = symbolsByFileId.get(s.fileId);
+    if (!list) {
+      list = [];
+      symbolsByFileId.set(s.fileId, list);
+    }
+    list.push({ endLine: s.endLine });
+  }
+
+  const fileMetrics: Record<string, FileMetrics> = {};
+  let totalLines = 0;
+  for (const f of fileRows) {
+    const syms = symbolsByFileId.get(f.id) ?? [];
+    const maxLine = syms.length > 0
+      ? storageLineToPresentation(Math.max(...syms.map(s => s.endLine)))
+      : 0;
+    totalLines += maxLine;
+    fileMetrics[f.path] = { lines: maxLine, symbolCount: syms.length };
+  }
+
   // Cluster symbols into modules
   const clusters = clusterSymbols(db, {
     ...options,
@@ -655,138 +889,55 @@ export function buildCodebaseSummary(
 
   if (clusters.length === 0) {
     return {
-      totalFiles: totalFiles.cnt,
-      totalSymbols: totalSymbols.cnt,
+      totalFiles: fileRows.length,
+      totalSymbols: symbolRows.length,
       totalEdges: totalEdges.cnt,
+      totalLines,
+      fileMetrics,
       modules: [],
       connectedComponents: [],
       cyclicGroups: [],
     };
   }
 
-  // Build symbol → cluster mapping
-  const symbolToCluster = new Map<number, number>();
+  // Build reverse dependency map directly from cluster.dependsOn
+  const moduleAdj = new Map<number, number[]>();
+  const moduleRevAdj = new Map<number, Set<number>>();
   for (const c of clusters) {
-    for (const sid of c.symbolIds) {
-      symbolToCluster.set(sid, c.id);
-    }
-  }
-
-  // Load file paths for each cluster
-  const filePathById = new Map<number, string>(
-    (
-      branch !== undefined
-        ? db.prepare('SELECT id, path FROM effective_files WHERE branch = ?').all(branch)
-        : db.prepare('SELECT id, path FROM effective_files').all()
-    ).map((r: any) => [r.id, r.path]),
-  );
-
-  // Build module summaries
-  const edges = loadSymbolEdges(db, options);
-  const moduleAdj = new Map<number, Set<number>>(); // module → set of modules it depends on
-  const moduleRevAdj = new Map<number, Set<number>>(); // module → set of modules that depend on it
-
-  for (const c of clusters) {
-    moduleAdj.set(c.id, new Set());
+    moduleAdj.set(c.id, [...c.dependsOn]);
     moduleRevAdj.set(c.id, new Set());
   }
-
-  for (const { source, target } of edges) {
-    const cm = symbolToCluster.get(source);
-    const cn = symbolToCluster.get(target);
-    if (cm === undefined || cn === undefined || cm === cn) continue;
-    moduleAdj.get(cm)!.add(cn);
-    moduleRevAdj.get(cn)!.add(cm);
+  for (const c of clusters) {
+    for (const dep of c.dependsOn) {
+      moduleRevAdj.get(dep)?.add(c.id);
+    }
   }
 
   const modules: ModuleSummary[] = clusters.map(c => ({
     id: c.id,
     files: c.fileIds.map(fid => filePathById.get(fid) ?? `file:${fid}`).sort(),
     symbolCount: c.symbolIds.length,
+    symbols: c.symbolIds
+      .slice(0, 20)
+      .map(sid => symbolNameById.get(sid))
+      .filter((name): name is string => name !== undefined),
     totalLines: c.totalLines,
-    dependsOn: [...(moduleAdj.get(c.id) ?? [])].sort((a, b) => a - b),
+    dependsOn: [...c.dependsOn],
     dependedOnBy: [...(moduleRevAdj.get(c.id) ?? [])].sort((a, b) => a - b),
   }));
 
-  // Module-level connected components
-  const moduleUf = new UnionFind<number>();
-  for (const c of clusters) moduleUf.makeSet(c.id);
-  for (const { source, target } of edges) {
-    const cm = symbolToCluster.get(source);
-    const cn = symbolToCluster.get(target);
-    if (cm !== undefined && cn !== undefined && cm !== cn) {
-      moduleUf.union(cm, cn);
-    }
-  }
-  const connectedComponents = moduleUf.components().filter(c => c.length > 1);
-
-  // Module-level SCCs
-  const moduleSccAdj = new Map<number, number[]>();
-  for (const c of clusters) moduleSccAdj.set(c.id, []);
-  for (const [mid, deps] of moduleAdj) {
-    moduleSccAdj.set(mid, [...deps]);
-  }
-
-  const cyclicGroups = tarjanScc(moduleSccAdj);
+  const moduleIds = clusters.map(c => c.id);
+  const connectedComponents = findUndirectedConnectedComponents(moduleIds, moduleAdj, { minSize: 2 });
+  const cyclicGroups = findStronglyConnectedComponents(moduleIds, moduleAdj, { includeSelfLoops: true });
 
   return {
-    totalFiles: totalFiles.cnt,
-    totalSymbols: totalSymbols.cnt,
+    totalFiles: fileRows.length,
+    totalSymbols: symbolRows.length,
     totalEdges: totalEdges.cnt,
+    totalLines,
+    fileMetrics,
     modules,
     connectedComponents,
     cyclicGroups,
   };
-}
-
-/** Generic Tarjan's SCC for number-keyed adjacency. */
-function tarjanScc(adjacency: Map<number, number[]>): number[][] {
-  let index = 0;
-  const indices = new Map<number, number>();
-  const lowlink = new Map<number, number>();
-  const onStack = new Set<number>();
-  const stack: number[] = [];
-  const sccs: number[][] = [];
-
-  function strongConnect(v: number): void {
-    indices.set(v, index);
-    lowlink.set(v, index);
-    index++;
-    stack.push(v);
-    onStack.add(v);
-
-    for (const w of adjacency.get(v) ?? []) {
-      if (!indices.has(w)) {
-        strongConnect(w);
-        lowlink.set(v, Math.min(lowlink.get(v)!, lowlink.get(w)!));
-      } else if (onStack.has(w)) {
-        lowlink.set(v, Math.min(lowlink.get(v)!, indices.get(w)!));
-      }
-    }
-
-    if (lowlink.get(v) === indices.get(v)) {
-      const scc: number[] = [];
-      let w: number;
-      do {
-        w = stack.pop()!;
-        onStack.delete(w);
-        scc.push(w);
-      } while (w !== v);
-
-      if (scc.length > 1) {
-        sccs.push(scc);
-      } else {
-        const selfLoop = (adjacency.get(scc[0]!) ?? []).includes(scc[0]!);
-        if (selfLoop) sccs.push(scc);
-      }
-    }
-  }
-
-  for (const node of adjacency.keys()) {
-    if (!indices.has(node)) {
-      strongConnect(node);
-    }
-  }
-
-  return sccs;
 }

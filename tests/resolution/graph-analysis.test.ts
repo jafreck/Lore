@@ -2,6 +2,9 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { openDb } from '../../src/db/schema.js';
 import type { Database } from '../../src/db/schema.js';
 import {
+  computeNonOverlappingLines,
+  findStronglyConnectedComponents,
+  findUndirectedConnectedComponents,
   detectSymbolCycles,
   findConnectedComponents,
   clusterSymbols,
@@ -549,9 +552,9 @@ describe('buildCodebaseSummary — module-level cycles', () => {
   beforeEach(() => { db = openDb(':memory:'); });
   afterEach(() => { db?.close(); });
 
-  it('detects cyclic module dependencies', () => {
-    // Create 4 symbols: s1→s2 (merge into module A), s3→s4 (merge into module B).
-    // Cross-module edges: s1→s3 (A→B), s4→s2 (B→A) — creates a module-level cycle
+  it('prevents artificial module-level cycles by default and detects them when preserveAcyclicity is false', () => {
+    // Create 4 symbols: s1→s2 (file A), s3→s4 (file B).
+    // Cross-file edges: s1→s3, s4→s2 — merging both files creates a module-level cycle
     // without any symbol-level SCC (no mutual recursion between any pair).
     const fid1 = insertFile(db, { path: 'a.ts' });
     const fid2 = insertFile(db, { path: 'b.ts' });
@@ -561,17 +564,19 @@ describe('buildCodebaseSummary — module-level cycles', () => {
     const s3 = insertSymbol(db, { fileId: fid2, name: 's3', startLine: 1, endLine: 50 });
     const s4 = insertSymbol(db, { fileId: fid2, name: 's4', startLine: 51, endLine: 100 });
 
-    // Intra-module edges (ensure same-module grouping)
     insertResolvedSymbolRef(db, { callerId: s1, fileId: fid1, calleeId: s2, calleeName: 's2' });
     insertResolvedSymbolRef(db, { callerId: s3, fileId: fid2, calleeId: s4, calleeName: 's4' });
-    // Cross-module edges (create cycle between modules)
     insertResolvedSymbolRef(db, { callerId: s1, fileId: fid1, calleeId: s3, calleeName: 's3' });
     insertResolvedSymbolRef(db, { callerId: s4, fileId: fid2, calleeId: s2, calleeName: 's2' });
 
-    const summary = buildCodebaseSummary(db, { maxLinesPerModule: 120 });
-    // Two modules that can't merge (100+100=200 > 120)
-    expect(summary.modules.length).toBe(2);
-    expect(summary.cyclicGroups.length).toBeGreaterThanOrEqual(1);
+    // Default preserveAcyclicity: true blocks the cycle-introducing merge
+    const acyclicSummary = buildCodebaseSummary(db, { maxLinesPerModule: 120 });
+    expect(acyclicSummary.cyclicGroups).toEqual([]);
+
+    // Opting out allows both files to merge into 2 mutually dependent modules
+    const cyclicSummary = buildCodebaseSummary(db, { maxLinesPerModule: 120, preserveAcyclicity: false });
+    expect(cyclicSummary.modules.length).toBe(2);
+    expect(cyclicSummary.cyclicGroups.length).toBeGreaterThanOrEqual(1);
   });
 
   it('handles disconnected modules (tarjanScc visits unvisited nodes)', () => {
@@ -807,5 +812,103 @@ describe('buildCodebaseSummary — module-level self-loop in tarjanScc', () => {
     expect(summary.modules.length).toBe(1);
     // No module-level cycles since there's only one module
     expect(summary.cyclicGroups).toEqual([]);
+  });
+});
+
+// ─── Overlap-aware lines, cycle-safe merging, generic primitives, fileMetrics ─
+
+describe('graph-analysis v0.5.0 primitives and invariants', () => {
+  let db: Database.Database;
+
+  beforeEach(() => { db = openDb(':memory:'); });
+  afterEach(() => { db?.close(); });
+
+  it('merges overlapping/nested symbol line ranges without double counting', () => {
+    expect(computeNonOverlappingLines([
+      { fileId: 1, startLine: 0, endLine: 199 },
+      { fileId: 1, startLine: 10, endLine: 49 },
+      { fileId: 1, startLine: 50, endLine: 99 },
+      { fileId: 2, startLine: 0, endLine: 29 },
+    ])).toBe(230);
+
+    const fid = insertFile(db, { path: 'src/cls.ts' });
+    // Class covers lines 0..199 (200 lines); methods nested inside 10..49 and 60..99
+    insertSymbol(db, { fileId: fid, name: 'BigClass', kind: 'class', startLine: 0, endLine: 199 });
+    insertSymbol(db, { fileId: fid, name: 'methodA', kind: 'method', startLine: 10, endLine: 49 });
+    insertSymbol(db, { fileId: fid, name: 'methodB', kind: 'method', startLine: 60, endLine: 99 });
+
+    const clusters = clusterSymbols(db, { maxLinesPerCluster: 200 });
+    expect(clusters).toHaveLength(1);
+    expect(clusters[0]!.totalLines).toBe(200);
+  });
+
+  it('populates sequential cluster IDs and dependsOn edges on SymbolCluster', () => {
+    const f1 = insertFile(db, { path: 'src/a.ts' });
+    const f2 = insertFile(db, { path: 'src/b.ts' });
+    const a = insertSymbol(db, { fileId: f1, name: 'caller', startLine: 0, endLine: 199 });
+    const b = insertSymbol(db, { fileId: f2, name: 'callee', startLine: 0, endLine: 99 });
+    insertResolvedSymbolRef(db, { callerId: a, fileId: f1, calleeId: b, calleeName: 'callee' });
+
+    const clusters = clusterSymbols(db, { maxLinesPerCluster: 250 });
+    expect(clusters).toHaveLength(2);
+    expect(clusters.map(c => c.id)).toEqual([0, 1]);
+    // Cluster 0 has 200 lines (caller), cluster 1 has 100 lines (callee)
+    expect(clusters[0]!.dependsOn).toEqual([1]);
+    expect(clusters[1]!.dependsOn).toEqual([]);
+  });
+
+  it('prevents indirect-path greedy merge cycles (A -> B -> C with heavy A-C edge)', () => {
+    const fA = insertFile(db, { path: 'a.ts' });
+    const fB = insertFile(db, { path: 'b.ts' });
+    const fC = insertFile(db, { path: 'c.ts' });
+
+    // B is 180 lines so it cannot merge with A (60) or C (60) under maxLines=200,
+    // while A + C = 120 <= 200. Merging A and C would create cycle {A,C} -> B -> {A,C}.
+    const a = insertSymbol(db, { fileId: fA, name: 'a', startLine: 0, endLine: 59 });
+    const b = insertSymbol(db, { fileId: fB, name: 'b', startLine: 0, endLine: 179 });
+    const c = insertSymbol(db, { fileId: fC, name: 'c', startLine: 0, endLine: 59 });
+
+    insertResolvedSymbolRef(db, { callerId: a, fileId: fA, calleeId: b, calleeName: 'b' });
+    insertResolvedSymbolRef(db, { callerId: b, fileId: fB, calleeId: c, calleeName: 'c' });
+    insertResolvedSymbolRef(db, { callerId: a, fileId: fA, calleeId: c, calleeName: 'c' });
+    insertResolvedSymbolRef(db, { callerId: a, fileId: fA, calleeId: c, calleeName: 'c' });
+
+    const clusters = clusterSymbols(db, { maxLinesPerCluster: 200 });
+    expect(clusters).toHaveLength(3);
+    const adj = new Map(clusters.map(cl => [cl.id, cl.dependsOn]));
+    expect(findStronglyConnectedComponents(clusters.map(cl => cl.id), adj)).toEqual([]);
+  });
+
+  it('populates totalLines, fileMetrics, and module symbols on buildCodebaseSummary', () => {
+    const f1 = insertFile(db, { path: 'src/a.ts' });
+    const f2 = insertFile(db, { path: 'src/b.ts' });
+    // Storage lines 0..49 -> presentation max line 50; 0..199 -> 200
+    insertSymbol(db, { fileId: f1, name: 'fnA', startLine: 0, endLine: 49 });
+    insertSymbol(db, { fileId: f2, name: 'fnB', startLine: 0, endLine: 199 });
+
+    const summary = buildCodebaseSummary(db);
+    expect(summary.totalLines).toBe(250);
+    expect(summary.fileMetrics).toEqual({
+      'src/a.ts': { lines: 50, symbolCount: 1 },
+      'src/b.ts': { lines: 200, symbolCount: 1 },
+    });
+    expect(summary.modules.flatMap(m => m.symbols).sort()).toEqual(['fnA', 'fnB']);
+  });
+
+  it('exports generic findStronglyConnectedComponents and findUndirectedConnectedComponents', () => {
+    const adj = new Map<string, string[]>([
+      ['a', ['b']],
+      ['b', ['a']],
+      ['c', ['c']],
+      ['d', []],
+    ]);
+    expect(findStronglyConnectedComponents(['a', 'b', 'c', 'd'], adj)).toEqual([['b', 'a']]);
+    expect(findStronglyConnectedComponents(['a', 'b', 'c', 'd'], adj, { includeSelfLoops: true })).toHaveLength(2);
+
+    const ccs = findUndirectedConnectedComponents(['a', 'b', 'c', 'd'], adj, { minSize: 1 });
+    expect(ccs).toHaveLength(3);
+    const nonSingleton = findUndirectedConnectedComponents(['a', 'b', 'c', 'd'], adj, { minSize: 2 });
+    expect(nonSingleton).toHaveLength(1);
+    expect(new Set(nonSingleton[0])).toEqual(new Set(['a', 'b']));
   });
 });
