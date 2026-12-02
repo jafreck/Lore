@@ -475,7 +475,7 @@ object results when available.
 |---|---|
 | `lore_lookup` | File lookup or exact/semantic/fused symbol lookup with branch, name, kind, path, language, and browse controls |
 | `lore_search` | Symbol-only FTS5 BM25, vector, or reciprocal-rank-fused search |
-| `lore_graph` | Call, import, inheritance, or type-dependency edges; anchored traversal is fixed at five hops and 1,000 edges |
+| `lore_graph` | Call, import, inheritance, or type-dependency edges by ID or name/path; configurable depth (1–5) with per-edge `hop` distance, up to 1,000 edges |
 | `lore_snippet` | Lines from persisted source snapshots for an indexed path (repo-relative or absolute) or `symbol_id`, with an optional range or unambiguous symbol |
 | `lore_blame` | Live Git blame, line history, or ownership, optionally targeted by an indexed symbol |
 | `lore_history` | Indexed commits by file, SHA, author, ref, semantic message, or recency |
@@ -483,7 +483,7 @@ object results when available.
 | `lore_diff` | Added, removed, and signature-changed exported symbols between two indexed branches |
 | `lore_cohesion` | Branch- and path-filterable repo-relative directory cohesion/instability over at most 10,000 resolved call edges |
 | `lore_structure` | Branch-filterable repo-relative directory import cycles, DFS back edges, and weak-link outliers over at most 10,000 imports |
-| `lore_dependents` | Callers, importers, and subclasses with fixed five-hop traversal, plus direct target type references; each category has a 1,000-row query cap |
+| `lore_dependents` | Callers, importers, and subclasses with configurable `depth` (1–5) hops, per-item `hop` distance, and path/`symbol_id` disambiguation, plus direct target type references; each category has a 1,000-row query cap |
 
 Current serving limits:
 
