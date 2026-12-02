@@ -7,7 +7,7 @@
 [![npm version](https://img.shields.io/npm/v/@jafreck/lore)](https://www.npmjs.com/package/@jafreck/lore)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Node.js](https://img.shields.io/badge/node-%3E%3D22.23.4-brightgreen)](https://nodejs.org)
-[![TypeScript](https://img.shields.io/badge/TypeScript-6.0+-blue)](https://www.typescriptlang.org)
+[![TypeScript](https://img.shields.io/badge/TypeScript-7.0+-blue)](https://www.typescriptlang.org)
 
 </div>
 
@@ -332,6 +332,12 @@ crawler (apart from the TypeScript LSP-startup hint described above), and
 be passed as the third constructor argument; `embeddings: false` suppresses
 both that provider and persisted model reuse.
 
+TypeScript and JavaScript use Lore's bundled TypeScript 7 native language server,
+launched with the current Node runtime rather than an executable from the indexed
+project's `PATH`. No separate `typescript-language-server` install is required.
+Server execution still requires the host's subprocess grant. Custom server
+commands must supply their own arguments through the host-approved registry.
+
 ### Host-owned SCIP scope
 
 `ScipScope` is a typed, host-owned selection, never loaded from `.lore.config`.
@@ -539,15 +545,15 @@ and rewrite.
 
 ## Build, test, and contribute
 
-Development uses TypeScript 6 because the current SCIP and TypeScript language
-server integrations require its compiler API and `tsserver`, which TypeScript 7
-does not provide.
+Development and the native TypeScript/JavaScript language server use TypeScript 7.
+The SCIP TypeScript indexer retains its own TypeScript 6 dependency for the
+classic compiler API; it does not select Lore's build compiler or language server.
 
 Use Node 22 for every Node/npm/Vitest command:
 
 ```bash
 nvm use 22
-npm ci
+npm ci --strict-peer-deps --legacy-peer-deps=false
 npm run build
 npm run typecheck
 npm test

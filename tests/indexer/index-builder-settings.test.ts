@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { IndexBuilder } from '../../src/indexer/index.js';
+import { DEFAULT_LSP_SERVER_REGISTRY } from '../../src/lsp/registry.js';
 import {
   loadScipIndexes,
   type ScipProcessIO,
@@ -67,7 +68,7 @@ describe('IndexBuilder default settings', () => {
     expect(configuration.scip?.indexers.typescript?.command).toBe('scip-typescript');
     expect(configuration.lsp?.requestTimeoutMs).toBe(4321);
     expect(configuration.lsp?.allowServerExecution).toBe(false);
-    expect(configuration.lsp?.servers.typescript?.command).toBe('typescript-language-server');
+    expect(configuration.lsp?.servers.typescript).toEqual(DEFAULT_LSP_SERVER_REGISTRY.typescript);
 
     const calls = { indexer: 0, install: 0, build: 0 };
     const io: ScipProcessIO = {

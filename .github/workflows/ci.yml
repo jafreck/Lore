@@ -24,7 +24,7 @@ jobs:
           cache: 'npm'
 
       - name: Install dependencies
-        run: npm install --legacy-peer-deps
+        run: npm ci --strict-peer-deps --legacy-peer-deps=false
 
       - name: Typecheck source and tests
         run: npm run typecheck

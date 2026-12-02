@@ -1,5 +1,6 @@
 import { accessSync, constants } from 'node:fs';
-import { delimiter, isAbsolute, join } from 'node:path';
+import { createRequire } from 'node:module';
+import { delimiter, dirname, isAbsolute, join } from 'node:path';
 
 /**
  * The source languages recognized by Lore's walker and default LSP registry.
@@ -26,13 +27,21 @@ export interface ResolvedLspServerCommand extends LspServerCommand {
 export type LspServerRegistry = Record<string, LspServerCommand>;
 export type LspServerRegistryOverrides = Partial<Record<string, Partial<LspServerCommand>>>;
 
+const esmRequire = createRequire(import.meta.url);
+// Use Lore's compiler rather than a project-local TypeScript installation on PATH.
+const TYPESCRIPT_LSP_ARGS = [
+  join(dirname(esmRequire.resolve('typescript/package.json')), 'bin', 'tsc'),
+  '--lsp',
+  '--stdio',
+];
+
 export const DEFAULT_LSP_SERVER_REGISTRY: LspServerRegistry = {
   c: { command: 'clangd', args: [] },
   rust: { command: 'rust-analyzer', args: [] },
   python: { command: 'pyright-langserver', args: ['--stdio'] },
   cpp: { command: 'clangd', args: [] },
-  typescript: { command: 'typescript-language-server', args: ['--stdio'] },
-  javascript: { command: 'typescript-language-server', args: ['--stdio'] },
+  typescript: { command: process.execPath, args: [...TYPESCRIPT_LSP_ARGS] },
+  javascript: { command: process.execPath, args: [...TYPESCRIPT_LSP_ARGS] },
   go: { command: 'gopls', args: [] },
   java: { command: 'jdtls', args: [] },
   csharp: { command: 'csharp-ls', args: [] },
