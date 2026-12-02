@@ -251,6 +251,8 @@ export interface ValidateIndexOptions extends IndexValidationPolicy {
   scipScope?: ScipScope;
   walkerConfig?: WalkerConfig;
   branch?: string;
+  /** Optional expected Git HEAD SHA for the baseline; mismatch emits SOURCE_REVISION_MISMATCH. */
+  expectedHeadSha?: string;
   profile?: ValidationProfile;
   policy?: IndexValidationPolicy;
   /** Maximum samples retained in each potentially large report section. */
@@ -529,6 +531,15 @@ function validateOpenDatabase(
     }, issues);
   }
 
+  if (options.expectedHeadSha !== undefined
+    && freshness.baselineHeadSha !== options.expectedHeadSha) {
+    issues.push({
+      severity: 'error',
+      code: 'SOURCE_REVISION_MISMATCH',
+      message: `Lore baseline revision ${freshness.baselineHeadSha ?? 'unknown'} does not match expected source HEAD ${options.expectedHeadSha}.`,
+    });
+  }
+
   if (policy.failOnWarnings && issues.some((issue) => issue.severity === 'warning')) {
     issues.push({
       severity: 'error',
@@ -705,13 +716,24 @@ function evaluateGeneralHealth(input: GeneralHealthInput): void {
   const relevantLanguages = new Set(selected.map((row) => row.language));
   const structuralRows = provenance.indexers.filter((row) =>
     row.provider === 'scip' || row.provider === 'lsp' || row.provider === 'compdb');
-  for (const row of structuralRows.filter(row => row.provider === 'scip'
-    && row.languages.some(language => (language === 'c' || language === 'cpp') && relevantLanguages.has(language)))) {
+  const nativeLanguages = new Set<string>();
+  for (const lang of relevantLanguages) {
+    if (lang === 'c' || lang === 'cpp') nativeLanguages.add(lang);
+  }
+  for (const [lang, count] of Object.entries(provenance.scipScope?.languageCounts ?? {})) {
+    if ((lang === 'c' || lang === 'cpp') && count > 0) nativeLanguages.add(lang);
+  }
+  const nativeScipRows = structuralRows.filter(row => row.provider === 'scip'
+    && row.languages.some(language => nativeLanguages.has(language)));
+  const strictExecutedNative = policy.requireExecutedCompilerDiagnostics && nativeLanguages.size > 0;
+  for (const row of nativeScipRows) {
     const evidence = readCompilerDiagnosticEvidence(row.details);
     const details = row.details && typeof row.details === 'object'
       ? row.details as Record<string, unknown> : {};
     const command = typeof details.command === 'string' ? details.command : row.indexer;
-    const required = policy.profile === 'migration-grade' || policy.requireIndexerSuccess;
+    const required = policy.profile === 'migration-grade'
+      || policy.requireIndexerSuccess
+      || strictExecutedNative;
     if (evidence && hasCompilerErrors(evidence.summary)) {
       issues.push({
         severity: severity(required),
@@ -723,7 +745,7 @@ function evaluateGeneralHealth(input: GeneralHealthInput): void {
           .flatMap(sample => sample.file ? [sample.file] : []))],
       });
     }
-    if (row.attempted && isScipClangCommand(command)
+    if (row.attempted && (isScipClangCommand(command) || strictExecutedNative)
       && (!evidence || !evidence.requested || !evidence.complete)) {
       issues.push({
         severity: severity(required),
@@ -733,9 +755,11 @@ function evaluateGeneralHealth(input: GeneralHealthInput): void {
       });
     } else if (!row.attempted && details.source === 'precomputed') {
       issues.push({
-        severity: 'warning',
+        severity: strictExecutedNative ? 'error' : 'warning',
         code: 'SCIP_COMPILER_DIAGNOSTICS_UNVERIFIED',
-        message: 'Precomputed SCIP data has no verified compiler-output history; coverage checks do not certify a clean compilation.',
+        message: strictExecutedNative
+          ? 'Scoped C/C++ certification requires an executed SCIP provider with compiler diagnostics; precomputed indexes cannot prove clean compilation.'
+          : 'Precomputed SCIP data has no verified compiler-output history; coverage checks do not certify a clean compilation.',
         scope: row.runId,
       });
     }
@@ -746,6 +770,43 @@ function evaluateGeneralHealth(input: GeneralHealthInput): void {
         message: `${row.indexer} reported ${evidence.summary.warnings} compiler warning(s).`,
         scope: row.runId,
         actual: evidence.summary.warnings,
+      });
+    }
+  }
+  if (strictExecutedNative) {
+    const attemptedNative = nativeScipRows.filter(row => row.attempted);
+    const hasUnverifiedError = () => issues.some(issue =>
+      issue.severity === 'error' && issue.code === 'SCIP_COMPILER_DIAGNOSTICS_UNVERIFIED');
+    if (attemptedNative.length === 0 && !hasUnverifiedError()) {
+      issues.push({
+        severity: 'error',
+        code: 'SCIP_COMPILER_DIAGNOSTICS_UNVERIFIED',
+        message: 'Scoped C/C++ certification requires an executed SCIP provider with compiler diagnostics; no attempted provider was recorded.',
+      });
+    }
+    const relevantCompilerDiagnostics = provenance.diagnostics.compiler.filter(row =>
+      row.languages.some(language => nativeLanguages.has(language)),
+    );
+    const hasCleanDiagnosticRow = (details: unknown): boolean => {
+      const ev = readCompilerDiagnosticEvidence(details);
+      return Boolean(ev?.requested && ev.complete && !hasCompilerErrors(ev.summary));
+    };
+    if ((relevantCompilerDiagnostics.length === 0
+      || relevantCompilerDiagnostics.some(row => !hasCleanDiagnosticRow(row.details)))
+      && !hasUnverifiedError()) {
+      issues.push({
+        severity: 'error',
+        code: 'SCIP_COMPILER_DIAGNOSTICS_UNVERIFIED',
+        message: 'Scoped C/C++ certification requires complete clean compiler evidence in report.provenance.diagnostics.compiler.',
+      });
+    }
+    const hasSuccessfulNative = attemptedNative.some(row =>
+      row.status === 'succeeded' && hasCleanDiagnosticRow(row.details));
+    if (!hasSuccessfulNative && !hasUnverifiedError()) {
+      issues.push({
+        severity: 'error',
+        code: 'SCIP_COMPILER_DIAGNOSTICS_UNVERIFIED',
+        message: 'Scoped C/C++ certification has no successful SCIP provider with clean compiler evidence.',
       });
     }
   }
@@ -1994,6 +2055,9 @@ function policyFieldsFromOptions(options: ValidateIndexOptions): IndexValidation
     ...(options.requireValidSpans !== undefined && { requireValidSpans: options.requireValidSpans }),
     ...(options.requireIndexerSuccess !== undefined && { requireIndexerSuccess: options.requireIndexerSuccess }),
     ...(options.requireProvenance !== undefined && { requireProvenance: options.requireProvenance }),
+    ...(options.requireExecutedCompilerDiagnostics !== undefined && {
+      requireExecutedCompilerDiagnostics: options.requireExecutedCompilerDiagnostics,
+    }),
     ...(options.failOnWarnings !== undefined && { failOnWarnings: options.failOnWarnings }),
     ...(options.maxBaselineAgeSeconds !== undefined && { maxBaselineAgeSeconds: options.maxBaselineAgeSeconds }),
     ...(options.maxDirtyFiles !== undefined && { maxDirtyFiles: options.maxDirtyFiles }),

@@ -127,6 +127,12 @@ export interface IndexBuilderOptions {
   responseFileLimits?: Partial<ResponseFileLimits>;
 }
 
+/** Per-call execution options for `IndexBuilder.build()`, `update()`, `baselineRebuild()`, and `refresh()`. */
+export interface IndexBuilderRunOptions {
+  /** Cooperatively cancel this invocation between batches and active subprocesses. */
+  signal?: AbortSignal;
+}
+
 /** Resolved settings snapshot used by one builder instance. */
 export interface ResolvedIndexBuilderConfiguration {
   lsp: EffectiveLspSettings | null;
@@ -258,8 +264,8 @@ export class IndexBuilder {
    * The pipeline enforces the enrichment → resolution data-dependency
    * chain structurally (by stage ordering), not by convention.
    */
-  async build(): Promise<void> {
-    return this._enqueue((lease) => this._run({ kind: 'build' }, lease));
+  async build(runOptions?: IndexBuilderRunOptions): Promise<void> {
+    return this._enqueue((lease) => this._run({ kind: 'build' }, lease, runOptions?.signal));
   }
 
   /**
@@ -267,8 +273,8 @@ export class IndexBuilder {
    *
    * @param changedFiles  Absolute paths of files that have changed.
    */
-  async update(changedFiles: string[]): Promise<void> {
-    return this._enqueue((lease) => this._run({ kind: 'update', changedFiles }, lease));
+  async update(changedFiles: string[], runOptions?: IndexBuilderRunOptions): Promise<void> {
+    return this._enqueue((lease) => this._run({ kind: 'update', changedFiles }, lease, runOptions?.signal));
   }
 
   /**
@@ -277,18 +283,20 @@ export class IndexBuilder {
    * Writes to a new generation, then atomically promotes and cleans
    * stale overlay rows.
    */
-  async baselineRebuild(): Promise<void> {
-    return this._enqueue((lease) => this._run({ kind: 'rebuild' }, lease));
+  async baselineRebuild(runOptions?: IndexBuilderRunOptions): Promise<void> {
+    return this._enqueue((lease) => this._run({ kind: 'rebuild' }, lease, runOptions?.signal));
   }
 
   /**
    * Hash the configured filesystem scope and overlay only paths whose content
    * actually changed (plus indexed paths that were deleted).
    */
-  async refresh(): Promise<string[]> {
+  async refresh(runOptions?: IndexBuilderRunOptions): Promise<string[]> {
     return this._enqueue(async (lease) => {
       const configuration = await this.resolveConfiguration();
       const scipScope = await this.resolveRunScipScope(configuration);
+      const effectiveSignal = this.combineSignals(runOptions?.signal);
+      effectiveSignal?.throwIfAborted();
       const db = openDb(this.dbPath);
       const branch = this.resolveBranch();
       let changedFiles: string[];
@@ -298,7 +306,7 @@ export class IndexBuilder {
           selectedFiles: scipScope?.effectiveFiles.map(file => ({
             ...file, path: resolve(scipScope.rootDir, file.path),
           })),
-          ...(this.signal && { signal: this.signal }),
+          ...(effectiveSignal && { signal: effectiveSignal }),
           ...(this.pipelineTimeoutMs !== undefined && {
             deadlineAt: Date.now() + this.pipelineTimeoutMs,
           }),
@@ -314,9 +322,9 @@ export class IndexBuilder {
       }
 
       if (!hasBaseline) {
-        await this._run({ kind: 'build' }, lease);
+        await this._run({ kind: 'build' }, lease, runOptions?.signal);
       } else if (changedFiles.length > 0) {
-        await this._run({ kind: 'update', changedFiles }, lease);
+        await this._run({ kind: 'update', changedFiles }, lease, runOptions?.signal);
       }
       return changedFiles;
     });
@@ -351,25 +359,34 @@ export class IndexBuilder {
     }));
   }
 
+  private combineSignals(callSignal?: AbortSignal): AbortSignal | undefined {
+    const signals: AbortSignal[] = [];
+    if (this.signal) signals.push(this.signal);
+    if (callSignal) signals.push(callSignal);
+    if (this.pipelineTimeoutMs !== undefined) {
+      signals.push(AbortSignal.timeout(this.pipelineTimeoutMs));
+    }
+    if (signals.length === 0) return undefined;
+    return signals.length === 1 ? signals[0] : AbortSignal.any(signals);
+  }
+
   private async _run(
     mode: { kind: 'build' } | { kind: 'update'; changedFiles: string[] } | { kind: 'rebuild' },
     writerLease: DbWriterLease | null,
+    callSignal?: AbortSignal,
   ): Promise<void> {
+    const runSignal = this.combineSignals(callSignal);
+    runSignal?.throwIfAborted();
     const configuration = await this.resolveConfiguration();
     const { lsp: lspSettings, scip: scipSettings, validation: validationPolicy } = configuration;
     const log = getLogger();
     const startTime = performance.now();
     const scipScope = await this.resolveRunScipScope(configuration);
+    runSignal?.throwIfAborted();
     const db = openDb(this.dbPath);
     writerLease?.assertCurrent(db);
     const runEmbedder = this.resolveRunEmbedder(db);
     const branch = this.resolveBranch();
-    const timeoutSignal = this.pipelineTimeoutMs === undefined
-      ? undefined
-      : AbortSignal.timeout(this.pipelineTimeoutMs);
-    const runSignal = this.signal && timeoutSignal
-      ? AbortSignal.any([this.signal, timeoutSignal])
-      : (this.signal ?? timeoutSignal);
 
     // ── Mode-specific setup ──────────────────────────────────────────────
     let layer: 'baseline' | 'overlay';
