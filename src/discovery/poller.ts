@@ -94,6 +94,7 @@ export class FilePoller {
   private snapshotInitialized = false;
   private timer: ReturnType<typeof setInterval> | null = null;
   private pollRunning = false;
+  private stopped = false;
 
   constructor(walkerConfig: WalkerConfig, options: PollerOptions = {}) {
     this.walkerConfig = walkerConfig;
@@ -107,6 +108,7 @@ export class FilePoller {
   /** Begin polling `walkerConfig.rootDir` at the configured interval. */
   start(): void {
     if (!this.enabled || this.timer !== null) return;
+    this.stopped = false;
     this.timer = setInterval(() => {
       void this.poll();
     }, this.intervalMs);
@@ -114,6 +116,7 @@ export class FilePoller {
 
   /** Stop the polling interval. */
   stop(): void {
+    this.stopped = true;
     if (this.timer !== null) {
       clearInterval(this.timer);
       this.timer = null;
@@ -123,7 +126,7 @@ export class FilePoller {
   // ─── Private helpers ──────────────────────────────────────────────────────
 
   private async poll(): Promise<void> {
-    if (this.pollRunning) return;
+    if (this.pollRunning || this.stopped) return;
     this.pollRunning = true;
     try {
       let entries: { path: string }[];
@@ -133,6 +136,7 @@ export class FilePoller {
         this.log.error('FilePoller', String(err));
         return;
       }
+      if (this.stopped) return;
 
       // Stat files in batches and collect mtime entries
       const mtimeEntries: MtimeEntry[] = [];
@@ -149,6 +153,7 @@ export class FilePoller {
             }
           }),
         );
+        if (this.stopped) return;
         mtimeEntries.push(...stats);
       }
 
@@ -156,16 +161,22 @@ export class FilePoller {
       let changed = snapshotDiff.changed;
       const { newSnapshot } = snapshotDiff;
       if (!this.snapshotInitialized && this.dbPath && this.dbPath !== ':memory:') {
-        const db = openReadOnly(this.dbPath);
         try {
-          changed = await collectRefreshChanges(
-            db,
-            this.walkerConfig,
-            resolveIndexBranch(this.walkerConfig),
-          );
-        } finally {
-          db.close();
+          const db = openReadOnly(this.dbPath);
+          try {
+            changed = await collectRefreshChanges(
+              db,
+              this.walkerConfig,
+              resolveIndexBranch(this.walkerConfig),
+            );
+          } finally {
+            db.close();
+          }
+        } catch (err) {
+          this.log.error('FilePoller', String(err));
+          return;
         }
+        if (this.stopped) return;
       }
       this.snapshotInitialized = true;
       this.snapshot = newSnapshot;

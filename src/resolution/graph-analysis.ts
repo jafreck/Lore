@@ -104,9 +104,11 @@ export function findStronglyConnectedComponents<T>(
     stack.push(v);
     onStack.add(v);
 
+    let hasSelfLoop = false;
     const neighbors = adjacency.get(v);
     if (neighbors) {
       for (const w of neighbors) {
+        if (w === v) hasSelfLoop = true;
         if (!indices.has(w)) {
           strongConnect(w);
           lowlink.set(v, Math.min(lowlink.get(v)!, lowlink.get(w)!));
@@ -125,18 +127,8 @@ export function findStronglyConnectedComponents<T>(
         scc.push(w);
       } while (w !== v);
 
-      if (scc.length > 1) {
+      if (scc.length > 1 || (includeSelfLoops && hasSelfLoop)) {
         sccs.push(scc);
-      } else if (includeSelfLoops) {
-        const selfNeighbors = adjacency.get(scc[0]!);
-        if (selfNeighbors) {
-          for (const n of selfNeighbors) {
-            if (n === scc[0]!) {
-              sccs.push(scc);
-              break;
-            }
-          }
-        }
       }
     }
   }

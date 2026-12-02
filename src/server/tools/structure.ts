@@ -187,9 +187,9 @@ function buildDirGraph(db: Database.Database, depth: number, branch?: string): D
 // ─── Analysis A: Tarjan's SCC for directory-level cycles ──────────────────────
 
 function detectDirCycles(graph: DirGraph, limit: number): StructureCycle[] {
-  const neighborLists = new Map<string, Iterable<string>>();
+  const neighborLists = new Map<string, string[]>();
   for (const [dir, targets] of graph.adjacency) {
-    neighborLists.set(dir, targets.keys());
+    neighborLists.set(dir, [...targets.keys()]);
   }
   const sccs = findStronglyConnectedComponents(graph.directories, neighborLists, {
     includeSelfLoops: true,

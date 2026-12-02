@@ -911,4 +911,23 @@ describe('graph-analysis v0.5.0 primitives and invariants', () => {
     expect(nonSingleton).toHaveLength(1);
     expect(new Set(nonSingleton[0])).toEqual(new Set(['a', 'b']));
   });
+
+  it('detects self-loops with single-use MapIterator and generator adjacency iterables', () => {
+    const targetMap = new Map<string, number>([['self', 1]]);
+    const mapIterAdj = new Map<string, Iterable<string>>([
+      ['self', targetMap.keys()],
+      ['other', new Map<string, number>().keys()],
+    ]);
+    expect(
+      findStronglyConnectedComponents(['self', 'other'], mapIterAdj, { includeSelfLoops: true }),
+    ).toEqual([['self']]);
+
+    function* singleUseNeighbors(): Generator<string> {
+      yield 'gen';
+    }
+    const genAdj = new Map<string, Iterable<string>>([['gen', singleUseNeighbors()]]);
+    expect(
+      findStronglyConnectedComponents(['gen'], genAdj, { includeSelfLoops: true }),
+    ).toEqual([['gen']]);
+  });
 });

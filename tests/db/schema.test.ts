@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import RawDatabase from 'better-sqlite3';
+import { createRequire } from 'node:module';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -364,5 +365,46 @@ describe('openDb', () => {
     expect(tableNames).not.toContain('symbol_semantic_embeddings');
     expect(db.prepare("SELECT path FROM effective_files WHERE branch = 'main'").all())
       .toEqual([{ path: 'src/keep.ts' }]);
+  });
+
+  it('migrates a v3 database containing a real vec0 symbol_semantic_embeddings virtual table to schema v4', () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'lore-v3-vec0-to-v4-'));
+    tempDirs.push(directory);
+    const dbPath = path.join(directory, 'legacy-vec0.db');
+
+    openDb(dbPath).close();
+    const raw = new RawDatabase(dbPath);
+    try {
+      const esmRequire = createRequire(import.meta.url);
+      const sqliteVec = esmRequire('sqlite-vec') as { load(database: RawDatabase.Database): void };
+      sqliteVec.load(raw);
+      raw.exec(`
+        CREATE VIRTUAL TABLE symbol_semantic_embeddings USING vec0(embedding FLOAT[4]);
+        INSERT INTO symbol_semantic_embeddings(rowid, embedding) VALUES (1, '[0.1, 0.2, 0.3, 0.4]');
+        INSERT INTO files (path, branch, language, source, layer, generation)
+          VALUES ('src/vec.ts', 'main', 'typescript', 'export const v = 1;', 'baseline', 1);
+        INSERT OR REPLACE INTO baseline_generations (branch, generation) VALUES ('main', 1);
+      `);
+      raw.prepare("INSERT OR REPLACE INTO lore_meta (key, value) VALUES ('schema_version', '3')").run();
+      raw.pragma('user_version = 3');
+    } finally {
+      raw.close();
+    }
+
+    // Open through openDb() without pre-loading sqlite-vec on the caller side.
+    db = openDb(dbPath);
+    expect(inspectLoreSchema(db)).toMatchObject({
+      status: 'current',
+      version: 4,
+      requiredVersion: 4,
+      missing: [],
+    });
+    const remaining = (db
+      .prepare("SELECT name FROM sqlite_master WHERE name LIKE 'symbol_semantic_embeddings%'")
+      .all() as Array<{ name: string }>)
+      .map((row) => row.name);
+    expect(remaining).toEqual([]);
+    expect(db.prepare("SELECT path FROM effective_files WHERE branch = 'main'").all())
+      .toEqual([{ path: 'src/vec.ts' }]);
   });
 });

@@ -1,10 +1,12 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import Database from 'better-sqlite3';
 import { openDb } from '../../src/db/schema.js';
+import { getLoreMeta, LORE_META_GENERATION_PENDING } from '../../src/db/meta.js';
 import { IndexBuilder } from '../../src/indexer/index.js';
+import { runIndexPipeline } from '../../src/indexer/run-pipeline.js';
 import type { EmbeddingProvider } from '../../src/embeddings/embedder.js';
 import { IndexValidationError } from '../../src/validation/index-health.js';
 import { initLogger, LogLevel, resetLogger } from '../../src/logger.js';
@@ -329,6 +331,105 @@ describe('IndexBuilder', () => {
       expect(inspected.prepare(
         "SELECT COUNT(*) AS count FROM indexer_runs WHERE run_id = ? AND provider = 'discovery'",
       ).get(failedRun.id)).toEqual({ count: 1 });
+    } finally {
+      inspected.close();
+    }
+  });
+
+  it('clears pending generation and disposes owned embedder on pre-pipeline failure', async () => {
+    const configBuilder = new IndexBuilder(dbPath, { rootDir: tmpDir, branch: 'main' }, undefined, {
+      lsp: false,
+      scip: false,
+      validation: false,
+    });
+    const configuration = await configBuilder.resolveConfiguration();
+
+    // 1. Non-existent rootDir fails realpathSync before opening or reserving a generation.
+    const missingRoot = path.join(tmpDir, 'does-not-exist');
+    const missingDbPath = path.join(tmpDir, 'never-created.db');
+    await expect(
+      runIndexPipeline({
+        dbPath: missingDbPath,
+        walkerConfig: { rootDir: missingRoot, branch: 'main' },
+        branch: 'main',
+        mode: { kind: 'build' },
+        configuration,
+        scipScope: undefined,
+        history: false,
+        responseFileLimits: undefined,
+        pipelineTimeoutMs: undefined,
+        runSignal: undefined,
+        writerLease: null,
+        resolveRunEmbedder: () => ({ provider: null, owned: false }),
+        onValidationReport: () => {},
+      }),
+    ).rejects.toThrow();
+    expect(fs.existsSync(missingDbPath)).toBe(false);
+
+    // Via IndexBuilder.build(), the DB may exist from writer-lease acquisition,
+    // but no generation_pending or index_runs row is leaked.
+    const missingBuilderDbPath = path.join(tmpDir, 'missing-root-builder.db');
+    const missingBuilder = new IndexBuilder(
+      missingBuilderDbPath,
+      { rootDir: missingRoot, branch: 'main' },
+      undefined,
+      { lsp: false, scip: false, validation: false },
+    );
+    await expect(missingBuilder.build()).rejects.toThrow();
+    const missingChecked = openDb(missingBuilderDbPath);
+    try {
+      expect(getLoreMeta(missingChecked, LORE_META_GENERATION_PENDING)).toBeUndefined();
+      expect(missingChecked.prepare('SELECT COUNT(*) AS count FROM index_runs').get()).toEqual({ count: 0 });
+    } finally {
+      missingChecked.close();
+    }
+
+    // 2. Failure in beginIndexRun (after reserveBaselineGeneration) clears generation_pending
+    //    and disposes owned embedder cleanly.
+    const seeded = openDb(dbPath);
+    try {
+      seeded.exec(`
+        CREATE TRIGGER fail_index_runs_insert
+        BEFORE INSERT ON index_runs
+        BEGIN
+          SELECT RAISE(ABORT, 'simulated beginIndexRun failure');
+        END;
+      `);
+    } finally {
+      seeded.close();
+    }
+
+    const dispose = vi.fn(async () => {});
+    const ownedProvider: EmbeddingProvider = {
+      modelName: 'test-model',
+      dims: 4,
+      init: async () => {},
+      dispose,
+      embed: async () => [],
+    };
+
+    await expect(
+      runIndexPipeline({
+        dbPath,
+        walkerConfig: { rootDir: tmpDir, branch: 'main' },
+        branch: 'main',
+        mode: { kind: 'build' },
+        configuration,
+        scipScope: undefined,
+        history: false,
+        responseFileLimits: undefined,
+        pipelineTimeoutMs: undefined,
+        runSignal: undefined,
+        writerLease: null,
+        resolveRunEmbedder: () => ({ provider: ownedProvider, owned: true }),
+        onValidationReport: () => {},
+      }),
+    ).rejects.toThrow(/simulated beginIndexRun failure/u);
+
+    expect(dispose).toHaveBeenCalledOnce();
+    const inspected = openDb(dbPath);
+    try {
+      expect(getLoreMeta(inspected, LORE_META_GENERATION_PENDING)).toBeUndefined();
     } finally {
       inspected.close();
     }

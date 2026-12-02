@@ -96,6 +96,107 @@ describe('FilePoller', () => {
         fs.rmSync(root, { recursive: true, force: true });
       }
     });
+
+    it('logs transient reconciliation errors without rejecting and retries on the next poll', async () => {
+      const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'lore-poller-retry-')));
+      try {
+        const filePath = path.join(root, 'a.ts');
+        const source = 'export const value = 1;\n';
+        fs.writeFileSync(filePath, source);
+        const dbPath = path.join(root, 'lore.db');
+
+        const { walkFiles } = await import('../../src/discovery/walker.js');
+        vi.mocked(walkFiles).mockResolvedValue([{ path: filePath, language: 'typescript' }]);
+        const logger = initLogger({ level: LogLevel.SILENT });
+        const errorSpy = vi.spyOn(logger, 'error');
+        const onChanges = vi.fn().mockResolvedValue(undefined);
+
+        const poller = new FilePoller({ rootDir: root }, { dbPath, onChanges, logger });
+
+        // First poll: DB does not exist yet, so openReadOnly throws.
+        await expect((poller as any).poll()).resolves.toBeUndefined();
+        expect(errorSpy).toHaveBeenCalledWith('FilePoller', expect.any(String));
+        expect(onChanges).not.toHaveBeenCalled();
+
+        // Create the DB with matching file hash before the next poll.
+        const db = openDb(dbPath);
+        try {
+          db.prepare(
+            `INSERT INTO files
+               (path, branch, language, source, last_hash, layer, generation)
+             VALUES (?, 'HEAD', 'typescript', ?, ?, 'baseline', 1)`,
+          ).run(filePath, source, createHash('sha256').update(source).digest('hex'));
+          db.prepare(
+            "INSERT INTO baseline_generations (branch, generation) VALUES ('HEAD', 1)",
+          ).run();
+        } finally {
+          db.close();
+        }
+
+        // Second poll retries initial reconciliation and succeeds cleanly.
+        await expect((poller as any).poll()).resolves.toBeUndefined();
+        expect(onChanges).not.toHaveBeenCalled();
+        expect((poller as any).snapshotInitialized).toBe(true);
+        poller.stop();
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    });
+
+    it('aborts in-flight poll on stop() without opening the DB or invoking onChanges', async () => {
+      const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'lore-poller-stop-')));
+      try {
+        const filePath = path.join(root, 'a.ts');
+        fs.writeFileSync(filePath, 'export const value = 1;\n');
+        const missingDbPath = path.join(root, 'never-opened.db');
+
+        const { walkFiles } = await import('../../src/discovery/walker.js');
+        let releaseWalk!: () => void;
+        vi.mocked(walkFiles).mockImplementationOnce(
+          () => new Promise((resolve) => {
+            releaseWalk = () => resolve([{ path: filePath, language: 'typescript' }]);
+          }),
+        );
+
+        const logger = initLogger({ level: LogLevel.SILENT });
+        const errorSpy = vi.spyOn(logger, 'error');
+        const onChanges = vi.fn().mockResolvedValue(undefined);
+        const poller = new FilePoller(
+          { rootDir: root },
+          { dbPath: missingDbPath, onChanges, logger },
+        );
+
+        const inFlightWalk = (poller as any).poll();
+        poller.stop();
+        releaseWalk();
+        await inFlightWalk;
+
+        // If stop() had not exited early, openReadOnly(missingDbPath) would have logged an error.
+        expect(errorSpy).not.toHaveBeenCalled();
+        expect(onChanges).not.toHaveBeenCalled();
+
+        // Also verify stop() during in-flight fs.promises.stat batch aborts before DB open / onChanges.
+        vi.mocked(walkFiles).mockResolvedValueOnce([{ path: filePath, language: 'typescript' }]);
+        let releaseStat!: () => void;
+        vi.spyOn(fs.promises, 'stat').mockImplementationOnce(
+          () => new Promise<any>((resolve) => {
+            releaseStat = () => resolve({ mtimeMs: 1234 });
+          }),
+        );
+
+        poller.start();
+        const inFlightStat = (poller as any).poll();
+        await Promise.resolve();
+        poller.stop();
+        releaseStat();
+        await inFlightStat;
+
+        expect(errorSpy).not.toHaveBeenCalled();
+        expect(onChanges).not.toHaveBeenCalled();
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    });
   });
 });
 

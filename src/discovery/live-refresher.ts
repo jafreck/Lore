@@ -242,7 +242,7 @@ export class LiveRefresher {
           {
             history: this.options.history ?? false,
             ...(this.options.embeddings !== undefined && { embeddings: this.options.embeddings }),
-            ...(this.options.lsp && { lsp: this.options.lsp }),
+            lsp: this.options.lsp ?? false,
             scip: this.scip!,
             execution: this.options.execution,
             responseFileLimits: this.options.responseFileLimits,

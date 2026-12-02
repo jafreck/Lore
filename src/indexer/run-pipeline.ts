@@ -106,133 +106,138 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
   const { lsp: lspSettings, scip: scipSettings, validation: validationPolicy } = configuration;
   const log = getLogger();
   const startTime = performance.now();
-
-  const db = openDb(dbPath);
-  writerLease?.assertCurrent(db);
-  const runEmbedder = resolveRunEmbedder(db);
-
-  // ── Mode-specific setup ──────────────────────────────────────────────────
-  let layer: 'baseline' | 'overlay';
-  let generation: number;
-  const baselineRun = mode.kind !== 'update';
-  const rebuildStartedAt = Math.floor(Date.now() / 1000);
-  const baselineHeadSha = baselineRun
-    ? readGitValue(walkerConfig.rootDir, ['rev-parse', 'HEAD'])
-    : undefined;
-
-  if (mode.kind === 'update') {
-    layer = 'overlay';
-    generation = 0;
-  } else {
-    layer = 'baseline';
-    generation = reserveBaselineGeneration(db, branch, writerLease?.generation);
-  }
-
-  if (mode.kind === 'rebuild') {
-    log.indexing('baseline rebuild started', { generation });
-  } else if (mode.kind === 'build') {
-    log.indexing('build started', {
-      dbPath,
-      branch,
-      generation,
-      rootDir: walkerConfig.rootDir,
-    });
-  }
-
   const canonicalRootDir = fs.realpathSync(walkerConfig.rootDir);
-  const runId = beginIndexRun(db, {
-    mode: mode.kind,
-    rootDir: canonicalRootDir,
-    branch,
-    layer,
-    generation,
-    config: {
-      includeGlobs: walkerConfig.includeGlobs ?? ['**/*'],
-      excludeGlobs: walkerConfig.excludeGlobs ?? [],
-      extensions: walkerConfig.extensions ?? null,
-      scipScope: scipScope ?? null,
-      scip: scipSettings ? {
-        enabled: scipSettings.enabled,
-        timeoutMs: scipSettings.timeoutMs,
-        allowIndexerExecution: scipSettings.allowIndexerExecution,
-        allowBuildExecution: scipSettings.allowBuildExecution,
-        allowAutoInstall: scipSettings.allowAutoInstall,
-        indexDir: scipSettings.indexDir,
-      } : null,
-      lsp: lspSettings ? {
-        enabled: lspSettings.enabled,
-        requestTimeoutMs: lspSettings.requestTimeoutMs,
-        allowServerExecution: lspSettings.allowServerExecution,
-        supplementation: lspSettings.supplementation ?? null,
-      } : null,
-      validation: validationPolicy,
-      execution: configuration.execution,
-      responseFileLimits: responseFileLimits ?? null,
-      pipelineTimeoutMs: pipelineTimeoutMs ?? null,
-    },
-  });
 
-  // ── Pipeline stages ──────────────────────────────────────────────────────
-  // Baseline rows stay hidden for the complete pipeline. Connection-local
-  // effective views make downstream stages see the candidate generation while
-  // concurrent readers continue to use the previously promoted generation.
-  const stages: (PipelineStage | PipelineStage[])[] = [
-    new ScipIndexerStage(),
-    new FileDiscoveryStage(),
-    new LspExtractionStage(),
-    new ImportResolutionStage(),
-    [new LspEnrichmentStage(), historyStage()],
-    resolutionStage(),
-    new ReverseDepsStage(),
-    new MetricsStage(),
-    new EmbeddingStage(),
-    new FtsRefreshStage(),
-  ];
+  const baselineRun = mode.kind !== 'update';
+  const layer: 'baseline' | 'overlay' = baselineRun ? 'baseline' : 'overlay';
+  const db = openDb(dbPath);
 
-  const pipeline = new IndexPipeline(stages);
-
-  // ── Pipeline context ─────────────────────────────────────────────────────
-  const context: PipelineContext = {
-    db,
-    runId,
-    dbPath,
-    walkerConfig: { ...walkerConfig, rootDir: canonicalRootDir },
-    branch,
-    lsp: lspSettings,
-    scip: scipSettings,
-    scipScope,
-    walkedFiles: scipScope?.effectiveFiles.map((file) => ({
-      path: resolve(scipScope.rootDir, file.path), language: file.language,
-    })),
-    approvedExternalBuildRoots: configuration.execution.allowedCwdRoots,
-    responseFileLimits,
-    embedder: runEmbedder.provider,
-    log,
-    files: [],
-    history,
-    staleSymbolIds: [],
-    changedSourcePaths: [],
-    sourceCache: new ByteBudgetLRU(),
-    layer,
-    generation,
-    ...(baselineRun && { stagedMetadata: new Map<string, string | null>() }),
-    ...(runSignal && { signal: runSignal }),
-    ...(writerLease && {
-      assertWriterLease: () => writerLease.assertCurrent(db),
-      writerGeneration: writerLease.generation,
-    }),
-    ...(pipelineTimeoutMs !== undefined && {
-      deadlineAt: Date.now() + pipelineTimeoutMs,
-    }),
-    ...(mode.kind === 'update' && { changedFiles: mode.changedFiles }),
-  };
-
-  const pipelineLabel = mode.kind === 'update' ? 'update' : 'build';
-
+  let runEmbedder: { provider: EmbeddingProvider | null; owned: boolean } | undefined;
+  let generation: number | undefined = baselineRun ? undefined : 0;
+  let runId: string | undefined;
+  let context: PipelineContext | undefined;
+  let stagingViewsInstalled = false;
   let committed = false;
   let runDegradation: { degraded: boolean; fallbackDegraded: boolean } | undefined;
+
   try {
-    if (baselineRun) installStagingEffectiveViews(db, branch, generation);
+    writerLease?.assertCurrent(db);
+    runEmbedder = resolveRunEmbedder(db);
+
+    // ── Mode-specific setup ────────────────────────────────────────────────
+    const rebuildStartedAt = Math.floor(Date.now() / 1000);
+    const baselineHeadSha = baselineRun
+      ? readGitValue(walkerConfig.rootDir, ['rev-parse', 'HEAD'])
+      : undefined;
+
+    if (baselineRun) {
+      generation = reserveBaselineGeneration(db, branch, writerLease?.generation);
+    }
+
+    if (mode.kind === 'rebuild') {
+      log.indexing('baseline rebuild started', { generation });
+    } else if (mode.kind === 'build') {
+      log.indexing('build started', {
+        dbPath,
+        branch,
+        generation,
+        rootDir: walkerConfig.rootDir,
+      });
+    }
+
+    runId = beginIndexRun(db, {
+      mode: mode.kind,
+      rootDir: canonicalRootDir,
+      branch,
+      layer,
+      generation: generation!,
+      config: {
+        includeGlobs: walkerConfig.includeGlobs ?? ['**/*'],
+        excludeGlobs: walkerConfig.excludeGlobs ?? [],
+        extensions: walkerConfig.extensions ?? null,
+        scipScope: scipScope ?? null,
+        scip: scipSettings ? {
+          enabled: scipSettings.enabled,
+          timeoutMs: scipSettings.timeoutMs,
+          allowIndexerExecution: scipSettings.allowIndexerExecution,
+          allowBuildExecution: scipSettings.allowBuildExecution,
+          allowAutoInstall: scipSettings.allowAutoInstall,
+          indexDir: scipSettings.indexDir,
+        } : null,
+        lsp: lspSettings ? {
+          enabled: lspSettings.enabled,
+          requestTimeoutMs: lspSettings.requestTimeoutMs,
+          allowServerExecution: lspSettings.allowServerExecution,
+          supplementation: lspSettings.supplementation ?? null,
+        } : null,
+        validation: validationPolicy,
+        execution: configuration.execution,
+        responseFileLimits: responseFileLimits ?? null,
+        pipelineTimeoutMs: pipelineTimeoutMs ?? null,
+      },
+    });
+
+    // ── Pipeline stages ────────────────────────────────────────────────────
+    // Baseline rows stay hidden for the complete pipeline. Connection-local
+    // effective views make downstream stages see the candidate generation while
+    // concurrent readers continue to use the previously promoted generation.
+    const stages: (PipelineStage | PipelineStage[])[] = [
+      new ScipIndexerStage(),
+      new FileDiscoveryStage(),
+      new LspExtractionStage(),
+      new ImportResolutionStage(),
+      [new LspEnrichmentStage(), historyStage()],
+      resolutionStage(),
+      new ReverseDepsStage(),
+      new MetricsStage(),
+      new EmbeddingStage(),
+      new FtsRefreshStage(),
+    ];
+
+    const pipeline = new IndexPipeline(stages);
+
+    // ── Pipeline context ───────────────────────────────────────────────────
+    context = {
+      db,
+      runId,
+      dbPath,
+      walkerConfig: { ...walkerConfig, rootDir: canonicalRootDir },
+      branch,
+      lsp: lspSettings,
+      scip: scipSettings,
+      scipScope,
+      walkedFiles: scipScope?.effectiveFiles.map((file) => ({
+        path: resolve(scipScope.rootDir, file.path), language: file.language,
+      })),
+      approvedExternalBuildRoots: configuration.execution.allowedCwdRoots,
+      responseFileLimits,
+      embedder: runEmbedder.provider,
+      log,
+      files: [],
+      history,
+      staleSymbolIds: [],
+      changedSourcePaths: [],
+      sourceCache: new ByteBudgetLRU(),
+      layer,
+      generation: generation!,
+      ...(baselineRun && { stagedMetadata: new Map<string, string | null>() }),
+      ...(runSignal && { signal: runSignal }),
+      ...(writerLease && {
+        assertWriterLease: () => writerLease.assertCurrent(db),
+        writerGeneration: writerLease.generation,
+      }),
+      ...(pipelineTimeoutMs !== undefined && {
+        deadlineAt: Date.now() + pipelineTimeoutMs,
+      }),
+      ...(mode.kind === 'update' && { changedFiles: mode.changedFiles }),
+    };
+
+    const pipelineLabel = mode.kind === 'update' ? 'update' : 'build';
+
+    if (baselineRun) {
+      installStagingEffectiveViews(db, branch, generation!);
+      stagingViewsInstalled = true;
+    }
     // Overlay updates retain their all-or-nothing transaction. Baseline
     // stages instead commit bounded batches into a hidden generation; this
     // prevents subprocess and LSP waits from holding a SQLite writer lock.
@@ -251,7 +256,7 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
         branch,
         policy: validationPolicy,
         ...(baselineRun && {
-          candidateGeneration: generation,
+          candidateGeneration: generation!,
           candidateRunId: runId,
           candidateRunStatus: finalStatus,
           candidateRunCompletedAt: Math.floor(Date.now() / 1000),
@@ -274,17 +279,18 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
     if (baselineRun) {
       writerLease?.assertCurrent(db);
       dropStagingEffectiveViews(db);
+      stagingViewsInstalled = false;
       db.transaction(() => {
         applyBaselinePromotion(db, branch, {
-          newGeneration: generation,
+          newGeneration: generation!,
           rebuildStartedAt,
           headSha: baselineHeadSha,
-          stagedMetadata: context.stagedMetadata,
+          stagedMetadata: context!.stagedMetadata,
         }, writerLease?.generation);
         if (baselineHeadSha) {
           setLoreMeta(db, LORE_META_LAST_HEAD_SHA, baselineHeadSha);
         }
-        finishIndexRun(db, runId, {
+        finishIndexRun(db, runId!, {
           status: finalStatus,
           fallbackDegraded: degradation.fallbackDegraded,
         });
@@ -305,7 +311,7 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
         cleanupSupersededBaselineRows(
           db,
           branch,
-          generation,
+          generation!,
           writerLease?.generation,
         );
       } catch (error) {
@@ -353,19 +359,30 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
         // Preserve the original pipeline/validation failure.
       }
     }
-    if (baselineRun) {
-      try {
-        dropStagingEffectiveViews(db);
-        cleanupFailedBaselineGeneration(db, branch, generation);
-      } catch {
+    if (baselineRun && generation !== undefined) {
+      if (runId === undefined) {
         try {
           clearPendingBaselineGeneration(db, generation);
         } catch {
-          // Preserve the original pipeline/validation failure.
+          // Preserve the original pre-pipeline failure.
+        }
+      } else {
+        try {
+          if (stagingViewsInstalled) {
+            dropStagingEffectiveViews(db);
+            stagingViewsInstalled = false;
+          }
+          cleanupFailedBaselineGeneration(db, branch, generation);
+        } catch {
+          try {
+            clearPendingBaselineGeneration(db, generation);
+          } catch {
+            // Preserve the original pipeline/validation failure.
+          }
         }
       }
     }
-    if (context.failedStage) {
+    if (context?.failedStage && runId !== undefined) {
       try {
         recordIndexerRun(db, {
           runId,
@@ -379,21 +396,23 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
         // Preserve the original failure if diagnostic persistence fails.
       }
     }
-    try {
-      finishIndexRun(db, runId, {
-        status: 'failed',
-        fallbackDegraded: runDegradation?.fallbackDegraded,
-        error: error instanceof Error ? error.message : String(error),
-      });
-    } catch {
-      // Preserve the original failure if provenance finalization also fails.
+    if (runId !== undefined) {
+      try {
+        finishIndexRun(db, runId, {
+          status: 'failed',
+          fallbackDegraded: runDegradation?.fallbackDegraded,
+          error: error instanceof Error ? error.message : String(error),
+        });
+      } catch {
+        // Preserve the original failure if provenance finalization also fails.
+      }
     }
     throw error;
   } finally {
-    if (baselineRun) {
+    if (baselineRun && stagingViewsInstalled) {
       try { dropStagingEffectiveViews(db); } catch { /* connection is closing */ }
     }
-    if (runEmbedder.owned) {
+    if (runEmbedder?.owned) {
       try { await runEmbedder.provider?.dispose(); } catch { /* best effort */ }
     }
     db.close();

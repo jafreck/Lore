@@ -262,7 +262,8 @@ Additional package entry points and helpers:
   stdio/custom transports, and `LoreHttpServer` for multi-session Streamable
   HTTP on `127.0.0.1` backed by a shared read-only DB connection.
 - **Read-only queries**: `@jafreck/lore/db/read-only` (`openReadOnly`,
-  `listFiles`, `listSymbols`, `listResolvedEdges`, `listTypeRefs`,
+  `getFreshness`) and query helpers from `@jafreck/lore` (`listFiles`,
+  `listSymbols`, `listResolvedEdges`, `listTypeRefs`,
   `listSymbolRelationships`).
 - **Validation & fingerprinting**: `validateIndex()`,
   `formatIndexHealthReport()`, `computeIndexFingerprints()`,

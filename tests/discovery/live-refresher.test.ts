@@ -223,4 +223,27 @@ describe('LiveRefresher', () => {
     expect(seenOptions[1]).toMatchObject({ kind: 'rebuild', embeddings: false, responseFileLimits });
     refresher.stop();
   });
+
+  it('passes lsp: false to SCIP baseline rebuild IndexBuilder when lsp is explicitly null', async () => {
+    const seenOptions: Array<Record<string, unknown>> = [];
+    vi.spyOn(IndexBuilder.prototype, 'update').mockImplementation(async function (this: IndexBuilder) {
+      seenOptions.push({ kind: 'update', ...(this as any).options });
+    });
+    vi.spyOn(IndexBuilder.prototype, 'baselineRebuild').mockImplementation(async function (this: IndexBuilder) {
+      seenOptions.push({ kind: 'rebuild', ...(this as any).options });
+    });
+
+    const refresher = new LiveRefresher(makeOptions({
+      lsp: null,
+      scipQuietPeriodMs: 100,
+    }));
+
+    await refresher.handleChanges(['/tmp/test/no-lsp.ts']);
+    await vi.advanceTimersByTimeAsync(150);
+
+    expect(seenOptions).toHaveLength(2);
+    expect(seenOptions[0]).toMatchObject({ kind: 'update', lsp: false });
+    expect(seenOptions[1]).toMatchObject({ kind: 'rebuild', lsp: false });
+    refresher.stop();
+  });
 });
