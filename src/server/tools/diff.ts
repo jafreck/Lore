@@ -6,6 +6,7 @@
 
 import type { Database } from '../../db/read-only.js';
 import { storageLineToPresentation } from '../../source-coordinates.js';
+import { toIndexedPathPrefix } from '../path-resolution.js';
 
 // ─── Tool definition ──────────────────────────────────────────────────────────
 
@@ -106,8 +107,10 @@ export function handler(db: Database.Database, args: DiffArgs): DiffResult {
   const changedFilterClauses: string[] = [];
   const changedFilterParams: unknown[] = [];
 
-  if (args.path_prefix) {
-    const prefixPattern = escapeLikePrefix(args.path_prefix);
+  const resolvedPrefix = toIndexedPathPrefix(db, args.path_prefix, newBranch)
+    ?? toIndexedPathPrefix(db, args.path_prefix, oldBranch);
+  if (resolvedPrefix) {
+    const prefixPattern = escapeLikePrefix(resolvedPrefix);
     filterClauses.push('AND r.path LIKE ? ESCAPE \'\\\'');
     filterParams.push(prefixPattern);
     changedFilterClauses.push('AND r_new.path LIKE ? ESCAPE \'\\\'');

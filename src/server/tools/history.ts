@@ -18,6 +18,7 @@ import {
   type CommitRefRow,
 } from '../../db/read-only.js';
 import type { EmbeddingProvider } from '../../embeddings/embedder.js';
+import { getIndexRootDir, isAbsoluteLikePath, toRepoRelativePath } from '../path-resolution.js';
 
 // ─── Tool definition ──────────────────────────────────────────────────────────
 
@@ -25,10 +26,10 @@ export const toolDef = {
   name: 'lore_history',
   description:
     'Query git commit history indexed in the knowledge base. ' +
-    'Supports six modes: "file" (commits that touched a file path), ' +
+    'Supports six modes: "file" (commits that touched a repo-relative or absolute file path), ' +
     '"commit" (look up a commit by full or partial SHA), ' +
     '"author" (commits by a given author name or email), ' +
-    '"ref" (commits matching branch/tag refs), and ' +
+    '"ref" (commits matching branch/tag refs), ' +
     '"semantic" (semantic commit-message matching), and ' +
     '"recent" (most recent commits). ' +
     'All modes support an optional `limit` parameter (default 20, max 200).',
@@ -79,6 +80,7 @@ export interface CommitEnrichmentOptions {
 
 export interface HistoryResult {
   mode: string;
+  mode_used?: string;
   results: CommitWithFiles[];
   count: number;
 }
@@ -167,10 +169,19 @@ export async function handler(
 
   switch (args.mode) {
     case 'file': {
-      const filePath = args.query?.trim() ?? '';
-      const rows = filePath
-        ? listCommitsByFile(db, filePath, limit)
-        : listRecentCommits(db, limit);
+      const rawPath = args.query?.trim() ?? '';
+      if (!rawPath) {
+        const rows = listRecentCommits(db, limit);
+        return { mode: 'file', results: rows, count: rows.length };
+      }
+      let rows = listCommitsByFile(db, rawPath, limit);
+      if (rows.length === 0 && isAbsoluteLikePath(rawPath)) {
+        const rootDir = getIndexRootDir(db);
+        const relPath = toRepoRelativePath(rawPath, rootDir);
+        if (relPath && relPath !== rawPath) {
+          rows = listCommitsByFile(db, relPath, limit);
+        }
+      }
       return { mode: 'file', results: rows, count: rows.length };
     }
 
@@ -206,21 +217,29 @@ export async function handler(
 
     case 'semantic': {
       const query = args.query?.trim() ?? '';
-      if (!query || !embedder || !hasCommitEmbeddings(db)) {
+      if (!query) {
         const rows = listRecentCommits(db, limit);
-        return { mode: 'semantic', results: rows, count: rows.length };
+        return { mode: 'semantic', mode_used: 'recent (fallback: empty query)', results: rows, count: rows.length };
+      }
+      if (!embedder) {
+        const rows = listRecentCommits(db, limit);
+        return { mode: 'semantic', mode_used: 'recent (fallback: no query-time embedder)', results: rows, count: rows.length };
+      }
+      if (!hasCommitEmbeddings(db)) {
+        const rows = listRecentCommits(db, limit);
+        return { mode: 'semantic', mode_used: 'recent (fallback: no embeddings)', results: rows, count: rows.length };
       }
       try {
         const [queryVector] = await embedder.embed([query]);
         if (!queryVector || queryVector.length === 0) {
           const rows = listRecentCommits(db, limit);
-          return { mode: 'semantic', results: rows, count: rows.length };
+          return { mode: 'semantic', mode_used: 'recent (fallback: empty embedding)', results: rows, count: rows.length };
         }
         const rows = listCommitsBySemanticQuery(db, queryVector, limit);
-        return { mode: 'semantic', results: rows, count: rows.length };
+        return { mode: 'semantic', mode_used: 'semantic', results: rows, count: rows.length };
       } catch {
         const rows = listRecentCommits(db, limit);
-        return { mode: 'semantic', results: rows, count: rows.length };
+        return { mode: 'semantic', mode_used: 'recent (fallback: embedding error)', results: rows, count: rows.length };
       }
     }
 

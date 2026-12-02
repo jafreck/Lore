@@ -8,14 +8,15 @@ import type { Database } from '../../db/read-only.js';
 import {
   getSymbolsByName,
   getExternalSymbolsByName,
-  getFileByPath,
   listSymbols,
-  listFiles,
   semanticSearchSymbols,
   type SymbolRow,
   type SemanticSymbolRow,
+  type FileRow,
 } from '../../db/read-only.js';
+import { escapeLikeWildcards, filesTable } from '../../db/queries/helpers.js';
 import type { EmbeddingProvider } from '../../embeddings/embedder.js';
+import { resolveIndexedFile, toIndexedPathPrefix } from '../path-resolution.js';
 
 // ─── Tool definition ──────────────────────────────────────────────────────────
 
@@ -23,7 +24,8 @@ export const toolDef = {
   name: 'lore_lookup',
   description:
     'Look up symbols by name or source files by path in the knowledge-base index. ' +
-    'Set `kind` to "symbol" or "file". For kind="symbol", mode="exact" matches names, mode="semantic" prioritizes embedding-nearest symbols, and mode="fused" combines both. ' +
+    'Set `kind` to "symbol" or "file". Accepts either repo-relative or absolute paths/prefixes. ' +
+    'For kind="symbol", mode="exact" matches names, mode="semantic" prioritizes embedding-nearest symbols, and mode="fused" combines both. ' +
     'Returns an array of matching rows, including persisted enrichment metadata when available.',
   inputSchema: {
     type: 'object',
@@ -36,7 +38,7 @@ export const toolDef = {
       query: {
         type: 'string',
         description:
-          'Symbol name or file path to look up (includes persisted enrichment metadata when available).',
+          'Symbol name or file path (repo-relative or absolute) to look up. Pass empty string "" to browse/list.',
       },
       mode: {
         type: 'string',
@@ -60,23 +62,23 @@ export const toolDef = {
       },
       path_prefix: {
         type: 'string',
-        description: 'For kind="symbol": optional indexed file-path prefix filter.',
+        description: 'Optional indexed file-path prefix filter (repo-relative or absolute).',
       },
       language: {
         type: 'string',
-        description: 'For kind="symbol": optional indexed file language filter.',
+        description: 'Optional indexed file language filter.',
       },
       limit: {
         type: 'integer',
         minimum: 0,
         description:
-          'For kind="symbol" with empty query: maximum rows to return (default 20).',
+          'Maximum rows to return (default 20 for browsing/listing).',
       },
       offset: {
         type: 'integer',
         minimum: 0,
         description:
-          'For kind="symbol" with empty query: rows to skip before returning results (default 0).',
+          'Rows to skip before returning results (default 0).',
       },
     },
     required: ['kind', 'query'],
@@ -184,12 +186,60 @@ function semanticRowMatchesFilters(
   return true;
 }
 
+function listFilteredFiles(
+  db: Database.Database,
+  options: {
+    branch?: string;
+    pathPrefix?: string;
+    language?: string;
+    limit: number;
+    offset: number;
+  },
+): FileRow[] {
+  const ft = filesTable(db);
+  const where: string[] = [];
+  const params: Array<string | number> = [];
+
+  if (options.branch !== undefined) {
+    where.push('branch = ?');
+    params.push(options.branch);
+  }
+  if (options.pathPrefix !== undefined) {
+    where.push(`path LIKE ? ESCAPE '\\'`);
+    params.push(`${escapeLikeWildcards(options.pathPrefix)}%`);
+  }
+  if (options.language !== undefined) {
+    where.push('language = ?');
+    params.push(options.language);
+  }
+
+  const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+  return db
+    .prepare(
+      `SELECT id, path, branch, language, size_bytes, last_hash, indexed_at
+         FROM ${ft}
+         ${whereSql}
+        ORDER BY path ASC, branch ASC
+        LIMIT ? OFFSET ?`,
+    )
+    .all(...params, options.limit, options.offset) as FileRow[];
+}
+
+function paginateRows<T>(rows: T[], limit?: number, offset?: number): T[] {
+  if (limit === undefined && offset === undefined) return rows;
+  const start = Math.max(0, offset ?? 0);
+  if (limit === undefined) return rows.slice(start);
+  return rows.slice(start, start + Math.max(0, limit));
+}
+
 /** Resolve a lookup request against the open read-only database. */
 export async function handler(
   db: Database.Database,
   args: LookupArgs,
   embedder?: EmbeddingProvider,
 ): Promise<LookupResult> {
+  const resolvedPathPrefix = toIndexedPathPrefix(db, args.path_prefix, args.branch);
+
   if (args.kind === 'symbol') {
     const query = args.query.trim();
     const mode = args.mode ?? 'exact';
@@ -198,7 +248,7 @@ export async function handler(
       branch: args.branch,
       matchMode,
       kind: args.symbol_kind,
-      pathPrefix: args.path_prefix,
+      pathPrefix: resolvedPathPrefix,
       language: args.language,
     };
 
@@ -213,7 +263,7 @@ export async function handler(
     const includeExternalRows =
       !!query
       && matchMode === 'exact'
-      && args.path_prefix === undefined
+      && resolvedPathPrefix === undefined
       && args.language === undefined;
 
     const externalRows = includeExternalRows
@@ -222,7 +272,9 @@ export async function handler(
       ))
       : [];
 
-    const exactRows = [...exactInternalRows, ...externalRows];
+    const exactRows = query
+      ? paginateRows([...exactInternalRows, ...externalRows], args.limit, args.offset)
+      : exactInternalRows;
 
     if (!query) {
       return { results: exactRows, mode_used: 'exact' };
@@ -238,31 +290,46 @@ export async function handler(
       };
     }
 
-    const semanticRows = await semanticLookup(db, query, args.branch, args, embedder);
+    const semanticFilters = {
+      symbol_kind: args.symbol_kind,
+      path_prefix: resolvedPathPrefix,
+      language: args.language,
+    };
+    const semanticRows = await semanticLookup(db, query, args.branch, semanticFilters, embedder);
     if (!semanticRows) {
       return {
         results: exactRows,
         mode_used: 'exact (fallback: no embeddings)',
       };
     }
-    const filteredSemanticRows = semanticRows.filter((row) => semanticRowMatchesFilters(row, args));
+    const filteredSemanticRows = semanticRows.filter((row) => semanticRowMatchesFilters(row, semanticFilters));
 
     if (mode === 'semantic') {
+      const merged = [...mergeSemanticPreferred(exactInternalRows, filteredSemanticRows), ...externalRows];
       return {
-        results: [...mergeSemanticPreferred(exactInternalRows, filteredSemanticRows), ...externalRows],
+        results: paginateRows(merged, args.limit, args.offset),
         mode_used: 'semantic',
       };
     }
 
+    const merged = [...mergeFused(exactInternalRows, filteredSemanticRows), ...externalRows];
     return {
-      results: [...mergeFused(exactInternalRows, filteredSemanticRows), ...externalRows],
+      results: paginateRows(merged, args.limit, args.offset),
       mode_used: 'fused',
     };
   }
 
   if (args.query.trim()) {
-    const row = getFileByPath(db, args.query, args.branch);
+    const row = resolveIndexedFile(db, args.query, args.branch);
     return { results: row ? [row] : [] };
   }
-  return { results: listFiles(db, SYMBOL_LIMIT, args.branch) };
+  return {
+    results: listFilteredFiles(db, {
+      branch: args.branch,
+      pathPrefix: resolvedPathPrefix,
+      language: args.language,
+      limit: args.limit ?? SYMBOL_LIMIT,
+      offset: args.offset ?? 0,
+    }),
+  };
 }

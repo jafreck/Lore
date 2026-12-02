@@ -31,12 +31,12 @@ export function clearGitRootCache(): void {
 import type { Database } from '../../db/read-only.js';
 import {
   getCommitBySha,
-  getFileByPath,
   listFilesByPathPrefix,
   resolveSymbolRangeByName,
   type SymbolRangeMatch,
 } from '../../db/read-only.js';
 import { enrichCommitsWithContext, type CommitWithFiles } from './history.js';
+import { resolveIndexedFile, toIndexedPathPrefix } from '../path-resolution.js';
 
 // ─── Tool definition ──────────────────────────────────────────────────────────
 
@@ -44,13 +44,13 @@ export const toolDef = {
   name: 'lore_blame',
   description:
     'Return git blame metadata for a file line/range, full line-range history, ' +
-    'or ownership aggregates. Supports symbol-based range targeting.',
+    'or ownership aggregates. Supports symbol-based range targeting and accepts repo-relative or absolute paths.',
   inputSchema: {
     type: 'object',
     properties: {
       path: {
         type: 'string',
-        description: 'Absolute file path as stored in the knowledge-base index.',
+        description: 'File path (repo-relative or absolute) as stored in the knowledge-base index.',
       },
       line: {
         type: 'number',
@@ -275,11 +275,15 @@ function resolveFileTarget(
   const pathFromArgs = args.path?.trim();
   const branchFromArgs = args.branch?.trim();
   const symbolName = args.symbol?.trim();
+  const resolvedInputFile = pathFromArgs
+    ? resolveIndexedFile(db, pathFromArgs, branchFromArgs)
+    : undefined;
+  const canonicalArgPath = resolvedInputFile?.path ?? pathFromArgs;
 
   let symbolMatch: SymbolRangeMatch | undefined;
   if (symbolName) {
     const symbolResolution = resolveSymbolRangeByName(db, symbolName, {
-      path: pathFromArgs,
+      path: canonicalArgPath,
       branch: branchFromArgs,
     });
 
@@ -296,15 +300,15 @@ function resolveFileTarget(
     symbolMatch = symbolResolution.match;
   }
 
-  const resolvedPath = pathFromArgs ?? symbolMatch?.file_path;
+  const resolvedPath = canonicalArgPath ?? symbolMatch?.file_path;
   if (!resolvedPath) {
     throw new Error('`path` is required when `symbol` is not provided.');
   }
 
   const resolvedBranch = branchFromArgs ?? symbolMatch?.branch;
-  const fileRow = getFileByPath(db, resolvedPath, resolvedBranch);
+  const fileRow = resolvedInputFile ?? resolveIndexedFile(db, resolvedPath, resolvedBranch);
   if (!fileRow) {
-    throw new Error(`File not found in index: ${resolvedPath}`);
+    throw new Error(`File not found in index: ${pathFromArgs ?? resolvedPath}`);
   }
 
   const resolvedRange = options.requireRange
@@ -312,7 +316,7 @@ function resolveFileTarget(
     : resolveRange(args) ?? (symbolMatch ? { start: symbolMatch.start_line, end: symbolMatch.end_line } : undefined);
 
   return {
-    path: resolvedPath,
+    path: fileRow.path,
     branch: resolvedBranch,
     ref: normalizeRef(args.ref),
     start_line: resolvedRange?.start,
@@ -818,21 +822,22 @@ async function handleOwnershipMode(
     if (!path) {
       throw new Error('`path` is required for ownership mode.');
     }
-    const fileRow = getFileByPath(db, path, branch);
+    const fileRow = resolveIndexedFile(db, path, branch);
     if (fileRow && scopeFromArgs !== 'directory') {
       scope = 'file';
-      targetPath = path;
-      files = [path];
+      targetPath = fileRow.path;
+      files = [fileRow.path];
     } else {
       scope = 'directory';
       if (scopeFromArgs === 'file') {
         throw new Error(`File not found in index: ${path}`);
       }
-      const directoryFiles = listFilesByPathPrefix(db, path, branch, 10_000).map((file) => file.path);
+      const resolvedPrefix = toIndexedPathPrefix(db, path, branch) ?? path;
+      const directoryFiles = listFilesByPathPrefix(db, resolvedPrefix, branch, 10_000).map((file) => file.path);
       if (directoryFiles.length === 0) {
         throw new Error(`No indexed files found for directory scope: ${path}`);
       }
-      targetPath = path;
+      targetPath = resolvedPrefix;
       files = directoryFiles;
     }
   }
