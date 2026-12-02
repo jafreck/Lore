@@ -40,38 +40,41 @@ an untrusted checkout.
 npm install @jafreck/lore
 ```
 
-## Upgrading to 0.6.0
+## Upgrading to 0.7.0
 
-Programmatic consumers can pin the host-boundary & HTTP MCP server release:
+Programmatic consumers can pin the agent-intelligence & graph-insights release:
 
 ```bash
-npm install --save-exact @jafreck/lore@0.6.0
+npm install --save-exact @jafreck/lore@0.7.0
 ```
 
-Version 0.6.0 consolidates host-side indexing, validation, and serving
-infrastructure directly into Lore:
+Version 0.7.0 upgrades Lore's MCP tools, graph analysis, search recall, and
+index enrichment for AI agents while keeping schema v3 unchanged:
 
-- **Multi-session Streamable HTTP MCP host**: exports `LoreHttpServer`
-  (`LoreHttpServerOptions`, `LoreHttpMcpConfig`) and adds `--http` / `--port`
-  to `lore mcp`, allowing concurrent clients to share one read-only SQLite
-  connection and embedder with Host-header protection, payload limits, session
-  caps, idle eviction, and bounded shutdown.
-- **Hoisted SCIP binary discovery**: `collectHoistedBinDirs()` and
-  `resolveScipExecutablePath()` walk upward through ancestor
-  `node_modules/.bin` directories and pass them directly to SCIP subprocess
-  `env.PATH` without mutating `process.env.PATH`.
-- **Lore-owned index fingerprinting**: exports `LORE_VERSION`,
-  `COMPILATION_DATABASE_PATHS`, `SCIP_CONFIGURATION_PATHS`,
-  `resolveSourceRevision`, `executableCandidates`, `computeIndexFingerprints`,
-  `computeIndexFingerprint`, and `hasPersistedEmbeddings`.
-- **Stricter validation & per-call cancellation**: adds `expectedHeadSha`
-  (`SOURCE_REVISION_MISMATCH`) and `requireExecutedCompilerDiagnostics`
-  (`SCIP_COMPILER_DIAGNOSTICS_UNVERIFIED` / `SCIP_COMPILER_ERRORS`) to
-  `validateIndex()`, per-call `{ signal?: AbortSignal }` on
-  `IndexBuilder.build()` / `update()` / `baselineRebuild()` / `refresh()`, and
-  unlimited `listSymbols(db, { limit: null })`.
+- **Architectural & complexity MCP tools (13 tools total)**: registers
+  `lore_architecture` (`overview`, `clusters`, `cycles`, `components` with
+  modules, hubs, entry points, languages, and directories) and `lore_metrics`
+  (ranking callable symbols by `cyclomatic`, `line_count`, `max_nesting`, or
+  `param_count`), and adds `LORE_VERSION` + workflow `instructions` to
+  `createLoreMcpServer()`.
+- **Deterministic complexity metrics & export visibility**: adds `MetricsStage`
+  to populate `symbol_metrics` from persisted source snapshots and spans (no
+  tree-sitter required), populates `symbols.is_exported` during SCIP and LSP
+  indexing so `lore_diff` works out of the box (with `exported_only?: boolean`),
+  and canonicalizes symlinked roots in `IndexBuilder` and `FileDiscoveryStage`.
+- **Graph traversal correctness & ergonomics**: fixes `lore_dependents` SQL
+  edge attribution, adds configurable `depth` (1–5) + per-item `hop` + `path` /
+  `symbol_id` disambiguation, adds `source_name`/`target_name` anchoring and
+  semantic `query` embedding to `lore_graph`, and fixes `lore_trace` branch
+  filtering, duplicate DFS, and `max_nodes` bounds.
+- **Unified path normalization & FTS5/embedding recall**: normalizes
+  repo-relative and absolute paths across all MCP tools (fixing `lore_cohesion`
+  and `lore_structure` on real absolute-path repos and `detectOutliers` math),
+  adds `symbol_id` support to `lore_snippet`, indexes `doc_comment` + split
+  camelCase/snake_case tokens in `symbols_fts` with multi-term `AND`→`OR`
+  queries, and includes `kind` + `doc_comment` in structural embeddings.
 
-The database remains schema v3; no migration from 0.4.x or 0.5.0 is required.
+The database remains schema v3; no migration from 0.4.x–0.6.0 is required.
 Scope and execution grants remain separate; `lsp: false` still disables LSP.
 See [Host-owned SCIP scope](#host-owned-scip-scope) for the API and CLI examples.
 
