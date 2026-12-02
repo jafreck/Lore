@@ -188,13 +188,14 @@ describe('documentation contracts', () => {
     const dependents = definitions.get('lore_dependents')!;
     const diff = definitions.get('lore_diff')!;
 
-    expect(snippet.inputSchema.required).toEqual(['path']);
+    expect(snippet.inputSchema.properties).toHaveProperty('path');
+    expect(snippet.inputSchema.properties).toHaveProperty('symbol_id');
     expect(Object.keys(lookup.inputSchema.properties)).toEqual(expect.arrayContaining([
       'mode', 'symbol_kind', 'path_prefix', 'language',
     ]));
     expect(dependents.description).toMatch(/type references are direct/iu);
     expect(diff.description).toContain('is_exported = 1');
-    expect(readme).toMatch(/required indexed path/iu);
+    expect(readme).toMatch(/indexed path \(repo-relative or absolute\) or `symbol_id`/iu);
     expect(readme).toMatch(/direct type references/iu);
     expect(readme).toMatch(/do not currently populate that flag/iu);
     expect(executionTrust).toMatch(/not a universal Git, network, or\s+filesystem-read sandbox/iu);

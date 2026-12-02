@@ -10,6 +10,12 @@
  */
 
 import type { Database } from '../../db/read-only.js';
+import {
+  getIndexRootDir,
+  inferCommonRootFromPaths,
+  resolveDirectorySegment,
+  toRepoRelativePath,
+} from '../path-resolution.js';
 
 /** Hard ceiling on the number of file-import edges fetched from the DB. */
 const MAX_EDGES = 10_000;
@@ -122,19 +128,8 @@ interface DirGraph {
 }
 
 /**
- * Truncate a file path to the given depth of directory segments.
- * E.g., depth=2: "src/server/tools/graph.ts" → "src/server"
- */
-function dirPrefix(filePath: string, depth: number): string {
-  const segments = filePath.split('/');
-  // Take min(depth, segments.length - 1) to exclude the filename
-  const dirSegments = segments.slice(0, Math.min(depth, segments.length - 1));
-  return dirSegments.length > 0 ? dirSegments.join('/') : '.';
-}
-
-/**
  * Build a directory-level graph by aggregating file_imports edges.
- * Each file is mapped to its directory prefix at the given depth,
+ * Each file is mapped to its repo-relative directory prefix at the given depth,
  * and edges between distinct directories are deduplicated with counts.
  */
 function buildDirGraph(db: Database.Database, depth: number, branch?: string): DirGraph {
@@ -159,13 +154,16 @@ function buildDirGraph(db: Database.Database, depth: number, branch?: string): D
   ).all(...params, MAX_EDGES) as Array<{ src_path: string; dst_path: string }>;
 
   const truncated = rows.length >= MAX_EDGES;
+  const rootDir =
+    getIndexRootDir(db, branch)
+    ?? inferCommonRootFromPaths(rows.flatMap((row) => [row.src_path, row.dst_path]));
 
   const directories = new Set<string>();
   const adjacency = new Map<string, Map<string, DirEdge>>();
 
   for (const { src_path, dst_path } of rows) {
-    const srcDir = dirPrefix(src_path, depth);
-    const dstDir = dirPrefix(dst_path, depth);
+    const srcDir = resolveDirectorySegment(src_path, depth, rootDir);
+    const dstDir = resolveDirectorySegment(dst_path, depth, rootDir);
 
     directories.add(srcDir);
     directories.add(dstDir);
@@ -187,7 +185,7 @@ function buildDirGraph(db: Database.Database, depth: number, branch?: string): D
 
     edge.count++;
     if (edge.sample_files.length < 3) {
-      const sample = `${src_path} → ${dst_path}`;
+      const sample = `${toRepoRelativePath(src_path, rootDir)} → ${toRepoRelativePath(dst_path, rootDir)}`;
       if (!edge.sample_files.includes(sample)) {
         edge.sample_files.push(sample);
       }
@@ -370,17 +368,22 @@ function detectOutliers(graph: DirGraph, limit: number): OutlierEdge[] {
   const variance = allEdges.reduce((sum, e) => sum + (e.count - mean) ** 2, 0) / allEdges.length;
   const stddev = Math.sqrt(variance);
 
-  // Outliers are edges with unusually low edge counts.
-  // Threshold: count < mean - 1*stddev, but at least count == 1 to be meaningful.
-  // If stddev is 0 (all edges same count), no outliers.
-  const threshold = stddev > 0 ? Math.max(1, mean - stddev) : 0;
-
-  if (threshold === 0) return [];
+  // Outliers are edges with unusually low edge counts relative to the rest of
+  // the directory import graph.
+  // - If all edges have the same count (stddev === 0), there are no outliers.
+  // - When mean - stddev > 1, flag edges strictly below (mean - stddev).
+  // - In right-skewed graphs where mean - stddev <= 1 (common in power-law
+  //   import graphs), singleton edges (count === 1) are weak/tenuous links
+  //   whenever the mean edge count is at least 2.
+  if (stddev === 0) return [];
+  const strictThreshold = mean - stddev;
+  const isOutlier = (count: number): boolean =>
+    strictThreshold > 1 ? count < strictThreshold : mean >= 2 && count === 1;
 
   const outliers: OutlierEdge[] = [];
 
   for (const edge of allEdges) {
-    if (edge.count >= threshold) continue;
+    if (!isOutlier(edge.count)) continue;
 
     // Look up reverse edge count
     const reverseTargets = graph.adjacency.get(edge.to_dir);

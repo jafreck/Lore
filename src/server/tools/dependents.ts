@@ -12,7 +12,6 @@
 import type { Database } from '../../db/read-only.js';
 import {
   getSymbolsByName,
-  getFileByPath,
   getSymbolById,
   getFileById,
 } from '../../db/read-only.js';
@@ -21,6 +20,7 @@ import {
   nullableStorageLineToPresentation,
   storageLineToPresentation,
 } from '../../source-coordinates.js';
+import { resolveIndexedFile } from '../path-resolution.js';
 
 // ─── Tool definition ──────────────────────────────────────────────────────────
 
@@ -547,7 +547,7 @@ function handleFileDependents(
   compact: boolean,
   limit: number,
 ): DependentsResult {
-  const file = getFileByPath(db, args.query, args.branch);
+  const file = resolveIndexedFile(db, args.query, args.branch);
   if (!file) {
     throw new Error(`No file found matching path "${args.query}"`);
   }

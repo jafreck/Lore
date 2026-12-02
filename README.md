@@ -456,13 +456,13 @@ The production registry contains exactly these tools:
 | `lore_lookup` | File lookup or exact, semantic, and fused symbol lookup with branch/name/kind/path/language filters |
 | `lore_search` | Symbol-only FTS5 BM25, vector, or reciprocal-rank-fused retrieval |
 | `lore_graph` | Stored call, import, inheritance, or type-dependency edges; anchored traversal follows at most five hops |
-| `lore_snippet` | Persisted source lines for a required indexed path, using an optional range or unambiguous symbol in that file |
+| `lore_snippet` | Persisted source lines for an indexed path (repo-relative or absolute) or `symbol_id`, using an optional range or unambiguous symbol |
 | `lore_blame` | Live Git blame, line history, or ownership, optionally targeted by an indexed symbol |
 | `lore_history` | Indexed commits by file, SHA, author, ref, semantic message, or recency |
 | `lore_trace` | Forward or point-to-point resolved call paths with stored-source snippets |
 | `lore_diff` | Added, removed, and signature-changed exported symbols between indexed branches |
-| `lore_cohesion` | Global directory cohesion and instability ranking |
-| `lore_structure` | Directory import cycles, DFS back edges, and weak-link outliers |
+| `lore_cohesion` | Repo-relative directory cohesion and instability ranking with optional branch/path filters |
+| `lore_structure` | Repo-relative directory import cycles, DFS back edges, and weak-link outliers |
 | `lore_dependents` | Callers, importers, and subclasses up to five hops, plus direct type references, for a symbol or file |
 
 Every result is serialized as JSON in one MCP text item. Object results receive

@@ -19,6 +19,7 @@ import {
   nullableStorageLineToPresentation,
   storageLineToPresentation,
 } from '../../source-coordinates.js';
+import { toIndexedPathPrefix } from '../path-resolution.js';
 
 const queryEmbeddingCache = new Map<string, { vector: number[]; ts: number }>();
 const CACHE_MAX_SIZE = 1000;
@@ -445,7 +446,7 @@ export async function handler(
   const mode = args.mode ?? 'structural';
 
   const filters: SymbolSearchFilters = {
-    path_prefix: args.path_prefix,
+    path_prefix: toIndexedPathPrefix(db, args.path_prefix, args.branch),
     language: args.language,
     kind: args.kind,
   };

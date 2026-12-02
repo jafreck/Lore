@@ -7,6 +7,13 @@
  */
 
 import type { Database } from '../../db/read-only.js';
+import { escapeLikeWildcards } from '../../db/queries/helpers.js';
+import {
+  getIndexRootDir,
+  inferCommonRootFromPaths,
+  resolveDirectorySegment,
+  toIndexedPathPrefix,
+} from '../path-resolution.js';
 
 // ─── Tool definition ──────────────────────────────────────────────────────────
 
@@ -14,7 +21,8 @@ export const toolDef = {
   name: 'lore_cohesion',
   description:
     'Rank directories by module cohesion — the ratio of internal symbol references to external ones. ' +
-    'Use depth to control directory grouping granularity and limit to cap results. ' +
+    'Directory paths are normalized relative to the indexed repository root before grouping. ' +
+    'Use depth to control directory grouping granularity, branch/path_prefix to scope analysis, and limit to cap results. ' +
     'Directories are ordered by cohesion ascending (lowest cohesion first).',
   inputSchema: {
     type: 'object',
@@ -22,11 +30,19 @@ export const toolDef = {
       depth: {
         type: 'integer',
         minimum: 1,
-        description: 'Number of path segments to group directories by (default 2).',
+        description: 'Number of repo-relative directory path segments to group by (default 2).',
       },
       limit: {
         type: 'number',
         description: 'Max directories to return (default 20, max 200).',
+      },
+      branch: {
+        type: 'string',
+        description: 'Optional branch name to filter call edges by source branch.',
+      },
+      path_prefix: {
+        type: 'string',
+        description: 'Optional file-path prefix (repo-relative or absolute) to scope analysis.',
       },
     },
     required: [],
@@ -38,6 +54,8 @@ export const toolDef = {
 export interface CohesionArgs {
   depth?: number;
   limit?: number;
+  branch?: string;
+  path_prefix?: string;
 }
 
 export interface DirectoryCohesion {
@@ -52,15 +70,7 @@ export interface DirectoryCohesion {
 
 export interface CohesionResult {
   directories: DirectoryCohesion[];
-}
-
-/**
- * Truncate a file path to the first `depth` segments.
- * E.g. depth=2 turns "src/server/tools/graph.ts" into "src/server".
- */
-function truncateToDepth(filePath: string, depth: number): string {
-  const parts = filePath.split('/');
-  return parts.slice(0, depth).join('/');
+  truncated?: boolean;
 }
 
 /** Hard ceiling on the number of symbol-ref edges fetched from the DB. */
@@ -70,6 +80,20 @@ const MAX_EDGES = 10_000;
 export function handler(db: Database.Database, args: CohesionArgs): CohesionResult {
   const depth = Math.max(1, args.depth ?? 2);
   const limit = Math.min(Math.max(1, args.limit ?? 20), 200);
+
+  const conditions: string[] = ['sr.callee_id IS NOT NULL'];
+  const params: Array<string | number> = [];
+
+  if (args.branch !== undefined) {
+    conditions.push('f_caller.branch = ?');
+    params.push(args.branch);
+  }
+  const resolvedPrefix = toIndexedPathPrefix(db, args.path_prefix, args.branch);
+  if (resolvedPrefix !== undefined) {
+    const pattern = `${escapeLikeWildcards(resolvedPrefix)}%`;
+    conditions.push(`(f_caller.path LIKE ? ESCAPE '\\' OR f_callee.path LIKE ? ESCAPE '\\')`);
+    params.push(pattern, pattern);
+  }
 
   // Fetch resolved edges with their caller/callee file paths, capped to MAX_EDGES.
   const rows = db
@@ -81,10 +105,15 @@ export function handler(db: Database.Database, args: CohesionArgs): CohesionResu
          JOIN effective_files f_caller   ON f_caller.id = s_caller.file_id
          JOIN effective_symbols s_callee ON s_callee.id = sr.callee_id
          JOIN effective_files f_callee   ON f_callee.id = s_callee.file_id
-        WHERE sr.callee_id IS NOT NULL
+        WHERE ${conditions.join(' AND ')}
         LIMIT ?`,
     )
-    .all(MAX_EDGES) as Array<{ caller_path: string; callee_path: string }>;
+    .all(...params, MAX_EDGES) as Array<{ caller_path: string; callee_path: string }>;
+
+  const truncated = rows.length >= MAX_EDGES;
+  const rootDir =
+    getIndexRootDir(db, args.branch)
+    ?? inferCommonRootFromPaths(rows.flatMap((row) => [row.caller_path, row.callee_path]));
 
   // Accumulate per-directory counters.
   const dirMap = new Map<
@@ -102,8 +131,8 @@ export function handler(db: Database.Database, args: CohesionArgs): CohesionResu
   }
 
   for (const row of rows) {
-    const callerDir = truncateToDepth(row.caller_path, depth);
-    const calleeDir = truncateToDepth(row.callee_path, depth);
+    const callerDir = resolveDirectorySegment(row.caller_path, depth, rootDir);
+    const calleeDir = resolveDirectorySegment(row.callee_path, depth, rootDir);
 
     const callerEntry = getOrCreate(callerDir);
     callerEntry.files.add(row.caller_path);
@@ -143,5 +172,9 @@ export function handler(db: Database.Database, args: CohesionArgs): CohesionResu
   // Sort by cohesion ascending (worst first).
   directories.sort((a, b) => a.cohesion - b.cohesion);
 
-  return { directories: directories.slice(0, limit) };
+  const result: CohesionResult = { directories: directories.slice(0, limit) };
+  if (truncated) {
+    result.truncated = true;
+  }
+  return result;
 }
