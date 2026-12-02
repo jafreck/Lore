@@ -10,8 +10,8 @@
  * updates when a language server is available.
  */
 
-import { accessSync, constants, existsSync } from 'node:fs';
-import { delimiter, dirname, isAbsolute, join } from 'node:path';
+import { accessSync, constants, existsSync, realpathSync, statSync } from 'node:fs';
+import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 
@@ -139,22 +139,116 @@ function getLoreBinDir(): string {
   return join(homedir(), '.lore', 'bin');
 }
 
+export interface CollectHoistedBinDirsOptions {
+  /** Starting directories to walk upward from. Defaults to Lore package root and process.cwd(). */
+  startDirs?: readonly string[];
+  /** When true (default), only return `node_modules/.bin` directories that exist on disk. */
+  existingOnly?: boolean;
+}
+
+function isExistingDirectory(candidate: string): boolean {
+  try {
+    return statSync(candidate).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function canonicalDirKey(dir: string): string {
+  try {
+    return realpathSync(dir);
+  } catch {
+    return resolve(dir);
+  }
+}
+
+function defaultHoistedBinStartDirs(): string[] {
+  // Both src/scip/registry.ts and dist/scip/registry.js sit two levels below Lore's package root.
+  const lorePackageRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+  return [lorePackageRoot, process.cwd()];
+}
+
 /**
- * Resolve an npm-bundled binary (e.g. scip-typescript shipped as an npm dep).
- * Checks node_modules/.bin relative to the Lore package root.
+ * Walk upward from each starting directory and collect every ancestor
+ * `<dir>/node_modules/.bin` directory in priority order, deduplicated by
+ * canonical path.
  */
-function resolveNpmBundledBinary(command: string): string | null {
-  // Lore package root is two levels up from dist/scip/
-  const candidates = [
-    join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'node_modules', '.bin', command),
-  ];
-  for (const candidate of candidates) {
-    if (isExecutable(candidate)) return candidate;
+export function collectHoistedBinDirs(options: CollectHoistedBinDirsOptions = {}): string[] {
+  const startDirs = options.startDirs ?? defaultHoistedBinStartDirs();
+  const existingOnly = options.existingOnly ?? true;
+  const result: string[] = [];
+  const seen = new Set<string>();
+
+  const walkUpward = (start: string): void => {
+    let current = resolve(start);
+    while (true) {
+      if (basename(current) !== 'node_modules') {
+        const candidate = resolve(current, 'node_modules', '.bin');
+        if (!existingOnly || isExistingDirectory(candidate)) {
+          const key = canonicalDirKey(candidate);
+          if (!seen.has(key)) {
+            seen.add(key);
+            result.push(candidate);
+          }
+        }
+      }
+      const parent = dirname(current);
+      if (parent === current) break;
+      current = parent;
+    }
+  };
+
+  for (const startDir of startDirs) {
+    const resolvedStart = resolve(startDir);
+    walkUpward(resolvedStart);
+    const canonicalStart = canonicalDirKey(resolvedStart);
+    if (canonicalStart !== resolvedStart) {
+      walkUpward(canonicalStart);
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Resolve an npm-bundled binary (e.g. scip-typescript or scip-python shipped as
+ * an npm dep) by searching Lore's own and hoisted ancestor `node_modules/.bin` dirs.
+ */
+function resolveNpmBundledBinary(
+  command: string,
+  env: NodeJS.ProcessEnv = process.env,
+  hoistedBinDirs?: readonly string[],
+): string | null {
+  const extensions = process.platform === 'win32'
+    ? (env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';').filter((e) => e.length > 0)
+    : [''];
+  const dirs = hoistedBinDirs ?? collectHoistedBinDirs();
+  for (const dir of dirs) {
+    for (const ext of extensions) {
+      const candidate = join(dir, process.platform === 'win32' ? `${command}${ext}` : command);
+      if (isExecutable(candidate)) return candidate;
+    }
   }
   return null;
 }
 
-function resolveExecutableOnPath(command: string, env: NodeJS.ProcessEnv = process.env): string | null {
+/**
+ * Resolve a SCIP indexer executable across `~/.lore/bin`, hoisted
+ * `node_modules/.bin` directories, and `env.PATH`.
+ */
+export function resolveScipExecutablePath(
+  command: string,
+  env: NodeJS.ProcessEnv = process.env,
+  hoistedBinDirs?: readonly string[],
+): string | null {
+  return resolveExecutableOnPath(command, env, hoistedBinDirs);
+}
+
+function resolveExecutableOnPath(
+  command: string,
+  env: NodeJS.ProcessEnv = process.env,
+  hoistedBinDirs?: readonly string[],
+): string | null {
   if (!command.trim()) return null;
 
   if (command.includes('/') || command.includes('\\') || isAbsolute(command)) {
@@ -165,8 +259,8 @@ function resolveExecutableOnPath(command: string, env: NodeJS.ProcessEnv = proce
   const loreBin = join(getLoreBinDir(), command);
   if (isExecutable(loreBin)) return loreBin;
 
-  // 2. Check npm-bundled binaries (node_modules/.bin/)
-  const npmBin = resolveNpmBundledBinary(command);
+  // 2. Check npm-bundled & hoisted ancestor binaries (node_modules/.bin/)
+  const npmBin = resolveNpmBundledBinary(command, env, hoistedBinDirs);
   if (npmBin) return npmBin;
 
   // 3. Check system PATH
