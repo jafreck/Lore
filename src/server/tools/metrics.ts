@@ -1,25 +1,26 @@
 /**
  * @module lore-server/tools/metrics
  *
- * Unregistered tool module: return a global ranking of the most complex
- * symbols. Used directly by tests/benchmark helpers, but not included in the
- * production MCP registry.
+ * MCP tool: rank callable symbols by complexity metrics (`cyclomatic`,
+ * `line_count`, `max_nesting`, or `param_count`) populated by `MetricsStage`.
  */
 
 import type { Database } from '../../db/read-only.js';
+import { escapeLikeWildcards } from '../../db/queries/helpers.js';
 import {
   nullableStorageCharacterToPresentation,
   nullableStorageLineToPresentation,
   storageLineToPresentation,
 } from '../../source-coordinates.js';
+import { toIndexedPathPrefix } from '../path-resolution.js';
 
 // ─── Tool definition ──────────────────────────────────────────────────────────
 
 export const toolDef = {
   name: 'lore_metrics',
   description:
-    'Return a global ranking of the most complex symbols across the entire codebase, ' +
-    'ranked by cyclomatic complexity. Use limit and min_cyclomatic to filter.',
+    'Return callable symbols ranked by complexity metrics (cyclomatic complexity, line count, nesting depth, or parameter count). ' +
+    'Supports optional `branch`, `path_prefix` (repo-relative or absolute), `min_cyclomatic`, `sort_by`, and `limit` filters.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -29,7 +30,20 @@ export const toolDef = {
       },
       min_cyclomatic: {
         type: 'number',
-        description: 'Minimum cyclomatic score filter (default 0).',
+        description: 'Minimum cyclomatic complexity filter (default 0).',
+      },
+      sort_by: {
+        type: 'string',
+        enum: ['cyclomatic', 'line_count', 'max_nesting', 'param_count'],
+        description: 'Metric to rank by descending (default "cyclomatic").',
+      },
+      branch: {
+        type: 'string',
+        description: 'Optional branch filter.',
+      },
+      path_prefix: {
+        type: 'string',
+        description: 'Optional file-path prefix filter (repo-relative or absolute).',
       },
     },
     required: [],
@@ -38,14 +52,20 @@ export const toolDef = {
 
 // ─── Handler ──────────────────────────────────────────────────────────────────
 
+export type MetricsSortBy = 'cyclomatic' | 'line_count' | 'max_nesting' | 'param_count';
+
 export interface MetricsArgs {
   limit?: number;
   min_cyclomatic?: number;
+  sort_by?: MetricsSortBy;
+  branch?: string;
+  path_prefix?: string;
 }
 
 export interface ComplexitySymbolRow {
   id: number;
   file_id: number;
+  file_path: string;
   name: string;
   kind: string;
   start_line: number;
@@ -66,24 +86,48 @@ export interface MetricsResult {
   symbols: ComplexitySymbolRow[];
 }
 
-/** Return symbols ranked by cyclomatic complexity. */
-export function handler(db: Database.Database, args: MetricsArgs): MetricsResult {
+const SORT_COLUMNS: Record<MetricsSortBy, string> = {
+  cyclomatic: 'sm.cyclomatic',
+  line_count: 'sm.line_count',
+  max_nesting: 'sm.max_nesting',
+  param_count: 'sm.param_count',
+};
+
+/** Return symbols ranked by complexity metrics. */
+export function handler(db: Database.Database, args: MetricsArgs = {}): MetricsResult {
   const minCyclomatic = Math.max(0, args.min_cyclomatic ?? 0);
   const limit = Math.min(Math.max(1, args.limit ?? 20), 200);
+  const sortColumn = SORT_COLUMNS[args.sort_by ?? 'cyclomatic'] ?? 'sm.cyclomatic';
+
+  const where: string[] = ['sm.cyclomatic >= ?'];
+  const params: Array<string | number> = [minCyclomatic];
+
+  if (args.branch !== undefined) {
+    where.push('f.branch = ?');
+    params.push(args.branch);
+  }
+  const resolvedPrefix = toIndexedPathPrefix(db, args.path_prefix, args.branch);
+  if (resolvedPrefix !== undefined) {
+    where.push(`f.path LIKE ? ESCAPE '\\'`);
+    params.push(`${escapeLikeWildcards(resolvedPrefix)}%`);
+  }
+
   const storedSymbols = db
     .prepare(
       `SELECT s.*,
+              f.path AS file_path,
               sm.line_count,
               sm.param_count,
               sm.cyclomatic,
               sm.max_nesting
          FROM effective_symbol_metrics sm
          JOIN effective_symbols s ON s.id = sm.symbol_id
-        WHERE sm.cyclomatic >= ?
-        ORDER BY sm.cyclomatic DESC, s.id ASC
+         JOIN effective_files f ON f.id = s.file_id
+        WHERE ${where.join(' AND ')}
+        ORDER BY ${sortColumn} DESC, sm.cyclomatic DESC, s.id ASC
         LIMIT ?`,
     )
-    .all(minCyclomatic, limit) as ComplexitySymbolRow[];
+    .all(...params, limit) as ComplexitySymbolRow[];
 
   const symbols = storedSymbols.map((symbol) => ({
     ...symbol,

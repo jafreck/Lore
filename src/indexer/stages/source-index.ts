@@ -229,13 +229,35 @@ export class FileDiscoveryStage implements PipelineStage {
         }
       });
 
+      // Build a canonical lookup set for SCIP-sourced files so symlinked roots
+      // (e.g. macOS /var/folders -> /private/var/folders) never produce duplicate rows.
+      const scipKnownPaths = new Set<string>();
+      if (context.scipSourcedFiles) {
+        for (const p of context.scipSourcedFiles) {
+          scipKnownPaths.add(p);
+          try {
+            scipKnownPaths.add(fs.realpathSync(p));
+          } catch {
+            // Path may not exist on disk in synthetic tests.
+          }
+        }
+      }
+
       for (const file of allFiles) {
         const absPath = path.resolve(rootDir, file.path);
 
         // Skip files already sourced from SCIP
-        if (context.scipSourcedFiles?.has(absPath)) {
+        if (scipKnownPaths.has(absPath)) {
           filesSkippedScip++;
           continue;
+        }
+        try {
+          if (scipKnownPaths.size > 0 && scipKnownPaths.has(fs.realpathSync(absPath))) {
+            filesSkippedScip++;
+            continue;
+          }
+        } catch {
+          // Ignore realpath errors on synthetic/unreadable paths.
         }
 
         const language = file.language ?? detectLanguageForPath(absPath, context.walkerConfig);

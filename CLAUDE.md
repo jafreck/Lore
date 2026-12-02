@@ -5,8 +5,9 @@
 Lore is a pre-release code-intelligence service. It stores recognized source
 snapshots and SCIP/LSP-derived facts in SQLite, computes deterministic symbol
 complexity metrics and export visibility, can add Git history and vector
-embeddings, and serves the effective index through MCP tools. It has no
-tree-sitter extraction path, documentation corpus, or dependency crawler.
+embeddings, and serves the effective index through 13 MCP tools over stdio or
+Streamable HTTP. It has no tree-sitter extraction path, documentation corpus,
+or dependency crawler.
 
 ## Architecture invariants
 
