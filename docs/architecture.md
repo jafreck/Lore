@@ -400,6 +400,26 @@ use these passes:
 `unresolved`. Every edge retains its method so consumers can distinguish
 compiler/LSP evidence from name matching.
 
+## Graph analysis and clustering
+
+`src/resolution/graph-analysis.ts` operates over branch-scoped `effective_*`
+views to expose both reusable graph primitives (`computeNonOverlappingLines`,
+`findStronglyConnectedComponents`, `findUndirectedConnectedComponents`) and
+SQLite-backed analysis (`detectSymbolCycles`, `findConnectedComponents`,
+`clusterSymbols`, `buildCodebaseSummary`).
+
+`clusterSymbols()` contracts symbol SCCs, performs same-file and greedy
+edge-weight merging, and folds undersized clusters (`minClusterLines`, default
+`30`). Line budgets use merged non-overlapping per-file ranges rather than raw
+symbol sums so nested symbols (such as methods inside classes) are not
+double-counted. By default (`preserveAcyclicity: true`), merges that would
+introduce a cycle in the condensed cluster graph are skipped. Resulting
+`SymbolCluster` rows receive deterministic sequential IDs (`0..N-1`) and carry
+their outbound `dependsOn` cluster IDs. `buildCodebaseSummary()` builds on
+`clusterSymbols()` to report `totalLines`, per-file 1-based `fileMetrics`,
+representative module `symbols`, connected components, and any remaining
+cyclic module groups.
+
 Imports have a separate taxonomy: `filesystem_exact`,
 `compilation_database`, `include_basename_unique`,
 `include_basename_nearest`, `include_suffix_unique`,
