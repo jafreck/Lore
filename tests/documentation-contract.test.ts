@@ -14,11 +14,15 @@ import {
 
 const rootDir = fileURLToPath(new URL('../', import.meta.url));
 const readmePath = resolve(rootDir, 'README.md');
+const claudePath = resolve(rootDir, 'CLAUDE.md');
 const architecturePath = resolve(rootDir, 'docs/architecture.md');
 const executionTrustPath = resolve(rootDir, 'docs/execution-trust.md');
+const fixturesDocPath = resolve(rootDir, 'tests/FIXTURES.md');
 const readme = readFileSync(readmePath, 'utf8');
+const claude = readFileSync(claudePath, 'utf8');
 const architecture = readFileSync(architecturePath, 'utf8');
 const executionTrust = readFileSync(executionTrustPath, 'utf8');
+const fixturesDoc = readFileSync(fixturesDocPath, 'utf8');
 
 const CLI_COMMANDS: ReadonlyArray<{
   command: CliSubcommand;
@@ -86,6 +90,8 @@ const IMPORTANT_OPTIONS: ReadonlyArray<{
   { command: 'analyze', option: '--edge-kinds', value: 'both' },
   { command: 'install-scip', option: '--list' },
   { command: 'migrate', option: '--json' },
+  { command: 'mcp', option: '--http' },
+  { command: 'mcp', option: '--port', value: '4321' },
   { command: 'index', option: '--log-level', value: 'info' },
   { command: 'index', option: '--log-file', value: '/tmp/lore.log' },
 ];
@@ -131,8 +137,10 @@ describe('documentation contracts', () => {
 
   it.each([
     ['README.md', readmePath, readme],
+    ['CLAUDE.md', claudePath, claude],
     ['docs/architecture.md', architecturePath, architecture],
     ['docs/execution-trust.md', executionTrustPath, executionTrust],
+    ['tests/FIXTURES.md', fixturesDocPath, fixturesDoc],
   ])('keeps every local Markdown link in %s valid', (_name, documentPath, content) => {
     const targets = [...content.matchAll(/\[[^\]]*\]\(([^)]+)\)/gu)]
       .map((match) => match[1]!)
@@ -142,6 +150,10 @@ describe('documentation contracts', () => {
       const pathOnly = decodeURIComponent(target.split('#', 1)[0]!);
       expect(existsSync(resolve(dirname(documentPath), pathOnly)), target).toBe(true);
     }
+  });
+
+  it('keeps README free of version-specific upgrade or release-history sections', () => {
+    expect(readme).not.toMatch(/^##\s+Upgrading to\s+/imu);
   });
 
   it.each(CLI_COMMANDS)('documents the accepted $command command', ({ command, requiredArgs }) => {

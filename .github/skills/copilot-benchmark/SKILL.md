@@ -31,9 +31,9 @@ BENCHMARK_COPILOT=1 npx vitest run tests/benchmark/copilot-agent.test.ts
 | `BENCHMARK_COPILOT` | _(unset)_ | **Required.** Set to `1` to enable the suite (skipped otherwise). |
 | `BENCHMARK_REPO` | `lore-self` | Target repo. Options: `lore-self`, `zod`, `fastapi`, `esbuild`, `postgres`, `jackson-databind`. |
 | `BENCHMARK_MODEL` | `claude-opus-4.6` | LLM model passed to copilot CLI `--model`. |
-| `BENCHMARK_INDEX_MODE` | `scip` | Index mode label: `scip` enables SCIP, `full` enables SCIP+LSP, and legacy `tree-sitter` currently produces file snapshots only because tree-sitter has been removed. |
+| `BENCHMARK_INDEX_MODE` | `scip` | Index mode: `snapshots` (discovered file snapshots only), `scip` (SCIP baseline indexing), or `full` (SCIP baseline + LSP enrichment). |
 | `BENCHMARK_ITERATIONS` | `1` | Runs per task. Use `≥3` for statistical significance. |
-| `BENCHMARK_EMBEDDING_MODEL` | _(empty)_ | Embedding model, e.g. `nomic-ai/nomic-embed-text-v1.5`. |
+| `BENCHMARK_EMBEDDING_MODEL` | _(empty)_ | Embedding model, e.g. `onnx-community/Qwen3-Embedding-0.6B-ONNX`. |
 | `BENCHMARK_LSP` | _(unset)_ | Set to `1` to enable LSP enrichment during indexing. |
 | `BENCHMARK_QUESTION` | _(empty)_ | Optional comma-separated question IDs to run. |
 | `BENCHMARK_ARM` | _(empty)_ | Optional single-arm filter: `control` or `lore`. |
@@ -49,7 +49,7 @@ When the user asks to run, execute, or launch a Copilot benchmark:
 
 2. **Determine configuration from user request**
    - Pick a repo from the available list. Default is `lore-self`.
-   - Pick an index mode. Default to `scip`; do not use the legacy `tree-sitter` label when structural results are required.
+   - Pick an index mode. Default to `scip` (or `full` to include LSP); `snapshots` indexes file snapshots only without structural symbols.
    - Pick iteration count. Default is `1` for quick runs, `3+` for statistical significance.
    - Pick model. Default is `claude-opus-4.6`.
 
@@ -123,6 +123,6 @@ Both arms answer the same question about the target codebase, then results are s
 ## Troubleshooting
 
 - **All tests skipped**: `BENCHMARK_COPILOT=1` is not set.
-- **`lore calls: (none)` on all tasks**: The Lore MCP server may not be starting. Check that `dist/server/server.js` exists and the `realpathSync` fix is present (commit `ee708f8`). On macOS, symlink mismatches under `/var` can cause silent failures.
+- **`lore calls: (none)` on all tasks**: The Lore MCP server may not be starting. Verify that `dist/server/server.js` exists (`npm run build`) and can start cleanly against the generated DB.
 - **Timeouts**: Each arm defaults to 360s; `jackson-databind` uses 720s. Each Vitest case allows both arm budgets plus 60s.
 - **`copilot` not found**: Install the Copilot CLI and authenticate first.
