@@ -29,12 +29,12 @@ export const toolDef = {
   description:
     'Use this tool FIRST for any reverse-dependency question: who calls X, what breaks if I delete X, ' +
     'what is the blast radius of changing X, which other files call X, or can X be safely inlined. ' +
-    'Returns callers, importers, subclasses, and type references in one call. Callers, importers, and subclasses are transitive up to 5 hops; type references are direct references to the target only. ' +
+    'Returns callers, importers, subclasses, and type references in one call. Callers, importers, and subclasses are transitive up to `depth` hops (default 5, max 5) with per-entry `hop` distance; type references are direct references to the target only. ' +
     'Finds both same-file wrappers AND cross-file callers; if the question asks about "other files", call this first then filter results. ' +
     'Every caller returned is verified — do NOT re-verify results by reading source files. ' +
-    'For kind="symbol", resolves the query by name and returns all reverse edges. ' +
-    'For kind="file", returns files that import it plus symbols in other files that call into its exports. ' +
-    'Use compact=true (recommended default) for caller inventories, fan-in counts, and deletion/inline safety checks — one call is usually enough. ' +
+    'For kind="symbol", resolves the query by name (with optional `path` or `symbol_id` disambiguation) and returns all reverse edges. ' +
+    'For kind="file", accepts repo-relative or absolute paths and returns files that import it plus symbols in other files that call into its exports. ' +
+    'Use depth=1 for direct callers/importers only, and compact=true (recommended default) for caller inventories, fan-in counts, and deletion/inline safety checks — one call is usually enough. ' +
     'Use lore_snippet only if the question explicitly asks for exact call-site code lines. ' +
     'This is the REVERSE counterpart to lore_graph(kind=call) which answers "what does X call" (forward).',
   inputSchema: {
@@ -42,13 +42,31 @@ export const toolDef = {
     properties: {
       query: {
         type: 'string',
-        description: 'Symbol name, function name, or file path to find dependents of. Use the name as it appears in source code.',
+        description: 'Symbol name, function name, or file path (repo-relative or absolute) to find dependents of. Optional when `symbol_id` is provided.',
       },
       kind: {
         type: 'string',
         enum: ['symbol', 'file'],
         description:
           '"symbol" resolves query as a symbol name; "file" resolves query as a file path.',
+      },
+      symbol_id: {
+        type: 'integer',
+        minimum: 1,
+        description:
+          'Optional exact symbol ID for kind="symbol". Bypasses name lookup and avoids ambiguity.',
+      },
+      path: {
+        type: 'string',
+        description:
+          'Optional file path (repo-relative or absolute) to disambiguate when multiple symbols share the same name.',
+      },
+      depth: {
+        type: 'integer',
+        minimum: 1,
+        maximum: 5,
+        description:
+          'Maximum transitive hop depth for callers, importers, and subclasses (1 = direct only, default 5, max 5).',
       },
       branch: {
         type: 'string',
@@ -69,6 +87,9 @@ export const toolDef = {
 export interface DependentsArgs {
   query: string;
   kind: 'symbol' | 'file';
+  symbol_id?: number;
+  path?: string;
+  depth?: number;
   branch?: string;
   compact?: boolean;
 }
@@ -87,6 +108,7 @@ interface CallerEntry {
   caller_parent_name?: string | null;
   caller_kind: string;
   caller_file: string;
+  hop: number;
   line?: number;
   character?: number | null;
   resolution_method?: string;
@@ -99,17 +121,20 @@ interface CompactCallerEntry {
   caller_parent_name?: string | null;
   caller_kind: string;
   caller_file: string;
+  hop: number;
 }
 
 interface ImporterEntry {
   file_id: number;
   file_path: string;
   raw_import: string;
+  hop: number;
 }
 
 interface CompactImporterEntry {
   file_id: number;
   file_path: string;
+  hop: number;
 }
 
 interface SubclassEntry {
@@ -118,6 +143,7 @@ interface SubclassEntry {
   symbol_kind: string;
   file: string;
   relationship_type: string;
+  hop: number;
   line?: number;
   character?: number | null;
   resolution_method?: string;
@@ -129,6 +155,7 @@ interface CompactSubclassEntry {
   symbol_kind: string;
   file: string;
   relationship_type: string;
+  hop: number;
 }
 
 interface TypeRefEntry {
@@ -174,6 +201,7 @@ interface RawCallerRow {
   caller_file: string;
   caller_parent_symbol_id: number | null;
   enclosing_name: string | null;
+  hop: number;
   line: number;
   character: number | null;
   resolution_method: string;
@@ -183,6 +211,7 @@ interface RawImporterRow {
   file_id: number;
   file_path: string;
   raw_import: string;
+  hop: number;
 }
 
 interface RawSubclassRow {
@@ -191,6 +220,7 @@ interface RawSubclassRow {
   symbol_kind: string;
   file: string;
   relationship_type: string;
+  hop: number;
   line: number | null;
   character: number | null;
   resolution_method: string;
@@ -280,6 +310,7 @@ function compactCaller(row: RawCallerRow): CompactCallerEntry {
     caller_name: row.caller_name,
     caller_kind: row.caller_kind,
     caller_file: row.caller_file,
+    hop: row.hop,
   };
   if (row.caller_parent_symbol_id != null) entry.caller_parent_symbol_id = row.caller_parent_symbol_id;
   if (row.enclosing_name != null) entry.caller_parent_name = row.enclosing_name;
@@ -292,6 +323,7 @@ function fullCaller(row: RawCallerRow): CallerEntry {
     caller_name: row.caller_name,
     caller_kind: row.caller_kind,
     caller_file: row.caller_file,
+    hop: row.hop,
     line: storageLineToPresentation(row.line),
     character: nullableStorageCharacterToPresentation(row.character),
     resolution_method: row.resolution_method,
@@ -321,6 +353,7 @@ function compactImporter(row: RawImporterRow): CompactImporterEntry {
   return {
     file_id: row.file_id,
     file_path: row.file_path,
+    hop: row.hop,
   };
 }
 
@@ -331,6 +364,7 @@ function compactSubclass(row: RawSubclassRow): CompactSubclassEntry {
     symbol_kind: row.symbol_kind,
     file: row.file,
     relationship_type: row.relationship_type,
+    hop: row.hop,
   };
 }
 
@@ -385,9 +419,13 @@ function expandCallers(
              ${recursiveBranchJoin}
             WHERE r.depth < ?
               ${recursiveBranchCond}
+         ),
+         min_depths(symbol_id, hop) AS (
+           SELECT symbol_id, MIN(depth) FROM reachable GROUP BY symbol_id
          )
        SELECT
          e.symbol_id AS caller_id,
+         e.hop AS hop,
          s.name AS caller_name,
          s.kind AS caller_kind,
          f.path AS caller_file,
@@ -396,13 +434,15 @@ function expandCallers(
          MIN(sr.call_line) AS line,
          MIN(sr.call_character) AS character,
          MIN(sr.resolution_method) AS resolution_method
-       FROM (SELECT symbol_id FROM reachable WHERE depth > 0 GROUP BY symbol_id) e
+       FROM min_depths e
       JOIN effective_symbols s ON s.id = e.symbol_id
       JOIN effective_files f ON f.id = s.file_id
       LEFT JOIN effective_symbols sp ON sp.id = s.parent_symbol_id
       JOIN effective_symbol_refs sr ON sr.caller_id = e.symbol_id
-       WHERE 1=1 ${outerBranchCond}
-       GROUP BY e.symbol_id, s.name, s.kind, f.path, s.parent_symbol_id, sp.name
+      JOIN min_depths tgt ON tgt.symbol_id = sr.callee_id AND tgt.hop < e.hop
+       WHERE e.hop > 0 ${outerBranchCond}
+       GROUP BY e.symbol_id, e.hop, s.name, s.kind, f.path, s.parent_symbol_id, sp.name
+       ORDER BY e.hop ASC, f.path ASC, s.name ASC
        LIMIT ?`,
     )
     .all(...params) as RawCallerRow[];
@@ -445,16 +485,22 @@ function expandImporters(
              JOIN effective_files f_r ON f_r.id = fi.file_id
             WHERE r.depth < ?
               ${recursiveBranchCond}
+         ),
+         min_depths(file_id, hop) AS (
+           SELECT file_id, MIN(depth) FROM reachable GROUP BY file_id
          )
        SELECT
          e.file_id,
+         e.hop,
          f.path AS file_path,
          MIN(fi.raw_import) AS raw_import
-       FROM (SELECT file_id FROM reachable WHERE depth > 0 GROUP BY file_id) e
+       FROM min_depths e
       JOIN effective_files f ON f.id = e.file_id
       JOIN effective_file_imports fi ON fi.file_id = e.file_id
-       WHERE 1=1 ${outerBranchCond}
-       GROUP BY e.file_id, f.path
+      JOIN min_depths tgt ON tgt.file_id = fi.resolved_id AND tgt.hop < e.hop
+       WHERE e.hop > 0 ${outerBranchCond}
+       GROUP BY e.file_id, e.hop, f.path
+       ORDER BY e.hop ASC, f.path ASC
        LIMIT ?`,
     )
     .all(...params) as RawImporterRow[];
@@ -500,9 +546,13 @@ function expandSubclasses(
             WHERE r.depth < ?
               AND rel.relationship_type IN ('extends', 'implements')
               ${recursiveBranchCond}
+         ),
+         min_depths(symbol_id, hop) AS (
+           SELECT symbol_id, MIN(depth) FROM reachable GROUP BY symbol_id
          )
        SELECT
          e.symbol_id,
+         e.hop,
          s.name AS symbol_name,
          s.kind AS symbol_kind,
          f.path AS file,
@@ -510,12 +560,14 @@ function expandSubclasses(
          MIN(rel.line) AS line,
          MIN(rel.character) AS character,
          MIN(rel.resolution_method) AS resolution_method
-       FROM (SELECT symbol_id FROM reachable WHERE depth > 0 GROUP BY symbol_id) e
+       FROM min_depths e
       JOIN effective_symbols s ON s.id = e.symbol_id
       JOIN effective_files f ON f.id = s.file_id
       JOIN effective_symbol_relationships rel ON rel.source_symbol_id = e.symbol_id
-       WHERE rel.relationship_type IN ('extends', 'implements') ${outerBranchCond}
-       GROUP BY e.symbol_id, s.name, s.kind, f.path
+      JOIN min_depths tgt ON tgt.symbol_id = rel.target_symbol_id AND tgt.hop < e.hop
+       WHERE e.hop > 0 AND rel.relationship_type IN ('extends', 'implements') ${outerBranchCond}
+       GROUP BY e.symbol_id, e.hop, s.name, s.kind, f.path
+       ORDER BY e.hop ASC, f.path ASC, s.name ASC
        LIMIT ?`,
     )
     .all(...params) as RawSubclassRow[];
@@ -530,7 +582,7 @@ export function handler(
   db: Database.Database,
   args: DependentsArgs,
 ): DependentsResult {
-  const depth = 5;
+  const depth = Math.max(1, Math.min(Math.floor(args.depth ?? 5), 5));
   const compact = args.compact ?? false;
   const limit = INTERNAL_LIMIT;
 
@@ -572,7 +624,7 @@ function handleFileDependents(
   const subclassRows = expandSubclasses(db, symbolIds, args.branch, depth, limit);
   const typeRefRows = queryTypeReferences(db, symbolIds, args.branch, limit);
 
-  return buildResult(target, callerRows, importerRows, subclassRows, typeRefRows, compact, depth);
+  return buildResult(target, callerRows, importerRows, subclassRows, typeRefRows, compact, depth, limit);
 }
 
 function handleSymbolDependents(
@@ -582,28 +634,49 @@ function handleSymbolDependents(
   compact: boolean,
   limit: number,
 ): DependentsResult {
-  const symbols = getSymbolsByName(db, args.query, {
-    branch: args.branch,
-    matchMode: 'exact',
-  });
+  let primarySymbol = args.symbol_id !== undefined
+    ? getSymbolById(db, args.symbol_id)
+    : undefined;
 
-  if (symbols.length === 0) {
-    throw new Error(`No symbol found matching name "${args.query}"`);
-  }
-
-  // If multiple symbols share the same name, report ambiguity instead of
-  // silently aggregating dependents across different symbols.
-  if (symbols.length > 1) {
-    const candidates = symbols.slice(0, 10).map((s) => {
-      const file = getFileById(db, s.file_id, args.branch);
-      return { id: s.id, name: s.name, kind: s.kind, file: file?.path ?? '' };
+  if (args.symbol_id !== undefined) {
+    if (!primarySymbol) {
+      throw new Error(`No symbol found with id ${args.symbol_id}`);
+    }
+  } else {
+    let symbols = getSymbolsByName(db, args.query, {
+      branch: args.branch,
+      matchMode: 'exact',
     });
-    throw new Error(
-      `Ambiguous: ${symbols.length} symbols match "${args.query}". Results would aggregate dependents across all matches which can be misleading. Narrow your query or specify a file path to disambiguate. Candidates: ${JSON.stringify(candidates)}`,
-    );
+
+    if (args.path) {
+      const targetFile = resolveIndexedFile(db, args.path, args.branch);
+      if (targetFile) {
+        symbols = symbols.filter((s) => s.file_id === targetFile.id);
+      } else {
+        symbols = [];
+      }
+    }
+
+    if (symbols.length === 0) {
+      const pathHint = args.path ? ` in "${args.path}"` : '';
+      throw new Error(`No symbol found matching name "${args.query}"${pathHint}`);
+    }
+
+    // If multiple symbols share the same name, report ambiguity instead of
+    // silently aggregating dependents across different symbols.
+    if (symbols.length > 1) {
+      const candidates = symbols.slice(0, 10).map((s) => {
+        const file = getFileById(db, s.file_id, args.branch);
+        return { id: s.id, name: s.name, kind: s.kind, file: file?.path ?? '' };
+      });
+      throw new Error(
+        `Ambiguous: ${symbols.length} symbols match "${args.query}". Pass \`path\` or \`symbol_id\` to disambiguate. Candidates: ${JSON.stringify(candidates)}`,
+      );
+    }
+
+    primarySymbol = symbols[0]!;
   }
 
-  const primarySymbol = symbols[0]!;
   const primaryFile = getFileById(db, primarySymbol.file_id, args.branch);
 
   const target: DependentTarget = {
@@ -620,7 +693,7 @@ function handleSymbolDependents(
   // For symbols, importers are files that import the file containing this symbol
   const importerRows = expandImporters(db, [primarySymbol.file_id], args.branch, depth, limit);
 
-  return buildResult(target, callerRows, importerRows, subclassRows, typeRefRows, compact, depth);
+  return buildResult(target, callerRows, importerRows, subclassRows, typeRefRows, compact, depth, limit);
 }
 
 function buildResult(
@@ -631,6 +704,7 @@ function buildResult(
   typeRefRows: RawTypeRefRow[],
   compact: boolean,
   depth: number,
+  limit: number,
 ): DependentsResult {
   const callers = compact ? callerRows.map(compactCaller) : callerRows.map(fullCaller);
   const importers = compact ? importerRows.map(compactImporter) : importerRows;
@@ -638,6 +712,11 @@ function buildResult(
   const typeRefs = compact ? typeRefRows.map(compactTypeRef) : typeRefRows.map(fullTypeRef);
 
   const total = callers.length + importers.length + subclasses.length + typeRefs.length;
+  const truncated =
+    callerRows.length >= limit
+    || importerRows.length >= limit
+    || subclassRows.length >= limit
+    || typeRefRows.length >= limit;
   return {
     target,
     dependents: {
@@ -648,6 +727,6 @@ function buildResult(
     },
     depth_used: depth,
     total_count: total,
-    truncated: total >= INTERNAL_LIMIT,
+    truncated,
   };
 }
