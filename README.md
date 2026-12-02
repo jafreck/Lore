@@ -40,22 +40,31 @@ an untrusted checkout.
 npm install @jafreck/lore
 ```
 
-## Upgrading to 0.4.3
+## Upgrading to 0.5.0
 
-Programmatic consumers can pin the TypeScript 7 native LSP and dependency refresh release:
+Programmatic consumers can pin the graph-analysis API release:
 
 ```bash
-npm install --save-exact @jafreck/lore@0.4.3
+npm install --save-exact @jafreck/lore@0.5.0
 ```
 
-Version 0.4.3 migrates Lore builds and bundled TypeScript/JavaScript language
-services to native TypeScript 7 (`tsgo --lsp`), retains SCIP compiler APIs in
-an isolated TypeScript 6 dependency, refreshes runtime dependencies (including
-`simple-git` 4.1.0, `better-sqlite3` 13.2.0, `zod` 4.6.7, and
-`@modelcontextprotocol/sdk` 1.32.2), and raises the minimum Node.js engine to
-`>=22.23.4`.
+Version 0.5.0 fixes `clusterSymbols()` file-ID aliasing (`file_id AS fileId`)
+and upgrades Lore's graph-analysis surface:
 
-The database remains schema v3; no migration from 0.4.1 or 0.4.2 is required.
+- **Overlap-aware, cycle-safe symbol clustering**: `clusterSymbols()` merges
+  overlapping per-file symbol spans instead of double-counting nested symbols,
+  prevents cycle-introducing merges by default (`preserveAcyclicity: true`),
+  supports configurable `minClusterLines`, assigns deterministic sequential
+  cluster IDs (`0..N-1`), and exposes outbound `dependsOn: number[]` edges on
+  `SymbolCluster`.
+- **Richer codebase summaries**: `buildCodebaseSummary()` now includes
+  `totalLines`, per-file `fileMetrics` (1-based presentation max line and symbol
+  count), and representative `symbols` on each `ModuleSummary`.
+- **Reusable graph primitives**: exports `computeNonOverlappingLines`,
+  `findStronglyConnectedComponents`, and `findUndirectedConnectedComponents`
+  from the package root.
+
+The database remains schema v3; no migration from 0.4.x is required.
 Scope and execution grants remain separate; `lsp: false` still disables LSP.
 See [Host-owned SCIP scope](#host-owned-scip-scope) for the API and CLI examples.
 
