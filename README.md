@@ -147,9 +147,9 @@ servers separately on `PATH`.
 
 ## Schema, migration, and validation
 
-Lore uses SQLite schema v3. `lore_meta.schema_version` and SQLite
+Lore uses SQLite schema v4. `lore_meta.schema_version` and SQLite
 `user_version` must both be present and agree. Writable opens apply the ordered
-migration sequence `[1, 2, 3]`, rejecting databases with missing/disagreeing v3
+migration sequence `[1, 2, 3, 4]`, rejecting databases with missing/disagreeing v4
 markers or a newer schema version before mutation. Run in-place upgrades
 explicitly with:
 
@@ -249,7 +249,6 @@ per-call `{ signal?: AbortSignal }` combined with constructor `signal` and
 | `baselineRebuild(runOptions?)` | Reconcile overlays with a new full baseline generation |
 | `validate(policy)` | Run the read-only health report for this builder's DB |
 | `lastValidationReport` | Return the report from the most recent policy-enforced run |
-| `ingestSummary(symbolId, summary, model)` | Store a caller-generated symbol summary and optional summary vector |
 
 `IndexBuilderOptions` supports `history`, `embeddings`, `embeddingModel`, `lsp`,
 `scip`, host-owned `scipScope` and `execution`, `signal`, `pipelineTimeoutMs`,
@@ -374,8 +373,7 @@ Key behavior and limits:
 - `lore_graph` caps traversal at 5 hops and 1,000 edges; `lore_cohesion` and
   `lore_structure` inspect at most 10,000 edges.
 - `lore_metrics` ranks callable symbols (`function`, `method`, `constructor`).
-  `annotations` and `external_symbols` are not populated by the active pipeline
-  (exact lookup can read pre-existing `external_symbols` rows).
+  `annotations` is not populated by the active pipeline.
 
 Example stdio MCP client configuration:
 

@@ -173,7 +173,6 @@ function deleteDerivedSymbolRows(db: Database.Database, symbolIds: readonly numb
   for (const table of [
     'symbols_fts',
     'symbol_embeddings',
-    'symbol_semantic_embeddings',
     'symbol_embeddings_hashes',
   ]) {
     const exists = db.prepare(

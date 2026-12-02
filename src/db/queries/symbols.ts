@@ -103,23 +103,6 @@ export interface ListSymbolsOptions {
   offset?: number;
 }
 
-export interface ExternalSymbolRow {
-  id: number;
-  dependency_ecosystem: string;
-  source_type: string;
-  source_ref: string;
-  package_name: string;
-  package_version: string | null;
-  symbol_name: string;
-  symbol_kind: string;
-  signature: string;
-  doc_comment: string | null;
-  resolved_type_signature: string | null;
-  resolved_return_type: string | null;
-  definition_uri: string | null;
-  definition_path: string | null;
-}
-
 // ─── Private helpers ──────────────────────────────────────────────────────────
 
 function buildNameMatch(name: string, mode: SymbolMatchMode): { clause: string; value: string } {
@@ -150,10 +133,6 @@ function applySymbolFilters(where: string[], params: Array<string | number>, opt
     params.push(options.language);
   }
 }
-
-const EXTERNAL_SYMBOL_COLUMNS = `id, dependency_ecosystem, source_type, source_ref,
-  package_name, package_version, symbol_name, symbol_kind, signature, doc_comment,
-  resolved_type_signature, resolved_return_type, definition_uri, definition_path`;
 
 export function presentSymbolRow<T extends SymbolRow>(row: T): T {
   return {
@@ -323,36 +302,4 @@ export function listSymbols(
     )
     .all(...params) as SymbolRow[];
   return rows.map(presentSymbolRow);
-}
-
-/** Fetch external symbols whose exported name exactly matches (case-insensitive). */
-export function getExternalSymbolsByName(
-  db: Database.Database,
-  name: string,
-): ExternalSymbolRow[] {
-  return db
-    .prepare(
-      `SELECT ${EXTERNAL_SYMBOL_COLUMNS}
-         FROM external_symbols
-         WHERE symbol_name = ? COLLATE NOCASE
-         ORDER BY dependency_ecosystem ASC, package_name ASC, package_version ASC, symbol_kind ASC, signature ASC`,
-    )
-    .all(name) as ExternalSymbolRow[];
-}
-
-/** Fetch external symbols whose exported name contains the query fragment. */
-export function searchExternalSymbolsByName(
-  db: Database.Database,
-  nameQuery: string,
-  limit = 100,
-): ExternalSymbolRow[] {
-  return db
-    .prepare(
-      `SELECT ${EXTERNAL_SYMBOL_COLUMNS}
-         FROM external_symbols
-         WHERE symbol_name LIKE ? ESCAPE '\\' COLLATE NOCASE
-         ORDER BY dependency_ecosystem ASC, package_name ASC, package_version ASC, symbol_kind ASC, signature ASC
-         LIMIT ?`,
-    )
-    .all(`%${escapeLikeWildcards(nameQuery)}%`, limit) as ExternalSymbolRow[];
 }

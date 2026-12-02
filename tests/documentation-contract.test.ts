@@ -177,13 +177,13 @@ describe('documentation contracts', () => {
   });
 
   it('documents the current schema markers and complete migration chain', () => {
-    expect(CURRENT_LORE_SCHEMA_VERSION).toBe(3);
-    expect(LORE_SCHEMA_MIGRATION_VERSIONS).toEqual([1, 2, 3]);
+    expect(CURRENT_LORE_SCHEMA_VERSION).toBe(4);
+    expect(LORE_SCHEMA_MIGRATION_VERSIONS).toEqual([1, 2, 3, 4]);
     for (const content of [readme, architecture]) {
-      expect(content).toContain('schema v3');
+      expect(content).toContain('schema v4');
       expect(content).toContain('`lore_meta.schema_version`');
       expect(content).toContain('`user_version`');
-      expect(content).toContain('[1, 2, 3]');
+      expect(content).toContain('[1, 2, 3, 4]');
       expect(content).toMatch(/both[\s\S]{0,60}present[\s\S]{0,30}agree/iu);
     }
   });

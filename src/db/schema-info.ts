@@ -1,7 +1,7 @@
 import type Database from 'better-sqlite3';
 
 /** Version of the on-disk schema emitted by this Lore build. */
-export const CURRENT_LORE_SCHEMA_VERSION = 3;
+export const CURRENT_LORE_SCHEMA_VERSION = 4;
 export const LORE_META_SCHEMA_VERSION = 'schema_version';
 
 export type LoreSchemaStatus = 'current' | 'outdated' | 'newer' | 'missing';

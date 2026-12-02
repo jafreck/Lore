@@ -322,7 +322,6 @@ function deleteSymbolEmbeddings(db: Database.Database, symbolIds: number[]): voi
   const CHUNK = 900;
   for (const table of [
     'symbol_embeddings',
-    'symbol_semantic_embeddings',
     'symbol_embeddings_hashes',
   ]) {
     const hasTable = db.prepare(

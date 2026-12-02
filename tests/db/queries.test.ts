@@ -12,8 +12,6 @@ import {
   listSymbols,
   listSymbolRangesByName,
   resolveSymbolRangeByName,
-  getExternalSymbolsByName,
-  searchExternalSymbolsByName,
 } from '../../src/db/queries/symbols.js';
 import {
   getFileById,
@@ -587,50 +585,6 @@ describe('queries/symbols', () => {
       if (result.outcome === 'ambiguous') {
         expect(result.candidates.length).toBe(2);
       }
-    });
-  });
-
-  describe('getExternalSymbolsByName', () => {
-    it('returns empty for non-matching name', () => {
-      expect(getExternalSymbolsByName(db, 'nonexistent')).toEqual([]);
-    });
-
-    it('returns matching external symbols (case-insensitive)', () => {
-      db.prepare(
-        `INSERT INTO external_symbols (dependency_ecosystem, source_type, source_ref, package_name, symbol_name, symbol_kind, signature)
-         VALUES ('npm', 'declaration', '', 'lodash', 'map', 'function', '(arr, fn) => any')`,
-      ).run();
-      const results = getExternalSymbolsByName(db, 'MAP');
-      expect(results.length).toBe(1);
-      expect(results[0]!.symbol_name).toBe('map');
-      expect(results[0]!.package_name).toBe('lodash');
-    });
-  });
-
-  describe('searchExternalSymbolsByName', () => {
-    it('searches by substring', () => {
-      db.prepare(
-        `INSERT INTO external_symbols (dependency_ecosystem, source_type, source_ref, package_name, symbol_name, symbol_kind, signature)
-         VALUES ('npm', 'declaration', '', 'lodash', 'flatMap', 'function', '() => any')`,
-      ).run();
-      db.prepare(
-        `INSERT INTO external_symbols (dependency_ecosystem, source_type, source_ref, package_name, symbol_name, symbol_kind, signature)
-         VALUES ('npm', 'declaration', '', 'lodash', 'forEach', 'function', '() => any')`,
-      ).run();
-      const results = searchExternalSymbolsByName(db, 'map');
-      expect(results.length).toBe(1);
-      expect(results[0]!.symbol_name).toBe('flatMap');
-    });
-
-    it('respects limit', () => {
-      for (let i = 0; i < 5; i++) {
-        db.prepare(
-          `INSERT INTO external_symbols (dependency_ecosystem, source_type, source_ref, package_name, symbol_name, symbol_kind, signature)
-           VALUES ('npm', 'declaration', '', 'pkg', ?, 'function', ?)`,
-        ).run(`mapFunc${i}`, `sig${i}`);
-      }
-      const results = searchExternalSymbolsByName(db, 'map', 2);
-      expect(results.length).toBe(2);
     });
   });
 });

@@ -41,10 +41,6 @@ describe('openDb', () => {
     expect(names).toContain('symbol_relationships');
     expect(names).toContain('type_refs');
     expect(names).toContain('external_deps');
-    expect(names).toContain('external_symbols');
-    expect(names).toContain('modules');
-    expect(names).toContain('file_modules');
-    expect(names).toContain('symbol_summaries');
     expect(names).toContain('symbol_metrics');
     expect(names).toContain('lore_meta');
     expect(names).toContain('baseline_generations');
@@ -55,6 +51,11 @@ describe('openDb', () => {
     expect(names).toContain('commit_refs');
     expect(names).toContain('dirty_files');
     expect(names).toContain('reverse_deps');
+    expect(names).not.toContain('external_symbols');
+    expect(names).not.toContain('modules');
+    expect(names).not.toContain('file_modules');
+    expect(names).not.toContain('symbol_summaries');
+    expect(names).not.toContain('symbol_semantic_embeddings');
   });
 
   it('records and reports the current schema version', () => {
@@ -318,5 +319,50 @@ describe('openDb', () => {
     };
     expect(row.path).toBe('test.ts');
     expect(row.language).toBe('typescript');
+  });
+
+  it.each([1, 2, 3])('migrates a v%i database with legacy tables to schema v4', (fromVersion) => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), `lore-v${fromVersion}-to-v4-`));
+    tempDirs.push(directory);
+    const dbPath = path.join(directory, 'legacy.db');
+
+    // Seed a database matching an earlier version with the legacy tables present.
+    openDb(dbPath).close();
+    const raw = new RawDatabase(dbPath);
+    try {
+      raw.exec(`
+        CREATE TABLE modules (id INTEGER PRIMARY KEY, name TEXT UNIQUE, kind TEXT, manifest TEXT);
+        CREATE TABLE file_modules (file_id INTEGER, module_id INTEGER, PRIMARY KEY (file_id, module_id));
+        CREATE TABLE external_symbols (id INTEGER PRIMARY KEY, symbol_name TEXT);
+        CREATE TABLE symbol_summaries (symbol_id INTEGER PRIMARY KEY, summary TEXT, model TEXT);
+        CREATE TABLE symbol_semantic_embeddings (rowid INTEGER PRIMARY KEY, embedding TEXT);
+        INSERT INTO files (path, branch, language, source, layer, generation)
+          VALUES ('src/keep.ts', 'main', 'typescript', 'export const x = 1;', 'baseline', 1);
+        INSERT OR REPLACE INTO baseline_generations (branch, generation) VALUES ('main', 1);
+      `);
+      raw.prepare("INSERT OR REPLACE INTO lore_meta (key, value) VALUES ('schema_version', ?)").run(String(fromVersion));
+      raw.pragma(`user_version = ${fromVersion}`);
+    } finally {
+      raw.close();
+    }
+
+    db = openDb(dbPath);
+    expect(inspectLoreSchema(db)).toMatchObject({
+      status: 'current',
+      version: 4,
+      requiredVersion: 4,
+      missing: [],
+    });
+    const tableNames = (db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+      .all() as Array<{ name: string }>)
+      .map((row) => row.name);
+    expect(tableNames).not.toContain('file_modules');
+    expect(tableNames).not.toContain('modules');
+    expect(tableNames).not.toContain('external_symbols');
+    expect(tableNames).not.toContain('symbol_summaries');
+    expect(tableNames).not.toContain('symbol_semantic_embeddings');
+    expect(db.prepare("SELECT path FROM effective_files WHERE branch = 'main'").all())
+      .toEqual([{ path: 'src/keep.ts' }]);
   });
 });

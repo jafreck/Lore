@@ -8,6 +8,7 @@
  */
 
 import Database from 'better-sqlite3';
+import { createRequire } from 'node:module';
 import {
   assertLoreSchemaCompatible,
   CURRENT_LORE_SCHEMA_VERSION,
@@ -16,6 +17,8 @@ import {
   LoreSchemaCompatibilityError,
   readLoreSchemaVersionMarkers,
 } from './schema-info.js';
+
+const esmRequire = createRequire(import.meta.url);
 
 // Re-export the Database type so callers don't need to import better-sqlite3.
 export type { Database };
@@ -169,48 +172,6 @@ CREATE TABLE IF NOT EXISTS external_deps (
   UNIQUE(file_id, package)
 );
 
--- Optional external symbol rows. The active pipeline does not populate this table.
-CREATE TABLE IF NOT EXISTS external_symbols (
-  id                   INTEGER PRIMARY KEY AUTOINCREMENT,
-  dependency_ecosystem TEXT    NOT NULL DEFAULT 'npm',
-  source_type          TEXT    NOT NULL DEFAULT 'declaration',
-  source_ref           TEXT    NOT NULL DEFAULT '',
-  package_name         TEXT    NOT NULL,
-  package_version      TEXT,
-  symbol_name          TEXT    NOT NULL,
-  symbol_kind          TEXT    NOT NULL,
-  signature            TEXT    NOT NULL DEFAULT '',
-  doc_comment          TEXT,
-  resolved_type_signature TEXT,
-  resolved_return_type TEXT,
-  definition_uri       TEXT,
-  definition_path      TEXT,
-  UNIQUE(dependency_ecosystem, package_name, package_version, symbol_name, symbol_kind, signature)
-);
-
--- Logical modules grouping related files (e.g. Rust crates, Python packages).
-CREATE TABLE IF NOT EXISTS modules (
-  id          INTEGER PRIMARY KEY AUTOINCREMENT,
-  name        TEXT    NOT NULL UNIQUE,
-  kind        TEXT    NOT NULL,
-  manifest    TEXT
-);
-
--- Many-to-many mapping between files and modules.
-CREATE TABLE IF NOT EXISTS file_modules (
-  file_id   INTEGER NOT NULL REFERENCES files(id)   ON DELETE CASCADE,
-  module_id INTEGER NOT NULL REFERENCES modules(id) ON DELETE CASCADE,
-  PRIMARY KEY (file_id, module_id)
-);
-
--- LLM-generated natural-language summaries for symbols.
-CREATE TABLE IF NOT EXISTS symbol_summaries (
-  symbol_id INTEGER PRIMARY KEY REFERENCES symbols(id) ON DELETE CASCADE,
-  summary   TEXT    NOT NULL,
-  model     TEXT    NOT NULL,
-  created_at INTEGER NOT NULL DEFAULT (unixepoch())
-);
-
 -- Per-symbol complexity metrics.
 CREATE TABLE IF NOT EXISTS symbol_metrics (
   symbol_id   INTEGER PRIMARY KEY REFERENCES symbols(id) ON DELETE CASCADE,
@@ -315,9 +276,6 @@ CREATE INDEX IF NOT EXISTS idx_commit_refs_ref_name ON commit_refs(ref_name);
 
 CREATE INDEX IF NOT EXISTS idx_annotations_kind ON annotations(kind);
 CREATE INDEX IF NOT EXISTS idx_annotations_file_id ON annotations(file_id);
-CREATE INDEX IF NOT EXISTS idx_external_symbols_dependency_ecosystem ON external_symbols(dependency_ecosystem);
-CREATE INDEX IF NOT EXISTS idx_external_symbols_package_name ON external_symbols(package_name);
-CREATE INDEX IF NOT EXISTS idx_external_symbols_symbol_name ON external_symbols(symbol_name);
 CREATE INDEX IF NOT EXISTS idx_symbols_file_id ON symbols(file_id);
 CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
 CREATE INDEX IF NOT EXISTS idx_symbols_definition_path ON symbols(definition_path);
@@ -329,7 +287,6 @@ CREATE INDEX IF NOT EXISTS idx_symbol_refs_resolution_method ON symbol_refs(reso
 CREATE INDEX IF NOT EXISTS idx_symbol_refs_callee_id ON symbol_refs(callee_id);
 CREATE INDEX IF NOT EXISTS idx_symbol_refs_caller_callee ON symbol_refs(caller_id, callee_id, call_line);
 CREATE INDEX IF NOT EXISTS idx_type_refs_resolution_method ON type_refs(resolution_method);
-CREATE INDEX IF NOT EXISTS idx_external_symbols_definition_path ON external_symbols(definition_path);
 CREATE INDEX IF NOT EXISTS idx_files_layer ON files(layer);
 CREATE INDEX IF NOT EXISTS idx_files_layer_path ON files(layer, path);
 CREATE INDEX IF NOT EXISTS idx_symbols_layer ON symbols(layer);
@@ -429,10 +386,6 @@ const LEGACY_COLUMN_MIGRATIONS: ReadonlyArray<{
   { table: 'external_deps', column: 'version', definition: 'TEXT' },
   { table: 'external_deps', column: 'layer', definition: "TEXT NOT NULL DEFAULT 'baseline'" },
   { table: 'external_deps', column: 'generation', definition: 'INTEGER NOT NULL DEFAULT 0' },
-  { table: 'external_symbols', column: 'resolved_type_signature', definition: 'TEXT' },
-  { table: 'external_symbols', column: 'resolved_return_type', definition: 'TEXT' },
-  { table: 'external_symbols', column: 'definition_uri', definition: 'TEXT' },
-  { table: 'external_symbols', column: 'definition_path', definition: 'TEXT' },
   { table: 'symbol_metrics', column: 'layer', definition: "TEXT NOT NULL DEFAULT 'baseline'" },
   { table: 'symbol_metrics', column: 'generation', definition: 'INTEGER NOT NULL DEFAULT 0' },
 ];
@@ -443,7 +396,7 @@ interface LoreSchemaMigration {
 }
 
 /** Ordered versions are exported for migration audits and tests. */
-export const LORE_SCHEMA_MIGRATION_VERSIONS: readonly number[] = Object.freeze([1, 2, 3]);
+export const LORE_SCHEMA_MIGRATION_VERSIONS: readonly number[] = Object.freeze([1, 2, 3, 4]);
 
 const LORE_SCHEMA_MIGRATIONS: readonly LoreSchemaMigration[] = [
   {
@@ -468,6 +421,36 @@ const LORE_SCHEMA_MIGRATIONS: readonly LoreSchemaMigration[] = [
       // infer a promotion pointer here: a row without one may be an
       // interrupted first candidate and must remain hidden.
       ensureIncrementalSchema(db, false);
+    },
+  },
+  {
+    toVersion: 4,
+    migrate(db) {
+      db.transaction(() => {
+        db.exec(`
+          DROP TABLE IF EXISTS file_modules;
+          DROP TABLE IF EXISTS modules;
+          DROP TABLE IF EXISTS external_symbols;
+          DROP TABLE IF EXISTS symbol_summaries;
+        `);
+      }).immediate();
+
+      const hasLegacyVec = db.prepare(
+        "SELECT 1 AS ok FROM sqlite_master WHERE type IN ('table', 'virtual table') AND name = 'symbol_semantic_embeddings' LIMIT 1",
+      ).get();
+      if (hasLegacyVec) {
+        try {
+          db.exec('DROP TABLE IF EXISTS symbol_semantic_embeddings');
+        } catch {
+          try {
+            const sqliteVec = esmRequire('sqlite-vec') as { load(db: Database.Database): void };
+            sqliteVec.load(db);
+            db.exec('DROP TABLE IF EXISTS symbol_semantic_embeddings');
+          } catch {
+            // sqlite-vec not available on this connection; leave inert virtual table untouched.
+          }
+        }
+      }
     },
   },
 ];

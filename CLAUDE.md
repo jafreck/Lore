@@ -22,7 +22,7 @@ documentation corpus or dependency crawler).
   supplementation for non-SCIP-sourced files plus SCIP-sourced C/C++ files with
   zero symbols or repairable spans (`supplementation.maxFiles` and
   `fileConcurrency`; `strict: true` fails instead of truncating).
-- Schema v3 uses branch-scoped promoted generations, dirty-file selectors,
+- Schema v4 uses branch-scoped promoted generations, dirty-file selectors,
   persistent `effective_*` views, and connection-local staging views. Keep
   candidate generations hidden until validation succeeds.
 - Public query paths read effective state. When overlays replace targets,
@@ -41,7 +41,7 @@ documentation corpus or dependency crawler).
 Lore may make clean breaking changes before 1.0. Remove dead implementations
 instead of maintaining parallel APIs, and prefer the smallest complete design.
 
-Writable opens must apply the declared ordered schema migrations `[1, 2, 3]`,
+Writable opens must apply the declared ordered schema migrations `[1, 2, 3, 4]`,
 both schema markers (`lore_meta.schema_version` and `user_version`) must be
 present and agree, and read-only consumers must reject incompatible databases.
 Any schema change must update the version, migration sequence, capability

@@ -40,11 +40,11 @@ indexing, and serving internals.
 The source index stores recognized file snapshots alongside SCIP- and
 LSP-derived structural facts.
 
-## SQLite schema v3
+## SQLite schema v4
 
-The on-disk version is `3`. It is recorded independently in
+The on-disk version is `4`. It is recorded independently in
 `lore_meta.schema_version` and SQLite `user_version`; both markers must be
-present and agree. A database claiming v3 with either marker missing or
+present and agree. A database claiming v4 with either marker missing or
 disagreeing is incompatible rather than a repair candidate. A marker newer
 than this build is rejected before WAL mode or another mutating pragma is
 applied.
@@ -55,13 +55,15 @@ compatibility does not certify those facts: strict and migration-grade
 validation independently require complete persisted diagnostic evidence for
 executed native C/C++ baselines.
 
-Writable `openDb()` calls apply the ordered migration sequence `[1, 2, 3]` and
+Writable `openDb()` calls apply the ordered migration sequence `[1, 2, 3, 4]` and
 then run capability inspection. The sequence is contiguous:
 
 1. create or complete the relational schema;
-2. add generation-aware incremental storage; and
+2. add generation-aware incremental storage;
 3. install the current effective-view and target-reconciliation semantics
-     without guessing that an unpromoted generation is valid.
+     without guessing that an unpromoted generation is valid; and
+4. drop unpopulated legacy tables (`file_modules`, `modules`, `external_symbols`,
+     `symbol_summaries`, and `symbol_semantic_embeddings`).
 
 `lore migrate` is the dedicated in-place migration command and runs under the
 same writer lock as indexing. `lore doctor` and its `lore validate` alias open
@@ -81,14 +83,11 @@ startup.
 | Derived | `symbols_fts`, `reverse_deps`, `symbol_metrics` | FTS5 symbol retrieval (with doc comments and split identifier tokens), file-level reverse dependencies, and per-symbol complexity metrics |
 | Provenance | `index_runs`, `indexer_runs`, `lore_meta` | Run status, provider attempts, configuration, generation, model, and compdb details |
 | Git | `commits`, `commit_files`, `commit_refs` | Commit metadata, touched-file statistics, and branch/tag refs |
-| Optional vectors | `symbol_embeddings`, `symbol_semantic_embeddings`, `commit_embeddings` | `sqlite-vec` tables created after an embedding provider reports dimensions |
-| Other public storage | `symbol_summaries`, `modules`, `file_modules` | Caller-ingested summaries and optional module mappings |
+| Optional vectors | `symbol_embeddings`, `commit_embeddings` | `sqlite-vec` tables created after an embedding provider reports dimensions |
 
-`annotations` and `external_symbols` remain schema/query surfaces, but the active
-pipeline does not populate them. Exact symbol lookup can read existing
-`external_symbols` rows. `MetricsStage` populates `symbol_metrics` from
-persisted source snapshots, spans, and signatures. `IndexBuilder.ingestSummary()`
-writes `symbol_summaries` and, when configured, `symbol_semantic_embeddings`.
+`annotations` remains a schema/query surface, but the active pipeline does not
+populate it. `MetricsStage` populates `symbol_metrics` from persisted source
+snapshots, spans, and signatures.
 
 ## Effective and staging views
 
@@ -276,7 +275,7 @@ and nearest-directory evidence.
 
 ### Scope provenance
 
-Scope records live in schema v3 run-provenance JSON columns.
+Scope records live in schema v4 run-provenance JSON columns.
 `index_runs.config_json.scipScope` contains schema version 1,
 the canonical root, normalized requested languages/include/exclude globs,
 normalized walker selection, sorted canonical root-relative `effectiveFiles`
@@ -483,7 +482,7 @@ for user-facing descriptions and usage limits.
 | Tool | Primary data sources and caps |
 |---|---|
 | `lore_architecture` | `graph-analysis.ts` over `effective_files`, `effective_symbols`, `effective_symbol_refs`, `effective_type_refs`, `effective_file_imports` |
-| `lore_lookup` | `effective_files`, `effective_symbols`, `external_symbols` (read-only), optional `symbol_embeddings` |
+| `lore_lookup` | `effective_files`, `effective_symbols`, optional `symbol_embeddings` |
 | `lore_search` | `symbols_fts` joined through `effective_symbols`, optional `symbol_embeddings` (RRF `k=60`) |
 | `lore_graph` | `effective_symbol_refs`, `effective_file_imports`, `effective_symbol_relationships`, `effective_type_refs`; 1–5 hops, 1,000-edge cap, optional semantic query |
 | `lore_snippet` | `effective_files.source` and `effective_symbols` spans (1-based presentation coordinates) |

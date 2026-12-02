@@ -681,37 +681,6 @@ export class IndexBuilder {
     }
   }
 
-  /**
-   * Writes an LLM-generated summary for a symbol to `symbol_summaries`.
-   */
-  async ingestSummary(symbolId: number, summary: string, model = 'unknown'): Promise<void> {
-    return this._enqueue(async (lease) => {
-      const db = openDb(this.dbPath);
-      const runEmbedder = this.resolveRunEmbedder(db);
-      try {
-        lease?.assertCurrent(db);
-        db.prepare(
-          `INSERT OR REPLACE INTO symbol_summaries (symbol_id, summary, model)
-           VALUES (?, ?, ?)`,
-        ).run(symbolId, summary, model);
-
-        if (runEmbedder.provider) {
-          await runEmbedder.provider.init();
-          const [embedding] = await runEmbedder.provider.embed([summary]);
-          lease?.assertCurrent(db);
-          db.prepare(
-            'INSERT OR REPLACE INTO symbol_semantic_embeddings(rowid, embedding) VALUES (CAST(? AS INTEGER), json(?))',
-          ).run(symbolId, JSON.stringify(embedding));
-        }
-      } finally {
-        if (runEmbedder.owned) {
-          try { await runEmbedder.provider?.dispose(); } catch { /* best effort */ }
-        }
-        db.close();
-      }
-    });
-  }
-
   // ─── Private helpers (minimal — most logic lives in stages) ─────────────
 
   private resolveBranch(): string {

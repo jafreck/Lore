@@ -71,7 +71,6 @@ export function installFakeVec0(
   //    'table' which the checks accept (they look for 'table' OR 'virtual table').
   db.exec(`
     CREATE TABLE IF NOT EXISTS symbol_embeddings (rowid INTEGER PRIMARY KEY, embedding TEXT);
-    CREATE TABLE IF NOT EXISTS symbol_semantic_embeddings (rowid INTEGER PRIMARY KEY, embedding TEXT);
     CREATE TABLE IF NOT EXISTS commit_embeddings (rowid INTEGER PRIMARY KEY, embedding TEXT);
   `);
 
@@ -139,6 +138,5 @@ export function removeFakeVec0(db: Database.Database): void {
 
   // Drop sentinel tables (they're regular tables, safe to drop)
   try { db.exec('DROP TABLE IF EXISTS symbol_embeddings'); } catch { /* ignore */ }
-  try { db.exec('DROP TABLE IF EXISTS symbol_semantic_embeddings'); } catch { /* ignore */ }
   try { db.exec('DROP TABLE IF EXISTS commit_embeddings'); } catch { /* ignore */ }
 }

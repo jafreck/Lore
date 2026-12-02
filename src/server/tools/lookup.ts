@@ -8,7 +8,6 @@ import { z } from 'zod';
 import type { Database } from '../../db/read-only.js';
 import {
   getSymbolsByName,
-  getExternalSymbolsByName,
   listSymbols,
   type SymbolRow,
 } from '../../db/queries/symbols.js';
@@ -211,20 +210,8 @@ export async function handler(
         offset: args.offset ?? 0,
       });
 
-    const includeExternalRows =
-      !!query
-      && matchMode === 'exact'
-      && resolvedPathPrefix === undefined
-      && args.language === undefined;
-
-    const externalRows = includeExternalRows
-      ? getExternalSymbolsByName(db, query).filter((row) => (
-        args.symbol_kind === undefined || row.symbol_kind === args.symbol_kind
-      ))
-      : [];
-
     const exactRows = query
-      ? paginateRows([...exactInternalRows, ...externalRows], args.limit, args.offset)
+      ? paginateRows(exactInternalRows, args.limit, args.offset)
       : exactInternalRows;
 
     if (!query) {
@@ -256,14 +243,14 @@ export async function handler(
     const filteredSemanticRows = semanticRows.filter((row) => semanticRowMatchesFilters(row, semanticFilters));
 
     if (mode === 'semantic') {
-      const merged = [...mergeSemanticPreferred(exactInternalRows, filteredSemanticRows), ...externalRows];
+      const merged = mergeSemanticPreferred(exactInternalRows, filteredSemanticRows);
       return {
         results: paginateRows(merged, args.limit, args.offset),
         mode_used: 'semantic',
       };
     }
 
-    const merged = [...mergeFused(exactInternalRows, filteredSemanticRows), ...externalRows];
+    const merged = mergeFused(exactInternalRows, filteredSemanticRows);
     return {
       results: paginateRows(merged, args.limit, args.offset),
       mode_used: 'fused',
