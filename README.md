@@ -40,31 +40,38 @@ an untrusted checkout.
 npm install @jafreck/lore
 ```
 
-## Upgrading to 0.5.0
+## Upgrading to 0.6.0
 
-Programmatic consumers can pin the graph-analysis API release:
+Programmatic consumers can pin the host-boundary & HTTP MCP server release:
 
 ```bash
-npm install --save-exact @jafreck/lore@0.5.0
+npm install --save-exact @jafreck/lore@0.6.0
 ```
 
-Version 0.5.0 fixes `clusterSymbols()` file-ID aliasing (`file_id AS fileId`)
-and upgrades Lore's graph-analysis surface:
+Version 0.6.0 consolidates host-side indexing, validation, and serving
+infrastructure directly into Lore:
 
-- **Overlap-aware, cycle-safe symbol clustering**: `clusterSymbols()` merges
-  overlapping per-file symbol spans instead of double-counting nested symbols,
-  prevents cycle-introducing merges by default (`preserveAcyclicity: true`),
-  supports configurable `minClusterLines`, assigns deterministic sequential
-  cluster IDs (`0..N-1`), and exposes outbound `dependsOn: number[]` edges on
-  `SymbolCluster`.
-- **Richer codebase summaries**: `buildCodebaseSummary()` now includes
-  `totalLines`, per-file `fileMetrics` (1-based presentation max line and symbol
-  count), and representative `symbols` on each `ModuleSummary`.
-- **Reusable graph primitives**: exports `computeNonOverlappingLines`,
-  `findStronglyConnectedComponents`, and `findUndirectedConnectedComponents`
-  from the package root.
+- **Multi-session Streamable HTTP MCP host**: exports `LoreHttpServer`
+  (`LoreHttpServerOptions`, `LoreHttpMcpConfig`) and adds `--http` / `--port`
+  to `lore mcp`, allowing concurrent clients to share one read-only SQLite
+  connection and embedder with Host-header protection, payload limits, session
+  caps, idle eviction, and bounded shutdown.
+- **Hoisted SCIP binary discovery**: `collectHoistedBinDirs()` and
+  `resolveScipExecutablePath()` walk upward through ancestor
+  `node_modules/.bin` directories and pass them directly to SCIP subprocess
+  `env.PATH` without mutating `process.env.PATH`.
+- **Lore-owned index fingerprinting**: exports `LORE_VERSION`,
+  `COMPILATION_DATABASE_PATHS`, `SCIP_CONFIGURATION_PATHS`,
+  `resolveSourceRevision`, `executableCandidates`, `computeIndexFingerprints`,
+  `computeIndexFingerprint`, and `hasPersistedEmbeddings`.
+- **Stricter validation & per-call cancellation**: adds `expectedHeadSha`
+  (`SOURCE_REVISION_MISMATCH`) and `requireExecutedCompilerDiagnostics`
+  (`SCIP_COMPILER_DIAGNOSTICS_UNVERIFIED` / `SCIP_COMPILER_ERRORS`) to
+  `validateIndex()`, per-call `{ signal?: AbortSignal }` on
+  `IndexBuilder.build()` / `update()` / `baselineRebuild()` / `refresh()`, and
+  unlimited `listSymbols(db, { limit: null })`.
 
-The database remains schema v3; no migration from 0.4.x is required.
+The database remains schema v3; no migration from 0.4.x or 0.5.0 is required.
 Scope and execution grants remain separate; `lsp: false` still disables LSP.
 See [Host-owned SCIP scope](#host-owned-scip-scope) for the API and CLI examples.
 
@@ -93,7 +100,7 @@ build configuration to create a missing compilation database.
 |---|---|---|
 | `lore index` | `--root <dir> --db <path>` | Build and promote a baseline. Supports walker, provider, history, embedding, validation, and execution options. |
 | `lore refresh` | `--root <dir> --db <path>` | Hash effective snapshots and apply created/changed/deleted paths once, or run with `--watch` or `--poll`. |
-| `lore mcp` | `--root <dir>` or `--db <path>` | Serve MCP over stdio. A root without a DB auto-indexes to `<root>/.lore/lore.db`; `--watch`/`--poll` require a root. |
+| `lore mcp` | `--root <dir>` or `--db <path>` | Serve MCP over stdio (default) or Streamable HTTP (`--http [--port <n>]`). A root without a DB auto-indexes to `<root>/.lore/lore.db`; `--watch`/`--poll` require a root. |
 | `lore doctor` | `--db <path>` | Read-only health, coverage, provenance, schema, and freshness report; `--json` is machine-readable. |
 | `lore validate` | `--db <path>` | Alias for `lore doctor`. |
 | `lore migrate` | `--db <path>` | Apply ordered schema migrations in place; `--json` reports the resulting schema. |

@@ -16,6 +16,20 @@ indexing, and serving internals.
     LSP coordinators remain stage-owned.
 - `createLoreMcpServer()` opens no writers. It requires a schema-compatible
     read-only database and registers a fixed list of 11 tool modules.
+- `LoreHttpServer` hosts `createLoreMcpServer()` over multi-session Streamable
+    HTTP (`127.0.0.1`) backed by a single shared read-only SQLite connection and
+    optional embedder, enforcing `Host` validation, payload limits, session caps,
+    idle eviction, and bounded shutdown. `lore mcp --http` exposes this mode on
+    the CLI.
+- `src/validation/fingerprint.ts` computes deterministic input fingerprints
+    (`computeIndexFingerprints`), checks persisted embeddings
+    (`hasPersistedEmbeddings`), and resolves hoisted ancestor `node_modules/.bin`
+    SCIP executables (`collectHoistedBinDirs` / `resolveScipExecutablePath`).
+- `IndexBuilder.build()`, `update()`, `baselineRebuild()`, and `refresh()`
+    accept per-call `{ signal?: AbortSignal }` combined with constructor
+    `signal` and `pipelineTimeoutMs`. `validateIndex()` supports
+    `expectedHeadSha` (`SOURCE_REVISION_MISMATCH`) and
+    `requireExecutedCompilerDiagnostics` for strict C/C++ certification.
 
 The source index consists of persisted snapshots plus SCIP and LSP facts. There
 is no tree-sitter source extractor, documentation index, dependency-declaration
