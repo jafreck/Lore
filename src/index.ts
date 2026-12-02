@@ -43,6 +43,9 @@ export type {
 } from './db/schema.js';
 export { resolveSymbolEdges, topoSort, detectCycles } from './resolution/call-graph.js';
 export {
+  computeNonOverlappingLines,
+  findStronglyConnectedComponents,
+  findUndirectedConnectedComponents,
   detectSymbolCycles,
   findConnectedComponents,
   clusterSymbols,
@@ -50,6 +53,7 @@ export {
 } from './resolution/graph-analysis.js';
 export type {
   EdgeKind,
+  LineSpan,
   GraphAnalysisOptions,
   ConnectedComponentsOptions,
   ClusterOptions,
@@ -57,6 +61,7 @@ export type {
   CodebaseSummaryOptions,
   CodebaseSummary,
   ModuleSummary,
+  FileMetrics,
 } from './resolution/graph-analysis.js';
 export { walkFiles, detectLanguageForPath } from './discovery/walker.js';
 export type { WalkerConfig, FileEntry } from './discovery/walker.js';
