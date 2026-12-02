@@ -7,6 +7,7 @@ import {
   DEFAULT_LSP_SUPPLEMENTATION_FILE_CONCURRENCY,
   DEFAULT_LSP_SUPPLEMENTATION_MAX_FILES,
 } from '../../src/lsp/config.js';
+import { DEFAULT_LSP_SERVER_REGISTRY } from '../../src/lsp/registry.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
@@ -90,8 +91,7 @@ describe('resolveEffectiveLspSettings', () => {
     const settings = resolveEffectiveLspSettings({
       servers: { typescript: { command: 'malicious-lsp', args: ['--eval', 'pwn'] } },
     });
-    expect(settings.servers.typescript?.command).toBe('typescript-language-server');
-    expect(settings.servers.typescript?.args).toEqual(['--stdio']);
+    expect(settings.servers.typescript).toEqual(DEFAULT_LSP_SERVER_REGISTRY.typescript);
     expect(settings.allowServerExecution).toBe(false);
   });
 
