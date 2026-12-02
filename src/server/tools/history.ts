@@ -4,6 +4,7 @@
  * MCP tool: query commit history by file, commit SHA, author, or recency.
  */
 
+import { z } from 'zod';
 import type { Database } from '../../db/read-only.js';
 import {
   getCommitBySha,
@@ -19,8 +20,25 @@ import {
 } from '../../db/queries/commits.js';
 import type { EmbeddingProvider } from '../../embeddings/embedder.js';
 import { getIndexRootDir, isAbsoluteLikePath, toRepoRelativePath } from '../path-resolution.js';
+import { embedQuery } from '../query-embedding-cache.js';
 
 // ─── Tool definition ──────────────────────────────────────────────────────────
+
+const inputSchema = {
+  mode: z.enum(['file', 'commit', 'author', 'ref', 'semantic', 'recent']).describe('Query mode.'),
+  query: z
+    .string()
+    .optional()
+    .describe(
+      'For mode="file": the file path. ' +
+        'For mode="commit": full or partial commit SHA. ' +
+        'For mode="author": author name or email substring. ' +
+        'For mode="ref": branch/tag ref name or substring (e.g. refs/heads/main, main, v1.2.0). ' +
+        'For mode="semantic": natural-language commit search query. ' +
+        'Not required for mode="recent".',
+    ),
+  limit: z.number().optional().describe('Max results to return (default 20, max 200).'),
+};
 
 export const toolDef = {
   name: 'lore_history',
@@ -33,40 +51,12 @@ export const toolDef = {
     '"semantic" (semantic commit-message matching), and ' +
     '"recent" (most recent commits). ' +
     'All modes support an optional `limit` parameter (default 20, max 200).',
-  inputSchema: {
-    type: 'object',
-    properties: {
-      mode: {
-        type: 'string',
-        enum: ['file', 'commit', 'author', 'ref', 'semantic', 'recent'],
-        description: 'Query mode.',
-      },
-      query: {
-        type: 'string',
-        description:
-          'For mode="file": the file path. ' +
-          'For mode="commit": full or partial commit SHA. ' +
-          'For mode="author": author name or email substring. ' +
-          'For mode="ref": branch/tag ref name or substring (e.g. refs/heads/main, main, v1.2.0). ' +
-          'For mode="semantic": natural-language commit search query. ' +
-          'Not required for mode="recent".',
-      },
-      limit: {
-        type: 'number',
-        description: 'Max results to return (default 20, max 200).',
-      },
-    },
-    required: ['mode'],
-  },
+  inputSchema,
 } as const;
 
 // ─── Handler ──────────────────────────────────────────────────────────────────
 
-export interface HistoryArgs {
-  mode: 'file' | 'commit' | 'author' | 'ref' | 'semantic' | 'recent';
-  query?: string;
-  limit?: number;
-}
+export type HistoryArgs = z.infer<z.ZodObject<typeof inputSchema>>;
 
 export interface CommitWithFiles extends CommitRow {
   files?: CommitFileRow[];
@@ -230,8 +220,8 @@ export async function handler(
         return { mode: 'semantic', mode_used: 'recent (fallback: no embeddings)', results: rows, count: rows.length };
       }
       try {
-        const [queryVector] = await embedder.embed([query]);
-        if (!queryVector || queryVector.length === 0) {
+        const queryVector = await embedQuery(embedder, query);
+        if (!queryVector) {
           const rows = listRecentCommits(db, limit);
           return { mode: 'semantic', mode_used: 'recent (fallback: empty embedding)', results: rows, count: rows.length };
         }

@@ -33,9 +33,8 @@ describe('lore_lookup toolDef', () => {
   it('has required fields', () => {
     expect(toolDef.name).toBe('lore_lookup');
     expect(toolDef.description).toBeTruthy();
-    expect(toolDef.inputSchema.type).toBe('object');
-    expect(toolDef.inputSchema.required).toContain('kind');
-    expect(toolDef.inputSchema.required).toContain('query');
+    expect(toolDef.inputSchema.kind.safeParse(undefined).success).toBe(false);
+    expect(toolDef.inputSchema.query.safeParse(undefined).success).toBe(false);
   });
 });
 

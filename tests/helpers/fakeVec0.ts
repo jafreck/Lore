@@ -90,7 +90,12 @@ export function installFakeVec0(
           const limit = typeof requested === 'number' && Number.isFinite(requested)
             ? Math.max(0, Math.floor(requested))
             : symbolRows.length;
-          return symbolRows.slice(0, limit);
+          return symbolRows.slice(0, limit).map((row) => ({
+            ...row,
+            id: row.id ?? row.symbol_id,
+            file_branch: row.file_branch ?? row.branch ?? '',
+            file_language: row.file_language ?? row.language ?? '',
+          }));
         },
         get(..._args: unknown[]) { return symbolRows[0] ?? undefined; },
         run(..._args: unknown[]) { return { changes: 0, lastInsertRowid: 0 }; },

@@ -4,6 +4,7 @@
  * MCP tool: look up symbols by name or files by path.
  */
 
+import { z } from 'zod';
 import type { Database } from '../../db/read-only.js';
 import {
   getSymbolsByName,
@@ -16,8 +17,50 @@ import type { FileRow } from '../../db/queries/files.js';
 import { escapeLikeWildcards } from '../../db/queries/helpers.js';
 import type { EmbeddingProvider } from '../../embeddings/embedder.js';
 import { resolveIndexedFile, toIndexedPathPrefix } from '../path-resolution.js';
+import { clearQueryEmbeddingCache, embedQuery } from '../query-embedding-cache.js';
+
+export { clearQueryEmbeddingCache };
 
 // ─── Tool definition ──────────────────────────────────────────────────────────
+
+const inputSchema = {
+  kind: z.enum(['symbol', 'file']).describe('Whether to look up a symbol or a file.'),
+  query: z
+    .string()
+    .describe(
+      'Symbol name or file path (repo-relative or absolute) to look up. Pass empty string "" to browse/list.',
+    ),
+  mode: z
+    .enum(['exact', 'semantic', 'fused'])
+    .optional()
+    .describe('For kind="symbol", choose exact, semantic, or fused retrieval mode (default: "exact").'),
+  branch: z.string().optional().describe('Optional branch to filter results.'),
+  match_mode: z
+    .enum(['exact', 'prefix', 'contains'])
+    .optional()
+    .describe('For kind="symbol": name matching mode. Defaults to "exact" (case-insensitive).'),
+  symbol_kind: z
+    .string()
+    .optional()
+    .describe('For kind="symbol": optional symbol kind filter (for example "function" or "class").'),
+  path_prefix: z
+    .string()
+    .optional()
+    .describe('Optional indexed file-path prefix filter (repo-relative or absolute).'),
+  language: z.string().optional().describe('Optional indexed file language filter.'),
+  limit: z
+    .number()
+    .int()
+    .min(0)
+    .optional()
+    .describe('Maximum rows to return (default 20 for browsing/listing).'),
+  offset: z
+    .number()
+    .int()
+    .min(0)
+    .optional()
+    .describe('Rows to skip before returning results (default 0).'),
+};
 
 export const toolDef = {
   name: 'lore_lookup',
@@ -26,78 +69,12 @@ export const toolDef = {
     'Set `kind` to "symbol" or "file". Accepts either repo-relative or absolute paths/prefixes. ' +
     'For kind="symbol", mode="exact" matches names, mode="semantic" prioritizes embedding-nearest symbols, and mode="fused" combines both. ' +
     'Returns an array of matching rows, including persisted enrichment metadata when available.',
-  inputSchema: {
-    type: 'object',
-    properties: {
-      kind: {
-        type: 'string',
-        enum: ['symbol', 'file'],
-        description: 'Whether to look up a symbol or a file.',
-      },
-      query: {
-        type: 'string',
-        description:
-          'Symbol name or file path (repo-relative or absolute) to look up. Pass empty string "" to browse/list.',
-      },
-      mode: {
-        type: 'string',
-        enum: ['exact', 'semantic', 'fused'],
-        description: 'For kind="symbol", choose exact, semantic, or fused retrieval mode (default: "exact").',
-      },
-      branch: {
-        type: 'string',
-        description: 'Optional branch to filter results.',
-      },
-      match_mode: {
-        type: 'string',
-        enum: ['exact', 'prefix', 'contains'],
-        description:
-          'For kind="symbol": name matching mode. Defaults to "exact" (case-insensitive).',
-      },
-      symbol_kind: {
-        type: 'string',
-        description:
-          'For kind="symbol": optional symbol kind filter (for example "function" or "class").',
-      },
-      path_prefix: {
-        type: 'string',
-        description: 'Optional indexed file-path prefix filter (repo-relative or absolute).',
-      },
-      language: {
-        type: 'string',
-        description: 'Optional indexed file language filter.',
-      },
-      limit: {
-        type: 'integer',
-        minimum: 0,
-        description:
-          'Maximum rows to return (default 20 for browsing/listing).',
-      },
-      offset: {
-        type: 'integer',
-        minimum: 0,
-        description:
-          'Rows to skip before returning results (default 0).',
-      },
-    },
-    required: ['kind', 'query'],
-  },
+  inputSchema,
 } as const;
 
 // ─── Handler ──────────────────────────────────────────────────────────────────
 
-export interface LookupArgs {
-  kind: 'symbol' | 'file';
-  query: string;
-  mode?: 'exact' | 'semantic' | 'fused';
-  branch?: string;
-  match_mode?: 'exact' | 'prefix' | 'contains';
-  symbol_kind?: string;
-  path_prefix?: string;
-  language?: string;
-  limit?: number;
-  offset?: number;
-}
+export type LookupArgs = z.infer<z.ZodObject<typeof inputSchema>>;
 
 export interface LookupResult {
   results: unknown[];
@@ -105,15 +82,6 @@ export interface LookupResult {
 }
 
 const SYMBOL_LIMIT = 20;
-
-const queryEmbeddingCache = new Map<string, { vector: number[]; ts: number }>();
-const CACHE_MAX_SIZE = 1000;
-const CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
-
-/** Clear the query embedding cache. Exposed for testing. */
-export function clearQueryEmbeddingCache(): void {
-  queryEmbeddingCache.clear();
-}
 
 function symbolKey(row: Pick<SymbolRow, 'id'>): string {
   return `symbol:${row.id}`;
@@ -142,32 +110,17 @@ async function semanticLookup(
   filters: Pick<LookupArgs, 'symbol_kind' | 'path_prefix' | 'language'>,
   embedder: EmbeddingProvider,
 ): Promise<SemanticSymbolRow[] | null> {
-  const searchArgs = (queryVector: number[]) => ({
-    queryVector,
-    branch,
-    kind: filters.symbol_kind,
-    pathPrefix: filters.path_prefix,
-    language: filters.language,
-    limit: SYMBOL_LIMIT,
-  });
   try {
-    const cacheKey = query;
-    const now = Date.now();
-    const cached = queryEmbeddingCache.get(cacheKey);
-    if (cached && now - cached.ts < CACHE_TTL_MS) {
-      return semanticSearchSymbols(db, searchArgs(cached.vector));
-    }
-    const [queryVector] = await embedder.embed([query]);
-    if (!queryVector || queryVector.length === 0) {
-      return null;
-    }
-    // Evict oldest if at capacity
-    if (queryEmbeddingCache.size >= CACHE_MAX_SIZE) {
-      const oldestKey = queryEmbeddingCache.keys().next().value;
-      if (oldestKey !== undefined) queryEmbeddingCache.delete(oldestKey);
-    }
-    queryEmbeddingCache.set(cacheKey, { vector: queryVector, ts: now });
-    return semanticSearchSymbols(db, searchArgs(queryVector));
+    const queryVector = await embedQuery(embedder, query);
+    if (!queryVector) return null;
+    return semanticSearchSymbols(db, {
+      queryVector,
+      branch,
+      kind: filters.symbol_kind,
+      pathPrefix: filters.path_prefix,
+      language: filters.language,
+      limit: SYMBOL_LIMIT,
+    });
   } catch {
     return null;
   }

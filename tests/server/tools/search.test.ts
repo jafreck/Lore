@@ -53,8 +53,7 @@ describe('lore_search toolDef', () => {
   it('has required fields', () => {
     expect(toolDef.name).toBe('lore_search');
     expect(toolDef.description).toBeTruthy();
-    expect(toolDef.inputSchema.type).toBe('object');
-    expect(toolDef.inputSchema.required).toContain('query');
+    expect(toolDef.inputSchema.query.safeParse(undefined).success).toBe(false);
   });
 });
 

@@ -74,7 +74,7 @@ export async function createLoreMcpServer(
     { capabilities: { tools: {} }, instructions: LORE_MCP_INSTRUCTIONS },
   );
 
-  const toolModules = await buildToolModules();
+  const toolModules = buildToolModules();
   registerTools(server, toolModules, { db, embedder, searchObserver: options?.searchObserver, logger: log });
 
   return server;

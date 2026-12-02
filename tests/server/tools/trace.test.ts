@@ -16,7 +16,7 @@ describe('lore_trace toolDef', () => {
   it('has required fields', () => {
     expect(toolDef.name).toBe('lore_trace');
     expect(toolDef.description).toBeTruthy();
-    expect(toolDef.inputSchema.type).toBe('object');
+    expect(toolDef.inputSchema).toHaveProperty('from');
   });
 });
 

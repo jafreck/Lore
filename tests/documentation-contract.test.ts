@@ -165,8 +165,8 @@ describe('documentation contracts', () => {
     },
   );
 
-  it('keeps the README and architecture aligned with the production MCP registry', async () => {
-    const registered = (await buildToolModules()).map((module) => module.def.name);
+  it('keeps the README and architecture aligned with the production MCP registry', () => {
+    const registered = buildToolModules().map((module) => module.def.name);
 
     expect(registered).toHaveLength(MCP_TOOL_NAMES.length);
     expect(new Set(registered)).toEqual(new Set(MCP_TOOL_NAMES));
@@ -188,17 +188,17 @@ describe('documentation contracts', () => {
     }
   });
 
-  it('keeps key MCP input and limitation docs aligned with tool definitions', async () => {
-    const modules = await buildToolModules();
+  it('keeps key MCP input and limitation docs aligned with tool definitions', () => {
+    const modules = buildToolModules();
     const definitions = new Map(modules.map((module) => [module.def.name, module.def]));
     const snippet = definitions.get('lore_snippet')!;
     const lookup = definitions.get('lore_lookup')!;
     const dependents = definitions.get('lore_dependents')!;
     const diff = definitions.get('lore_diff')!;
 
-    expect(snippet.inputSchema.properties).toHaveProperty('path');
-    expect(snippet.inputSchema.properties).toHaveProperty('symbol_id');
-    expect(Object.keys(lookup.inputSchema.properties)).toEqual(expect.arrayContaining([
+    expect(snippet.inputSchema).toHaveProperty('path');
+    expect(snippet.inputSchema).toHaveProperty('symbol_id');
+    expect(Object.keys(lookup.inputSchema)).toEqual(expect.arrayContaining([
       'mode', 'symbol_kind', 'path_prefix', 'language',
     ]));
     expect(dependents.description).toMatch(/type references are direct/iu);

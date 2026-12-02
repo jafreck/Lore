@@ -21,7 +21,7 @@ describe('lore_diff toolDef', () => {
   it('has required fields', () => {
     expect(toolDef.name).toBe('lore_diff');
     expect(toolDef.description).toBeTruthy();
-    expect(toolDef.inputSchema.required).toContain('old_branch');
+    expect(toolDef.inputSchema.old_branch.safeParse(undefined).success).toBe(false);
   });
 });
 

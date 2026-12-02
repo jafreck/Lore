@@ -139,8 +139,7 @@ export async function runServeCommand(args: string[], log: LoreLogger): Promise<
   });
 
   const httpMode = parsedArgs.has('--http');
-  const portRaw = parsedArgs.value('--port');
-  const port = portRaw !== undefined ? Number(portRaw) : 0;
+  const port = parsedArgs.int('--port') ?? 0;
 
   if (httpMode) {
     db.close();

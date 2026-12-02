@@ -28,20 +28,9 @@ export async function runHooksCommand(args: string[], _log: LoreLogger): Promise
 
   const historyEnabled = parsedArgs.has('--history');
   const historyAll = parsedArgs.has('--history-all');
-  const historyDepthRaw = parsedArgs.value('--history-depth');
-  const historyDepth = historyDepthRaw === undefined ? undefined : Number(historyDepthRaw);
-
-  let lspEnabled: boolean | undefined;
-  let scipEnabled: boolean | undefined;
-  try {
-    lspEnabled = explicitLspEnabled(parsedArgs);
-    scipEnabled = explicitScipEnabled(parsedArgs);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    console.error(`Error: ${message}.\n`);
-    usage();
-    return;
-  }
+  const historyDepth = parsedArgs.int('--history-depth');
+  const lspEnabled = explicitLspEnabled(parsedArgs);
+  const scipEnabled = explicitScipEnabled(parsedArgs);
 
   const { installGitHooks } = await import('../../git/hooks.js');
   const cliEntry = process.argv[1];

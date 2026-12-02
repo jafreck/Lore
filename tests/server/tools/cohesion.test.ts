@@ -30,7 +30,7 @@ describe('lore_cohesion toolDef', () => {
   it('has required fields', () => {
     expect(toolDef.name).toBe('lore_cohesion');
     expect(toolDef.description).toBeTruthy();
-    expect(toolDef.inputSchema.type).toBe('object');
+    expect(toolDef.inputSchema).toHaveProperty('depth');
   });
 });
 

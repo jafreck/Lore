@@ -1,8 +1,12 @@
 /** LSP settings resolution with host-only execution capability gates. */
 
-import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { z } from 'zod';
+import {
+  CommandOverrideSchema,
+  mergeCommandOverrides,
+  readRawLoreConfig,
+  type RawLoreConfig,
+} from '../config/lore-config.js';
 import {
   resolveIndexExecutionPolicy,
   type IndexExecutionOptions,
@@ -45,23 +49,11 @@ export interface LspSettingsOverrides {
   supplementation?: Partial<LspSupplementationSettings>;
 }
 
-const ServerOverrideSchema = z
-  .object({
-    command: z.string().trim().min(1).optional(),
-    args: z.array(z.string()).optional(),
-    cwd: z.string().optional(),
-  })
-  .strict()
-  .refine((value) =>
-    value.command !== undefined || value.args !== undefined || value.cwd !== undefined, {
-    message: 'must provide at least one of "command", "args", or "cwd"',
-  });
-
 const LspSchema = z
   .object({
     enabled: z.boolean().optional(),
     timeoutMs: z.number().int().positive().optional(),
-    servers: z.record(z.string(), ServerOverrideSchema).optional(),
+    servers: z.record(z.string(), CommandOverrideSchema).optional(),
     supplementation: z.object({
       maxFiles: z.number().int().positive().optional(),
       fileConcurrency: z.number().int().min(1).max(64).optional(),
@@ -70,23 +62,12 @@ const LspSchema = z
   })
   .strict();
 
-export function loadLspSettingsFromLoreConfig(rootDir: string): LspSettingsOverrides {
-  const configPath = join(rootDir, '.lore.config');
-  if (!existsSync(configPath)) return {};
-
-  let parsedConfig: unknown;
-  try {
-    const raw = readFileSync(configPath, 'utf8');
-    parsedConfig = JSON.parse(raw) as unknown;
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    throw new Error(`Invalid .lore.config: ${message}`);
-  }
-
-  if (!isRecord(parsedConfig)) {
-    throw new Error('Invalid .lore.config: root must be a JSON object');
-  }
-  if (!Object.prototype.hasOwnProperty.call(parsedConfig, 'lsp')) {
+export function loadLspSettingsFromLoreConfig(
+  rootDir: string,
+  rawConfig?: RawLoreConfig | null,
+): LspSettingsOverrides {
+  const parsedConfig = rawConfig !== undefined ? rawConfig : readRawLoreConfig(rootDir);
+  if (!parsedConfig || !Object.prototype.hasOwnProperty.call(parsedConfig, 'lsp')) {
     return {};
   }
 
@@ -119,33 +100,13 @@ export function resolveEffectiveLspSettings(
   trustedExecution: IndexExecutionOptions = {},
 ): EffectiveLspSettings {
   const execution = resolveIndexExecutionPolicy(trustedExecution);
-  // Deep-merge per-language server overrides so that e.g. overriding only
-  // `args` doesn't discard the config file's `command`.
   // Repository command/argument/cwd requests cannot become executable unless
   // the host explicitly authorizes custom LSP commands.
-  const configServers = execution.allowCustomLspCommands
-    ? (configSettings.servers ?? {})
-    : {};
-  const overrideServers = execution.allowCustomLspCommands
-    ? (explicitOverrides.servers ?? {})
-    : {};
-  const mergedServerOverrides: LspServerRegistryOverrides = { ...configServers };
-  for (const [lang, override] of Object.entries(overrideServers)) {
-    const existing = mergedServerOverrides[lang];
-    if (existing && override) {
-      mergedServerOverrides[lang] = {
-        command: override.command ?? existing.command,
-        args: override.args ?? existing.args,
-        ...(override.cwd !== undefined
-          ? { cwd: override.cwd }
-          : existing.cwd !== undefined
-            ? { cwd: existing.cwd }
-            : {}),
-      };
-    } else {
-      mergedServerOverrides[lang] = override;
-    }
-  }
+  const mergedServerOverrides = mergeCommandOverrides(
+    configSettings.servers,
+    explicitOverrides.servers,
+    execution.allowCustomLspCommands,
+  );
   const mergedServers = mergeLspServerRegistry(mergedServerOverrides);
   const supplementation: LspSupplementationSettings = {
     maxFiles:
@@ -173,8 +134,4 @@ export function resolveEffectiveLspSettings(
     servers: mergedServers,
     supplementation,
   };
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }

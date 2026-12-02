@@ -53,6 +53,7 @@ import {
   type EffectiveScipSettings,
   type ScipSettingsOverrides,
 } from '../scip/config.js';
+import { readRawLoreConfig, type RawLoreConfig } from '../config/lore-config.js';
 import {
   resolveIndexExecutionPolicy,
   type IndexExecutionOptions,
@@ -215,25 +216,35 @@ export class IndexBuilder {
   async resolveConfiguration(): Promise<ResolvedIndexBuilderConfiguration> {
     if (this._resolvedConfiguration) return this._resolvedConfiguration;
 
+    let rawConfigLoaded = false;
+    let rawConfig: RawLoreConfig | null = null;
+    const getRawConfig = (): RawLoreConfig | null => {
+      if (!rawConfigLoaded) {
+        rawConfig = readRawLoreConfig(this.walkerConfig.rootDir);
+        rawConfigLoaded = true;
+      }
+      return rawConfig;
+    };
+
     const execution = resolveIndexExecutionPolicy(this.options.execution);
     const lsp = this.options.lsp === false
       ? null
       : resolveEffectiveLspSettings(
-          loadLspSettingsFromLoreConfig(this.walkerConfig.rootDir),
+          loadLspSettingsFromLoreConfig(this.walkerConfig.rootDir, getRawConfig()),
           toLspOverrides(this.options.lsp),
           this.options.execution,
         );
     const scip = this.options.scip === false
       ? null
       : resolveEffectiveScipSettings(
-          loadScipSettingsFromLoreConfig(this.walkerConfig.rootDir),
+          loadScipSettingsFromLoreConfig(this.walkerConfig.rootDir, getRawConfig()),
           toScipOverrides(this.options.scip),
           this.options.execution,
         );
     const scipScope = this.options.scipScope ? canonicalScopeRequest(this.options.scipScope) : null;
     const configuredValidation = this.options.validation === false || scipScope !== null
       ? undefined
-      : loadValidationPolicyFromLoreConfig(this.walkerConfig.rootDir);
+      : loadValidationPolicyFromLoreConfig(this.walkerConfig.rootDir, getRawConfig());
     const explicitValidation = typeof this.options.validation === 'string'
       ? { profile: this.options.validation }
       : this.options.validation === false || this.options.validation === undefined

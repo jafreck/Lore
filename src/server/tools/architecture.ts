@@ -9,6 +9,7 @@
  * directory summary directly to MCP agents in human-readable form.
  */
 
+import { z } from 'zod';
 import type { Database } from '../../db/read-only.js';
 import {
   buildCodebaseSummary,
@@ -18,13 +19,45 @@ import {
   type EdgeKind,
 } from '../../resolution/graph-analysis.js';
 import {
-  getIndexRootDir,
-  inferCommonRootFromPaths,
+  resolveEffectiveRootDir,
   resolveDirectorySegment,
   toRepoRelativePath,
 } from '../path-resolution.js';
 
 // ─── Tool definition ──────────────────────────────────────────────────────────
+
+const inputSchema = {
+  mode: z
+    .enum(['overview', 'clusters', 'cycles', 'components'])
+    .optional()
+    .describe(
+      'Analysis mode: "overview" (default architectural map), "clusters" (bounded symbol clusters), ' +
+        '"cycles" (symbol SCCs), or "components" (connected components).',
+    ),
+  edge_kinds: z
+    .enum(['both', 'call', 'type'])
+    .optional()
+    .describe('Which symbol edges to include: "both" (default), "call", or "type".'),
+  scope: z
+    .enum(['symbol', 'file'])
+    .optional()
+    .describe('For mode="components": whether to compute symbol or file connected components (default "symbol").'),
+  max_lines_per_module: z
+    .number()
+    .int()
+    .min(10)
+    .max(10000)
+    .optional()
+    .describe('Maximum non-overlapping lines per module/cluster (default 500).'),
+  branch: z.string().optional().describe('Optional branch name to scope the analysis.'),
+  limit: z
+    .number()
+    .int()
+    .min(1)
+    .max(200)
+    .optional()
+    .describe('Maximum items to return per list (default 30, max 200).'),
+};
 
 export const toolDef = {
   name: 'lore_architecture',
@@ -35,59 +68,14 @@ export const toolDef = {
     'Use mode="clusters" for bounded symbol clusters with human-readable symbol names and file paths, ' +
     'mode="cycles" for symbol-level call/type strongly connected components, or ' +
     'mode="components" for file- or symbol-level undirected connected components.',
-  inputSchema: {
-    type: 'object',
-    properties: {
-      mode: {
-        type: 'string',
-        enum: ['overview', 'clusters', 'cycles', 'components'],
-        description:
-          'Analysis mode: "overview" (default architectural map), "clusters" (bounded symbol clusters), ' +
-          '"cycles" (symbol SCCs), or "components" (connected components).',
-      },
-      edge_kinds: {
-        type: 'string',
-        enum: ['both', 'call', 'type'],
-        description: 'Which symbol edges to include: "both" (default), "call", or "type".',
-      },
-      scope: {
-        type: 'string',
-        enum: ['symbol', 'file'],
-        description: 'For mode="components": whether to compute symbol or file connected components (default "symbol").',
-      },
-      max_lines_per_module: {
-        type: 'integer',
-        minimum: 10,
-        maximum: 10000,
-        description: 'Maximum non-overlapping lines per module/cluster (default 500).',
-      },
-      branch: {
-        type: 'string',
-        description: 'Optional branch name to scope the analysis.',
-      },
-      limit: {
-        type: 'integer',
-        minimum: 1,
-        maximum: 200,
-        description: 'Maximum items to return per list (default 30, max 200).',
-      },
-    },
-    required: [],
-  },
+  inputSchema,
 } as const;
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 export type ArchitectureMode = 'overview' | 'clusters' | 'cycles' | 'components';
 
-export interface ArchitectureArgs {
-  mode?: ArchitectureMode;
-  edge_kinds?: EdgeKind;
-  scope?: 'symbol' | 'file';
-  max_lines_per_module?: number;
-  branch?: string;
-  limit?: number;
-}
+export type ArchitectureArgs = z.infer<z.ZodObject<typeof inputSchema>>;
 
 export interface ArchitectureSymbolRef {
   id: number;
@@ -250,18 +238,6 @@ function loadFileMetaMap(
   return map;
 }
 
-function resolveEffectiveRoot(db: Database.Database, branch?: string): string | undefined {
-  const recorded = getIndexRootDir(db, branch);
-  if (recorded) return recorded;
-
-  const samplePaths = (
-    branch !== undefined
-      ? db.prepare('SELECT path FROM effective_files WHERE branch = ? LIMIT 500').all(branch)
-      : db.prepare('SELECT path FROM effective_files LIMIT 500').all()
-  ) as Array<{ path: string }>;
-  return inferCommonRootFromPaths(samplePaths.map((row) => row.path));
-}
-
 function computeHubsAndEntryPoints(
   db: Database.Database,
   branch: string | undefined,
@@ -344,7 +320,7 @@ export function handler(db: Database.Database, args: ArchitectureArgs = {}): Arc
   const limit = Math.min(Math.max(1, Math.floor(args.limit ?? 30)), 200);
   const maxLines = Math.min(Math.max(10, Math.floor(args.max_lines_per_module ?? 500)), 10_000);
   const branch = args.branch;
-  const rootDir = resolveEffectiveRoot(db, branch);
+  const rootDir = resolveEffectiveRootDir(db, branch);
 
   if (mode === 'cycles') {
     const rawCycles = detectSymbolCycles(db, { edgeKinds, branch });

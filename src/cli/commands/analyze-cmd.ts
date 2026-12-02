@@ -17,34 +17,9 @@ export async function runAnalyzeCommand(args: string[], _log: LoreLogger): Promi
   }
 
   const mode = parsedArgs.value('--mode') ?? 'summary';
-  const validModes = ['cycles', 'components', 'clusters', 'summary'];
-  if (!validModes.includes(mode)) {
-    console.error(`Error: --mode must be one of: ${validModes.join(', ')}\n`);
-    usage();
-    return;
-  }
-
-  const edgeKindsRaw = parsedArgs.value('--edge-kinds') ?? 'both';
-  const validEdgeKinds = ['call', 'type', 'both'];
-  if (!validEdgeKinds.includes(edgeKindsRaw)) {
-    console.error(`Error: --edge-kinds must be one of: ${validEdgeKinds.join(', ')}\n`);
-    usage();
-    return;
-  }
-  const edgeKinds = edgeKindsRaw as 'call' | 'type' | 'both';
-
+  const edgeKinds = (parsedArgs.value('--edge-kinds') ?? 'both') as 'call' | 'type' | 'both';
   const branch = parsedArgs.value('--branch');
-  const maxLinesRaw = parsedArgs.value('--max-lines');
-  let maxLines: number | undefined;
-  if (maxLinesRaw !== undefined) {
-    const parsed = Number(maxLinesRaw);
-    if (!Number.isFinite(parsed) || parsed <= 0) {
-      console.error('Error: --max-lines must be a positive number.\n');
-      usage();
-      return;
-    }
-    maxLines = Math.floor(parsed);
-  }
+  const maxLines = parsedArgs.int('--max-lines');
 
   const { openReadOnly } = await import('../../db/read-only.js');
   const {

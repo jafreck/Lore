@@ -209,11 +209,13 @@ export {
 export { LoreRuntime } from './runtime.js';
 export type { RuntimeConfig, Refresher } from './runtime.js';
 
-// ── File watcher / poller ─────────────────────────────────────────────────────
+// ── File watcher / poller / live refresher ────────────────────────────────────
 export { FileWatcher } from './discovery/watcher.js';
 export type { WatcherOptions } from './discovery/watcher.js';
 export { FilePoller } from './discovery/poller.js';
 export type { PollerOptions } from './discovery/poller.js';
+export { LiveRefresher } from './discovery/live-refresher.js';
+export type { LiveRefresherOptions, ChangeSource } from './discovery/live-refresher.js';
 
 // ── MCP server ────────────────────────────────────────────────────────────────
 export { createLoreMcpServer } from './server/server.js';

@@ -28,6 +28,7 @@ const gitRootCache = new Map<string, string>();
 export function clearGitRootCache(): void {
   gitRootCache.clear();
 }
+import { z } from 'zod';
 import type { Database } from '../../db/read-only.js';
 import { getCommitBySha } from '../../db/queries/commits.js';
 import { listFilesByPathPrefix } from '../../db/queries/files.js';
@@ -37,72 +38,34 @@ import { resolveIndexedFile, toIndexedPathPrefix } from '../path-resolution.js';
 
 // ─── Tool definition ──────────────────────────────────────────────────────────
 
+const inputSchema = {
+  path: z.string().optional().describe('File path (repo-relative or absolute) as stored in the knowledge-base index.'),
+  line: z.number().optional().describe('Single line number to blame (1-based).'),
+  start_line: z.number().optional().describe('Range start line (1-based, inclusive).'),
+  end_line: z.number().optional().describe('Range end line (1-based, inclusive). Defaults to start_line.'),
+  ref: z.string().optional().describe('Git ref to blame against (default: HEAD).'),
+  branch: z.string().optional().describe('Optional indexed branch to disambiguate file lookup.'),
+  mode: z.enum(['blame', 'history', 'ownership']).optional().describe('Query mode (default: "blame").'),
+  symbol: z.string().optional().describe('Optional symbol name to resolve to an indexed file + line range.'),
+  scope: z
+    .enum(['file', 'directory'])
+    .optional()
+    .describe('Ownership mode scope. If omitted, inferred from `path`.'),
+};
+
 export const toolDef = {
   name: 'lore_blame',
   description:
     'Return git blame metadata for a file line/range, full line-range history, ' +
     'or ownership aggregates. Supports symbol-based range targeting and accepts repo-relative or absolute paths.',
-  inputSchema: {
-    type: 'object',
-    properties: {
-      path: {
-        type: 'string',
-        description: 'File path (repo-relative or absolute) as stored in the knowledge-base index.',
-      },
-      line: {
-        type: 'number',
-        description: 'Single line number to blame (1-based).',
-      },
-      start_line: {
-        type: 'number',
-        description: 'Range start line (1-based, inclusive).',
-      },
-      end_line: {
-        type: 'number',
-        description: 'Range end line (1-based, inclusive). Defaults to start_line.',
-      },
-      ref: {
-        type: 'string',
-        description: 'Git ref to blame against (default: HEAD).',
-      },
-      branch: {
-        type: 'string',
-        description: 'Optional indexed branch to disambiguate file lookup.',
-      },
-      mode: {
-        type: 'string',
-        enum: ['blame', 'history', 'ownership'],
-        description: 'Query mode (default: "blame").',
-      },
-      symbol: {
-        type: 'string',
-        description: 'Optional symbol name to resolve to an indexed file + line range.',
-      },
-      scope: {
-        type: 'string',
-        enum: ['file', 'directory'],
-        description: 'Ownership mode scope. If omitted, inferred from `path`.',
-      },
-    },
-    required: [],
-  },
+  inputSchema,
 } as const;
 
 // ─── Handler ──────────────────────────────────────────────────────────────────
 
 export type BlameMode = 'blame' | 'history' | 'ownership';
 
-export interface BlameArgs {
-  path?: string;
-  line?: number;
-  start_line?: number;
-  end_line?: number;
-  ref?: string;
-  branch?: string;
-  mode?: BlameMode;
-  symbol?: string;
-  scope?: 'file' | 'directory';
-}
+export type BlameArgs = z.infer<z.ZodObject<typeof inputSchema>>;
 
 export interface BlameLine {
   line: number;

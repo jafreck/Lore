@@ -23,20 +23,20 @@ export function clampLimit(limit: number | undefined, defaultLimit = 1000): numb
   return Math.min(Math.max(1, limit), MAX_RESULT_LIMIT);
 }
 
-export function hasSymbolEmbeddingsTable(db: Database.Database): boolean {
+/** Return true when a table or virtual table with `name` exists in `sqlite_master`. */
+export function hasTable(db: Database.Database, name: string): boolean {
   const row = db
     .prepare(
-      "SELECT 1 AS ok FROM sqlite_master WHERE type IN ('table', 'virtual table') AND name = 'symbol_embeddings' LIMIT 1",
+      "SELECT 1 AS ok FROM sqlite_master WHERE type IN ('table', 'virtual table') AND name = ? LIMIT 1",
     )
-    .get() as { ok: number } | undefined;
+    .get(name) as { ok: number } | undefined;
   return row?.ok === 1;
 }
 
+export function hasSymbolEmbeddingsTable(db: Database.Database): boolean {
+  return hasTable(db, 'symbol_embeddings');
+}
+
 export function hasCommitEmbeddingsTable(db: Database.Database): boolean {
-  const row = db
-    .prepare(
-      "SELECT 1 AS ok FROM sqlite_master WHERE type IN ('table', 'virtual table') AND name = 'commit_embeddings' LIMIT 1",
-    )
-    .get() as { ok: number } | undefined;
-  return row?.ok === 1;
+  return hasTable(db, 'commit_embeddings');
 }

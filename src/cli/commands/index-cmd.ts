@@ -10,6 +10,7 @@ import {
   explicitLspEnabled,
   explicitScipEnabled,
   executionOptionsFromArgs,
+  historyOptionFromArgs,
   validationPolicyFromArgs,
   walkerConfigFromArgs,
   scipScopeFromArgs,
@@ -33,43 +34,10 @@ export async function runIndexCommand(args: string[], _log: LoreLogger): Promise
   const embeddingModel = parsedArgs.value('--embedding-model');
   const embeddingsEnabled = embeddingModel !== undefined || parsedArgs.has('--embeddings');
 
-  const historyEnabled = parsedArgs.has('--history');
-  const historyAll = parsedArgs.has('--history-all');
-  const historyDepthRaw = parsedArgs.value('--history-depth');
-
-  let historyDepth: number | undefined;
-  if (historyDepthRaw !== undefined) {
-    const parsed = Number(historyDepthRaw);
-    if (!Number.isFinite(parsed) || parsed <= 0) {
-      console.error('Error: --history-depth must be a positive number.\n');
-      usage();
-      return;
-    }
-    historyDepth = Math.floor(parsed);
-  }
-
-  let lspEnabled: boolean | undefined;
-  let scipEnabled: boolean | undefined;
-  try {
-    lspEnabled = explicitLspEnabled(parsedArgs);
-    scipEnabled = explicitScipEnabled(parsedArgs);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    console.error(`Error: ${message}.\n`);
-    usage();
-    return;
-  }
-
-  let validation;
-  try {
-    validation = validationPolicyFromArgs(parsedArgs, { includeScope: true });
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    console.error(`Error: ${message}.\n`);
-    process.exit(1);
-    return;
-  }
-
+  const lspEnabled = explicitLspEnabled(parsedArgs);
+  const scipEnabled = explicitScipEnabled(parsedArgs);
+  const validation = validationPolicyFromArgs(parsedArgs, { includeScope: true });
+  const history = historyOptionFromArgs(parsedArgs);
   const walkerConfig = walkerConfigFromArgs(parsedArgs, rootDir);
 
   const { IndexBuilder } = await import('../../indexer/index.js');
@@ -81,7 +49,6 @@ export async function runIndexCommand(args: string[], _log: LoreLogger): Promise
     embedder = new LazyEmbeddingProvider(embeddingModel ?? DEFAULT_EMBEDDING_MODEL);
   }
 
-  const shouldEnableHistory = historyEnabled || historyAll || historyDepth !== undefined;
   const options = {
     scipScope: scipScopeFromArgs(parsedArgs),
     embeddings: embeddingsEnabled,
@@ -90,12 +57,7 @@ export async function runIndexCommand(args: string[], _log: LoreLogger): Promise
     ...(scipEnabled !== undefined && { scip: scipEnabled }),
     ...(embeddingModel && { embeddingModel }),
     ...(validation && { validation }),
-    ...(shouldEnableHistory && {
-      history: {
-        ...(historyDepth !== undefined && { depth: historyDepth }),
-        ...(historyAll && { all: true }),
-      },
-    }),
+    ...(history && { history }),
   };
 
   const builder = new IndexBuilder(

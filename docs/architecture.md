@@ -473,8 +473,9 @@ semantic history falls back to recent commits without them.
 
 ## MCP registry and serving architecture
 
-`buildToolModules()` dynamically imports a fixed list of 13 tool modules; it
-does not scan a directory. Every handler returns one MCP text item containing
+`buildToolModules()` registers a fixed list of 13 statically imported tool
+modules with direct Zod input schemas; it does not scan a directory. Every
+handler returns one MCP text item containing
 JSON, wrapped with structured logging and `{source, baseline_age_s, dirty_file_count}`
 freshness injection on object results. See [README.md](../README.md#mcp-tools)
 for user-facing descriptions and usage limits.

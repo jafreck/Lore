@@ -4,11 +4,36 @@
  * MCP tool: compare exported symbols between two indexed branches.
  */
 
+import { z } from 'zod';
 import type { Database } from '../../db/read-only.js';
 import { storageLineToPresentation } from '../../source-coordinates.js';
 import { toIndexedPathPrefix } from '../path-resolution.js';
 
 // ─── Tool definition ──────────────────────────────────────────────────────────
+
+const inputSchema = {
+  old_branch: z.string().describe('The baseline branch to diff from.'),
+  new_branch: z
+    .string()
+    .optional()
+    .describe('The target branch to diff to. Defaults to the most recently indexed branch.'),
+  path_prefix: z
+    .string()
+    .optional()
+    .describe('Limit results to files whose path starts with this prefix (repo-relative or absolute).'),
+  kind: z.string().optional().describe('Limit results to symbols of this kind (e.g. "function", "class").'),
+  exported_only: z
+    .boolean()
+    .optional()
+    .describe('When true (default), compare only exported symbols (`is_exported = 1`). Set false to compare all symbols.'),
+  limit: z
+    .number()
+    .int()
+    .min(1)
+    .max(500)
+    .optional()
+    .describe('Max entries per result array (default 50, max 500).'),
+};
 
 export const toolDef = {
   name: 'lore_diff',
@@ -16,51 +41,12 @@ export const toolDef = {
     'Compare symbols between two indexed branches. ' +
     'Returns added, removed, and signature-changed symbols. By default compares exported symbols (`is_exported = 1`, populated by SCIP/LSP indexing); ' +
     'set `exported_only: false` to compare all symbols across branches.',
-  inputSchema: {
-    type: 'object',
-    properties: {
-      old_branch: {
-        type: 'string',
-        description: 'The baseline branch to diff from.',
-      },
-      new_branch: {
-        type: 'string',
-        description:
-          'The target branch to diff to. Defaults to the most recently indexed branch.',
-      },
-      path_prefix: {
-        type: 'string',
-        description: 'Limit results to files whose path starts with this prefix (repo-relative or absolute).',
-      },
-      kind: {
-        type: 'string',
-        description: 'Limit results to symbols of this kind (e.g. "function", "class").',
-      },
-      exported_only: {
-        type: 'boolean',
-        description: 'When true (default), compare only exported symbols (`is_exported = 1`). Set false to compare all symbols.',
-      },
-      limit: {
-        type: 'integer',
-        description: 'Max entries per result array (default 50, max 500).',
-        minimum: 1,
-        maximum: 500,
-      },
-    },
-    required: ['old_branch'],
-  },
+  inputSchema,
 } as const;
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
-export interface DiffArgs {
-  old_branch: string;
-  new_branch?: string;
-  path_prefix?: string;
-  kind?: string;
-  exported_only?: boolean;
-  limit?: number;
-}
+export type DiffArgs = z.infer<z.ZodObject<typeof inputSchema>>;
 
 export interface DiffEntry {
   name: string;

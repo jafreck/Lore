@@ -5,6 +5,7 @@
  * optional line range directly from indexed source snapshots.
  */
 
+import { z } from 'zod';
 import type { Database } from '../../db/read-only.js';
 import { getFileById } from '../../db/queries/files.js';
 import { getSymbolById } from '../../db/queries/symbols.js';
@@ -16,54 +17,39 @@ import { resolveIndexedFile } from '../path-resolution.js';
 
 // ─── Tool definition ──────────────────────────────────────────────────────────
 
+const inputSchema = {
+  path: z
+    .string()
+    .optional()
+    .describe(
+      'File path (repo-relative or absolute) as stored in the knowledge-base index. Optional when `symbol_id` is provided.',
+    ),
+  symbol_id: z
+    .number()
+    .int()
+    .min(1)
+    .optional()
+    .describe('Optional indexed symbol ID to resolve file path and line bounds directly without needing `path`.'),
+  start_line: z.number().optional().describe('First line to include (1-based, inclusive).  Defaults to 1.'),
+  end_line: z.number().optional().describe('Last line to include (1-based, inclusive).  Defaults to end-of-file.'),
+  symbol: z
+    .string()
+    .optional()
+    .describe('Optional symbol name to resolve snippet bounds from indexed symbol metadata.'),
+  branch: z.string().optional().describe('Optional branch to disambiguate the file path.'),
+};
+
 export const toolDef = {
   name: 'lore_snippet',
   description:
     'Return source lines from indexed snapshots for a file path (repo-relative or absolute) or a symbol_id recorded in the index. ' +
     'Provide `symbol_id` to extract a specific symbol directly, or provide `path` with optional `symbol` or `start_line`/`end_line` (1-based, inclusive).',
-  inputSchema: {
-    type: 'object',
-    properties: {
-      path: {
-        type: 'string',
-        description: 'File path (repo-relative or absolute) as stored in the knowledge-base index. Optional when `symbol_id` is provided.',
-      },
-      symbol_id: {
-        type: 'integer',
-        minimum: 1,
-        description: 'Optional indexed symbol ID to resolve file path and line bounds directly without needing `path`.',
-      },
-      start_line: {
-        type: 'number',
-        description: 'First line to include (1-based, inclusive).  Defaults to 1.',
-      },
-      end_line: {
-        type: 'number',
-        description: 'Last line to include (1-based, inclusive).  Defaults to end-of-file.',
-      },
-      symbol: {
-        type: 'string',
-        description: 'Optional symbol name to resolve snippet bounds from indexed symbol metadata.',
-      },
-      branch: {
-        type: 'string',
-        description: 'Optional branch to disambiguate the file path.',
-      },
-    },
-    required: [],
-  },
+  inputSchema,
 } as const;
 
 // ─── Handler ──────────────────────────────────────────────────────────────────
 
-export interface SnippetArgs {
-  path?: string;
-  symbol_id?: number;
-  start_line?: number;
-  end_line?: number;
-  symbol?: string;
-  branch?: string;
-}
+export type SnippetArgs = z.infer<z.ZodObject<typeof inputSchema>>;
 
 export interface SnippetContainingSymbol {
   id: number;

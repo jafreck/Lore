@@ -254,8 +254,7 @@ describe('LoreRuntime', () => {
   });
 
   describe('start with refreshMode=watch', () => {
-    it('starts watcher and sets refresher', async () => {
-      const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    it('starts LiveRefresher in watch mode after initial refresh', async () => {
       const runtime = new LoreRuntime(makeConfig({ refreshMode: 'watch' }));
       await runtime.start();
 
@@ -264,55 +263,33 @@ describe('LoreRuntime', () => {
       expect(mocks.indexBuilderRefresh.mock.invocationCallOrder[0])
         .toBeLessThan(mocks.watcherStart.mock.invocationCallOrder[0]!);
       expect(runtime.refresher).toBeDefined();
-      expect(stderrSpy).toHaveBeenCalledWith(
-        expect.stringContaining('watch mode started'),
-      );
 
       await runtime.shutdown();
       expect(mocks.watcherStop).toHaveBeenCalled();
       expect(runtime.refresher).toBeUndefined();
-      stderrSpy.mockRestore();
     });
 
-    it('includes onBaselineRebuild when scip is configured', async () => {
-      const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
-      const { FileWatcher } = await import('../src/discovery/watcher.js');
-
-      const runtime = new LoreRuntime(makeConfig({
+    it('enables deferred SCIP rebuilds when scip is enabled and omits them when disabled', async () => {
+      const enabledRuntime = new LoreRuntime(makeConfig({
         refreshMode: 'watch',
         scip: { enabled: true, indexerPath: 'scip-typescript', args: [] } as any,
       }));
-      await runtime.start();
+      await enabledRuntime.start();
+      expect((enabledRuntime.refresher as any).scip).toBeDefined();
+      await enabledRuntime.shutdown();
 
-      const ctorCalls = vi.mocked(FileWatcher).mock.calls;
-      const lastCall = ctorCalls[ctorCalls.length - 1];
-      expect(lastCall?.[2]?.onBaselineRebuild).toBeTypeOf('function');
-
-      await runtime.shutdown();
-      stderrSpy.mockRestore();
-    });
-
-    it('omits onBaselineRebuild when SCIP is disabled', async () => {
-      const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
-      const { FileWatcher } = await import('../src/discovery/watcher.js');
-      const runtime = new LoreRuntime(makeConfig({
+      const disabledRuntime = new LoreRuntime(makeConfig({
         refreshMode: 'watch',
         scip: { enabled: false } as any,
       }));
-
-      await runtime.start();
-      const lastCall = vi.mocked(FileWatcher).mock.calls.at(-1);
-      expect(lastCall?.[2]).not.toHaveProperty('scip');
-      expect(lastCall?.[2]?.onBaselineRebuild).toBeUndefined();
-
-      await runtime.shutdown();
-      stderrSpy.mockRestore();
+      await disabledRuntime.start();
+      expect((disabledRuntime.refresher as any).scip).toBeUndefined();
+      await disabledRuntime.shutdown();
     });
   });
 
   describe('start with refreshMode=poll', () => {
-    it('starts poller and sets refresher', async () => {
-      const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    it('starts LiveRefresher in poll mode after initial refresh', async () => {
       const runtime = new LoreRuntime(makeConfig({ refreshMode: 'poll' }));
       await runtime.start();
 
@@ -321,49 +298,10 @@ describe('LoreRuntime', () => {
       expect(mocks.indexBuilderRefresh.mock.invocationCallOrder[0])
         .toBeLessThan(mocks.pollerStart.mock.invocationCallOrder[0]!);
       expect(runtime.refresher).toBeDefined();
-      expect(stderrSpy).toHaveBeenCalledWith(
-        expect.stringContaining('poll mode started'),
-      );
 
       await runtime.shutdown();
       expect(mocks.pollerStop).toHaveBeenCalled();
       expect(runtime.refresher).toBeUndefined();
-      stderrSpy.mockRestore();
-    });
-
-    it('includes onBaselineRebuild when scip is configured', async () => {
-      const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
-      const { FilePoller } = await import('../src/discovery/poller.js');
-
-      const runtime = new LoreRuntime(makeConfig({
-        refreshMode: 'poll',
-        scip: { enabled: true, indexerPath: 'scip-typescript', args: [] } as any,
-      }));
-      await runtime.start();
-
-      const ctorCalls = vi.mocked(FilePoller).mock.calls;
-      const lastCall = ctorCalls[ctorCalls.length - 1];
-      expect(lastCall?.[2]?.onBaselineRebuild).toBeTypeOf('function');
-
-      await runtime.shutdown();
-      stderrSpy.mockRestore();
-    });
-
-    it('omits onBaselineRebuild when SCIP is disabled', async () => {
-      const stderrSpy = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
-      const { FilePoller } = await import('../src/discovery/poller.js');
-      const runtime = new LoreRuntime(makeConfig({
-        refreshMode: 'poll',
-        scip: { enabled: false } as any,
-      }));
-
-      await runtime.start();
-      const lastCall = vi.mocked(FilePoller).mock.calls.at(-1);
-      expect(lastCall?.[2]).not.toHaveProperty('scip');
-      expect(lastCall?.[2]?.onBaselineRebuild).toBeUndefined();
-
-      await runtime.shutdown();
-      stderrSpy.mockRestore();
     });
 
     it('rejects watch startup clearly when the initial baseline refresh fails', async () => {

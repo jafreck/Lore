@@ -40,7 +40,7 @@ describe('lore_graph toolDef', () => {
   it('has required fields', () => {
     expect(toolDef.name).toBe('lore_graph');
     expect(toolDef.description).toBeTruthy();
-    expect(toolDef.inputSchema.required).toContain('kind');
+    expect(toolDef.inputSchema.kind.safeParse(undefined).success).toBe(false);
   });
 });
 

@@ -108,6 +108,10 @@ export interface ParsedCliArgs {
   has(name: string): boolean;
   value(name: string): string | undefined;
   values(name: string): readonly string[];
+  /** Parse an integer option value (already schema-validated by `parseCliArgs`). */
+  int(name: string): number | undefined;
+  /** Parse a [0, 1] rate option value (already schema-validated by `parseCliArgs`). */
+  rate(name: string): number | undefined;
 }
 
 export class CliArgumentError extends Error {
@@ -383,12 +387,56 @@ export function parseCliArgs(
     }
   }
 
+  const getValue = (name: string): string | undefined => parsed.get(name)?.[0];
+
   return {
     command: typedCommand,
     raw: [...args],
     has: (name) => parsed.has(name),
-    value: (name) => parsed.get(name)?.[0],
+    value: getValue,
     values: (name) => parsed.get(name) ?? [],
+    int: (name) => parseOptionalInt(getValue(name), name),
+    rate: (name) => parseOptionalRate(getValue(name), name),
+  };
+}
+
+function parseOptionalInt(raw: string | undefined, name: string): number | undefined {
+  if (raw === undefined) return undefined;
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 0) {
+    throw new CliArgumentError(`${name} must be a non-negative integer`);
+  }
+  return value;
+}
+
+function parseOptionalRate(raw: string | undefined, name: string): number | undefined {
+  if (raw === undefined) return undefined;
+  const value = Number(raw);
+  if (!Number.isFinite(value) || value < 0 || value > 1) {
+    throw new CliArgumentError(`${name} must be a number from 0 to 1`);
+  }
+  return value;
+}
+
+/** Build the optional history configuration from `--history`, `--history-depth`, and `--history-all`. */
+export function historyOptionFromArgs(
+  args: CliArgSource,
+): { depth?: number; all?: boolean } | undefined {
+  const enabled = hasOption(args, '--history');
+  const all = hasOption(args, '--history-all');
+  const depthRaw = optionValue(args, '--history-depth');
+  let depth: number | undefined;
+  if (depthRaw !== undefined) {
+    const parsed = Number(depthRaw);
+    if (!Number.isInteger(parsed) || parsed <= 0) {
+      throw new CliArgumentError('--history-depth must be a positive integer');
+    }
+    depth = parsed;
+  }
+  if (!enabled && !all && depth === undefined) return undefined;
+  return {
+    ...(depth !== undefined && { depth }),
+    ...(all && { all: true }),
   };
 }
 
@@ -528,28 +576,25 @@ export function validationPolicyFromArgs(
   const thresholds: IndexCoverageThresholds = {};
   let hasNumericFlag = false;
   for (const [cliName, policyName, kind] of numericFlags) {
-    const raw = optionValue(args, cliName);
-    if (raw === undefined) continue;
-    const value = Number(raw);
-    const valid = kind === 'rate'
-      ? Number.isFinite(value) && value >= 0 && value <= 1
-      : Number.isInteger(value) && value >= 0;
-    if (!valid) {
-      throw new Error(`${cliName} must be ${kind === 'rate' ? 'a number from 0 to 1' : 'a non-negative integer'}`);
-    }
-    thresholds[policyName] = value;
+    const parsed = kind === 'rate'
+      ? (isParsedCliArgs(args) ? args.rate(cliName) : parseOptionalRate(optionValue(args, cliName), cliName))
+      : (isParsedCliArgs(args) ? args.int(cliName) : parseOptionalInt(optionValue(args, cliName), cliName));
+    if (parsed === undefined) continue;
+    thresholds[policyName] = parsed;
     hasNumericFlag = true;
   }
-  const maxBaselineAgeRaw = optionValue(args, '--max-baseline-age-seconds');
-  const maxDirtyFilesRaw = optionValue(args, '--max-dirty-files');
-  const maxBaselineAgeSeconds = parseOptionalNonNegativeInteger(maxBaselineAgeRaw, '--max-baseline-age-seconds');
-  const maxDirtyFiles = parseOptionalNonNegativeInteger(maxDirtyFilesRaw, '--max-dirty-files');
+  const maxBaselineAgeSeconds = isParsedCliArgs(args)
+    ? args.int('--max-baseline-age-seconds')
+    : parseOptionalInt(optionValue(args, '--max-baseline-age-seconds'), '--max-baseline-age-seconds');
+  const maxDirtyFiles = isParsedCliArgs(args)
+    ? args.int('--max-dirty-files')
+    : parseOptionalInt(optionValue(args, '--max-dirty-files'), '--max-dirty-files');
   const requested = options.always === true
     || profileRaw !== undefined
     || requiredGlobs.length > 0
     || hasNumericFlag
-    || maxBaselineAgeRaw !== undefined
-    || maxDirtyFilesRaw !== undefined;
+    || maxBaselineAgeSeconds !== undefined
+    || maxDirtyFiles !== undefined;
   if (!requested) return undefined;
 
   const includeGlobs = options.includeScope ? [...optionValues(args, '--include')] : [];
@@ -563,15 +608,6 @@ export function validationPolicyFromArgs(
     ...(maxBaselineAgeSeconds !== undefined && { maxBaselineAgeSeconds }),
     ...(maxDirtyFiles !== undefined && { maxDirtyFiles }),
   };
-}
-
-function parseOptionalNonNegativeInteger(raw: string | undefined, name: string): number | undefined {
-  if (raw === undefined) return undefined;
-  const value = Number(raw);
-  if (!Number.isInteger(value) || value < 0) {
-    throw new Error(`${name} must be a non-negative integer`);
-  }
-  return value;
 }
 /** Language-to-extension map derived from the walker registry to prevent drift. */
 export const LANG_TO_EXTS: Readonly<Record<string, readonly string[]>> = Object.freeze(

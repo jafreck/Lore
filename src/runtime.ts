@@ -175,100 +175,29 @@ export class LoreRuntime {
     }
 
     // ── Refresher (watch / poll) ─────────────────────────────────────────────
-    if (this.config.refreshMode === 'watch') {
-      const { FileWatcher } = await import('./discovery/watcher.js');
-      const { IndexBuilder } = await import('./indexer/index.js');
+    const refreshMode = this.config.refreshMode;
+    if (refreshMode === 'watch' || refreshMode === 'poll') {
+      const { LiveRefresher } = await import('./discovery/live-refresher.js');
       const cfg = this.config;
-      const embedder = this._embedder ?? undefined;
-      const scip = cfg.scip?.enabled ? cfg.scip : undefined;
-      const watcher = new FileWatcher(cfg.dbPath, cfg.walkerConfig, {
-        history: cfg.history,
-        lsp: cfg.lsp ?? undefined,
-        execution: cfg.execution,
+      const refresher = new LiveRefresher({
+        mode: refreshMode,
+        dbPath: cfg.dbPath,
+        walkerConfig: cfg.walkerConfig,
+        embedder: this._embedder ?? undefined,
         ...(cfg.embeddings !== undefined && { embeddings: cfg.embeddings }),
-        embedder,
-        onUpdate: async (changedFiles) => {
-          const builder = new IndexBuilder(cfg.dbPath, cfg.walkerConfig, embedder, {
-            history: cfg.history,
-            ...(cfg.embeddings !== undefined && { embeddings: cfg.embeddings }),
-            lsp: cfg.lsp ?? false,
-            scip: false,
-            execution: cfg.execution,
-            responseFileLimits: cfg.responseFileLimits,
-          });
-          await builder.update(changedFiles);
-        },
-        ...(scip && {
-          scip,
-          onBaselineRebuild: async () => {
-            const builder = new IndexBuilder(cfg.dbPath, cfg.walkerConfig, embedder, {
-              history: cfg.history,
-              ...(cfg.embeddings !== undefined && { embeddings: cfg.embeddings }),
-              ...(cfg.lsp && { lsp: cfg.lsp }),
-              scip,
-              execution: cfg.execution,
-              responseFileLimits: cfg.responseFileLimits,
-            });
-            await builder.baselineRebuild();
-          },
-        }),
+        history: cfg.history,
+        lsp: cfg.lsp,
+        scip: cfg.scip,
+        execution: cfg.execution,
+        responseFileLimits: cfg.responseFileLimits,
+        logger: this.log,
       });
-      watcher.start();
-      this._refresher = watcher;
-      this.log.startup('watch mode started', {
+      refresher.start();
+      this._refresher = refresher;
+      this.log.startup(`${refreshMode} mode started`, {
         rootDir: this.config.rootDir,
         embeddingEnabled: !!this._embedder,
       });
-      process.stderr.write(
-        JSON.stringify({ level: 'info', source: 'cli', message: 'watch mode started', rootDir: this.config.rootDir, embeddingEnabled: !!this._embedder }) + '\n',
-      );
-    } else if (this.config.refreshMode === 'poll') {
-      const { FilePoller } = await import('./discovery/poller.js');
-      const { IndexBuilder } = await import('./indexer/index.js');
-      const cfg = this.config;
-      const embedder = this._embedder ?? undefined;
-      const scip = cfg.scip?.enabled ? cfg.scip : undefined;
-      const poller = new FilePoller(cfg.dbPath, cfg.walkerConfig, {
-        history: cfg.history,
-        lsp: cfg.lsp ?? undefined,
-        execution: cfg.execution,
-        ...(cfg.embeddings !== undefined && { embeddings: cfg.embeddings }),
-        embedder,
-        onUpdate: async (changedFiles) => {
-          const builder = new IndexBuilder(cfg.dbPath, cfg.walkerConfig, embedder, {
-            history: cfg.history,
-            ...(cfg.embeddings !== undefined && { embeddings: cfg.embeddings }),
-            lsp: cfg.lsp ?? false,
-            scip: false,
-            execution: cfg.execution,
-            responseFileLimits: cfg.responseFileLimits,
-          });
-          await builder.update(changedFiles);
-        },
-        ...(scip && {
-          scip,
-          onBaselineRebuild: async () => {
-            const builder = new IndexBuilder(cfg.dbPath, cfg.walkerConfig, embedder, {
-              history: cfg.history,
-              ...(cfg.embeddings !== undefined && { embeddings: cfg.embeddings }),
-              ...(cfg.lsp && { lsp: cfg.lsp }),
-              scip,
-              execution: cfg.execution,
-              responseFileLimits: cfg.responseFileLimits,
-            });
-            await builder.baselineRebuild();
-          },
-        }),
-      });
-      poller.start();
-      this._refresher = poller;
-      this.log.startup('poll mode started', {
-        rootDir: this.config.rootDir,
-        embeddingEnabled: !!this._embedder,
-      });
-      process.stderr.write(
-        JSON.stringify({ level: 'info', source: 'cli', message: 'poll mode started', rootDir: this.config.rootDir, embeddingEnabled: !!this._embedder }) + '\n',
-      );
     }
   }
 

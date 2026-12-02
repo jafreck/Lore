@@ -7,9 +7,9 @@
  * traversals without additional round-trips.
  */
 
+import { z } from 'zod';
 import type { Database } from '../../db/read-only.js';
-import { getFileById } from '../../db/queries/files.js';
-import { getSymbolsByName } from '../../db/queries/symbols.js';
+import { hasTable } from '../../db/queries/helpers.js';
 import { semanticSearchSymbols } from '../../db/queries/semantic.js';
 import type { EmbeddingProvider } from '../../embeddings/embedder.js';
 import type { ResolutionMethod } from '../../resolution/resolution-method.js';
@@ -17,9 +17,96 @@ import {
   nullableStorageCharacterToPresentation,
   nullableStorageLineToPresentation,
 } from '../../source-coordinates.js';
-import { resolveIndexedFile } from '../path-resolution.js';
+import { resolveIndexedFile, resolveUniqueSymbol } from '../path-resolution.js';
+import { embedQuery } from '../query-embedding-cache.js';
 
 // ─── Tool definition ──────────────────────────────────────────────────────────
+
+const inputSchema = {
+  kind: z
+    .enum(['call', 'import', 'inheritance', 'type_dependency'])
+    .describe(
+      '"call" returns symbol → callee edges; "import" returns file → imported-file edges; ' +
+        '"inheritance" returns symbol → base-symbol edges; ' +
+        '"type_dependency" returns symbol → referenced-type edges.',
+    ),
+  source_id: z
+    .number()
+    .optional()
+    .describe(
+      'Optional. If provided, only edges whose source matches this id are returned (outbound edges).',
+    ),
+  source_name: z
+    .string()
+    .optional()
+    .describe(
+      'Optional. Symbol name (or file path for kind="import") to anchor outbound traversal without needing a prior lookup for source_id.',
+    ),
+  source_path: z
+    .string()
+    .optional()
+    .describe(
+      'Optional file path (repo-relative or absolute) to disambiguate `source_name` for symbol graphs.',
+    ),
+  target_id: z
+    .number()
+    .optional()
+    .describe(
+      'Optional. If provided, only edges whose target matches this id are returned (inbound edges). ' +
+        'For kind="call": find all callers of a symbol. For kind="import": find all importers of a file. ' +
+        'For kind="inheritance": find all classes that extend/implement a base. ' +
+        'For kind="type_dependency": find all symbols that reference a type.',
+    ),
+  target_name: z
+    .string()
+    .optional()
+    .describe(
+      'Optional. Symbol name (or file path for kind="import") to anchor inbound traversal without needing a prior lookup for target_id.',
+    ),
+  target_path: z
+    .string()
+    .optional()
+    .describe(
+      'Optional file path (repo-relative or absolute) to disambiguate `target_name` for symbol graphs.',
+    ),
+  depth: z
+    .number()
+    .int()
+    .min(1)
+    .max(5)
+    .optional()
+    .describe('Maximum transitive hop depth when anchored (1 = direct edges only, default 5, max 5).'),
+  compact: z
+    .boolean()
+    .optional()
+    .describe(
+      'If true, omit provenance fields (line, character, resolution_method, definition_path/line/character) ' +
+        'from edge records. IDs, names, hop, and call_kind/ref_kind are preserved. Default false.',
+    ),
+  branch: z.string().optional().describe('Optional branch name to filter edges by source branch.'),
+  mode: z
+    .enum(['structural', 'semantic'])
+    .optional()
+    .describe('Query mode. "structural" (default) returns edges only; "semantic" also returns related nodes.'),
+  query: z
+    .string()
+    .optional()
+    .describe(
+      'Natural-language text query for semantic mode (embedded automatically when a query-time embedder is available).',
+    ),
+  query_vector: z
+    .array(z.number())
+    .optional()
+    .describe('Precomputed embedding vector used by semantic mode to find related nodes.'),
+  semantic_limit: z
+    .number()
+    .optional()
+    .describe('Maximum semantic related nodes to evaluate (default min(limit, 20)).'),
+  semantic_max_distance: z
+    .number()
+    .optional()
+    .describe('Optional maximum embedding distance threshold for semantic matches.'),
+};
 
 export const toolDef = {
   name: 'lore_graph',
@@ -31,116 +118,14 @@ export const toolDef = {
     'Each stored edge includes its resolution provenance when compact=false; use that method to assess confidence. ' +
     'Set compact=true to omit provenance fields (line numbers, resolution details) and reduce token count. ' +
     'Optionally set mode="semantic" with `query` (natural-language text) or `query_vector` to retrieve semantically related symbols alongside edges.',
-  inputSchema: {
-    type: 'object',
-    properties: {
-      kind: {
-        type: 'string',
-        enum: ['call', 'import', 'inheritance', 'type_dependency'],
-        description:
-          '"call" returns symbol → callee edges; "import" returns file → imported-file edges; ' +
-          '"inheritance" returns symbol → base-symbol edges; ' +
-          '"type_dependency" returns symbol → referenced-type edges.',
-      },
-      source_id: {
-        type: 'number',
-        description:
-          'Optional. If provided, only edges whose source matches this id are returned (outbound edges).',
-      },
-      source_name: {
-        type: 'string',
-        description:
-          'Optional. Symbol name (or file path for kind="import") to anchor outbound traversal without needing a prior lookup for source_id.',
-      },
-      source_path: {
-        type: 'string',
-        description:
-          'Optional file path (repo-relative or absolute) to disambiguate `source_name` for symbol graphs.',
-      },
-      target_id: {
-        type: 'number',
-        description:
-          'Optional. If provided, only edges whose target matches this id are returned (inbound edges). ' +
-          'For kind="call": find all callers of a symbol. For kind="import": find all importers of a file. ' +
-          'For kind="inheritance": find all classes that extend/implement a base. ' +
-          'For kind="type_dependency": find all symbols that reference a type.',
-      },
-      target_name: {
-        type: 'string',
-        description:
-          'Optional. Symbol name (or file path for kind="import") to anchor inbound traversal without needing a prior lookup for target_id.',
-      },
-      target_path: {
-        type: 'string',
-        description:
-          'Optional file path (repo-relative or absolute) to disambiguate `target_name` for symbol graphs.',
-      },
-      depth: {
-        type: 'integer',
-        minimum: 1,
-        maximum: 5,
-        description:
-          'Maximum transitive hop depth when anchored (1 = direct edges only, default 5, max 5).',
-      },
-      compact: {
-        type: 'boolean',
-        description:
-          'If true, omit provenance fields (line, character, resolution_method, definition_path/line/character) ' +
-          'from edge records. IDs, names, hop, and call_kind/ref_kind are preserved. Default false.',
-      },
-      branch: {
-        type: 'string',
-        description: 'Optional branch name to filter edges by source branch.',
-      },
-      mode: {
-        type: 'string',
-        enum: ['structural', 'semantic'],
-        description: 'Query mode. "structural" (default) returns edges only; "semantic" also returns related nodes.',
-      },
-      query: {
-        type: 'string',
-        description: 'Natural-language text query for semantic mode (embedded automatically when a query-time embedder is available).',
-      },
-      query_vector: {
-        type: 'array',
-        items: { type: 'number' },
-        description: 'Precomputed embedding vector used by semantic mode to find related nodes.',
-      },
-      semantic_limit: {
-        type: 'number',
-        description: 'Maximum semantic related nodes to evaluate (default min(limit, 20)).',
-      },
-      semantic_max_distance: {
-        type: 'number',
-        description: 'Optional maximum embedding distance threshold for semantic matches.',
-      },
-    },
-    required: ['kind'],
-  },
+  inputSchema,
 } as const;
 
 // ─── Handler ──────────────────────────────────────────────────────────────────
 
 type GraphKind = 'call' | 'import' | 'inheritance' | 'type_dependency';
 
-export interface GraphArgs {
-  kind: GraphKind;
-  source_id?: number;
-  source_name?: string;
-  source_path?: string;
-  target_id?: number;
-  target_name?: string;
-  target_path?: string;
-  depth?: number;
-
-  compact?: boolean;
-  branch?: string;
-  mode?: 'structural' | 'semantic';
-  query?: string;
-  query_vector?: number[];
-  semantic_limit?: number;
-  semantic_max_distance?: number;
-}
+export type GraphArgs = z.infer<z.ZodObject<typeof inputSchema>>;
 
 export interface GraphEdge {
   source_id: number | null;
@@ -194,15 +179,6 @@ export interface GraphSemanticNode {
   score: number;
   kind: string;
   file_path?: string;
-}
-
-function hasVirtualTable(db: Database.Database, name: string): boolean {
-  const row = db
-    .prepare(
-      "SELECT 1 AS present FROM sqlite_master WHERE type IN ('table', 'virtual table') AND name = ? LIMIT 1",
-    )
-    .get(name) as { present: number } | undefined;
-  return row?.present === 1;
 }
 
 function getStructuralEdges(
@@ -451,27 +427,16 @@ function resolveAnchorId(
     return file.id;
   }
 
-  let symbols = getSymbolsByName(db, trimmedName, { branch, matchMode: 'exact' });
-  if (anchorPath?.trim()) {
-    const file = resolveIndexedFile(db, anchorPath, branch);
-    symbols = file ? symbols.filter((s) => s.file_id === file.id) : [];
-  }
-  if (symbols.length === 0) {
-    const pathHint = anchorPath ? ` in "${anchorPath}"` : '';
-    throw new Error(`No symbol found matching ${role}_name "${trimmedName}"${pathHint}`);
-  }
-  if (symbols.length > 1) {
-    const candidates = symbols.slice(0, 10).map((s) => ({
-      id: s.id,
-      name: s.name,
-      kind: s.kind,
-      file: getFileById(db, s.file_id, branch)?.path ?? '',
-    }));
-    throw new Error(
-      `Ambiguous ${role}_name "${trimmedName}" (${symbols.length} matches). Provide \`${role}_path\` or \`${role}_id\` to disambiguate. Candidates: ${JSON.stringify(candidates)}`,
-    );
-  }
-  return symbols[0]!.id;
+  const pathHint = anchorPath ? ` in "${anchorPath}"` : '';
+  const symbol = resolveUniqueSymbol(db, {
+    name: trimmedName,
+    path: anchorPath,
+    branch,
+    notFoundMessage: `No symbol found matching ${role}_name "${trimmedName}"${pathHint}`,
+    ambiguousMessage: (count, candidates) =>
+      `Ambiguous ${role}_name "${trimmedName}" (${count} matches). Provide \`${role}_path\` or \`${role}_id\` to disambiguate. Candidates: ${JSON.stringify(candidates)}`,
+  });
+  return symbol.id;
 }
 
 const INTERNAL_LIMIT = 1000;
@@ -490,8 +455,8 @@ export async function handler(
     && embedder
   ) {
     try {
-      const [queryVector] = await embedder.embed([args.query.trim()]);
-      if (queryVector && queryVector.length > 0) {
+      const queryVector = await embedQuery(embedder, args.query.trim());
+      if (queryVector) {
         effectiveArgs = { ...args, query_vector: queryVector };
       }
     } catch {
@@ -614,7 +579,7 @@ function finishResult(
     };
   }
 
-  if (!hasVirtualTable(db, 'symbol_embeddings')) {
+  if (!hasTable(db, 'symbol_embeddings')) {
     return {
       edges: finalEdges,
       semantic_nodes: [],
