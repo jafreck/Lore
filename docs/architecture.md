@@ -32,8 +32,8 @@ indexing, and serving internals.
     `requireExecutedCompilerDiagnostics` for strict C/C++ certification.
 
 The source index consists of persisted snapshots plus SCIP and LSP facts. There
-is no tree-sitter source extractor, documentation index, dependency-declaration
-crawler, or active complexity-metrics extractor.
+is no tree-sitter source extractor, documentation index, or
+dependency-declaration crawler.
 
 ## SQLite schema v3
 
@@ -73,16 +73,17 @@ startup.
 | Edges | `symbol_refs`, `type_refs`, `symbol_relationships` | Calls, type use, inheritance/implementation, target IDs, coordinates, and resolution provenance |
 | Imports | `file_imports`, `external_deps` | Raw imports/includes, internal file targets, and external package classification |
 | Visibility | `baseline_generations`, `dirty_files` | Branch promotion pointers and path-level overlay selectors |
-| Derived | `symbols_fts`, `reverse_deps` | FTS5 symbol retrieval and file-level reverse dependencies |
+| Derived | `symbols_fts`, `reverse_deps`, `symbol_metrics` | FTS5 symbol retrieval (with doc comments and split identifier tokens), file-level reverse dependencies, and per-symbol complexity metrics |
 | Provenance | `index_runs`, `indexer_runs`, `lore_meta` | Run status, provider attempts, configuration, generation, model, and compdb details |
 | Git | `commits`, `commit_files`, `commit_refs` | Commit metadata, touched-file statistics, and branch/tag refs |
 | Optional vectors | `symbol_embeddings`, `symbol_semantic_embeddings`, `commit_embeddings` | `sqlite-vec` tables created after an embedding provider reports dimensions |
 | Other public storage | `symbol_summaries`, `modules`, `file_modules` | Caller-ingested summaries and optional module mappings |
 
-`annotations`, `symbol_metrics`, and `external_symbols` remain schema/query
-surfaces, but the active pipeline does not populate them. Exact symbol lookup
-can read existing `external_symbols` rows. `IndexBuilder.ingestSummary()` writes
-`symbol_summaries` and, when configured, `symbol_semantic_embeddings`.
+`annotations` and `external_symbols` remain schema/query surfaces, but the active
+pipeline does not populate them. Exact symbol lookup can read existing
+`external_symbols` rows. `MetricsStage` populates `symbol_metrics` from
+persisted source snapshots, spans, and signatures. `IndexBuilder.ingestSummary()`
+writes `symbol_summaries` and, when configured, `symbol_semantic_embeddings`.
 
 ## Effective and staging views
 
@@ -166,6 +167,7 @@ ScipIndexerStage
     → [LspEnrichmentStage + git-history]
     → symbol-resolution
     → ReverseDepsStage
+    → MetricsStage
     → EmbeddingStage
     → FtsRefreshStage
     → optional validation
@@ -186,8 +188,9 @@ an entry in the active builder pipeline.
 | Git history | When requested, upsert commits, per-file change statistics, refs, and the ingestion watermark concurrently with LSP enrichment. |
 | Symbol resolution | Reconcile effective targets, then resolve still-unresolved call, type, and relationship edges. |
 | `ReverseDepsStage` | Build candidate reverse dependencies for baselines or refresh outgoing and inbound rows for affected overlay paths. |
-| `EmbeddingStage` | When a provider exists, embed eligible effective symbols and optional commit messages; overlay work deletes hidden IDs and hashes inputs to skip unchanged text. |
-| `FtsRefreshStage` | Insert candidate FTS rows for a baseline or replace only stale/changed overlay symbol rows. |
+| `MetricsStage` | Compute deterministic `line_count`, `param_count`, `cyclomatic`, and `max_nesting` for callable symbols from persisted source snapshots, spans, and signatures. |
+| `EmbeddingStage` | When a provider exists, embed eligible effective symbols (kind, name, signature, type, and doc comment) and optional commit messages; overlay work deletes hidden IDs and hashes inputs to skip unchanged text. |
+| `FtsRefreshStage` | Insert candidate FTS rows (including `doc_comment` and camelCase/snake_case split identifier tokens) for a baseline or replace only stale/changed overlay symbol rows. |
 
 ## Data-source roles
 
@@ -491,12 +494,11 @@ Current serving limits:
 - Exact `lore_lookup` can return pre-existing `external_symbols`; indexing does
     not create them. `--index-deps` does not activate a crawler; it only adds
     TypeScript to active LSP-enrichment server selection.
-- `lore_metrics` is not registered and the pipeline does not populate
-    `symbol_metrics`.
-- `lore_diff` depends on `is_exported = 1` data and requires two indexed
-    branches. Active SCIP/LSP ingestion does not populate `is_exported`, so
-    ordinary indexes can return no rows unless another producer supplies that
-    metadata.
+- `lore_metrics` is not yet registered on the MCP server, though `MetricsStage`
+    populates `symbol_metrics`.
+- `lore_diff` defaults to `exported_only: true` (`is_exported = 1`, populated by
+    SCIP and LSP indexing) and accepts `exported_only: false` to compare all
+    symbols across two indexed branches.
 - `lore_dependents` traverses callers, importers, and subclasses. Type-reference
     results are direct references to the requested symbol or symbols in the
     requested file; they are not recursively expanded.

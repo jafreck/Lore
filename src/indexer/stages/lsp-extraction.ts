@@ -47,6 +47,10 @@ import {
   extractPreprocessorMacros,
   getLanguageSupplementProvider,
 } from './lsp-language-supplements.js';
+import {
+  collectFileExplicitExports,
+  inferIsExported,
+} from './export-detection.js';
 
 export { mapLspSymbolKind, extractPreprocessorMacros };
 
@@ -192,8 +196,8 @@ export class LspExtractionStage implements PipelineStage {
     const coordinator = new LspEnrichmentCoordinator(lspSettings, rootDir);
 
     const insertSymbol = db.prepare(
-      `INSERT INTO symbols (file_id, name, kind, start_line, start_character, end_line, end_character, selection_line, selection_character, signature, doc_comment, resolved_type_signature, resolved_return_type, definition_uri, definition_path, parent_symbol_id, layer, generation)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO symbols (file_id, name, kind, start_line, start_character, end_line, end_character, selection_line, selection_character, signature, doc_comment, resolved_type_signature, resolved_return_type, definition_uri, definition_path, is_exported, parent_symbol_id, layer, generation)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     const insertCallRef = db.prepare(
       `INSERT INTO symbol_refs (caller_id, file_id, callee_id, callee_name, call_line, call_character, call_kind, resolution_method, resolved_type_signature, resolved_return_type, definition_uri, definition_path, definition_line, definition_character, layer, generation)
@@ -302,6 +306,8 @@ export class LspExtractionStage implements PipelineStage {
         const mutableExisting = [...existing];
         const existingById = new Map(existing.map((symbol) => [symbol.id, symbol]));
         const definitionUri = pathToFileURL(file.path).toString();
+        const fileSourceLines = file.source.split('\n');
+        const explicitExports = collectFileExplicitExports(file.language, file.source);
 
         db.transaction(() => {
           for (const candidate of file.candidates) {
@@ -349,6 +355,19 @@ export class LspExtractionStage implements PipelineStage {
             }
 
             const signature = candidate.signature;
+            const isExported = inferIsExported({
+              language: file.language,
+              name: candidate.name,
+              kind: candidate.kind,
+              parentSymbolId: parentId,
+              sourceLine:
+                fileSourceLines[candidate.range.startLine]
+                ?? (candidate.selectionLine !== null ? fileSourceLines[candidate.selectionLine] : undefined)
+                ?? '',
+              signature,
+              filePath: file.path,
+              explicitExports,
+            });
             const result = insertSymbol.run(
               file.fileId,
               candidate.name,
@@ -365,6 +384,7 @@ export class LspExtractionStage implements PipelineStage {
               signature ? extractReturnType(signature) : null,
               definitionUri,
               file.path,
+              isExported,
               parentId,
               layer,
               generation,

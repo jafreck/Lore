@@ -91,7 +91,9 @@ function assertCompatibleEmbeddingMetadata(
 interface SymbolRow {
   id: number;
   name: string;
+  kind: string;
   signature: string | null;
+  doc_comment: string | null;
   resolved_type_signature: string | null;
   resolved_return_type: string | null;
 }
@@ -108,11 +110,12 @@ async function embedStructural(
   ensureEmbeddingHashColumn(db, 'symbol_embeddings');
 
   const baseQuery =
-    `SELECT id, name, signature, resolved_type_signature, resolved_return_type
+    `SELECT id, name, kind, signature, doc_comment, resolved_type_signature, resolved_return_type
      FROM effective_symbols
      WHERE (signature IS NOT NULL
         OR resolved_type_signature IS NOT NULL
-        OR resolved_return_type IS NOT NULL)`;
+        OR resolved_return_type IS NOT NULL
+        OR (doc_comment IS NOT NULL AND length(trim(doc_comment)) > 0))`;
 
   let symbols: SymbolRow[];
 
@@ -171,7 +174,9 @@ async function embedStructural(
   for (const sym of symbols) {
     const text = buildStructuralEmbeddingText({
       name: sym.name,
+      kind: sym.kind,
       signature: sym.signature,
+      docComment: sym.doc_comment,
       resolvedTypeSignature: sym.resolved_type_signature,
       resolvedReturnType: sym.resolved_return_type,
     });

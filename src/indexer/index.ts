@@ -84,6 +84,7 @@ import {
   EmbeddingStage,
   FtsRefreshStage,
   ReverseDepsStage,
+  MetricsStage,
 } from './stages/index.js';
 import {
   applyBaselinePromotion,
@@ -462,6 +463,7 @@ export class IndexBuilder {
       [new LspEnrichmentStage(), historyStage()],
       resolutionStage(),
       new ReverseDepsStage(),
+      new MetricsStage(),
       new EmbeddingStage(),
       new FtsRefreshStage(),
     );

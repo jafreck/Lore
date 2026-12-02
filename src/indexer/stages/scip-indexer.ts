@@ -97,6 +97,10 @@ import {
   inferLoreLanguage,
   materializeVirtualDispatch,
 } from './scip-helpers/ingest.js';
+import {
+  collectFileExplicitExports,
+  inferIsExported,
+} from './export-detection.js';
 import { CSourceSpanResolver } from './scip-helpers/source-spans.js';
 import { recoverCHeaderDeclarations, type DeclarationRecoveryDiagnostics } from './scip-helpers/declarations.js';
 import { normalizeScipDocumentPositions } from '../../scip/source-position.js';
@@ -555,8 +559,8 @@ export class ScipIndexerStage implements PipelineStage {
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     const insertSymbol = db.prepare(
-      `INSERT INTO symbols (file_id, name, kind, start_line, start_character, end_line, end_character, selection_line, selection_character, signature, doc_comment, resolved_type_signature, resolved_return_type, definition_uri, definition_path, parent_symbol_id, layer, generation)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      `INSERT INTO symbols (file_id, name, kind, start_line, start_character, end_line, end_character, selection_line, selection_character, signature, doc_comment, resolved_type_signature, resolved_return_type, definition_uri, definition_path, is_exported, parent_symbol_id, layer, generation)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     const insertImport = db.prepare(
       `INSERT INTO file_imports
@@ -764,6 +768,8 @@ export class ScipIndexerStage implements PipelineStage {
         const insertableSymbols = doc.symbols
           .filter(si => si.symbol && !si.symbol.startsWith('local ') && docDefs.has(si.symbol))
           .sort((a, b) => descriptorDepth(a.symbol) - descriptorDepth(b.symbol));
+        const sourceLines = source.split('\n');
+        const explicitExports = collectFileExplicitExports(loreLang, source);
 
         for (const symInfo of insertableSymbols) {
           const defLoc = docDefs.get(symInfo.symbol)!;
@@ -850,6 +856,18 @@ export class ScipIndexerStage implements PipelineStage {
             }
           }
 
+          const isExported = inferIsExported({
+            language: loreLang,
+            name,
+            kind,
+            parentSymbolId: parentLoreId,
+            sourceLine: sourceLines[symbolStartLine] ?? sourceLines[defLoc.line] ?? '',
+            signature,
+            isForwardDeclaration: isForwardDef,
+            filePath: absPath,
+            explicitExports,
+          });
+
           const info = insertSymbol.run(
             fileId, name, kind,
             symbolStartLine, defLoc.startCharacter,
@@ -857,6 +875,7 @@ export class ScipIndexerStage implements PipelineStage {
             defLoc.line, defLoc.character,
             signature || null, docComment,
             resolvedTypeSig, resolvedReturnType, definitionUri, defPath,
+            isExported,
             parentLoreId,
             layer, generation,
           ) as { lastInsertRowid: number | bigint };

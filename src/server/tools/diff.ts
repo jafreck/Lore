@@ -13,9 +13,9 @@ import { toIndexedPathPrefix } from '../path-resolution.js';
 export const toolDef = {
   name: 'lore_diff',
   description:
-    'Compare exported symbols between two indexed branches. ' +
-    'Returns added, removed, and changed (signature-different) symbols marked `is_exported = 1`. ' +
-    'Current SCIP/LSP ingestion does not populate export metadata, so indexes without another metadata producer may return no rows.',
+    'Compare symbols between two indexed branches. ' +
+    'Returns added, removed, and signature-changed symbols. By default compares exported symbols (`is_exported = 1`, populated by SCIP/LSP indexing); ' +
+    'set `exported_only: false` to compare all symbols across branches.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -30,11 +30,15 @@ export const toolDef = {
       },
       path_prefix: {
         type: 'string',
-        description: 'Limit results to files whose path starts with this prefix.',
+        description: 'Limit results to files whose path starts with this prefix (repo-relative or absolute).',
       },
       kind: {
         type: 'string',
         description: 'Limit results to symbols of this kind (e.g. "function", "class").',
+      },
+      exported_only: {
+        type: 'boolean',
+        description: 'When true (default), compare only exported symbols (`is_exported = 1`). Set false to compare all symbols.',
       },
       limit: {
         type: 'integer',
@@ -54,6 +58,7 @@ export interface DiffArgs {
   new_branch?: string;
   path_prefix?: string;
   kind?: string;
+  exported_only?: boolean;
   limit?: number;
 }
 
@@ -126,6 +131,9 @@ export function handler(db: Database.Database, args: DiffArgs): DiffResult {
   const filters = filterClauses.join(' ');
   const changedFilters = changedFilterClauses.join(' ');
 
+  const exportedOnly = args.exported_only ?? true;
+  const exportedClause = exportedOnly ? 'WHERE s.is_exported = 1' : '';
+
   // CTE that ranks overloaded symbols by ordinal position within each
   // (name, kind, file) group so that line-shift noise is eliminated.
   const rankedCte = `WITH ranked AS (
@@ -134,7 +142,7 @@ export function handler(db: Database.Database, args: DiffArgs): DiffResult {
            ROW_NUMBER() OVER (PARTITION BY s.name, s.kind, s.file_id ORDER BY s.start_line) AS ordinal
     FROM effective_symbols s
     JOIN effective_files f ON f.id = s.file_id
-    WHERE s.is_exported = 1
+    ${exportedClause}
   )`;
 
   // ── True total counts (before truncation) ─────────────────────────────────

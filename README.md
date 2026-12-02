@@ -20,9 +20,8 @@ state through 11 MCP tools over stdio.
 
 Lore is an index, not a compiler or source-search replacement. Structural facts
 come from SCIP and LSP. There is no tree-sitter fallback, documentation corpus,
-dependency-declaration crawler, or active complexity-metrics extractor. A file
-can be snapshotted without receiving symbols when no usable structural provider
-is available.
+or dependency-declaration crawler. A file can be snapshotted without receiving
+symbols when no usable structural provider is available.
 
 See [docs/architecture.md](docs/architecture.md) for internals and
 [docs/execution-trust.md](docs/execution-trust.md) before enabling processes for
@@ -170,7 +169,7 @@ The active order for build, reconciliation, and overlay runs is:
 ```
 ScipIndexerStage → FileDiscoveryStage → LspExtractionStage
   → ImportResolutionStage → [LspEnrichmentStage + git-history]
-  → symbol-resolution → ReverseDepsStage
+  → symbol-resolution → ReverseDepsStage → MetricsStage
   → EmbeddingStage → FtsRefreshStage
   → optional validation → baseline promotion
 ```
@@ -480,16 +479,14 @@ Current limits:
   against the live checkout and can differ from the stored snapshot.
 - Exact lookup may read existing `external_symbols`, but indexing does not
   create them. `--index-deps` does not populate dependency APIs.
-- `lore_metrics` is not registered, and indexing does not populate
-  `symbol_metrics` or annotations.
+- `lore_metrics` is not yet registered as an MCP tool (complexity metrics are
+  populated in `symbol_metrics` by `MetricsStage`).
 - Graph traversal is capped at five hops and 1,000 total edges. Dependent
   traversal uses five hops and a 1,000-row query cap for each dependent
   category. Cohesion and structure inspect at most 10,000 relevant edges.
 - Branch comparison requires both branches to have effective indexed data.
-  `lore_diff` only compares symbols marked `is_exported = 1`; active SCIP and
-  LSP ingestion do not currently populate that flag, so ordinary indexes can
-  legitimately produce no diff rows unless export metadata was supplied by
-  another producer.
+  `lore_diff` compares exported symbols (`is_exported = 1`, populated by SCIP
+  and LSP indexing) by default, or all symbols when `exported_only: false`.
 - `lore_dependents` traverses callers, importers, and inheritance relationships
   up to five hops. Its `type_references` list contains only direct references to
   the target symbol (or symbols in the target file).

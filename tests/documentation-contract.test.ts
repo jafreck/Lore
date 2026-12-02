@@ -197,7 +197,7 @@ describe('documentation contracts', () => {
     expect(diff.description).toContain('is_exported = 1');
     expect(readme).toMatch(/indexed path \(repo-relative or absolute\) or `symbol_id`/iu);
     expect(readme).toMatch(/direct type references/iu);
-    expect(readme).toMatch(/do not currently populate that flag/iu);
+    expect(readme).toMatch(/exported_only: false/iu);
     expect(executionTrust).toMatch(/not a universal Git, network, or\s+filesystem-read sandbox/iu);
   });
 });

@@ -199,6 +199,7 @@ export {
   FileDiscoveryStage,
   ImportResolutionStage,
   LspEnrichmentStage,
+  MetricsStage,
   EmbeddingStage,
 } from './indexer/stages/index.js';
 
