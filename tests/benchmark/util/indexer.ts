@@ -74,7 +74,6 @@ export async function indexRepo(
   try {
     const builder = new IndexBuilder(dbPath, walkerConfig, embedder, {
       history: { depth: historyDepth },
-      indexDependencies: false,
       scip,
       lsp,
       execution: {

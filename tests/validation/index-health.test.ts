@@ -3,13 +3,13 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import Database from 'better-sqlite3';
+import { openDb } from '../../src/db/schema.js';
+import { CURRENT_LORE_SCHEMA_VERSION } from '../../src/db/schema-info.js';
 import {
   beginIndexRun,
-  CURRENT_LORE_SCHEMA_VERSION,
   finishIndexRun,
-  openDb,
   recordIndexerRun,
-} from '../../src/db/schema.js';
+} from '../../src/db/index-runs.js';
 import { IndexBuilder } from '../../src/indexer/index.js';
 import { resolveEffectiveLspSettings } from '../../src/lsp/config.js';
 import { resolveEffectiveScipSettings } from '../../src/scip/config.js';

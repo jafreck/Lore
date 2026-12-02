@@ -31,7 +31,6 @@ describe('IndexPipeline', () => {
       embedder: null,
       log,
       files: [],
-      indexDependencies: false,
       history: false,
       staleSymbolIds: [],
       changedSourcePaths: [],

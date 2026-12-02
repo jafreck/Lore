@@ -8,7 +8,7 @@
  */
 
 import Database from 'better-sqlite3';
-import { resetEffectiveViewsCache } from './read-only.js';
+import { resetEffectiveViewsCache } from './queries/helpers.js';
 import {
   assertLoreSchemaCompatible,
   CURRENT_LORE_SCHEMA_VERSION,
@@ -20,12 +20,6 @@ import {
 
 // Re-export the Database type so callers don't need to import better-sqlite3.
 export type { Database };
-
-// Re-export everything from submodules for backward compatibility.
-export * from './meta.js';
-export * from './index-runs.js';
-export * from './schema-info.js';
-export { createVec0Tables } from './vec.js';
 
 // ─── DDL ─────────────────────────────────────────────────────────────────────
 

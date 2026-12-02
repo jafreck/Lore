@@ -32,7 +32,6 @@ function makeCtx(overrides?: Partial<PipelineContext>): PipelineContext {
     embedder: null,
     log: initLogger({ level: LogLevel.SILENT }),
     files: [],
-    indexDependencies: false,
     history: false,
     staleSymbolIds: [],
     changedSourcePaths: [],

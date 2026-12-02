@@ -16,7 +16,7 @@ import {
   type CommitRow,
   type CommitFileRow,
   type CommitRefRow,
-} from '../../db/read-only.js';
+} from '../../db/queries/commits.js';
 import type { EmbeddingProvider } from '../../embeddings/embedder.js';
 import { getIndexRootDir, isAbsoluteLikePath, toRepoRelativePath } from '../path-resolution.js';
 

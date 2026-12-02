@@ -27,8 +27,6 @@ export interface WatcherOptions {
   debounceMs?: number;
   /** Whether to refresh git history during update cycles. */
   history?: boolean | { depth?: number; all?: boolean };
-  /** Whether to include dependency indexing during update cycles. */
-  indexDependencies?: boolean;
   /** Effective LSP settings forwarded to update cycles. */
   lsp?: EffectiveLspSettings;
   /** Effective SCIP settings forwarded to update cycles. */
@@ -86,7 +84,6 @@ export class FileWatcher {
   private readonly debounceMs: number;
   private readonly enabled: boolean;
   private readonly history: boolean | { depth?: number; all?: boolean };
-  private readonly indexDependencies: boolean;
   private readonly lsp: EffectiveLspSettings | undefined;
   private readonly scip: EffectiveScipSettings | undefined;
   private readonly execution: IndexExecutionOptions | undefined;
@@ -110,7 +107,6 @@ export class FileWatcher {
     this.debounceMs = options.debounceMs ?? 300;
     this.enabled = options.enabled ?? true;
     this.history = options.history ?? false;
-    this.indexDependencies = options.indexDependencies ?? false;
     this.lsp = options.lsp;
     this.scip = options.scip?.enabled ? options.scip : undefined;
     this.execution = options.execution;
@@ -125,7 +121,6 @@ export class FileWatcher {
         walkerConfig: this.walkerConfig,
         embedder: this.embedder,
         history: this.history,
-        indexDependencies: this.indexDependencies,
         lsp: this.lsp,
         scip: this.scip,
         execution: this.execution,
@@ -141,21 +136,6 @@ export class FileWatcher {
   start(): void {
     if (!this.enabled || this.watcher) return;
     this.stopped = false;
-
-    // `recursive: true` is supported on macOS, Windows, and Linux (Node >= 19.1).
-    // On older Linux kernels/Node versions, subdirectory changes won't trigger events.
-    if (process.platform === 'linux') {
-      const [major] = process.versions.node.split('.').map(Number);
-      if (major !== undefined && major < 19) {
-        process.stderr.write(
-          JSON.stringify({
-            level: 'warn',
-            source: 'FileWatcher',
-            message: `fs.watch recursive option is not supported on Linux with Node ${process.versions.node}; subdirectory changes will not be detected`,
-          }) + '\n',
-        );
-      }
-    }
 
     this.watcher = fs.watch(
       this.walkerConfig.rootDir,
@@ -223,7 +203,6 @@ export class FileWatcher {
         } else {
           const builder = new IndexBuilder(this.dbPath, this.walkerConfig, this.embedder, {
             history: this.history,
-            ...(this.indexDependencies && { indexDependencies: true }),
             ...(this.embeddings !== undefined && { embeddings: this.embeddings }),
             lsp: this.lsp ?? false,
             scip: false,

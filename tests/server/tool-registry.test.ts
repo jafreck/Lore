@@ -211,7 +211,6 @@ describe('registerTools', () => {
 
     const deps: ToolDependencies = {
       db,
-      dbPath: ':memory:',
       logger: {
         toolCall: () => {},
         info: () => {},
@@ -255,7 +254,6 @@ describe('registerTools', () => {
 
     const deps: ToolDependencies = {
       db,
-      dbPath: ':memory:',
       logger: {
         toolCall: () => {},
         info: () => {},
@@ -303,7 +301,6 @@ describe('registerTools', () => {
 
     const deps: ToolDependencies = {
       db,
-      dbPath: ':memory:',
       logger: {
         toolCall: () => {},
         info: () => {},
@@ -352,7 +349,6 @@ describe('registerTools', () => {
 
     const deps: ToolDependencies = {
       db,
-      dbPath: ':memory:',
       logger: {
         toolCall: (entry: any) => { if (entry.status === 'error') loggedErrors.push(entry); },
         info: () => {},
@@ -391,7 +387,6 @@ describe('registerTools', () => {
 
     const deps: ToolDependencies = {
       db,
-      dbPath: ':memory:',
       logger: { toolCall: () => {}, info: () => {}, warn: () => {}, error: () => {}, debug: () => {}, close: () => {}, indexing: () => {} } as any,
     };
 

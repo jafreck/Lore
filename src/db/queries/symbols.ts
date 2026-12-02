@@ -122,13 +122,6 @@ export interface ExternalSymbolRow {
 
 // ─── Private helpers ──────────────────────────────────────────────────────────
 
-function normalizeSymbolLookupOptions(branchOrOptions?: string | SymbolLookupOptions): SymbolLookupOptions {
-  if (typeof branchOrOptions === 'string') {
-    return { branch: branchOrOptions };
-  }
-  return branchOrOptions ?? {};
-}
-
 function buildNameMatch(name: string, mode: SymbolMatchMode): { clause: string; value: string } {
   if (mode === 'prefix') {
     return { clause: `s.name LIKE ? ESCAPE '\\' COLLATE NOCASE`, value: `${escapeLikeWildcards(name)}%` };
@@ -270,14 +263,11 @@ export function resolveSymbolRangeByName(
 }
 
 /** Fetch all symbols whose name matches the given string using the requested match mode. */
-export function getSymbolsByName(db: Database.Database, name: string, branch?: string): SymbolRow[];
-export function getSymbolsByName(db: Database.Database, name: string, options?: SymbolLookupOptions): SymbolRow[];
 export function getSymbolsByName(
   db: Database.Database,
   name: string,
-  branchOrOptions?: string | SymbolLookupOptions,
+  options: SymbolLookupOptions = {},
 ): SymbolRow[] {
-  const options = normalizeSymbolLookupOptions(branchOrOptions);
   const matchMode = options.matchMode ?? 'exact';
   const { clause, value } = buildNameMatch(name, matchMode);
   const where: string[] = [clause];
@@ -297,16 +287,10 @@ export function getSymbolsByName(
 }
 
 /** Return symbols with optional filters and pagination controls. */
-export function listSymbols(db: Database.Database, limit?: number, branch?: string): SymbolRow[];
-export function listSymbols(db: Database.Database, options?: ListSymbolsOptions): SymbolRow[];
 export function listSymbols(
   db: Database.Database,
-  limitOrOptions: number | ListSymbolsOptions = 100,
-  branch?: string,
+  options: ListSymbolsOptions = {},
 ): SymbolRow[] {
-  const options: ListSymbolsOptions = typeof limitOrOptions === 'number'
-    ? { limit: limitOrOptions, branch }
-    : (limitOrOptions ?? {});
   const where: string[] = [];
   const params: Array<string | number> = [];
   applySymbolFilters(where, params, options);

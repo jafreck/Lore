@@ -46,8 +46,6 @@ export interface RuntimeConfig {
   execution?: IndexExecutionOptions;
   /** Git history ingestion policy. */
   history: boolean | { depth?: number; all?: boolean };
-  /** Legacy dependency-indexing option; the active pipeline has no crawler. */
-  indexDependencies: boolean;
   /** Compilation response-file budgets retained across live refresh cycles. */
   responseFileLimits?: Partial<ResponseFileLimits>;
   /** Refresh mode: `'none'` (one-shot), `'watch'`, or `'poll'`. */
@@ -154,7 +152,6 @@ export class LoreRuntime {
         this._embedder ?? undefined,
         {
           history: cfg.history,
-          ...(cfg.indexDependencies && { indexDependencies: true }),
           ...(cfg.embeddings !== undefined && { embeddings: cfg.embeddings }),
           lsp: cfg.lsp ?? false,
           scip: cfg.scip ?? false,
@@ -186,7 +183,6 @@ export class LoreRuntime {
       const scip = cfg.scip?.enabled ? cfg.scip : undefined;
       const watcher = new FileWatcher(cfg.dbPath, cfg.walkerConfig, {
         history: cfg.history,
-        indexDependencies: cfg.indexDependencies,
         lsp: cfg.lsp ?? undefined,
         execution: cfg.execution,
         ...(cfg.embeddings !== undefined && { embeddings: cfg.embeddings }),
@@ -194,7 +190,6 @@ export class LoreRuntime {
         onUpdate: async (changedFiles) => {
           const builder = new IndexBuilder(cfg.dbPath, cfg.walkerConfig, embedder, {
             history: cfg.history,
-            ...(cfg.indexDependencies && { indexDependencies: true }),
             ...(cfg.embeddings !== undefined && { embeddings: cfg.embeddings }),
             lsp: cfg.lsp ?? false,
             scip: false,
@@ -208,7 +203,6 @@ export class LoreRuntime {
           onBaselineRebuild: async () => {
             const builder = new IndexBuilder(cfg.dbPath, cfg.walkerConfig, embedder, {
               history: cfg.history,
-              ...(cfg.indexDependencies && { indexDependencies: true }),
               ...(cfg.embeddings !== undefined && { embeddings: cfg.embeddings }),
               ...(cfg.lsp && { lsp: cfg.lsp }),
               scip,
@@ -236,7 +230,6 @@ export class LoreRuntime {
       const scip = cfg.scip?.enabled ? cfg.scip : undefined;
       const poller = new FilePoller(cfg.dbPath, cfg.walkerConfig, {
         history: cfg.history,
-        indexDependencies: cfg.indexDependencies,
         lsp: cfg.lsp ?? undefined,
         execution: cfg.execution,
         ...(cfg.embeddings !== undefined && { embeddings: cfg.embeddings }),
@@ -244,7 +237,6 @@ export class LoreRuntime {
         onUpdate: async (changedFiles) => {
           const builder = new IndexBuilder(cfg.dbPath, cfg.walkerConfig, embedder, {
             history: cfg.history,
-            ...(cfg.indexDependencies && { indexDependencies: true }),
             ...(cfg.embeddings !== undefined && { embeddings: cfg.embeddings }),
             lsp: cfg.lsp ?? false,
             scip: false,
@@ -258,7 +250,6 @@ export class LoreRuntime {
           onBaselineRebuild: async () => {
             const builder = new IndexBuilder(cfg.dbPath, cfg.walkerConfig, embedder, {
               history: cfg.history,
-              ...(cfg.indexDependencies && { indexDependencies: true }),
               ...(cfg.embeddings !== undefined && { embeddings: cfg.embeddings }),
               ...(cfg.lsp && { lsp: cfg.lsp }),
               scip,

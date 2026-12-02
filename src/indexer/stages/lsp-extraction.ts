@@ -22,7 +22,8 @@
 
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { PipelineContext, PipelineStage } from '../pipeline.js';
-import { recordIndexerRun, type Database } from '../../db/schema.js';
+import type { Database } from '../../db/schema.js';
+import { recordIndexerRun } from '../../db/index-runs.js';
 import { LspEnrichmentCoordinator } from '../../lsp/enrichment.js';
 import { enrichProjectRefs } from './lsp-enrichment.js';
 import type { DocumentSymbol, CallHierarchyOutgoingCall } from '../../lsp/client.js';

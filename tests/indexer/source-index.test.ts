@@ -5,7 +5,8 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
-import { openDb, type Database, getLoreMeta, LORE_META_INDEX_CHECKPOINT } from '../../src/db/schema.js';
+import { openDb, type Database } from '../../src/db/schema.js';
+import { getLoreMeta, LORE_META_INDEX_CHECKPOINT } from '../../src/db/meta.js';
 import { FileDiscoveryStage } from '../../src/indexer/stages/source-index.js';
 import { ImportResolutionStage } from '../../src/indexer/stages/import-resolution.js';
 import { ReverseDepsStage } from '../../src/indexer/stages/reverse-deps.js';
@@ -39,7 +40,6 @@ function makeContext(overrides: Partial<PipelineContext> = {}): PipelineContext 
       toolCall: vi.fn(),
     } as any,
     files: [],
-    indexDependencies: false,
     history: false,
     staleSymbolIds: [],
     changedSourcePaths: [],

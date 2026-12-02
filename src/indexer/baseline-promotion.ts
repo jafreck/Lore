@@ -1,9 +1,8 @@
 /**
- * @module indexer/stages/overlay-cleanup
+ * @module indexer/baseline-promotion
  *
  * Baseline promotion and post-promotion garbage collection.
  *
- * Steps:
  * The visibility switch is intentionally tiny: update the promoted generation,
  * clear dirty selectors, and publish candidate metadata in one transaction.
  * Superseded rows are already invisible after that commit and are reclaimed in
@@ -11,7 +10,7 @@
  * long-running SQLite write lock.
  */
 
-import type { PipelineContext, PipelineStage } from '../pipeline.js';
+import type { Database } from '../db/schema.js';
 import {
   assertWriterGeneration,
   clearPendingBaselineGeneration,
@@ -20,9 +19,9 @@ import {
   setLoreMeta,
   LORE_META_GENERATION,
   LORE_META_BASELINE_HEAD_SHA,
-} from '../../db/schema.js';
+} from '../db/meta.js';
 
-export interface OverlayCleanupOptions {
+export interface BaselinePromotionOptions {
   /** The new generation that was just written by the baseline rebuild. */
   newGeneration: number;
   /** Unix timestamp when the baseline rebuild started. */
@@ -35,41 +34,11 @@ export interface OverlayCleanupOptions {
 
 const CLEANUP_BATCH_SIZE = 200;
 
-export class OverlayCleanupStage implements PipelineStage {
-  readonly name = 'overlay-cleanup';
-
-  private options: OverlayCleanupOptions;
-
-  constructor(options: OverlayCleanupOptions) {
-    this.options = options;
-  }
-
-  async execute(context: PipelineContext, _mode: 'build' | 'update'): Promise<void> {
-    const { db, branch } = context;
-    const options = {
-      ...this.options,
-      stagedMetadata: this.options.stagedMetadata ?? context.stagedMetadata,
-    };
-    db.transaction(() => applyBaselinePromotion(
-      db,
-      branch,
-      options,
-      context.writerGeneration,
-    )).immediate();
-    cleanupSupersededBaselineRows(
-      db,
-      branch,
-      this.options.newGeneration,
-      context.writerGeneration,
-    );
-  }
-}
-
 /** Apply only the atomic visibility and metadata switch. Caller owns the transaction. */
 export function applyBaselinePromotion(
-  db: PipelineContext['db'],
+  db: Database.Database,
   branch: string,
-  options: OverlayCleanupOptions,
+  options: BaselinePromotionOptions,
   writerGeneration?: number,
 ): void {
   const { newGeneration, headSha, stagedMetadata } = options;
@@ -106,7 +75,7 @@ export function applyBaselinePromotion(
 
 /** Reclaim rows made invisible by promotion using short, bounded transactions. */
 export function cleanupSupersededBaselineRows(
-  db: PipelineContext['db'],
+  db: Database.Database,
   branch: string,
   promotedGeneration: number,
   writerGeneration?: number,
@@ -142,7 +111,7 @@ export function cleanupSupersededBaselineRows(
 
 /** Remove all rows belonging to a failed hidden generation, retaining provenance. */
 export function cleanupFailedBaselineGeneration(
-  db: PipelineContext['db'],
+  db: Database.Database,
   branch: string,
   generation: number,
 ): void {
@@ -171,7 +140,7 @@ export function cleanupFailedBaselineGeneration(
 }
 
 function assertGenerationNotPromoted(
-  db: PipelineContext['db'],
+  db: Database.Database,
   branch: string,
   generation: number,
 ): void {
@@ -184,7 +153,7 @@ function assertGenerationNotPromoted(
 }
 
 function assertPromotedGeneration(
-  db: PipelineContext['db'],
+  db: Database.Database,
   branch: string,
   expectedGeneration: number,
 ): void {
@@ -198,7 +167,7 @@ function assertPromotedGeneration(
   }
 }
 
-function deleteDerivedSymbolRows(db: PipelineContext['db'], symbolIds: readonly number[]): void {
+function deleteDerivedSymbolRows(db: Database.Database, symbolIds: readonly number[]): void {
   if (symbolIds.length === 0) return;
   const placeholders = symbolIds.map(() => '?').join(', ');
   for (const table of [

@@ -10,11 +10,8 @@
  */
 
 import type { Database } from '../../db/read-only.js';
-import {
-  getSymbolsByName,
-  getSymbolById,
-  getFileById,
-} from '../../db/read-only.js';
+import { getFileById } from '../../db/queries/files.js';
+import { getSymbolsByName, getSymbolById } from '../../db/queries/symbols.js';
 import {
   nullableStorageCharacterToPresentation,
   nullableStorageLineToPresentation,

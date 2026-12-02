@@ -189,8 +189,6 @@ export const DEFAULT_RESPONSE_FILE_LIMITS: Readonly<ResponseFileLimits> = Object
   maxExpandedTokensPerEntry: 100_000,
   maxExpandedBytesPerEntry: 8 * 1024 * 1024,
 });
-/** @deprecated Use `DEFAULT_RESPONSE_FILE_LIMITS.maxBytesPerFile`. */
-export const MAX_RESPONSE_FILE_BYTES = DEFAULT_RESPONSE_FILE_LIMITS.maxBytesPerFile;
 const MAX_DIAGNOSTIC_WARNINGS = 50;
 
 // ─── Default I/O ──────────────────────────────────────────────────────────────

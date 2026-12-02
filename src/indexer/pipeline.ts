@@ -107,8 +107,6 @@ export interface PipelineContext {
    */
   files: Array<{ path: string; language: string }>;
 
-  /** Legacy hint that also adds TypeScript to active LSP-enrichment server selection. */
-  indexDependencies: boolean;
   /** History ingestion policy. */
   history: boolean | { depth?: number; all?: boolean };
 
@@ -185,9 +183,6 @@ export interface PipelineContext {
    * Overlay rows always use `generation = 0`.
    */
   generation: number;
-
-  /** Legacy parse-worker limit retained in context; no active stage consumes it. */
-  maxWorkers?: number;
 }
 
 /**

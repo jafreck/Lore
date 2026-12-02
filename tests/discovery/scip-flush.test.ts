@@ -9,7 +9,6 @@ function makeConfig(overrides?: Partial<ScipFlushConfig>): ScipFlushConfig {
     walkerConfig: { rootDir: '/tmp/test-scip-flush' },
     embedder: undefined,
     history: false,
-    indexDependencies: false,
     lsp: undefined,
     scip: effectiveScipSettings(),
     scipQuietPeriodMs: 500,

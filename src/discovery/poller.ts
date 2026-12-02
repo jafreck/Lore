@@ -75,8 +75,6 @@ export interface PollerOptions {
   intervalMs?: number;
   /** Whether to refresh git history during poll update cycles. */
   history?: boolean | { depth?: number; all?: boolean };
-  /** Whether to include dependency indexing during update cycles. */
-  indexDependencies?: boolean;
   /** Effective LSP settings forwarded to update cycles. */
   lsp?: EffectiveLspSettings;
   /** Effective SCIP settings forwarded to update cycles. */
@@ -135,7 +133,6 @@ export class FilePoller {
   private readonly intervalMs: number;
   private readonly enabled: boolean;
   private readonly history: boolean | { depth?: number; all?: boolean };
-  private readonly indexDependencies: boolean;
   private readonly lsp: EffectiveLspSettings | undefined;
   private readonly scip: EffectiveScipSettings | undefined;
   private readonly execution: IndexExecutionOptions | undefined;
@@ -161,7 +158,6 @@ export class FilePoller {
     this.intervalMs = options.intervalMs ?? 5000;
     this.enabled = options.enabled ?? true;
     this.history = options.history ?? false;
-    this.indexDependencies = options.indexDependencies ?? false;
     this.lsp = options.lsp;
     this.scip = options.scip?.enabled ? options.scip : undefined;
     this.execution = options.execution;
@@ -176,7 +172,6 @@ export class FilePoller {
         walkerConfig: this.walkerConfig,
         embedder: this.embedder,
         history: this.history,
-        indexDependencies: this.indexDependencies,
         lsp: this.lsp,
         scip: this.scip,
         execution: this.execution,
@@ -266,7 +261,6 @@ export class FilePoller {
           } else {
             const builder = new IndexBuilder(this.dbPath, this.walkerConfig, this.embedder, {
               history: this.history,
-              ...(this.indexDependencies && { indexDependencies: true }),
               ...(this.embeddings !== undefined && { embeddings: this.embeddings }),
               lsp: this.lsp ?? false,
               scip: false,

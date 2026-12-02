@@ -3,17 +3,17 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { openReadOnly } from '../../src/db/read-only.js';
+import { openDb } from '../../src/db/schema.js';
 import {
   claimWriterGeneration,
-  openDb,
   reserveBaselineGeneration,
-} from '../../src/db/schema.js';
+} from '../../src/db/meta.js';
 import { IndexBuilder } from '../../src/indexer/index.js';
 import { IndexPipeline } from '../../src/indexer/pipeline.js';
 import {
   applyBaselinePromotion,
   cleanupSupersededBaselineRows,
-} from '../../src/indexer/stages/overlay-cleanup.js';
+} from '../../src/indexer/baseline-promotion.js';
 import { resolveEffectiveLspSettings } from '../../src/lsp/config.js';
 import { resolveEffectiveScipSettings } from '../../src/scip/config.js';
 import { initLogger, LogLevel, resetLogger } from '../../src/logger.js';

@@ -17,7 +17,6 @@ export interface ScipFlushConfig {
   walkerConfig: WalkerConfig;
   embedder: EmbeddingProvider | undefined;
   history: boolean | { depth?: number; all?: boolean };
-  indexDependencies: boolean;
   lsp: EffectiveLspSettings | undefined;
   scip: EffectiveScipSettings;
   execution?: IndexExecutionOptions;
@@ -97,7 +96,6 @@ export class ScipFlushManager {
           walkerConfig,
           embedder,
           history,
-          indexDependencies,
           lsp,
           scip,
           execution,
@@ -105,7 +103,6 @@ export class ScipFlushManager {
         } = this.config;
         const builder = new IndexBuilder(dbPath, walkerConfig, embedder, {
           history,
-          ...(indexDependencies && { indexDependencies: true }),
           ...(embeddings !== undefined && { embeddings }),
           ...(lsp && { lsp }),
           scip,

@@ -514,10 +514,10 @@ describe('queries/symbols', () => {
       expect(results.length).toBe(1);
     });
 
-    it('supports string branch arg for backward compat', () => {
+    it('filters by branch option', () => {
       const f1 = insertFile(db, 'a.ts', 'typescript', 'main');
       insertSymbol(db, f1, 'foo');
-      const results = getSymbolsByName(db, 'foo', 'main');
+      const results = getSymbolsByName(db, 'foo', { branch: 'main' });
       expect(results.length).toBe(1);
     });
 
@@ -546,10 +546,10 @@ describe('queries/symbols', () => {
       expect(results[0]!.start_line).toBe(2);
     });
 
-    it('respects numeric limit', () => {
+    it('respects limit option', () => {
       const fid = insertFile(db, 'a.ts');
       for (let i = 0; i < 5; i++) insertSymbol(db, fid, `sym${i}`);
-      const results = listSymbols(db, 3);
+      const results = listSymbols(db, { limit: 3 });
       expect(results.length).toBe(3);
     });
 

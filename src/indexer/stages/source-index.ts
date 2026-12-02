@@ -24,10 +24,8 @@ import {
   type PipelineContext,
   type PipelineStage,
 } from '../pipeline.js';
-import {
-  LORE_META_INDEX_CHECKPOINT,
-  recordIndexerRun,
-} from '../../db/schema.js';
+import { LORE_META_INDEX_CHECKPOINT } from '../../db/meta.js';
+import { recordIndexerRun } from '../../db/index-runs.js';
 import { walkFiles, detectLanguageForPath } from '../../discovery/walker.js';
 import { discoverCompilationDatabase } from '../../scip/compdb.js';
 import { reconcileEffectiveTargets } from '../../resolution/effective-targets.js';

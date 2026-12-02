@@ -9,11 +9,10 @@ import {
   getSymbolsByName,
   getExternalSymbolsByName,
   listSymbols,
-  semanticSearchSymbols,
   type SymbolRow,
-  type SemanticSymbolRow,
-  type FileRow,
-} from '../../db/read-only.js';
+} from '../../db/queries/symbols.js';
+import { semanticSearchSymbols, type SemanticSymbolRow } from '../../db/queries/semantic.js';
+import type { FileRow } from '../../db/queries/files.js';
 import { escapeLikeWildcards, filesTable } from '../../db/queries/helpers.js';
 import type { EmbeddingProvider } from '../../embeddings/embedder.js';
 import { resolveIndexedFile, toIndexedPathPrefix } from '../path-resolution.js';

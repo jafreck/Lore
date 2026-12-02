@@ -74,8 +74,8 @@ describe('CLI args', () => {
     });
 
     it('validates typed option values in the schema', () => {
-      expect(() => parseCliArgs(['index', '--max-workers', '0']))
-        .toThrow('--max-workers must be a positive integer');
+      expect(() => parseCliArgs(['index', '--history-depth', '0']))
+        .toThrow('--history-depth must be a positive integer');
       expect(() => parseCliArgs(['doctor', '--min-symbol-coverage', '1.1']))
         .toThrow('--min-symbol-coverage must be a number from 0 to 1');
       expect(() => parseCliArgs(['analyze', '--mode', 'unknown']))

@@ -8,7 +8,9 @@
  */
 
 import type { Database } from '../../db/read-only.js';
-import { getFileById, getSymbolsByName, semanticSearchSymbols } from '../../db/read-only.js';
+import { getFileById } from '../../db/queries/files.js';
+import { getSymbolsByName } from '../../db/queries/symbols.js';
+import { semanticSearchSymbols } from '../../db/queries/semantic.js';
 import type { EmbeddingProvider } from '../../embeddings/embedder.js';
 import type { ResolutionMethod } from '../../resolution/resolution-method.js';
 import {
@@ -475,16 +477,37 @@ function resolveAnchorId(
 const INTERNAL_LIMIT = 1000;
 
 /** Return adjacency-list edges from the call graph or import graph. */
-export function handler(db: Database.Database, args: GraphArgs): GraphResult {
+export async function handler(
+  db: Database.Database,
+  args: GraphArgs,
+  embedder?: EmbeddingProvider,
+): Promise<GraphResult> {
+  let effectiveArgs = args;
+  if (
+    args.mode === 'semantic'
+    && (!args.query_vector || args.query_vector.length === 0)
+    && args.query?.trim()
+    && embedder
+  ) {
+    try {
+      const [queryVector] = await embedder.embed([args.query.trim()]);
+      if (queryVector && queryVector.length > 0) {
+        effectiveArgs = { ...args, query_vector: queryVector };
+      }
+    } catch {
+      // Fall through to structural fallback in finishResult().
+    }
+  }
+
   const limit = INTERNAL_LIMIT;
-  const depth = Math.max(1, Math.min(Math.floor(args.depth ?? 5), 5));
-  const compact = args.compact ?? false;
+  const depth = Math.max(1, Math.min(Math.floor(effectiveArgs.depth ?? 5), 5));
+  const compact = effectiveArgs.compact ?? false;
 
   const resolvedSourceId = resolveAnchorId(
-    db, args.kind, args.source_id, args.source_name, args.source_path, args.branch, 'source',
+    db, effectiveArgs.kind, effectiveArgs.source_id, effectiveArgs.source_name, effectiveArgs.source_path, effectiveArgs.branch, 'source',
   );
   const resolvedTargetId = resolveAnchorId(
-    db, args.kind, args.target_id, args.target_name, args.target_path, args.branch, 'target',
+    db, effectiveArgs.kind, effectiveArgs.target_id, effectiveArgs.target_name, effectiveArgs.target_path, effectiveArgs.branch, 'target',
   );
 
   // Point-to-point: when both source and target are provided, query
@@ -492,10 +515,10 @@ export function handler(db: Database.Database, args: GraphArgs): GraphResult {
   if (resolvedSourceId !== undefined && resolvedTargetId !== undefined) {
     const edges = getStructuralEdges(
       db,
-      { ...args, source_id: resolvedSourceId, target_id: resolvedTargetId },
+      { ...effectiveArgs, source_id: resolvedSourceId, target_id: resolvedTargetId },
       limit,
     ).map((edge) => ({ ...edge, hop: 1 }));
-    return finishResult(db, args, edges, limit, compact, 1);
+    return finishResult(db, effectiveArgs, edges, limit, compact, 1);
   }
 
   // Multi-hop transitive expansion
@@ -515,16 +538,16 @@ export function handler(db: Database.Database, args: GraphArgs): GraphResult {
     visitedNodes.add(resolvedTargetId);
   } else {
     // No anchor → just run one hop with the given limit
-    const edges = getStructuralEdges(db, args, limit);
-    return finishResult(db, args, edges, limit, compact, 1);
+    const edges = getStructuralEdges(db, effectiveArgs, limit);
+    return finishResult(db, effectiveArgs, edges, limit, compact, 1);
   }
 
   let hopsUsed = 0;
   for (let hop = 0; hop < depth && frontier.length > 0 && allEdges.length < limit; hop++) {
     const currentHop = hop + 1;
     const hopArgs: GraphArgs = {
-      kind: args.kind,
-      branch: args.branch,
+      kind: effectiveArgs.kind,
+      branch: effectiveArgs.branch,
     };
     // Query each frontier ID
     const hopEdges: GraphEdge[] = [];
@@ -562,34 +585,7 @@ export function handler(db: Database.Database, args: GraphArgs): GraphResult {
     frontier = nextFrontier;
   }
 
-  return finishResult(db, args, allEdges, limit, compact, hopsUsed);
-}
-
-/**
- * Async wrapper used by the MCP tool registry so `mode="semantic"` can embed
- * natural-language `query` strings automatically via the server's embedder.
- */
-export async function handlerAsync(
-  db: Database.Database,
-  args: GraphArgs,
-  embedder?: EmbeddingProvider,
-): Promise<GraphResult> {
-  if (
-    args.mode === 'semantic'
-    && (!args.query_vector || args.query_vector.length === 0)
-    && args.query?.trim()
-    && embedder
-  ) {
-    try {
-      const [queryVector] = await embedder.embed([args.query.trim()]);
-      if (queryVector && queryVector.length > 0) {
-        return handler(db, { ...args, query_vector: queryVector });
-      }
-    } catch {
-      // Fall through to structural fallback in handler().
-    }
-  }
-  return handler(db, args);
+  return finishResult(db, effectiveArgs, allEdges, limit, compact, hopsUsed);
 }
 
 function finishResult(

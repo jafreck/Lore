@@ -4,11 +4,13 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import {
-  CURRENT_LORE_SCHEMA_VERSION,
-  inspectLoreSchema,
   LORE_SCHEMA_MIGRATION_VERSIONS,
   openDb,
 } from '../../src/db/schema.js';
+import {
+  CURRENT_LORE_SCHEMA_VERSION,
+  inspectLoreSchema,
+} from '../../src/db/schema-info.js';
 import type { Database } from '../../src/db/schema.js';
 
 describe('openDb', () => {

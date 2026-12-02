@@ -6,7 +6,8 @@
  */
 
 import type { Database } from '../../db/read-only.js';
-import { getFileById, getSymbolById } from '../../db/read-only.js';
+import { getFileById } from '../../db/queries/files.js';
+import { getSymbolById } from '../../db/queries/symbols.js';
 import {
   presentationLineToStorage,
   storageLineToPresentation,

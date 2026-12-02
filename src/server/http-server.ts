@@ -148,7 +148,6 @@ export class LoreHttpServer {
     this.pendingSessions = pendingSessions;
 
     const db = this.db;
-    const dbPath = this.dbPath;
     const embedder = this.embedder;
 
     const handleRequest = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
@@ -265,7 +264,7 @@ export class LoreHttpServer {
           pendingSessions.add(newEntry);
 
           try {
-            mcpServer = await createLoreMcpServer(db, dbPath, embedder, serverOptions);
+            mcpServer = await createLoreMcpServer(db, embedder, serverOptions);
             await mcpServer.connect(transport);
             await transport.handleRequest(req, res, body);
           } catch (error) {

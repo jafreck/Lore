@@ -25,18 +25,19 @@
 
 import * as fs from 'node:fs';
 import { execFileSync } from 'node:child_process';
+import { openDb, type Database } from '../db/schema.js';
 import {
   clearPendingBaselineGeneration,
   getLoreMeta,
-  openDb,
   reserveBaselineGeneration,
   setLoreMeta,
   LORE_META_LAST_HEAD_SHA,
+} from '../db/meta.js';
+import {
   beginIndexRun,
   finishIndexRun,
   recordIndexerRun,
-} from '../db/schema.js';
-import type { Database } from '../db/schema.js';
+} from '../db/index-runs.js';
 import { walkFiles, type WalkerConfig } from '../discovery/walker.js';
 import type { EmbeddingProvider } from '../embeddings/embedder.js';
 import { DEFAULT_EMBEDDING_MODEL, LazyEmbeddingProvider } from '../embeddings/embedder.js';
@@ -90,7 +91,7 @@ import {
   applyBaselinePromotion,
   cleanupFailedBaselineGeneration,
   cleanupSupersededBaselineRows,
-} from './stages/overlay-cleanup.js';
+} from './baseline-promotion.js';
 import { collectRefreshChanges, resolveIndexBranch } from './refresh.js';
 import { withDbWriter, type DbWriterLease } from './writer-queue.js';
 import {
@@ -108,7 +109,6 @@ export interface IndexBuilderOptions {
   /** Explicit embedding policy. `false` also disables persisted model reuse. */
   embeddings?: boolean;
   embeddingModel?: string;
-  indexDependencies?: boolean;
   /** `false` disables LSP; an object is merged over repository/default settings. */
   lsp?: boolean | LspSettingsOverrides | EffectiveLspSettings;
   /** `false` disables SCIP; an object is merged over repository/default settings. */
@@ -117,7 +117,6 @@ export interface IndexBuilderOptions {
   scipScope?: ScipScope;
   /** Host-trusted execution capabilities. Never loaded from `.lore.config`. */
   execution?: IndexExecutionOptions;
-  maxWorkers?: number;
   /** Cooperatively cancel indexing between bounded batches and subprocesses. */
   signal?: AbortSignal;
   /** Optional timeout for the complete pipeline run, in milliseconds. */
@@ -161,11 +160,9 @@ export class IndexBuilder {
   private readonly walkerConfig: WalkerConfig;
   private readonly embedder: EmbeddingProvider | null;
   private readonly history: boolean | { depth?: number; all?: boolean };
-  private readonly indexDependencies: boolean;
   private readonly embeddings: boolean | undefined;
   private readonly embeddingModel: string | null;
   private readonly options: IndexBuilderOptions;
-  private readonly maxWorkers: number | undefined;
   private readonly signal: AbortSignal | undefined;
   private readonly pipelineTimeoutMs: number | undefined;
   private _resolvedConfiguration: ResolvedIndexBuilderConfiguration | null = null;
@@ -175,34 +172,27 @@ export class IndexBuilder {
     dbPath: string,
     walkerConfig: WalkerConfig,
     embedder?: EmbeddingProvider,
-    embeddingModelOrOptions?: string | IndexBuilderOptions,
+    options: IndexBuilderOptions = {},
   ) {
     this.dbPath = dbPath;
     this.walkerConfig = walkerConfig;
-
-    const opts: IndexBuilderOptions =
-      typeof embeddingModelOrOptions === 'string'
-        ? { embeddingModel: embeddingModelOrOptions }
-        : (embeddingModelOrOptions ?? {});
-    this.options = opts;
+    this.options = options;
 
     if (embedder) {
       this.embedder = embedder;
       this.embeddingModel = embedder.modelName;
     } else {
-      this.embeddingModel = opts.embeddingModel ?? null;
+      this.embeddingModel = options.embeddingModel ?? null;
       this.embedder = null;
     }
 
-    this.history = opts.history ?? false;
-    this.indexDependencies = opts.indexDependencies ?? false;
-    this.embeddings = opts.embeddings;
-    this.maxWorkers = opts.maxWorkers;
-    this.signal = opts.signal;
-    this.pipelineTimeoutMs = opts.pipelineTimeoutMs !== undefined
-      && Number.isFinite(opts.pipelineTimeoutMs)
-      && opts.pipelineTimeoutMs > 0
-      ? opts.pipelineTimeoutMs
+    this.history = options.history ?? false;
+    this.embeddings = options.embeddings;
+    this.signal = options.signal;
+    this.pipelineTimeoutMs = options.pipelineTimeoutMs !== undefined
+      && Number.isFinite(options.pipelineTimeoutMs)
+      && options.pipelineTimeoutMs > 0
+      ? options.pipelineTimeoutMs
       : undefined;
   }
 
@@ -489,7 +479,6 @@ export class IndexBuilder {
       embedder: runEmbedder.provider,
       log,
       files: [],
-      indexDependencies: this.indexDependencies,
       history: this.history,
       staleSymbolIds: [],
       changedSourcePaths: [],
@@ -506,7 +495,6 @@ export class IndexBuilder {
         deadlineAt: Date.now() + this.pipelineTimeoutMs,
       }),
       ...(mode.kind === 'update' && { changedFiles: mode.changedFiles }),
-      ...(this.maxWorkers !== undefined && { maxWorkers: this.maxWorkers }),
     };
 
     const pipelineLabel = mode.kind === 'update' ? 'update' : 'build';

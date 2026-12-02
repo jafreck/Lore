@@ -58,12 +58,6 @@ describe('FileWatcher', () => {
       watcher.stop();
     });
 
-    it('accepts indexDependencies option', () => {
-      const watcher = new FileWatcher(DB_PATH, walkerConfig, { indexDependencies: true });
-      expect(watcher).toBeDefined();
-      watcher.stop();
-    });
-
     it('accepts onUpdate callback', () => {
       const onUpdate = vi.fn().mockResolvedValue(undefined);
       const watcher = new FileWatcher(DB_PATH, walkerConfig, { onUpdate });

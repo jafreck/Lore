@@ -2,7 +2,8 @@
 
 import { existsSync } from 'node:fs';
 import { parseCliArgs, usage } from '../args.js';
-import { inspectLoreSchema, openDb, type LoreSchemaInspection } from '../../db/schema.js';
+import { openDb } from '../../db/schema.js';
+import { inspectLoreSchema, type LoreSchemaInspection } from '../../db/schema-info.js';
 import { withDbWriter } from '../../indexer/writer-queue.js';
 import type { LoreLogger } from '../../logger.js';
 

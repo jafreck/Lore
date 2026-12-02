@@ -16,5 +16,3 @@ export { MetricsStage, computeSymbolMetrics, countParameters, maskCommentsAndStr
 export type { ComputedSymbolMetrics } from './metrics.js';
 export { collectFileExplicitExports, inferIsExported } from './export-detection.js';
 export type { ExportInferenceInput } from './export-detection.js';
-export { OverlayCleanupStage } from './overlay-cleanup.js';
-export type { OverlayCleanupOptions } from './overlay-cleanup.js';

@@ -27,7 +27,6 @@ export async function runRefreshCommand(args: string[], log: LoreLogger): Promis
 
   const watchMode = parsedArgs.has('--watch');
   const pollMode = parsedArgs.has('--poll');
-  const indexDependencies = parsedArgs.has('--index-deps');
 
   const historyEnabled = parsedArgs.has('--history');
   const historyAll = parsedArgs.has('--history-all');
@@ -70,7 +69,6 @@ export async function runRefreshCommand(args: string[], log: LoreLogger): Promis
     : (parsedArgs.has('--embeddings') || embeddingModel !== undefined ? true : undefined);
   const walkerConfig = walkerConfigFromArgs(parsedArgs, rootDir);
   const refreshOptions = {
-    indexDependencies,
     ...(embeddingPreference !== undefined && { embeddings: embeddingPreference }),
     execution: executionOptionsFromArgs(parsedArgs),
     ...(embeddingModel && { embeddingModel }),
@@ -94,7 +92,6 @@ export async function runRefreshCommand(args: string[], log: LoreLogger): Promis
       scip: configuration.scip,
       execution: refreshOptions.execution,
       history: shouldEnableHistory ? historyOption : false,
-      indexDependencies,
       ...(embeddingPreference !== undefined && { embeddings: embeddingPreference }),
       embeddingModel: embeddingModel ?? undefined,
       refreshMode: watchMode ? 'watch' : 'poll',

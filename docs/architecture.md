@@ -179,9 +179,9 @@ ScipIndexerStage
     → baseline promotion (baseline runs only)
 ```
 
-Promotion is managed by `IndexBuilder` after the pipeline. The exported
-`OverlayCleanupStage` wraps promotion helpers for direct composition but is not
-an entry in the active builder pipeline.
+Promotion and post-promotion garbage collection are managed by `IndexBuilder`
+after the pipeline via `src/indexer/baseline-promotion.ts` and are not entries
+in the active builder pipeline.
 
 | Stage | Current responsibility |
 |---|---|

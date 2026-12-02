@@ -44,7 +44,6 @@ function makeContext(overrides: Record<string, unknown> = {}): any {
     files: [],
     walkerConfig: { rootDir: '/tmp' },
     sourceCache: new Map<string, string>(),
-    indexDependencies: false,
     layer: 'overlay' as const,
     generation: 1,
     log: { indexing: vi.fn(), info: vi.fn(), warn: vi.fn(), error: vi.fn() },
@@ -232,48 +231,23 @@ describe('LspEnrichmentStage.execute', () => {
       expect(LspEnrichmentCoordinator).not.toHaveBeenCalled();
       expect(sourceCache.size).toBe(0);
     });
-
-    it('adds typescript to languages when indexDependencies is true', async () => {
-      const filePath = join(tmpDir, 'app.py');
-      writeFileSync(filePath, 'x = 1');
-
-      insertFile(db, filePath, 'python');
-
-      const stage = new LspEnrichmentStage();
-      const ctx = makeContext({
-        db,
-        layer: 'baseline',
-        files: [{ path: filePath, language: 'python' }],
-        indexDependencies: true,
-      });
-
-      await stage.execute(ctx, 'build');
-
-      const startLangs = new Set(mockStart.mock.calls[0]?.[0]);
-      expect(startLangs.has('typescript')).toBe(true);
-      expect(startLangs.has('python')).toBe(true);
-    });
   });
 
   // ── Overlay layer ──────────────────────────────────────────────────────────
 
   describe('overlay layer', () => {
-    it('only enriches SCIP files in overlay mode (non-SCIP handled by LspExtractionStage)', async () => {
+    it('returns early and clears sourceCache in overlay mode (extraction stage already handles overlays)', async () => {
       const pyFile = join(tmpDir, 'app.py');
       const tsFile = join(tmpDir, 'app.ts');
       writeFileSync(pyFile, 'def greet(): pass');
       writeFileSync(tsFile, 'function greet() {}');
 
-      const pyFileId = insertFile(db, pyFile, 'python');
-      const pySymId = insertSymbol(db, pyFileId, 'greet', 0);
-
       const tsFileId = insertFile(db, tsFile, 'typescript');
       const tsSymId = insertSymbol(db, tsFileId, 'greet', 0);
-      // Unresolved ref in the SCIP file
       insertCallRef(db, tsSymId, tsFileId, 'foo', 1, 5, 'unresolved', null);
 
       const stage = new LspEnrichmentStage();
-      const sourceCache = new Map<string, string>();
+      const sourceCache = new Map<string, string>([[tsFile, 'function greet() {}']]);
       const ctx = makeContext({
         db,
         layer: 'overlay',
@@ -285,239 +259,12 @@ describe('LspEnrichmentStage.execute', () => {
         scipSourcedLanguages: new Set(['typescript']),
       });
 
-      await stage.execute(ctx, 'build');
+      await stage.execute(ctx, 'update');
 
-      // In overlay mode, LspEnrichmentStage only handles SCIP files
-      // Non-SCIP files are enriched by LspExtractionStage
-      expect(LspEnrichmentCoordinator).toHaveBeenCalledTimes(1);
-      expect(mockStart).toHaveBeenCalledTimes(1);
-      const startLangs = new Set(mockStart.mock.calls[0]?.[0]);
-      expect(startLangs.has('typescript')).toBe(true);
-      // Python is NOT started — it's handled by LspExtractionStage
-      expect(startLangs.has('python')).toBe(false);
-
-      // Only the SCIP file should be enriched
-      const tsCall = mockEnrich.mock.calls.find((c: any) => c[0].filePath === tsFile);
-      expect(tsCall).toBeDefined();
-
-      expect(sourceCache.size).toBe(0);
-    });
-
-    it('skips when no SCIP languages in overlay mode (all handled by LspExtractionStage)', async () => {
-      const pyFile = join(tmpDir, 'app.py');
-      writeFileSync(pyFile, 'def greet(): pass');
-
-      const fileId = insertFile(db, pyFile, 'python');
-      insertSymbol(db, fileId, 'greet', 0);
-
-      const stage = new LspEnrichmentStage();
-      const sourceCache = new Map<string, string>();
-      const ctx = makeContext({
-        db,
-        layer: 'overlay',
-        files: [{ path: pyFile, language: 'python' }],
-        sourceCache,
-      });
-
-      await stage.execute(ctx, 'build');
-
-      // No coordinator created — no SCIP files to enrich
       expect(LspEnrichmentCoordinator).not.toHaveBeenCalled();
+      expect(mockStart).not.toHaveBeenCalled();
+      expect(mockEnrich).not.toHaveBeenCalled();
       expect(sourceCache.size).toBe(0);
-    });
-
-    it('logs and returns early when all files filtered out', async () => {
-      const stage = new LspEnrichmentStage();
-      const sourceCache = new Map<string, string>();
-      const ctx = makeContext({
-        db,
-        layer: 'overlay',
-        files: [],
-        sourceCache,
-      });
-
-      // files.length === 0 triggers the early-return in the top guard
-      await stage.execute(ctx, 'build');
-      expect(LspEnrichmentCoordinator).not.toHaveBeenCalled();
-      expect(sourceCache.size).toBe(0);
-    });
-
-    it('adds typescript to languages when indexDependencies is true (overlay with SCIP files)', async () => {
-      const tsFile = join(tmpDir, 'app.ts');
-      writeFileSync(tsFile, 'const x = 1;');
-      const fileId = insertFile(db, tsFile, 'typescript');
-      const symId = insertSymbol(db, fileId, 'x', 0);
-      insertCallRef(db, symId, fileId, 'foo', 1, 5, 'unresolved', null);
-
-      const stage = new LspEnrichmentStage();
-      const ctx = makeContext({
-        db,
-        layer: 'overlay',
-        files: [{ path: tsFile, language: 'typescript' }],
-        indexDependencies: true,
-        scipSourcedLanguages: new Set(['typescript']),
-      });
-
-      await stage.execute(ctx, 'build');
-
-      expect(mockStart).toHaveBeenCalledTimes(1);
-      const startLangs = new Set(mockStart.mock.calls[0]?.[0]);
-      expect(startLangs.has('typescript')).toBe(true);
-    });
-  });
-
-  // ── enrichUnresolvedScipRefs (via overlay path) ─────────────────────────────
-
-  describe('enrichUnresolvedScipRefs (via overlay)', () => {
-    it('only queries unresolved refs with no definition_path', async () => {
-      const tsFile = join(tmpDir, 'module.ts');
-      writeFileSync(tsFile, 'const x = db.prepare("SELECT 1");');
-
-      const fileId = insertFile(db, tsFile, 'typescript');
-      const symId = insertSymbol(db, fileId, 'x', 0);
-
-      // Unresolved ref — should be picked up
-      const unresolvedRefId = insertCallRef(db, symId, fileId, 'prepare', 0, 15, 'unresolved', null);
-      // Already resolved ref — should NOT be picked up
-      insertCallRef(db, symId, fileId, 'other', 0, 20, 'scip', '/already/resolved.ts');
-
-      // Mock enrich to return a result for the one target
-      mockEnrich.mockResolvedValueOnce([
-        {
-          resolvedTypeSignature: 'Statement',
-          resolvedReturnType: null,
-          definitionUri: 'file:///def.ts',
-          definitionPath: '/def.ts',
-          definitionLine: 10,
-          definitionCharacter: 2,
-        },
-      ]);
-
-      const stage = new LspEnrichmentStage();
-      const ctx = makeContext({
-        db,
-        layer: 'overlay',
-        files: [{ path: tsFile, language: 'typescript' }],
-        scipSourcedLanguages: new Set(['typescript']),
-      });
-
-      await stage.execute(ctx, 'build');
-
-      // The coordinator should have been called with exactly 1 target
-      const tsCall = mockEnrich.mock.calls.find(([request]) => request.filePath === tsFile);
-      expect(tsCall).toBeDefined();
-      expect(tsCall?.[0].targets).toHaveLength(1);
-      expect(tsCall?.[0].targets[0]?.line).toBe(0);
-      expect(tsCall?.[0].targets[0]?.character).toBe(15);
-
-      // Check that the unresolved ref was updated
-      const row = db.prepare(
-        'SELECT definition_path, definition_line, definition_character, resolved_type_signature FROM symbol_refs WHERE id = ?',
-      ).get(unresolvedRefId) as any;
-      expect(row.definition_path).toBe('/def.ts');
-      expect(row.definition_line).toBe(10);
-      expect(row.definition_character).toBe(2);
-      expect(row.resolved_type_signature).toBe('Statement');
-    });
-
-    it('includes unresolved type_refs for SCIP files', async () => {
-      const tsFile = join(tmpDir, 'types.ts');
-      writeFileSync(tsFile, 'const x: SomeType = {};');
-
-      const fileId = insertFile(db, tsFile, 'typescript');
-      const symId = insertSymbol(db, fileId, 'x', 0);
-
-      // Unresolved type ref — should be picked up
-      const unresolvedTrId = insertTypeRef(db, fileId, symId, 'SomeType', 0, 9, 'unresolved', null);
-      // Already resolved type ref — should NOT be picked up
-      insertTypeRef(db, fileId, symId, 'OtherType', 0, 20, 'scip', '/resolved.ts');
-
-      mockEnrich.mockResolvedValueOnce([
-        {
-          resolvedTypeSignature: 'interface SomeType',
-          resolvedReturnType: null,
-          definitionUri: 'file:///types.ts',
-          definitionPath: '/types.ts',
-          definitionLine: 5,
-          definitionCharacter: 0,
-        },
-      ]);
-
-      const stage = new LspEnrichmentStage();
-      const ctx = makeContext({
-        db,
-        layer: 'overlay',
-        files: [{ path: tsFile, language: 'typescript' }],
-        scipSourcedLanguages: new Set(['typescript']),
-      });
-
-      await stage.execute(ctx, 'build');
-
-      const tsCall = mockEnrich.mock.calls.find(([request]) => request.filePath === tsFile);
-      expect(tsCall).toBeDefined();
-      expect(tsCall?.[0].targets).toHaveLength(1);
-      expect(tsCall?.[0].targets[0]?.line).toBe(0);
-      expect(tsCall?.[0].targets[0]?.character).toBe(9);
-
-      const row = db.prepare(
-        'SELECT definition_path, definition_line, resolved_type_signature FROM type_refs WHERE id = ?',
-      ).get(unresolvedTrId) as any;
-      expect(row.definition_path).toBe('/types.ts');
-      expect(row.definition_line).toBe(5);
-      expect(row.resolved_type_signature).toBe('interface SomeType');
-    });
-
-    it('skips SCIP file when it has no unresolved refs', async () => {
-      const tsFile = join(tmpDir, 'clean.ts');
-      writeFileSync(tsFile, 'const x = 1;');
-
-      const fileId = insertFile(db, tsFile, 'typescript');
-      const symId = insertSymbol(db, fileId, 'x', 0);
-      // All refs already resolved
-      insertCallRef(db, symId, fileId, 'foo', 0, 5, 'scip', '/resolved.ts');
-
-      const stage = new LspEnrichmentStage();
-      const ctx = makeContext({
-        db,
-        layer: 'overlay',
-        files: [{ path: tsFile, language: 'typescript' }],
-        scipSourcedLanguages: new Set(['typescript']),
-      });
-
-      await stage.execute(ctx, 'build');
-
-      // enrich should still be called (the enrichUnresolvedScipRefs function
-      // calls processFile which checks for targets), but with no targets
-      // it returns [] so no DB updates happen
-      const tsCall = mockEnrich.mock.calls.find(([request]) => request.filePath === tsFile);
-      // processFile returns [] if no tagged targets, so enrich is not called
-      expect(tsCall).toBeUndefined();
-    });
-
-    it('logs enriching SCIP refs message', async () => {
-      const tsFile = join(tmpDir, 'logged.ts');
-      writeFileSync(tsFile, 'const x = db.prepare();');
-
-      const fileId = insertFile(db, tsFile, 'typescript');
-      const symId = insertSymbol(db, fileId, 'x', 0);
-      insertCallRef(db, symId, fileId, 'prepare', 0, 15, 'unresolved', null);
-
-      const logFn = vi.fn();
-      const stage = new LspEnrichmentStage();
-      const ctx = makeContext({
-        db,
-        layer: 'overlay',
-        files: [{ path: tsFile, language: 'typescript' }],
-        scipSourcedLanguages: new Set(['typescript']),
-        log: { indexing: logFn, info: vi.fn(), warn: vi.fn(), error: vi.fn() },
-      });
-
-      await stage.execute(ctx, 'build');
-
-      expect(logFn).toHaveBeenCalledWith(
-        'lsp-enrichment: enriching unresolved SCIP refs',
-        { files: 1 },
-      );
     });
   });
 

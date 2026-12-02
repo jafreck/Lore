@@ -20,7 +20,8 @@ import {
 } from '../pipeline.js';
 import type { Database } from '../../db/schema.js';
 import type { EmbeddingProvider } from '../../embeddings/embedder.js';
-import { createVec0Tables, getLoreMeta } from '../../db/schema.js';
+import { createVec0Tables } from '../../db/vec.js';
+import { getLoreMeta } from '../../db/meta.js';
 import { buildStructuralEmbeddingText, hashEmbeddingText, tokenAwareBatch, estimateTokens, MAX_BATCH_TOKENS, MAX_BATCH_ITEMS } from '../../embeddings/embedder.js';
 
 /**

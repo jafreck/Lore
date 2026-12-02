@@ -12,8 +12,8 @@
 
 import { realpathSync } from 'node:fs';
 import { isAbsolute, posix, resolve } from 'node:path';
-import type { Database, FileRow } from '../db/read-only.js';
-import { getFileByPath } from '../db/read-only.js';
+import type { Database } from '../db/read-only.js';
+import { getFileByPath, type FileRow } from '../db/queries/files.js';
 import { escapeLikeWildcards, filesTable } from '../db/queries/helpers.js';
 
 /** Normalize path separators to POSIX `/` and strip trailing slashes (except root `/`). */

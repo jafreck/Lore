@@ -99,7 +99,6 @@ describe('SCIP pipeline smoke', () => {
         const builder = new IndexBuilder(dbPath, { rootDir: projectDir } as any, undefined, {
           scip: makeScipSettings(isolatedIndexDir(lang, projectDir, tmpDir)),
           execution: { allowedCwdRoots: [tmpDir] },
-          maxWorkers: 0,
         });
 
         await builder.build();
@@ -128,7 +127,6 @@ describe('SCIP pipeline smoke', () => {
         const builder = new IndexBuilder(dbPath, { rootDir: projectDir } as any, undefined, {
           scip: makeScipSettings(isolatedIndexDir(lang, projectDir, tmpDir)),
           execution: { allowedCwdRoots: [tmpDir] },
-          maxWorkers: 0,
         });
 
         await builder.build();
@@ -153,7 +151,6 @@ describe('SCIP pipeline smoke', () => {
         const builder = new IndexBuilder(dbPath, { rootDir: projectDir } as any, undefined, {
           scip: makeScipSettings(isolatedIndexDir(lang, projectDir, tmpDir)),
           execution: { allowedCwdRoots: [tmpDir] },
-          maxWorkers: 0,
         });
 
         await builder.build();
@@ -174,7 +171,6 @@ describe('SCIP pipeline smoke', () => {
         const builder = new IndexBuilder(dbPath, { rootDir: projectDir } as any, undefined, {
           scip: makeScipSettings(isolatedIndexDir(lang, projectDir, tmpDir)),
           execution: { allowedCwdRoots: [tmpDir] },
-          maxWorkers: 0,
         });
 
         await builder.build();

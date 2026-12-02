@@ -33,22 +33,9 @@ export async function runIndexCommand(args: string[], _log: LoreLogger): Promise
   const embeddingModel = parsedArgs.value('--embedding-model');
   const embeddingsEnabled = embeddingModel !== undefined || parsedArgs.has('--embeddings');
 
-  const indexDependencies = parsedArgs.has('--index-deps');
   const historyEnabled = parsedArgs.has('--history');
   const historyAll = parsedArgs.has('--history-all');
   const historyDepthRaw = parsedArgs.value('--history-depth');
-  const maxWorkersRaw = parsedArgs.value('--max-workers');
-
-  let maxWorkers: number | undefined;
-  if (maxWorkersRaw !== undefined) {
-    const parsed = Number(maxWorkersRaw);
-    if (!Number.isInteger(parsed) || parsed <= 0) {
-      console.error('Error: --max-workers must be a positive integer.\n');
-      usage();
-      return;
-    }
-    maxWorkers = parsed;
-  }
 
   let historyDepth: number | undefined;
   if (historyDepthRaw !== undefined) {
@@ -96,14 +83,12 @@ export async function runIndexCommand(args: string[], _log: LoreLogger): Promise
 
   const shouldEnableHistory = historyEnabled || historyAll || historyDepth !== undefined;
   const options = {
-    indexDependencies,
     scipScope: scipScopeFromArgs(parsedArgs),
     embeddings: embeddingsEnabled,
     execution: executionOptionsFromArgs(parsedArgs),
     ...(lspEnabled !== undefined && { lsp: lspEnabled }),
     ...(scipEnabled !== undefined && { scip: scipEnabled }),
     ...(embeddingModel && { embeddingModel }),
-    ...(maxWorkers !== undefined && { maxWorkers }),
     ...(validation && { validation }),
     ...(shouldEnableHistory && {
       history: {

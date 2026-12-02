@@ -106,9 +106,7 @@ The CLI parser is strict and command-scoped, rejecting unknown flags,
 positional arguments, duplicate non-repeatable flags, invalid values, and
 conflicting pairs (`--watch`/`--poll`, `--lsp`/`--no-lsp`, `--scip`/`--no-scip`,
 `--embeddings`/`--no-embeddings`, `--embedding-model`/`--no-embeddings`, and
-`--no-scip` with SCIP scope flags). `--index-deps` (accepted on `index` and
-`refresh`) only hints TypeScript LSP startup during active LSP enrichment;
-`--max-workers` (accepted on `index`) is currently unused.
+`--no-scip` with SCIP scope flags).
 
 ## Execution trust
 
@@ -261,7 +259,7 @@ provider and persisted model reuse.
 
 Additional package entry points and helpers:
 
-- **MCP serving**: `createLoreMcpServer(db, dbPath, embedder?, options?)` for
+- **MCP serving**: `createLoreMcpServer(db, embedder?, options?)` for
   stdio/custom transports, and `LoreHttpServer` for multi-session Streamable
   HTTP on `127.0.0.1` backed by a shared read-only DB connection.
 - **Read-only queries**: `@jafreck/lore/db/read-only` (`openReadOnly`,

@@ -7,10 +7,8 @@ import {
   type CliSubcommand,
 } from '../src/cli/args.js';
 import { buildToolModules } from '../src/server/tool-registry.js';
-import {
-  CURRENT_LORE_SCHEMA_VERSION,
-  LORE_SCHEMA_MIGRATION_VERSIONS,
-} from '../src/db/schema.js';
+import { LORE_SCHEMA_MIGRATION_VERSIONS } from '../src/db/schema.js';
+import { CURRENT_LORE_SCHEMA_VERSION } from '../src/db/schema-info.js';
 
 const rootDir = fileURLToPath(new URL('../', import.meta.url));
 const readmePath = resolve(rootDir, 'README.md');
@@ -69,8 +67,6 @@ const IMPORTANT_OPTIONS: ReadonlyArray<{
   { command: 'index', option: '--allow-external-build-root', value: '/trusted/build' },
   { command: 'index', option: '--validation-profile', value: 'strict' },
   { command: 'index', option: '--required', value: 'src/core/**' },
-  { command: 'index', option: '--index-deps' },
-  { command: 'index', option: '--max-workers', value: '2' },
   { command: 'refresh', option: '--watch' },
   { command: 'refresh', option: '--poll' },
   { command: 'refresh', option: '--embeddings' },
@@ -78,7 +74,6 @@ const IMPORTANT_OPTIONS: ReadonlyArray<{
   { command: 'refresh', option: '--embedding-model', value: 'model' },
   { command: 'refresh', option: '--history-depth', value: '100' },
   { command: 'refresh', option: '--history-all' },
-  { command: 'refresh', option: '--index-deps' },
   { command: 'hooks', option: '--history' },
   { command: 'hooks', option: '--history-depth', value: '100' },
   { command: 'hooks', option: '--history-all' },

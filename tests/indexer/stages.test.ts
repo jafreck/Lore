@@ -8,7 +8,10 @@ import {
   ImportResolutionStage,
 } from '../../src/indexer/stages/import-resolution.js';
 import { ReverseDepsStage } from '../../src/indexer/stages/reverse-deps.js';
-import { OverlayCleanupStage } from '../../src/indexer/stages/overlay-cleanup.js';
+import {
+  applyBaselinePromotion,
+  cleanupSupersededBaselineRows,
+} from '../../src/indexer/baseline-promotion.js';
 import { EmbeddingStage } from '../../src/indexer/stages/embedding.js';
 import type { PipelineContext } from '../../src/indexer/pipeline.js';
 import { initLogger, LogLevel, resetLogger } from '../../src/logger.js';
@@ -24,7 +27,6 @@ function makeCtx(db: Database.Database, overrides?: Partial<PipelineContext>): P
     embedder: null,
     log: initLogger({ level: LogLevel.SILENT }),
     files: [],
-    indexDependencies: false,
     history: false,
     staleSymbolIds: [],
     changedSourcePaths: [],
@@ -334,7 +336,7 @@ describe('ReverseDepsStage', () => {
   });
 });
 
-describe('OverlayCleanupStage', () => {
+describe('baseline promotion and cleanup', () => {
   let db: Database.Database;
 
   beforeEach(() => {
@@ -349,15 +351,7 @@ describe('OverlayCleanupStage', () => {
     db.close();
   });
 
-  it('has the correct name', () => {
-    const stage = new OverlayCleanupStage({
-      newGeneration: 2,
-      rebuildStartedAt: Math.floor(Date.now() / 1000),
-    });
-    expect(stage.name).toBe('overlay-cleanup');
-  });
-
-  it('deletes old baseline rows', async () => {
+  it('deletes old baseline rows while preserving promoted and future generations', () => {
     // Insert a file with generation 1
     db.prepare(
       "INSERT INTO files (path, language, branch, layer, generation) VALUES ('src/old.ts', 'typescript', 'main', 'baseline', 1)",
@@ -373,13 +367,11 @@ describe('OverlayCleanupStage', () => {
       "INSERT INTO files (path, language, branch, layer, generation) VALUES ('src/future.ts', 'typescript', 'main', 'baseline', 3)",
     ).run();
 
-    const stage = new OverlayCleanupStage({
+    db.transaction(() => applyBaselinePromotion(db, 'main', {
       newGeneration: 2,
       rebuildStartedAt: Math.floor(Date.now() / 1000) + 100,
-    });
-
-    const ctx = makeCtx(db);
-    await stage.execute(ctx, 'build');
+    })).immediate();
+    cleanupSupersededBaselineRows(db, 'main', 2);
 
     // Old generation file should be deleted
     const old = db.prepare("SELECT * FROM files WHERE path = 'src/old.ts'").get();
@@ -393,19 +385,17 @@ describe('OverlayCleanupStage', () => {
     expect(future).toBeDefined();
   });
 
-  it('stores baseline HEAD SHA when headSha provided', async () => {
+  it('stores baseline HEAD SHA when headSha provided', () => {
     db.prepare(
       "INSERT INTO files (path, language, branch, layer, generation) VALUES ('src/a.ts', 'typescript', 'main', 'baseline', 2)",
     ).run();
 
-    const stage = new OverlayCleanupStage({
+    db.transaction(() => applyBaselinePromotion(db, 'main', {
       newGeneration: 2,
       rebuildStartedAt: Math.floor(Date.now() / 1000) + 100,
       headSha: 'abc123def456',
-    });
-
-    const ctx = makeCtx(db);
-    await stage.execute(ctx, 'build');
+    })).immediate();
+    cleanupSupersededBaselineRows(db, 'main', 2);
 
     // Verify HEAD SHA was stored
     const meta = db.prepare("SELECT value FROM lore_meta WHERE key = 'baseline_head_sha'").get() as { value: string } | undefined;

@@ -60,7 +60,6 @@ function makeConfig(overrides?: Partial<RuntimeConfig>): RuntimeConfig {
     lsp: null,
     scip: null,
     history: false,
-    indexDependencies: false,
     refreshMode: 'none',
     ...overrides,
   };
@@ -160,7 +159,6 @@ describe('LoreRuntime', () => {
       expect(config.lsp).toBeNull();
       expect(config.scip).toBeNull();
       expect(config.history).toBe(false);
-      expect(config.indexDependencies).toBe(false);
     });
   });
 

@@ -79,7 +79,6 @@ export interface ToolModule {
 /** Dependencies that handler factories may draw from. */
 export interface ToolDependencies {
   db: Database.Database;
-  dbPath: string;
   embedder?: EmbeddingProvider;
   searchObserver?: SearchObserver;
   logger: LoreLogger;
@@ -282,7 +281,7 @@ export async function buildToolModules(): Promise<ToolModule[]> {
     },
     {
       def: graph.toolDef,
-      handlerFactory: (deps) => (args) => graph.handlerAsync(deps.db, args, deps.embedder),
+      handlerFactory: (deps) => (args) => graph.handler(deps.db, args, deps.embedder),
     },
     {
       def: search.toolDef,

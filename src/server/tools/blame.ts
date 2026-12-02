@@ -29,12 +29,9 @@ export function clearGitRootCache(): void {
   gitRootCache.clear();
 }
 import type { Database } from '../../db/read-only.js';
-import {
-  getCommitBySha,
-  listFilesByPathPrefix,
-  resolveSymbolRangeByName,
-  type SymbolRangeMatch,
-} from '../../db/read-only.js';
+import { getCommitBySha } from '../../db/queries/commits.js';
+import { listFilesByPathPrefix } from '../../db/queries/files.js';
+import { resolveSymbolRangeByName, type SymbolRangeMatch } from '../../db/queries/symbols.js';
 import { enrichCommitsWithContext, type CommitWithFiles } from './history.js';
 import { resolveIndexedFile, toIndexedPathPrefix } from '../path-resolution.js';
 

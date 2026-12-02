@@ -12,7 +12,7 @@
  */
 
 import type { Database } from '../../db/read-only.js';
-import { getSymbolsByName } from '../../db/read-only.js';
+import { getSymbolsByName } from '../../db/queries/symbols.js';
 import { storageLineToPresentation } from '../../source-coordinates.js';
 import { resolveIndexedFile } from '../path-resolution.js';
 
@@ -147,7 +147,7 @@ function resolveSymbolName(
   branch?: string,
   filePath?: string,
 ): number {
-  let rows = getSymbolsByName(db, name, branch);
+  let rows = getSymbolsByName(db, name, { branch });
   if (filePath?.trim()) {
     const file = resolveIndexedFile(db, filePath, branch);
     rows = file ? rows.filter((r) => r.file_id === file.id) : [];

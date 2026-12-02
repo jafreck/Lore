@@ -83,7 +83,7 @@ export async function runServeCommand(args: string[], log: LoreLogger): Promise<
   const { openReadOnly } = await import('../../db/read-only.js');
   const { assertLoreSchemaCompatible } = await import('../../db/schema-info.js');
   const { createLoreMcpServer } = await import('../../server/server.js');
-  const { getLoreMeta } = await import('../../db/schema.js');
+  const { getLoreMeta } = await import('../../db/meta.js');
 
   const db = openReadOnly(dbPath);
   try {
@@ -120,7 +120,6 @@ export async function runServeCommand(args: string[], log: LoreLogger): Promise<
     scip: configuration?.scip ?? null,
     execution,
     history: false,
-    indexDependencies: false,
     embeddingModel: modelName ?? undefined,
     refreshMode: (watchMode && rootDir) ? 'watch' : (pollMode && rootDir) ? 'poll' : 'none',
   }, log);
@@ -162,7 +161,7 @@ export async function runServeCommand(args: string[], log: LoreLogger): Promise<
     return;
   }
 
-  const server = await createLoreMcpServer(db, dbPath, embedder, { logger: log });
+  const server = await createLoreMcpServer(db, embedder, { logger: log });
 
   const transport = new StdioServerTransport();
   await server.connect(transport);
