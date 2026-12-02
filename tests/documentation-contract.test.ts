@@ -7,10 +7,8 @@ import {
   type CliSubcommand,
 } from '../src/cli/args.js';
 import { buildToolModules } from '../src/server/tool-registry.js';
-import {
-  CURRENT_LORE_SCHEMA_VERSION,
-  LORE_SCHEMA_MIGRATION_VERSIONS,
-} from '../src/db/schema.js';
+import { LORE_SCHEMA_MIGRATION_VERSIONS } from '../src/db/schema.js';
+import { CURRENT_LORE_SCHEMA_VERSION } from '../src/db/schema-info.js';
 
 const rootDir = fileURLToPath(new URL('../', import.meta.url));
 const readmePath = resolve(rootDir, 'README.md');
@@ -69,8 +67,6 @@ const IMPORTANT_OPTIONS: ReadonlyArray<{
   { command: 'index', option: '--allow-external-build-root', value: '/trusted/build' },
   { command: 'index', option: '--validation-profile', value: 'strict' },
   { command: 'index', option: '--required', value: 'src/core/**' },
-  { command: 'index', option: '--index-deps' },
-  { command: 'index', option: '--max-workers', value: '2' },
   { command: 'refresh', option: '--watch' },
   { command: 'refresh', option: '--poll' },
   { command: 'refresh', option: '--embeddings' },
@@ -78,7 +74,6 @@ const IMPORTANT_OPTIONS: ReadonlyArray<{
   { command: 'refresh', option: '--embedding-model', value: 'model' },
   { command: 'refresh', option: '--history-depth', value: '100' },
   { command: 'refresh', option: '--history-all' },
-  { command: 'refresh', option: '--index-deps' },
   { command: 'hooks', option: '--history' },
   { command: 'hooks', option: '--history-depth', value: '100' },
   { command: 'hooks', option: '--history-all' },
@@ -170,8 +165,8 @@ describe('documentation contracts', () => {
     },
   );
 
-  it('keeps the README and architecture aligned with the production MCP registry', async () => {
-    const registered = (await buildToolModules()).map((module) => module.def.name);
+  it('keeps the README and architecture aligned with the production MCP registry', () => {
+    const registered = buildToolModules().map((module) => module.def.name);
 
     expect(registered).toHaveLength(MCP_TOOL_NAMES.length);
     expect(new Set(registered)).toEqual(new Set(MCP_TOOL_NAMES));
@@ -182,28 +177,28 @@ describe('documentation contracts', () => {
   });
 
   it('documents the current schema markers and complete migration chain', () => {
-    expect(CURRENT_LORE_SCHEMA_VERSION).toBe(3);
-    expect(LORE_SCHEMA_MIGRATION_VERSIONS).toEqual([1, 2, 3]);
+    expect(CURRENT_LORE_SCHEMA_VERSION).toBe(4);
+    expect(LORE_SCHEMA_MIGRATION_VERSIONS).toEqual([1, 2, 3, 4]);
     for (const content of [readme, architecture]) {
-      expect(content).toContain('schema v3');
+      expect(content).toContain('schema v4');
       expect(content).toContain('`lore_meta.schema_version`');
       expect(content).toContain('`user_version`');
-      expect(content).toContain('[1, 2, 3]');
+      expect(content).toContain('[1, 2, 3, 4]');
       expect(content).toMatch(/both[\s\S]{0,60}present[\s\S]{0,30}agree/iu);
     }
   });
 
-  it('keeps key MCP input and limitation docs aligned with tool definitions', async () => {
-    const modules = await buildToolModules();
+  it('keeps key MCP input and limitation docs aligned with tool definitions', () => {
+    const modules = buildToolModules();
     const definitions = new Map(modules.map((module) => [module.def.name, module.def]));
     const snippet = definitions.get('lore_snippet')!;
     const lookup = definitions.get('lore_lookup')!;
     const dependents = definitions.get('lore_dependents')!;
     const diff = definitions.get('lore_diff')!;
 
-    expect(snippet.inputSchema.properties).toHaveProperty('path');
-    expect(snippet.inputSchema.properties).toHaveProperty('symbol_id');
-    expect(Object.keys(lookup.inputSchema.properties)).toEqual(expect.arrayContaining([
+    expect(snippet.inputSchema).toHaveProperty('path');
+    expect(snippet.inputSchema).toHaveProperty('symbol_id');
+    expect(Object.keys(lookup.inputSchema)).toEqual(expect.arrayContaining([
       'mode', 'symbol_kind', 'path_prefix', 'language',
     ]));
     expect(dependents.description).toMatch(/type references are direct/iu);

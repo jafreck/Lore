@@ -9,20 +9,53 @@
  * internally and aggregates across edge kinds.
  */
 
+import { z } from 'zod';
 import type { Database } from '../../db/read-only.js';
-import {
-  getSymbolsByName,
-  getSymbolById,
-  getFileById,
-} from '../../db/read-only.js';
+import { getFileById } from '../../db/queries/files.js';
+import { getSymbolById } from '../../db/queries/symbols.js';
 import {
   nullableStorageCharacterToPresentation,
   nullableStorageLineToPresentation,
   storageLineToPresentation,
 } from '../../source-coordinates.js';
-import { resolveIndexedFile } from '../path-resolution.js';
+import { resolveIndexedFile, resolveUniqueSymbol } from '../path-resolution.js';
 
 // ─── Tool definition ──────────────────────────────────────────────────────────
+
+const inputSchema = {
+  query: z
+    .string()
+    .describe(
+      'Symbol name, function name, or file path (repo-relative or absolute) to find dependents of. Optional when `symbol_id` is provided.',
+    ),
+  kind: z
+    .enum(['symbol', 'file'])
+    .describe('"symbol" resolves query as a symbol name; "file" resolves query as a file path.'),
+  symbol_id: z
+    .number()
+    .int()
+    .min(1)
+    .optional()
+    .describe('Optional exact symbol ID for kind="symbol". Bypasses name lookup and avoids ambiguity.'),
+  path: z
+    .string()
+    .optional()
+    .describe('Optional file path (repo-relative or absolute) to disambiguate when multiple symbols share the same name.'),
+  depth: z
+    .number()
+    .int()
+    .min(1)
+    .max(5)
+    .optional()
+    .describe('Maximum transitive hop depth for callers, importers, and subclasses (1 = direct only, default 5, max 5).'),
+  branch: z.string().optional().describe('Optional branch name to filter results.'),
+  compact: z
+    .boolean()
+    .optional()
+    .describe(
+      'Omit provenance fields to reduce token count. Recommended default for caller inventories, fan-in, deletion, and inline checks. Default false.',
+    ),
+};
 
 export const toolDef = {
   name: 'lore_dependents',
@@ -37,62 +70,12 @@ export const toolDef = {
     'Use depth=1 for direct callers/importers only, and compact=true (recommended default) for caller inventories, fan-in counts, and deletion/inline safety checks — one call is usually enough. ' +
     'Use lore_snippet only if the question explicitly asks for exact call-site code lines. ' +
     'This is the REVERSE counterpart to lore_graph(kind=call) which answers "what does X call" (forward).',
-  inputSchema: {
-    type: 'object',
-    properties: {
-      query: {
-        type: 'string',
-        description: 'Symbol name, function name, or file path (repo-relative or absolute) to find dependents of. Optional when `symbol_id` is provided.',
-      },
-      kind: {
-        type: 'string',
-        enum: ['symbol', 'file'],
-        description:
-          '"symbol" resolves query as a symbol name; "file" resolves query as a file path.',
-      },
-      symbol_id: {
-        type: 'integer',
-        minimum: 1,
-        description:
-          'Optional exact symbol ID for kind="symbol". Bypasses name lookup and avoids ambiguity.',
-      },
-      path: {
-        type: 'string',
-        description:
-          'Optional file path (repo-relative or absolute) to disambiguate when multiple symbols share the same name.',
-      },
-      depth: {
-        type: 'integer',
-        minimum: 1,
-        maximum: 5,
-        description:
-          'Maximum transitive hop depth for callers, importers, and subclasses (1 = direct only, default 5, max 5).',
-      },
-      branch: {
-        type: 'string',
-        description: 'Optional branch name to filter results.',
-      },
-      compact: {
-        type: 'boolean',
-        description:
-          'Omit provenance fields to reduce token count. Recommended default for caller inventories, fan-in, deletion, and inline checks. Default false.',
-      },
-    },
-    required: ['query', 'kind'],
-  },
+  inputSchema,
 } as const;
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
-export interface DependentsArgs {
-  query: string;
-  kind: 'symbol' | 'file';
-  symbol_id?: number;
-  path?: string;
-  depth?: number;
-  branch?: string;
-  compact?: boolean;
-}
+export type DependentsArgs = z.infer<z.ZodObject<typeof inputSchema>>;
 
 export interface DependentTarget {
   id: number;
@@ -643,38 +626,15 @@ function handleSymbolDependents(
       throw new Error(`No symbol found with id ${args.symbol_id}`);
     }
   } else {
-    let symbols = getSymbolsByName(db, args.query, {
+    const pathHint = args.path ? ` in "${args.path}"` : '';
+    primarySymbol = resolveUniqueSymbol(db, {
+      name: args.query,
+      path: args.path,
       branch: args.branch,
-      matchMode: 'exact',
+      notFoundMessage: `No symbol found matching name "${args.query}"${pathHint}`,
+      ambiguousMessage: (count, candidates) =>
+        `Ambiguous: ${count} symbols match "${args.query}". Pass \`path\` or \`symbol_id\` to disambiguate. Candidates: ${JSON.stringify(candidates)}`,
     });
-
-    if (args.path) {
-      const targetFile = resolveIndexedFile(db, args.path, args.branch);
-      if (targetFile) {
-        symbols = symbols.filter((s) => s.file_id === targetFile.id);
-      } else {
-        symbols = [];
-      }
-    }
-
-    if (symbols.length === 0) {
-      const pathHint = args.path ? ` in "${args.path}"` : '';
-      throw new Error(`No symbol found matching name "${args.query}"${pathHint}`);
-    }
-
-    // If multiple symbols share the same name, report ambiguity instead of
-    // silently aggregating dependents across different symbols.
-    if (symbols.length > 1) {
-      const candidates = symbols.slice(0, 10).map((s) => {
-        const file = getFileById(db, s.file_id, args.branch);
-        return { id: s.id, name: s.name, kind: s.kind, file: file?.path ?? '' };
-      });
-      throw new Error(
-        `Ambiguous: ${symbols.length} symbols match "${args.query}". Pass \`path\` or \`symbol_id\` to disambiguate. Candidates: ${JSON.stringify(candidates)}`,
-      );
-    }
-
-    primarySymbol = symbols[0]!;
   }
 
   const primaryFile = getFileById(db, primarySymbol.file_id, args.branch);

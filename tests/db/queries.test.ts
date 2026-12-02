@@ -5,10 +5,6 @@ import {
   escapeLikeWildcards,
   clampLimit,
   MAX_RESULT_LIMIT,
-  resetEffectiveViewsCache,
-  hasEffectiveViews,
-  filesTable,
-  symbolsTable,
 } from '../../src/db/queries/helpers.js';
 import {
   getSymbolById,
@@ -16,8 +12,6 @@ import {
   listSymbols,
   listSymbolRangesByName,
   resolveSymbolRangeByName,
-  getExternalSymbolsByName,
-  searchExternalSymbolsByName,
 } from '../../src/db/queries/symbols.js';
 import {
   getFileById,
@@ -186,51 +180,6 @@ describe('queries/helpers', () => {
 
     it('accepts custom default', () => {
       expect(clampLimit(undefined, 500)).toBe(500);
-    });
-  });
-
-  describe('hasEffectiveViews / filesTable / symbolsTable', () => {
-    let db: Database.Database;
-
-    afterEach(() => {
-      db?.close();
-    });
-
-    it('returns true for db created by openDb (has views)', () => {
-      db = openDb(':memory:');
-      resetEffectiveViewsCache(db);
-      expect(hasEffectiveViews(db)).toBe(true);
-    });
-
-    it('filesTable returns effective_files for db with views', () => {
-      db = openDb(':memory:');
-      resetEffectiveViewsCache(db);
-      expect(filesTable(db)).toBe('effective_files');
-    });
-
-    it('caches effective views result on second call', () => {
-      db = openDb(':memory:');
-      resetEffectiveViewsCache(db);
-      // First call populates cache
-      expect(hasEffectiveViews(db)).toBe(true);
-      // Second call uses cache — exercises the cached path
-      expect(hasEffectiveViews(db)).toBe(true);
-    });
-
-    it('resetEffectiveViewsCache with string path works', () => {
-      db = openDb(':memory:');
-      // Populate cache
-      hasEffectiveViews(db);
-      // Reset by path string
-      resetEffectiveViewsCache(db.name);
-      // Should re-check since cache was cleared
-      expect(hasEffectiveViews(db)).toBe(true);
-    });
-
-    it('symbolsTable returns effective_symbols for db with views', () => {
-      db = openDb(':memory:');
-      resetEffectiveViewsCache(db);
-      expect(symbolsTable(db)).toBe('effective_symbols');
     });
   });
 });
@@ -514,10 +463,10 @@ describe('queries/symbols', () => {
       expect(results.length).toBe(1);
     });
 
-    it('supports string branch arg for backward compat', () => {
+    it('filters by branch option', () => {
       const f1 = insertFile(db, 'a.ts', 'typescript', 'main');
       insertSymbol(db, f1, 'foo');
-      const results = getSymbolsByName(db, 'foo', 'main');
+      const results = getSymbolsByName(db, 'foo', { branch: 'main' });
       expect(results.length).toBe(1);
     });
 
@@ -546,10 +495,10 @@ describe('queries/symbols', () => {
       expect(results[0]!.start_line).toBe(2);
     });
 
-    it('respects numeric limit', () => {
+    it('respects limit option', () => {
       const fid = insertFile(db, 'a.ts');
       for (let i = 0; i < 5; i++) insertSymbol(db, fid, `sym${i}`);
-      const results = listSymbols(db, 3);
+      const results = listSymbols(db, { limit: 3 });
       expect(results.length).toBe(3);
     });
 
@@ -636,50 +585,6 @@ describe('queries/symbols', () => {
       if (result.outcome === 'ambiguous') {
         expect(result.candidates.length).toBe(2);
       }
-    });
-  });
-
-  describe('getExternalSymbolsByName', () => {
-    it('returns empty for non-matching name', () => {
-      expect(getExternalSymbolsByName(db, 'nonexistent')).toEqual([]);
-    });
-
-    it('returns matching external symbols (case-insensitive)', () => {
-      db.prepare(
-        `INSERT INTO external_symbols (dependency_ecosystem, source_type, source_ref, package_name, symbol_name, symbol_kind, signature)
-         VALUES ('npm', 'declaration', '', 'lodash', 'map', 'function', '(arr, fn) => any')`,
-      ).run();
-      const results = getExternalSymbolsByName(db, 'MAP');
-      expect(results.length).toBe(1);
-      expect(results[0]!.symbol_name).toBe('map');
-      expect(results[0]!.package_name).toBe('lodash');
-    });
-  });
-
-  describe('searchExternalSymbolsByName', () => {
-    it('searches by substring', () => {
-      db.prepare(
-        `INSERT INTO external_symbols (dependency_ecosystem, source_type, source_ref, package_name, symbol_name, symbol_kind, signature)
-         VALUES ('npm', 'declaration', '', 'lodash', 'flatMap', 'function', '() => any')`,
-      ).run();
-      db.prepare(
-        `INSERT INTO external_symbols (dependency_ecosystem, source_type, source_ref, package_name, symbol_name, symbol_kind, signature)
-         VALUES ('npm', 'declaration', '', 'lodash', 'forEach', 'function', '() => any')`,
-      ).run();
-      const results = searchExternalSymbolsByName(db, 'map');
-      expect(results.length).toBe(1);
-      expect(results[0]!.symbol_name).toBe('flatMap');
-    });
-
-    it('respects limit', () => {
-      for (let i = 0; i < 5; i++) {
-        db.prepare(
-          `INSERT INTO external_symbols (dependency_ecosystem, source_type, source_ref, package_name, symbol_name, symbol_kind, signature)
-           VALUES ('npm', 'declaration', '', 'pkg', ?, 'function', ?)`,
-        ).run(`mapFunc${i}`, `sig${i}`);
-      }
-      const results = searchExternalSymbolsByName(db, 'map', 2);
-      expect(results.length).toBe(2);
     });
   });
 });

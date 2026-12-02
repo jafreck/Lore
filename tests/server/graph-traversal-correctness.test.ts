@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import type { Database } from '../../src/db/schema.js';
 import { openPromotedTestDb as openDb } from '../helpers/promotedDb.js';
 import { handler as dependentsHandler } from '../../src/server/tools/dependents.js';
-import { handler as graphHandler, handlerAsync as graphHandlerAsync } from '../../src/server/tools/graph.js';
+import { handler as graphHandler } from '../../src/server/tools/graph.js';
 import { handler as traceHandler } from '../../src/server/tools/trace.js';
 import type { EmbeddingProvider } from '../../src/embeddings/embedder.js';
 
@@ -171,8 +171,8 @@ describe('lore_graph anchor resolution, depth/hop, target_file_path, call_kind, 
     db.close();
   });
 
-  it('anchors by source_name, respects depth=1, tags hop, populates target_file_path, and preserves call_kind', () => {
-    const direct = graphHandler(db, {
+  it('anchors by source_name, respects depth=1, tags hop, populates target_file_path, and preserves call_kind', async () => {
+    const direct = await graphHandler(db, {
       kind: 'call',
       source_name: 'fnA',
       source_path: 'src/a.ts',
@@ -187,7 +187,7 @@ describe('lore_graph anchor resolution, depth/hop, target_file_path, call_kind, 
     expect(edge.call_kind).toBe('virtual_dispatch');
     expect(edge.hop).toBe(1);
 
-    const twoHops = graphHandler(db, {
+    const twoHops = await graphHandler(db, {
       kind: 'call',
       source_name: 'fnA',
       depth: 2,
@@ -199,8 +199,8 @@ describe('lore_graph anchor resolution, depth/hop, target_file_path, call_kind, 
     ]);
   });
 
-  it('anchors import graph by repo-relative file path via source_name', () => {
-    const result = graphHandler(db, {
+  it('anchors import graph by repo-relative file path via source_name', async () => {
+    const result = await graphHandler(db, {
       kind: 'import',
       source_name: 'src/a.ts',
       depth: 1,
@@ -211,7 +211,7 @@ describe('lore_graph anchor resolution, depth/hop, target_file_path, call_kind, 
     expect(result.edges[0]!.hop).toBe(1);
   });
 
-  it('embeds natural-language query in handlerAsync when mode=semantic', async () => {
+  it('embeds natural-language query in handler when mode=semantic', async () => {
     let embeddedText: string[] = [];
     const mockEmbedder: EmbeddingProvider = {
       modelName: 'mock',
@@ -223,7 +223,7 @@ describe('lore_graph anchor resolution, depth/hop, target_file_path, call_kind, 
         return [[0.1, 0.2, 0.3]];
       },
     };
-    const result = await graphHandlerAsync(
+    const result = await graphHandler(
       db,
       { kind: 'call', source_name: 'fnA', depth: 1, mode: 'semantic', query: 'find fnB' },
       mockEmbedder,

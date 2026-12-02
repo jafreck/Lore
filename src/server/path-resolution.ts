@@ -12,9 +12,10 @@
 
 import { realpathSync } from 'node:fs';
 import { isAbsolute, posix, resolve } from 'node:path';
-import type { Database, FileRow } from '../db/read-only.js';
-import { getFileByPath } from '../db/read-only.js';
-import { escapeLikeWildcards, filesTable } from '../db/queries/helpers.js';
+import type { Database } from '../db/read-only.js';
+import { getFileById, getFileByPath, type FileRow } from '../db/queries/files.js';
+import { getSymbolsByName, type SymbolRow } from '../db/queries/symbols.js';
+import { escapeLikeWildcards, hasTable } from '../db/queries/helpers.js';
 
 /** Normalize path separators to POSIX `/` and strip trailing slashes (except root `/`). */
 function toPosix(value: string): string {
@@ -54,10 +55,7 @@ export function isAbsoluteLikePath(filePath: string): boolean {
  */
 export function getIndexRootDir(db: Database.Database, branch?: string): string | undefined {
   try {
-    const hasTable = db
-      .prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'index_runs' LIMIT 1")
-      .get() as { ok: number } | undefined;
-    if (hasTable?.ok !== 1) return undefined;
+    if (!hasTable(db, 'index_runs')) return undefined;
 
     if (branch !== undefined) {
       const branchRow = db
@@ -65,7 +63,7 @@ export function getIndexRootDir(db: Database.Database, branch?: string): string 
           `SELECT root_dir
              FROM index_runs
             WHERE branch = ? AND root_dir IS NOT NULL AND length(trim(root_dir)) > 0
-            ORDER BY (status = 'completed') DESC, started_at DESC, rowid DESC
+            ORDER BY (status IN ('succeeded', 'degraded')) DESC, started_at DESC, rowid DESC
             LIMIT 1`,
         )
         .get(branch) as { root_dir: string } | undefined;
@@ -77,7 +75,7 @@ export function getIndexRootDir(db: Database.Database, branch?: string): string 
         `SELECT root_dir
            FROM index_runs
           WHERE root_dir IS NOT NULL AND length(trim(root_dir)) > 0
-          ORDER BY (status = 'completed') DESC, started_at DESC, rowid DESC
+          ORDER BY (status IN ('succeeded', 'degraded')) DESC, started_at DESC, rowid DESC
           LIMIT 1`,
       )
       .get() as { root_dir: string } | undefined;
@@ -85,6 +83,83 @@ export function getIndexRootDir(db: Database.Database, branch?: string): string 
   } catch {
     return undefined;
   }
+}
+
+/**
+ * Resolve the effective repository root directory from `index_runs`, falling
+ * back to inferring the common ancestor from `samplePaths` (or up to 500
+ * indexed `effective_files` paths when `samplePaths` is omitted).
+ */
+export function resolveEffectiveRootDir(
+  db: Database.Database,
+  branch?: string,
+  samplePaths?: Iterable<string>,
+): string | undefined {
+  const recorded = getIndexRootDir(db, branch);
+  if (recorded) return recorded;
+
+  if (samplePaths !== undefined) {
+    return inferCommonRootFromPaths(samplePaths);
+  }
+
+  const rows = (
+    branch !== undefined
+      ? db.prepare('SELECT path FROM effective_files WHERE branch = ? LIMIT 500').all(branch)
+      : db.prepare('SELECT path FROM effective_files LIMIT 500').all()
+  ) as Array<{ path: string }>;
+  return inferCommonRootFromPaths(rows.map((row) => row.path));
+}
+
+export interface SymbolDisambiguationCandidate {
+  id: number;
+  name: string;
+  kind: string;
+  file: string;
+}
+
+export interface ResolveUniqueSymbolOptions {
+  name: string;
+  path?: string;
+  branch?: string;
+  /** Custom error message when no matching symbol is found. */
+  notFoundMessage?: string;
+  /** Custom error message formatter when multiple symbols match. */
+  ambiguousMessage?: (count: number, candidates: SymbolDisambiguationCandidate[]) => string;
+}
+
+/**
+ * Resolve a symbol name (optionally constrained to an indexed file path and
+ * branch) to a single `SymbolRow`, throwing a clear error if missing or
+ * ambiguous.
+ */
+export function resolveUniqueSymbol(
+  db: Database.Database,
+  options: ResolveUniqueSymbolOptions,
+): SymbolRow {
+  const { name, path, branch } = options;
+  let symbols = getSymbolsByName(db, name, { branch, matchMode: 'exact' });
+  if (path?.trim()) {
+    const file = resolveIndexedFile(db, path, branch);
+    symbols = file ? symbols.filter((s) => s.file_id === file.id) : [];
+  }
+  if (symbols.length === 0) {
+    const pathHint = path ? ` in "${path}"` : '';
+    throw new Error(options.notFoundMessage ?? `No symbol found matching "${name}"${pathHint}`);
+  }
+  if (symbols.length > 1) {
+    const candidates: SymbolDisambiguationCandidate[] = symbols.slice(0, 10).map((s) => ({
+      id: s.id,
+      name: s.name,
+      kind: s.kind,
+      file: s.file_path ?? getFileById(db, s.file_id, branch)?.path ?? '',
+    }));
+    throw new Error(
+      options.ambiguousMessage
+        ? options.ambiguousMessage(symbols.length, candidates)
+        : `Ambiguous symbol "${name}" (${symbols.length} matches). Provide a file path or symbol ID to disambiguate. Candidates: ${JSON.stringify(candidates)}`,
+    );
+  }
+  return symbols[0]!;
 }
 
 /**
@@ -206,13 +281,12 @@ export function resolveIndexedFile(
 
     // Fallback for DBs with absolute paths but no index_runs row: accept a
     // unique '/<relPath>' suffix match only when unambiguous.
-    const ft = filesTable(db);
     const suffixPattern = `%/${escapeLikeWildcards(normalizedRel)}`;
     const matches = (
       branch !== undefined
         ? db
             .prepare(
-              `SELECT * FROM ${ft}
+              `SELECT * FROM effective_files
                 WHERE branch = ? AND path LIKE ? ESCAPE '\\'
                 ORDER BY indexed_at DESC, id DESC
                 LIMIT 2`,
@@ -220,7 +294,7 @@ export function resolveIndexedFile(
             .all(branch, suffixPattern)
         : db
             .prepare(
-              `SELECT * FROM ${ft}
+              `SELECT * FROM effective_files
                 WHERE path LIKE ? ESCAPE '\\'
                 ORDER BY indexed_at DESC, id DESC
                 LIMIT 2`,
@@ -252,15 +326,14 @@ export function toIndexedPathPrefix(
     return trimmed;
   }
 
-  const ft = filesTable(db);
   const directPattern = `${escapeLikeWildcards(trimmed)}%`;
   const directHit = (
     branch !== undefined
       ? db
-          .prepare(`SELECT 1 AS ok FROM ${ft} WHERE branch = ? AND path LIKE ? ESCAPE '\\' LIMIT 1`)
+          .prepare(`SELECT 1 AS ok FROM effective_files WHERE branch = ? AND path LIKE ? ESCAPE '\\' LIMIT 1`)
           .get(branch, directPattern)
       : db
-          .prepare(`SELECT 1 AS ok FROM ${ft} WHERE path LIKE ? ESCAPE '\\' LIMIT 1`)
+          .prepare(`SELECT 1 AS ok FROM effective_files WHERE path LIKE ? ESCAPE '\\' LIMIT 1`)
           .get(directPattern)
   ) as { ok: number } | undefined;
   if (directHit?.ok === 1) {
@@ -283,10 +356,10 @@ export function toIndexedPathPrefix(
       const hit = (
         branch !== undefined
           ? db
-              .prepare(`SELECT 1 AS ok FROM ${ft} WHERE branch = ? AND path LIKE ? ESCAPE '\\' LIMIT 1`)
+              .prepare(`SELECT 1 AS ok FROM effective_files WHERE branch = ? AND path LIKE ? ESCAPE '\\' LIMIT 1`)
               .get(branch, pattern)
           : db
-              .prepare(`SELECT 1 AS ok FROM ${ft} WHERE path LIKE ? ESCAPE '\\' LIMIT 1`)
+              .prepare(`SELECT 1 AS ok FROM effective_files WHERE path LIKE ? ESCAPE '\\' LIMIT 1`)
               .get(pattern)
       ) as { ok: number } | undefined;
       if (hit?.ok === 1) {

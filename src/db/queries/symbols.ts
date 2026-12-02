@@ -5,7 +5,7 @@
  */
 
 import type Database from 'better-sqlite3';
-import { escapeLikeWildcards, filesTable, symbolsTable } from './helpers.js';
+import { escapeLikeWildcards } from './helpers.js';
 import {
   nullableStorageCharacterToPresentation,
   nullableStorageLineToPresentation,
@@ -103,31 +103,7 @@ export interface ListSymbolsOptions {
   offset?: number;
 }
 
-export interface ExternalSymbolRow {
-  id: number;
-  dependency_ecosystem: string;
-  source_type: string;
-  source_ref: string;
-  package_name: string;
-  package_version: string | null;
-  symbol_name: string;
-  symbol_kind: string;
-  signature: string;
-  doc_comment: string | null;
-  resolved_type_signature: string | null;
-  resolved_return_type: string | null;
-  definition_uri: string | null;
-  definition_path: string | null;
-}
-
 // ─── Private helpers ──────────────────────────────────────────────────────────
-
-function normalizeSymbolLookupOptions(branchOrOptions?: string | SymbolLookupOptions): SymbolLookupOptions {
-  if (typeof branchOrOptions === 'string') {
-    return { branch: branchOrOptions };
-  }
-  return branchOrOptions ?? {};
-}
 
 function buildNameMatch(name: string, mode: SymbolMatchMode): { clause: string; value: string } {
   if (mode === 'prefix') {
@@ -158,10 +134,6 @@ function applySymbolFilters(where: string[], params: Array<string | number>, opt
   }
 }
 
-const EXTERNAL_SYMBOL_COLUMNS = `id, dependency_ecosystem, source_type, source_ref,
-  package_name, package_version, symbol_name, symbol_kind, signature, doc_comment,
-  resolved_type_signature, resolved_return_type, definition_uri, definition_path`;
-
 export function presentSymbolRow<T extends SymbolRow>(row: T): T {
   return {
     ...row,
@@ -180,7 +152,11 @@ export function presentSymbolRow<T extends SymbolRow>(row: T): T {
 export function getSymbolById(db: Database.Database, id: number): SymbolRow | undefined {
   const row = db
     .prepare(
-      `SELECT s.*, sp.name AS parent_name, f.path AS file_path, f.branch AS file_branch FROM ${symbolsTable(db)} s JOIN ${filesTable(db)} f ON f.id = s.file_id LEFT JOIN ${symbolsTable(db)} sp ON sp.id = s.parent_symbol_id WHERE s.id = ?`
+      `SELECT s.*, sp.name AS parent_name, f.path AS file_path, f.branch AS file_branch
+         FROM effective_symbols s
+         JOIN effective_files f ON f.id = s.file_id
+    LEFT JOIN effective_symbols sp ON sp.id = s.parent_symbol_id
+        WHERE s.id = ?`,
     )
     .get(id) as SymbolRow | undefined;
   return row ? presentSymbolRow(row) : undefined;
@@ -218,8 +194,8 @@ export function listSymbolRangesByName(
               s.end_character,
               s.selection_line,
               s.selection_character
-         FROM ${symbolsTable(db)} s
-         JOIN ${filesTable(db)} f ON f.id = s.file_id
+         FROM effective_symbols s
+         JOIN effective_files f ON f.id = s.file_id
         WHERE ${where.join(' AND ')}
         ORDER BY f.path ASC, f.branch ASC, s.start_line ASC, s.end_line ASC, s.id ASC`,
     )
@@ -270,14 +246,11 @@ export function resolveSymbolRangeByName(
 }
 
 /** Fetch all symbols whose name matches the given string using the requested match mode. */
-export function getSymbolsByName(db: Database.Database, name: string, branch?: string): SymbolRow[];
-export function getSymbolsByName(db: Database.Database, name: string, options?: SymbolLookupOptions): SymbolRow[];
 export function getSymbolsByName(
   db: Database.Database,
   name: string,
-  branchOrOptions?: string | SymbolLookupOptions,
+  options: SymbolLookupOptions = {},
 ): SymbolRow[] {
-  const options = normalizeSymbolLookupOptions(branchOrOptions);
   const matchMode = options.matchMode ?? 'exact';
   const { clause, value } = buildNameMatch(name, matchMode);
   const where: string[] = [clause];
@@ -287,9 +260,9 @@ export function getSymbolsByName(
   const rows = db
     .prepare(
       `SELECT s.*, sp.name AS parent_name, f.path AS file_path, f.branch AS file_branch
-       FROM ${symbolsTable(db)} s
-       JOIN ${filesTable(db)} f ON s.file_id = f.id
-      LEFT JOIN ${symbolsTable(db)} sp ON sp.id = s.parent_symbol_id
+       FROM effective_symbols s
+       JOIN effective_files f ON s.file_id = f.id
+      LEFT JOIN effective_symbols sp ON sp.id = s.parent_symbol_id
        WHERE ${where.join(' AND ')}`,
     )
     .all(...params) as SymbolRow[];
@@ -297,16 +270,10 @@ export function getSymbolsByName(
 }
 
 /** Return symbols with optional filters and pagination controls. */
-export function listSymbols(db: Database.Database, limit?: number, branch?: string): SymbolRow[];
-export function listSymbols(db: Database.Database, options?: ListSymbolsOptions): SymbolRow[];
 export function listSymbols(
   db: Database.Database,
-  limitOrOptions: number | ListSymbolsOptions = 100,
-  branch?: string,
+  options: ListSymbolsOptions = {},
 ): SymbolRow[] {
-  const options: ListSymbolsOptions = typeof limitOrOptions === 'number'
-    ? { limit: limitOrOptions, branch }
-    : (limitOrOptions ?? {});
   const where: string[] = [];
   const params: Array<string | number> = [];
   applySymbolFilters(where, params, options);
@@ -326,45 +293,13 @@ export function listSymbols(
   const rows = db
     .prepare(
       `SELECT s.*, sp.name AS parent_name, f.path AS file_path, f.branch AS file_branch
-       FROM ${symbolsTable(db)} s
-       JOIN ${filesTable(db)} f ON s.file_id = f.id
-      LEFT JOIN ${symbolsTable(db)} sp ON sp.id = s.parent_symbol_id
+       FROM effective_symbols s
+       JOIN effective_files f ON s.file_id = f.id
+      LEFT JOIN effective_symbols sp ON sp.id = s.parent_symbol_id
        ${where.length > 0 ? `WHERE ${where.join(' AND ')}` : ''}
        ORDER BY f.path ASC, f.branch ASC, s.name COLLATE NOCASE ASC, s.kind ASC, s.start_line ASC, s.end_line ASC, s.id ASC
        ${paginationClause}`,
     )
     .all(...params) as SymbolRow[];
   return rows.map(presentSymbolRow);
-}
-
-/** Fetch external symbols whose exported name exactly matches (case-insensitive). */
-export function getExternalSymbolsByName(
-  db: Database.Database,
-  name: string,
-): ExternalSymbolRow[] {
-  return db
-    .prepare(
-      `SELECT ${EXTERNAL_SYMBOL_COLUMNS}
-         FROM external_symbols
-         WHERE symbol_name = ? COLLATE NOCASE
-         ORDER BY dependency_ecosystem ASC, package_name ASC, package_version ASC, symbol_kind ASC, signature ASC`,
-    )
-    .all(name) as ExternalSymbolRow[];
-}
-
-/** Fetch external symbols whose exported name contains the query fragment. */
-export function searchExternalSymbolsByName(
-  db: Database.Database,
-  nameQuery: string,
-  limit = 100,
-): ExternalSymbolRow[] {
-  return db
-    .prepare(
-      `SELECT ${EXTERNAL_SYMBOL_COLUMNS}
-         FROM external_symbols
-         WHERE symbol_name LIKE ? ESCAPE '\\' COLLATE NOCASE
-         ORDER BY dependency_ecosystem ASC, package_name ASC, package_version ASC, symbol_kind ASC, signature ASC
-         LIMIT ?`,
-    )
-    .all(`%${escapeLikeWildcards(nameQuery)}%`, limit) as ExternalSymbolRow[];
 }

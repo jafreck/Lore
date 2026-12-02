@@ -56,7 +56,6 @@ function makeContext(db: Database.Database, overrides: Partial<PipelineContext> 
       toolCall: vi.fn(),
     } as any,
     files: [],
-    indexDependencies: false,
     history: false,
     staleSymbolIds: [],
     changedSourcePaths: [],

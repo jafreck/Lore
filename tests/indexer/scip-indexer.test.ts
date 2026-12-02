@@ -2,13 +2,11 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
-import {
-  LORE_META_SCIP_C_CPP_REPRODUCIBILITY,
-  openDb,
-} from '../../src/db/schema.js';
+import { openDb } from '../../src/db/schema.js';
+import { LORE_META_SCIP_C_CPP_REPRODUCIBILITY } from '../../src/db/meta.js';
+import { createLoreScipTsconfig } from '../../src/indexer/stages/scip-helpers/process.js';
 import {
   ScipIndexerStage,
-  createLoreScipTsconfig,
   buildInternalPrefixes,
   isExternalSymbol,
   buildSymbolDefinitionMap,
@@ -61,7 +59,6 @@ function makeMinimalContext(overrides: Partial<PipelineContext> = {}): PipelineC
     embedder: null,
     log: getLogger(),
     files: [],
-    indexDependencies: false,
     history: false,
     staleSymbolIds: [],
     changedSourcePaths: [],
@@ -212,7 +209,7 @@ describe('ScipIndexerStage', () => {
       warnings: [],
     };
     loadScipIndexesMock.mockImplementation(async (...args: any[]) => {
-      const diagnostics = args[4];
+      const diagnostics = args[3];
       diagnostics.cCpp = {
         compilationDatabase: {
           path: path.join(tmpDir, 'build', 'compile_commands.json'),
@@ -504,49 +501,15 @@ describe('ScipIndexerStage', () => {
     ctx.db.close();
   });
 
-  it('in update mode skips when no SCIP-supported languages changed', async () => {
+  it('skips in overlay layer without calling loadScipIndexes', async () => {
     const stage = new ScipIndexerStage();
     const ctx = makeMinimalContext({
       scip: { enabled: true } as any,
-      changedFiles: ['README.md'],
-    });
-    await stage.execute(ctx, 'update');
-    expect(loadScipIndexesMock).not.toHaveBeenCalled();
-    ctx.db.close();
-  });
-
-  it('in update mode processes stale SCIP-supported languages', async () => {
-    const stage = new ScipIndexerStage();
-    const sourceCache = new Map<string, string>();
-    writeSource('src/main.ts', 'const x = 1;\n', sourceCache);
-
-    const buf = buildScipIndexBuffer([{
-      relativePath: 'src/main.ts',
-      language: 'typescript',
-      occurrences: [{
-        range: [0, 6, 7],
-        symbol: 'scip-typescript npm test-pkg 1.0.0 src/main.ts/x.',
-        symbolRoles: SymbolRole.Definition,
-      }],
-      symbols: [{
-        symbol: 'scip-typescript npm test-pkg 1.0.0 src/main.ts/x.',
-        displayName: 'x',
-      }],
-    }]);
-
-    loadScipIndexesMock.mockResolvedValue([buf]);
-    const ctx = makeMinimalContext({
-      scip: { enabled: true } as any,
-      sourceCache,
+      layer: 'overlay',
       changedFiles: ['src/main.ts'],
     });
     await stage.execute(ctx, 'update');
-    expect(loadScipIndexesMock).toHaveBeenCalled();
-    const callArgs = loadScipIndexesMock.mock.calls[0];
-    const staleLanguages = callArgs?.[2] as Set<string> | null | undefined;
-    expect(staleLanguages).toBeInstanceOf(Set);
-    expect(staleLanguages?.has('typescript')).toBe(true);
-
+    expect(loadScipIndexesMock).not.toHaveBeenCalled();
     ctx.db.close();
   });
 

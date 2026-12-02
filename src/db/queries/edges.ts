@@ -5,7 +5,6 @@
  */
 
 import type Database from 'better-sqlite3';
-import { hasEffectiveViews } from './helpers.js';
 import {
   nullableStorageCharacterToPresentation,
   nullableStorageLineToPresentation,
@@ -56,10 +55,6 @@ export function listResolvedEdges(
   db: Database.Database,
   options: ListResolvedEdgesOptions = {},
 ): ResolvedEdge[] {
-  const effective = hasEffectiveViews(db);
-  const refs = effective ? 'effective_symbol_refs' : 'symbol_refs';
-  const symbols = effective ? 'effective_symbols' : 'symbols';
-  const files = effective ? 'effective_files' : 'files';
   const where: string[] = ['(sr.callee_id IS NULL OR s_callee.id IS NOT NULL)'];
   const params: Array<string | number> = [];
 
@@ -102,11 +97,11 @@ export function listResolvedEdges(
               sr.call_character,
               sr.call_kind,
               sr.resolution_method
-         FROM ${refs} sr
-         JOIN ${symbols} s_caller  ON s_caller.id = sr.caller_id
-         JOIN ${files}   f_caller  ON f_caller.id = s_caller.file_id
-         LEFT JOIN ${symbols} s_callee ON s_callee.id = sr.callee_id
-         LEFT JOIN ${files}   f_callee ON f_callee.id = s_callee.file_id
+         FROM effective_symbol_refs sr
+         JOIN effective_symbols s_caller  ON s_caller.id = sr.caller_id
+         JOIN effective_files   f_caller  ON f_caller.id = s_caller.file_id
+         LEFT JOIN effective_symbols s_callee ON s_callee.id = sr.callee_id
+         LEFT JOIN effective_files   f_callee ON f_callee.id = s_callee.file_id
          ${whereClause}
          ORDER BY sr.caller_id ASC, sr.call_line ASC
          LIMIT ?`,
@@ -163,10 +158,6 @@ export function listTypeRefs(
   db: Database.Database,
   options: ListTypeRefsOptions = {},
 ): TypeRefEdge[] {
-  const effective = hasEffectiveViews(db);
-  const refs = effective ? 'effective_type_refs' : 'type_refs';
-  const symbols = effective ? 'effective_symbols' : 'symbols';
-  const files = effective ? 'effective_files' : 'files';
   const where: string[] = ['(tr.type_id IS NULL OR s_dst.id IS NOT NULL)'];
   const params: Array<string | number> = [];
 
@@ -210,11 +201,11 @@ export function listTypeRefs(
               tr.ref_line,
               tr.ref_character,
               tr.resolution_method
-         FROM ${refs} tr
-         JOIN ${files} f_src ON f_src.id = tr.file_id
-         LEFT JOIN ${symbols} s_src ON s_src.id = tr.symbol_id
-         LEFT JOIN ${symbols} s_dst ON s_dst.id = tr.type_id
-         LEFT JOIN ${files}   f_dst ON f_dst.id = s_dst.file_id
+         FROM effective_type_refs tr
+         JOIN effective_files f_src ON f_src.id = tr.file_id
+         LEFT JOIN effective_symbols s_src ON s_src.id = tr.symbol_id
+         LEFT JOIN effective_symbols s_dst ON s_dst.id = tr.type_id
+         LEFT JOIN effective_files   f_dst ON f_dst.id = s_dst.file_id
          ${whereClause}
          ORDER BY tr.file_id ASC, tr.ref_line ASC
          LIMIT ?`,
@@ -272,10 +263,6 @@ export function listSymbolRelationships(
   db: Database.Database,
   options: ListSymbolRelationshipsOptions = {},
 ): SymbolRelationshipEdge[] {
-  const effective = hasEffectiveViews(db);
-  const relationships = effective ? 'effective_symbol_relationships' : 'symbol_relationships';
-  const symbols = effective ? 'effective_symbols' : 'symbols';
-  const files = effective ? 'effective_files' : 'files';
   const where: string[] = ['(rel.target_symbol_id IS NULL OR s_dst.id IS NOT NULL)'];
   const params: Array<string | number> = [];
 
@@ -322,11 +309,11 @@ export function listSymbolRelationships(
               rel.line,
               rel.character,
               rel.resolution_method
-         FROM ${relationships} rel
-         JOIN ${files} f_src ON f_src.id = rel.file_id
-         LEFT JOIN ${symbols} s_src ON s_src.id = rel.source_symbol_id
-         LEFT JOIN ${symbols} s_dst ON s_dst.id = rel.target_symbol_id
-         LEFT JOIN ${files}   f_dst ON f_dst.id = s_dst.file_id
+         FROM effective_symbol_relationships rel
+         JOIN effective_files f_src ON f_src.id = rel.file_id
+         LEFT JOIN effective_symbols s_src ON s_src.id = rel.source_symbol_id
+         LEFT JOIN effective_symbols s_dst ON s_dst.id = rel.target_symbol_id
+         LEFT JOIN effective_files   f_dst ON f_dst.id = s_dst.file_id
          ${whereClause}
          ORDER BY rel.file_id ASC, rel.line ASC
          LIMIT ?`,

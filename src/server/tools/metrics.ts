@@ -5,6 +5,7 @@
  * `line_count`, `max_nesting`, or `param_count`) populated by `MetricsStage`.
  */
 
+import { z } from 'zod';
 import type { Database } from '../../db/read-only.js';
 import { escapeLikeWildcards } from '../../db/queries/helpers.js';
 import {
@@ -16,51 +17,30 @@ import { toIndexedPathPrefix } from '../path-resolution.js';
 
 // ─── Tool definition ──────────────────────────────────────────────────────────
 
+const inputSchema = {
+  limit: z.number().optional().describe('Max symbols to return (default 20, max 200).'),
+  min_cyclomatic: z.number().optional().describe('Minimum cyclomatic complexity filter (default 0).'),
+  sort_by: z
+    .enum(['cyclomatic', 'line_count', 'max_nesting', 'param_count'])
+    .optional()
+    .describe('Metric to rank by descending (default "cyclomatic").'),
+  branch: z.string().optional().describe('Optional branch filter.'),
+  path_prefix: z.string().optional().describe('Optional file-path prefix filter (repo-relative or absolute).'),
+};
+
 export const toolDef = {
   name: 'lore_metrics',
   description:
     'Return callable symbols ranked by complexity metrics (cyclomatic complexity, line count, nesting depth, or parameter count). ' +
     'Supports optional `branch`, `path_prefix` (repo-relative or absolute), `min_cyclomatic`, `sort_by`, and `limit` filters.',
-  inputSchema: {
-    type: 'object',
-    properties: {
-      limit: {
-        type: 'number',
-        description: 'Max symbols to return (default 20, max 200).',
-      },
-      min_cyclomatic: {
-        type: 'number',
-        description: 'Minimum cyclomatic complexity filter (default 0).',
-      },
-      sort_by: {
-        type: 'string',
-        enum: ['cyclomatic', 'line_count', 'max_nesting', 'param_count'],
-        description: 'Metric to rank by descending (default "cyclomatic").',
-      },
-      branch: {
-        type: 'string',
-        description: 'Optional branch filter.',
-      },
-      path_prefix: {
-        type: 'string',
-        description: 'Optional file-path prefix filter (repo-relative or absolute).',
-      },
-    },
-    required: [],
-  },
+  inputSchema,
 } as const;
 
 // ─── Handler ──────────────────────────────────────────────────────────────────
 
 export type MetricsSortBy = 'cyclomatic' | 'line_count' | 'max_nesting' | 'param_count';
 
-export interface MetricsArgs {
-  limit?: number;
-  min_cyclomatic?: number;
-  sort_by?: MetricsSortBy;
-  branch?: string;
-  path_prefix?: string;
-}
+export type MetricsArgs = z.infer<z.ZodObject<typeof inputSchema>>;
 
 export interface ComplexitySymbolRow {
   id: number;

@@ -2,12 +2,8 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { createHash, randomUUID } from 'node:crypto';
 import { tmpdir } from 'node:os';
-import {
-  assertWriterGeneration,
-  claimWriterGeneration,
-  openDb,
-  type Database,
-} from '../db/schema.js';
+import { openDb, type Database } from '../db/schema.js';
+import { assertWriterGeneration, claimWriterGeneration } from '../db/meta.js';
 
 interface WriterQueue {
   tail: Promise<void>;

@@ -27,22 +27,23 @@ export type {
 } from './execution-policy.js';
 export {
   openDb,
-  setLoreMeta,
-  getLoreMeta,
-  createVec0Tables,
+  LORE_SCHEMA_MIGRATION_VERSIONS,
+} from './db/schema.js';
+export type { Database } from './db/schema.js';
+export { setLoreMeta, getLoreMeta } from './db/meta.js';
+export { createVec0Tables } from './db/vec.js';
+export {
   inspectLoreSchema,
   assertLoreSchemaCompatible,
   LoreSchemaCompatibilityError,
   CURRENT_LORE_SCHEMA_VERSION,
-  LORE_SCHEMA_MIGRATION_VERSIONS,
-} from './db/schema.js';
+} from './db/schema-info.js';
 export type {
-  Database,
   LoreSchemaInspection,
   LoreSchemaStatus,
   LoreSchemaVersionMarkers,
-} from './db/schema.js';
-export { resolveSymbolEdges, topoSort, detectCycles } from './resolution/call-graph.js';
+} from './db/schema-info.js';
+export { resolveSymbolEdges } from './resolution/call-graph.js';
 export {
   computeNonOverlappingLines,
   findStronglyConnectedComponents,
@@ -208,11 +209,13 @@ export {
 export { LoreRuntime } from './runtime.js';
 export type { RuntimeConfig, Refresher } from './runtime.js';
 
-// ── File watcher / poller ─────────────────────────────────────────────────────
+// ── File watcher / poller / live refresher ────────────────────────────────────
 export { FileWatcher } from './discovery/watcher.js';
 export type { WatcherOptions } from './discovery/watcher.js';
 export { FilePoller } from './discovery/poller.js';
 export type { PollerOptions } from './discovery/poller.js';
+export { LiveRefresher } from './discovery/live-refresher.js';
+export type { LiveRefresherOptions, ChangeSource } from './discovery/live-refresher.js';
 
 // ── MCP server ────────────────────────────────────────────────────────────────
 export { createLoreMcpServer } from './server/server.js';
@@ -225,29 +228,33 @@ export type { ToolModule, ToolDefinition } from './server/tool-registry.js';
 export type { CohesionArgs, CohesionResult } from './server/tools/cohesion.js';
 export type { ArchitectureArgs, ArchitectureResult } from './server/tools/architecture.js';
 export type { MetricsArgs, MetricsResult, ComplexitySymbolRow } from './server/tools/metrics.js';
+export { openReadOnly } from './db/read-only.js';
+export type { OpenReadOnlyOptions } from './db/read-only.js';
 export {
-  openReadOnly,
   getSymbolById,
   getSymbolsByName,
   listSymbols,
+} from './db/queries/symbols.js';
+export type { SymbolRow } from './db/queries/symbols.js';
+export {
   getFileById,
   getFileByPath,
   listFiles,
+} from './db/queries/files.js';
+export type { FileRow } from './db/queries/files.js';
+export {
   listResolvedEdges,
   listTypeRefs,
   listSymbolRelationships,
-} from './db/read-only.js';
+} from './db/queries/edges.js';
 export type {
-  OpenReadOnlyOptions,
-  SymbolRow,
-  FileRow,
   ResolvedEdge,
   ListResolvedEdgesOptions,
   TypeRefEdge,
   ListTypeRefsOptions,
   SymbolRelationshipEdge,
   ListSymbolRelationshipsOptions,
-} from './db/read-only.js';
+} from './db/queries/edges.js';
 
 // ── Logging ───────────────────────────────────────────────────────────────────
 export { LoreLogger, LogLevel, LOG_LEVEL_NAMES, initLogger, getLogger, resetLogger } from './logger.js';

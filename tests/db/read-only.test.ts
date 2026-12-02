@@ -3,6 +3,7 @@ import Database from 'better-sqlite3';
 import { openDb } from '../../src/db/schema.js';
 import type { Database as DbType } from '../../src/db/schema.js';
 import { getFreshness, openReadOnly } from '../../src/db/read-only.js';
+import { validateIndex } from '../../src/validation/index-health.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -104,40 +105,6 @@ describe('read-only', () => {
       const info = getFreshness(db);
       expect(info.baseline_age_s).toBe(0);
     });
-
-    it('handles database without dirty_files table gracefully', () => {
-      // Create a bare-bones database without the dirty_files table
-      const bareDb = new Database(':memory:');
-      bareDb.exec(`
-        CREATE TABLE files (
-          id INTEGER PRIMARY KEY, path TEXT, branch TEXT DEFAULT '', language TEXT,
-          size_bytes INTEGER DEFAULT 0, last_hash TEXT, source TEXT DEFAULT '',
-          indexed_at INTEGER DEFAULT 0, layer TEXT DEFAULT 'baseline', generation INTEGER DEFAULT 0
-        );
-        CREATE TABLE lore_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-      `);
-      const info = getFreshness(bareDb);
-      expect(info.dirty_file_count).toBe(0);
-      expect(info.source).toBe('baseline');
-      bareDb.close();
-    });
-
-    it('handles database without layer column gracefully', () => {
-      const bareDb = new Database(':memory:');
-      bareDb.exec(`
-        CREATE TABLE files (
-          id INTEGER PRIMARY KEY, path TEXT, branch TEXT DEFAULT '', language TEXT,
-          size_bytes INTEGER DEFAULT 0, last_hash TEXT, source TEXT DEFAULT '',
-          indexed_at INTEGER DEFAULT 0
-        );
-        CREATE TABLE dirty_files (path TEXT NOT NULL, branch TEXT NOT NULL DEFAULT '', dirty_since INTEGER DEFAULT 0, overlay_gen INTEGER DEFAULT 0, PRIMARY KEY (path, branch));
-        CREATE TABLE lore_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-      `);
-      const info = getFreshness(bareDb);
-      // Should not throw, baseline_age_s should be 0 due to missing 'layer' column
-      expect(info.baseline_age_s).toBe(0);
-      bareDb.close();
-    });
   });
 
   describe('openReadOnly', () => {
@@ -179,6 +146,78 @@ describe('read-only', () => {
         inspectionDb.close();
       }).not.toThrow();
       rmSync(tmpDir, { recursive: true, force: true });
+    });
+
+    it.each([
+      {
+        label: 'dirty_files table',
+        mutate: (raw: DbType.Database) => {
+          raw.exec('DROP VIEW IF EXISTS effective_files');
+          raw.exec('DROP TABLE dirty_files');
+          raw.exec(`CREATE VIEW effective_files AS SELECT * FROM files`);
+        },
+        expectedMissing: 'table:dirty_files',
+      },
+      {
+        label: 'effective_annotations view',
+        mutate: (raw: DbType.Database) => {
+          raw.exec('DROP VIEW effective_annotations');
+        },
+        expectedMissing: 'table:effective_annotations',
+      },
+      {
+        label: 'symbols.resolved_type_signature column',
+        mutate: (raw: DbType.Database) => {
+          raw.pragma('foreign_keys = OFF');
+          raw.exec('ALTER TABLE symbols DROP COLUMN resolved_type_signature');
+        },
+        expectedMissing: 'column:symbols.resolved_type_signature',
+      },
+      {
+        label: 'symbols.resolved_return_type column',
+        mutate: (raw: DbType.Database) => {
+          raw.pragma('foreign_keys = OFF');
+          raw.exec('ALTER TABLE symbols DROP COLUMN resolved_return_type');
+        },
+        expectedMissing: 'column:symbols.resolved_return_type',
+      },
+      {
+        label: 'symbols.definition_uri column',
+        mutate: (raw: DbType.Database) => {
+          raw.pragma('foreign_keys = OFF');
+          raw.exec('ALTER TABLE symbols DROP COLUMN definition_uri');
+        },
+        expectedMissing: 'column:symbols.definition_uri',
+      },
+      {
+        label: 'symbols.definition_path column',
+        mutate: (raw: DbType.Database) => {
+          raw.pragma('foreign_keys = OFF');
+          raw.exec('DROP INDEX IF EXISTS idx_symbols_definition_path');
+          raw.exec('ALTER TABLE symbols DROP COLUMN definition_path');
+        },
+        expectedMissing: 'column:symbols.definition_path',
+      },
+    ])('rejects databases missing $label in openReadOnly and validateIndex', ({ mutate, expectedMissing }) => {
+      const tmpDir = mkdtempSync(join(tmpdir(), 'lore-schema-cap-'));
+      try {
+        const dbPath = join(tmpDir, 'incomplete.db');
+        openDb(dbPath).close();
+        const raw = new Database(dbPath);
+        try {
+          mutate(raw);
+        } finally {
+          raw.close();
+        }
+
+        expect(() => openReadOnly(dbPath)).toThrow(/outdated or incomplete/u);
+        const report = validateIndex(dbPath);
+        expect(report.ok).toBe(false);
+        expect(report.databaseSchema.status).toBe('outdated');
+        expect(report.databaseSchema.missing).toContain(expectedMissing);
+      } finally {
+        rmSync(tmpDir, { recursive: true, force: true });
+      }
     });
   });
 });

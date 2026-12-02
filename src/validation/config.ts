@@ -1,8 +1,8 @@
 /** Configuration and profile resolution for index-health validation. */
 
-import { existsSync, readFileSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { isAbsolute } from 'node:path';
 import { z } from 'zod';
+import { readRawLoreConfig, type RawLoreConfig } from '../config/lore-config.js';
 import { RESOLUTION_METHODS, RESOLVED_METHODS, type ResolutionMethod } from '../resolution/resolution-method.js';
 
 export const VALIDATION_PROFILES = ['standard', 'strict', 'migration-grade'] as const;
@@ -129,21 +129,12 @@ const ValidationSchema = z.object({
 /** Load the optional `validation` section from a repository `.lore.config`. */
 export function loadValidationPolicyFromLoreConfig(
   rootDir: string,
+  rawConfig?: RawLoreConfig | null,
 ): IndexValidationPolicy | undefined {
-  const configPath = join(rootDir, '.lore.config');
-  if (!existsSync(configPath)) return undefined;
-
-  let parsedConfig: unknown;
-  try {
-    parsedConfig = JSON.parse(readFileSync(configPath, 'utf8')) as unknown;
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    throw new Error(`Invalid .lore.config: ${message}`);
+  const parsedConfig = rawConfig !== undefined ? rawConfig : readRawLoreConfig(rootDir);
+  if (!parsedConfig || !Object.prototype.hasOwnProperty.call(parsedConfig, 'validation')) {
+    return undefined;
   }
-  if (!isRecord(parsedConfig)) {
-    throw new Error('Invalid .lore.config: root must be a JSON object');
-  }
-  if (!Object.prototype.hasOwnProperty.call(parsedConfig, 'validation')) return undefined;
 
   const parsed = ValidationSchema.safeParse(parsedConfig.validation);
   if (!parsed.success) {
@@ -238,8 +229,4 @@ export function parseValidationProfile(value: string | undefined): ValidationPro
   throw new Error(
     `unknown validation profile "${value}"; expected ${VALIDATION_PROFILES.join(', ')}`,
   );
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }

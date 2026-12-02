@@ -1,7 +1,7 @@
 import type Database from 'better-sqlite3';
 
 /** Version of the on-disk schema emitted by this Lore build. */
-export const CURRENT_LORE_SCHEMA_VERSION = 3;
+export const CURRENT_LORE_SCHEMA_VERSION = 4;
 export const LORE_META_SCHEMA_VERSION = 'schema_version';
 
 export type LoreSchemaStatus = 'current' | 'outdated' | 'newer' | 'missing';
@@ -44,6 +44,7 @@ const VALIDATION_SCHEMA: Readonly<Record<string, readonly string[]>> = {
   symbols: [
     'id', 'file_id', 'name', 'kind', 'start_line', 'start_character', 'end_line',
     'end_character', 'selection_line', 'selection_character', 'signature', 'parent_symbol_id',
+    'resolved_type_signature', 'resolved_return_type', 'definition_uri', 'definition_path',
   ],
   symbol_refs: [
     'id', 'file_id', 'callee_id', 'callee_name', 'call_line', 'call_character',
@@ -61,6 +62,7 @@ const VALIDATION_SCHEMA: Readonly<Record<string, readonly string[]>> = {
   external_deps: ['file_id', 'package'],
   lore_meta: ['key', 'value'],
   baseline_generations: ['branch', 'generation'],
+  dirty_files: ['path', 'branch', 'dirty_since', 'overlay_gen'],
   index_runs: [
     'id', 'mode', 'root_dir', 'branch', 'layer', 'generation', 'started_at',
     'completed_at', 'status', 'fallback_degraded', 'error', 'config_json',
@@ -71,7 +73,11 @@ const VALIDATION_SCHEMA: Readonly<Record<string, readonly string[]>> = {
     'details_json',
   ],
   effective_files: ['id', 'path', 'branch', 'language', 'source', 'indexed_at', 'layer', 'generation'],
-  effective_symbols: ['id', 'file_id', 'name', 'kind', 'start_line', 'end_line'],
+  effective_symbols: [
+    'id', 'file_id', 'name', 'kind', 'start_line', 'end_line',
+    'resolved_type_signature', 'resolved_return_type', 'definition_uri', 'definition_path',
+  ],
+  effective_annotations: ['id', 'file_id', 'kind', 'line', 'text', 'symbol_id'],
   effective_symbol_refs: ['id', 'file_id', 'callee_id', 'resolution_method'],
   effective_type_refs: ['id', 'file_id', 'type_id', 'resolution_method'],
   effective_symbol_relationships: ['id', 'file_id', 'target_symbol_id', 'resolution_method'],

@@ -6,7 +6,8 @@
  */
 
 import { simpleGit } from 'simple-git';
-import { getLoreMeta, setLoreMeta, type Database } from '../db/schema.js';
+import type { Database } from '../db/schema.js';
+import { getLoreMeta, setLoreMeta } from '../db/meta.js';
 
 export interface GitHistoryOptions {
   depth?: number;

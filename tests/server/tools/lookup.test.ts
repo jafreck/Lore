@@ -33,9 +33,8 @@ describe('lore_lookup toolDef', () => {
   it('has required fields', () => {
     expect(toolDef.name).toBe('lore_lookup');
     expect(toolDef.description).toBeTruthy();
-    expect(toolDef.inputSchema.type).toBe('object');
-    expect(toolDef.inputSchema.required).toContain('kind');
-    expect(toolDef.inputSchema.required).toContain('query');
+    expect(toolDef.inputSchema.kind.safeParse(undefined).success).toBe(false);
+    expect(toolDef.inputSchema.query.safeParse(undefined).success).toBe(false);
   });
 });
 
@@ -167,16 +166,6 @@ describe('lore_lookup handler', () => {
     expect(result.mode_used).toContain('exact');
   });
 
-  it('includes external symbols for exact match', async () => {
-    // Seed an external symbol
-    db.prepare(
-      `INSERT INTO external_symbols (id, symbol_name, symbol_kind, package_name, definition_path, definition_uri)
-       VALUES (1, 'extFn', 'function', 'lodash', 'lodash/index.d.ts', 'file:///lodash/index.d.ts')`,
-    ).run();
-    const result = await handler(db, { kind: 'symbol', query: 'extFn' });
-    expect(result.results.length).toBeGreaterThanOrEqual(1);
-  });
-
   it('file lookup with branch filter', async () => {
     const result = await handler(db, { kind: 'file', query: 'src/main.ts', branch: 'main' });
     expect(result.results.length).toBe(1);
@@ -185,49 +174,6 @@ describe('lore_lookup handler', () => {
   it('file lookup with wrong branch returns empty', async () => {
     const result = await handler(db, { kind: 'file', query: 'src/main.ts', branch: 'nonexistent' });
     expect(result.results).toHaveLength(0);
-  });
-
-  it('excludes external symbols when match_mode is not exact', async () => {
-    db.prepare(
-      `INSERT INTO external_symbols (id, symbol_name, symbol_kind, package_name, definition_path, definition_uri)
-       VALUES (1, 'fooExt', 'function', 'lodash', 'lodash/index.d.ts', 'file:///lodash/index.d.ts')`,
-    ).run();
-    const result = await handler(db, { kind: 'symbol', query: 'foo', match_mode: 'contains' });
-    // external symbols are excluded for non-exact match_mode
-    const names = result.results.map((r: any) => r.name ?? r.symbol_name);
-    expect(names).not.toContain('fooExt');
-  });
-
-  it('excludes external symbols when path_prefix is set', async () => {
-    db.prepare(
-      `INSERT INTO external_symbols (id, symbol_name, symbol_kind, package_name, definition_path, definition_uri)
-       VALUES (2, 'foo', 'function', 'lodash', 'lodash/index.d.ts', 'file:///lodash/index.d.ts')`,
-    ).run();
-    const result = await handler(db, { kind: 'symbol', query: 'foo', path_prefix: 'src/' });
-    // external symbols are excluded when path_prefix is present
-    const hasExternal = result.results.some((r: any) => r.package_name === 'lodash');
-    expect(hasExternal).toBe(false);
-  });
-
-  it('excludes external symbols when language filter is set', async () => {
-    db.prepare(
-      `INSERT INTO external_symbols (id, symbol_name, symbol_kind, package_name, definition_path, definition_uri)
-       VALUES (3, 'foo', 'function', 'lodash', 'lodash/index.d.ts', 'file:///lodash/index.d.ts')`,
-    ).run();
-    const result = await handler(db, { kind: 'symbol', query: 'foo', language: 'typescript' });
-    const hasExternal = result.results.some((r: any) => r.package_name === 'lodash');
-    expect(hasExternal).toBe(false);
-  });
-
-  it('external symbols filtered by symbol_kind', async () => {
-    db.prepare(
-      `INSERT INTO external_symbols (id, symbol_name, symbol_kind, package_name, definition_path, definition_uri)
-       VALUES (4, 'extClass', 'class', 'external-pkg', 'pkg/index.d.ts', 'file:///pkg/index.d.ts')`,
-    ).run();
-    const result = await handler(db, { kind: 'symbol', query: 'extClass', symbol_kind: 'function' });
-    // Should not include 'extClass' since it's a class, not a function
-    const hasExternal = result.results.some((r: any) => (r.name ?? r.symbol_name) === 'extClass');
-    expect(hasExternal).toBe(false);
   });
 
   it('returns mode_used for empty query listing', async () => {
@@ -290,18 +236,6 @@ describe('lore_lookup handler', () => {
     expect(result.results.length).toBe(1);
     expect((result.results[0] as any).path).toBe('src/app.py');
     expect((result.results[0] as any).language).toBe('python');
-  });
-
-  it('external symbols are only included for exact match with no filters', async () => {
-    db.prepare(
-      `INSERT INTO external_symbols (id, symbol_name, symbol_kind, package_name, definition_path, definition_uri)
-       VALUES (10, 'uniqueExternal', 'function', 'ext-pkg', 'ext/index.d.ts', 'file:///ext/index.d.ts')`,
-    ).run();
-    // Exact match with no path_prefix or language → included
-    const result = await handler(db, { kind: 'symbol', query: 'uniqueExternal' });
-    expect(result.results.length).toBeGreaterThanOrEqual(1);
-    const hasExternal = result.results.some((r: any) => (r.name ?? r.symbol_name) === 'uniqueExternal');
-    expect(hasExternal).toBe(true);
   });
 
   it('semantic mode with throwing embedder falls back gracefully', async () => {
@@ -467,26 +401,6 @@ describe('lore_lookup semantic/fused with vec0', () => {
     expect(callCount).toBe(1);
     await handler(db, { kind: 'symbol', query: 'foo', mode: 'semantic' }, embedder);
     expect(callCount).toBe(1); // Cache hit
-  });
-
-  it('fused mode includes external symbols', async function () {
-    if (!hasVecSupport()) return;
-    setupEmbeddingsTable();
-    db.prepare(
-      `INSERT INTO external_symbols (id, symbol_name, symbol_kind, package_name, definition_path, definition_uri)
-       VALUES (1, 'foo', 'function', 'ext-pkg', 'ext/index.d.ts', 'file:///ext/index.d.ts')`,
-    ).run();
-
-    const embedder: EmbeddingProvider = {
-      embed: async () => [[0.1, 0.2, 0.3]],
-      dimensions: 3,
-      modelName: 'test',
-    } as unknown as EmbeddingProvider;
-
-    const result = await handler(db, { kind: 'symbol', query: 'foo', mode: 'fused' }, embedder);
-    expect(result.mode_used).toBe('fused');
-    // Should include both internal and external results
-    expect(result.results.length).toBeGreaterThanOrEqual(1);
   });
 });
 

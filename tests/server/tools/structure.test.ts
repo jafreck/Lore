@@ -21,7 +21,7 @@ describe('lore_structure toolDef', () => {
   it('has required fields', () => {
     expect(toolDef.name).toBe('lore_structure');
     expect(toolDef.description).toBeTruthy();
-    expect(toolDef.inputSchema.type).toBe('object');
+    expect(toolDef.inputSchema).toHaveProperty('analysis');
   });
 });
 

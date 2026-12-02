@@ -5,7 +5,7 @@
  */
 
 import type Database from 'better-sqlite3';
-import { clampLimit, escapeLikeWildcards, filesTable } from './helpers.js';
+import { clampLimit, escapeLikeWildcards } from './helpers.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -23,20 +23,18 @@ export interface FileRow {
 
 /** Fetch a single file row by primary key. */
 export function getFileById(db: Database.Database, id: number, branch?: string): FileRow | undefined {
-  const ft = filesTable(db);
   if (branch !== undefined) {
-    return db.prepare(`SELECT * FROM ${ft} WHERE id = ? AND branch = ?`).get(id, branch) as FileRow | undefined;
+    return db.prepare('SELECT * FROM effective_files WHERE id = ? AND branch = ?').get(id, branch) as FileRow | undefined;
   }
-  return db.prepare(`SELECT * FROM ${ft} WHERE id = ?`).get(id) as FileRow | undefined;
+  return db.prepare('SELECT * FROM effective_files WHERE id = ?').get(id) as FileRow | undefined;
 }
 
 /** Fetch a single file row by its path. */
 export function getFileByPath(db: Database.Database, path: string, branch?: string): FileRow | undefined {
-  const ft = filesTable(db);
   if (branch !== undefined) {
-    return db.prepare(`SELECT * FROM ${ft} WHERE path = ? AND branch = ? LIMIT 1`).get(path, branch) as FileRow | undefined;
+    return db.prepare('SELECT * FROM effective_files WHERE path = ? AND branch = ? LIMIT 1').get(path, branch) as FileRow | undefined;
   }
-  return db.prepare(`SELECT * FROM ${ft} WHERE path = ? ORDER BY indexed_at DESC, id DESC LIMIT 1`).get(path) as FileRow | undefined;
+  return db.prepare('SELECT * FROM effective_files WHERE path = ? ORDER BY indexed_at DESC, id DESC LIMIT 1').get(path) as FileRow | undefined;
 }
 
 /**
@@ -49,11 +47,10 @@ export function getFileByPath(db: Database.Database, path: string, branch?: stri
  */
 export function listFiles(db: Database.Database, limit?: number, branch?: string): FileRow[] {
   const effectiveLimit = clampLimit(limit);
-  const ft = filesTable(db);
   if (branch !== undefined) {
-    return db.prepare(`SELECT * FROM ${ft} WHERE branch = ? LIMIT ?`).all(branch, effectiveLimit) as FileRow[];
+    return db.prepare('SELECT * FROM effective_files WHERE branch = ? LIMIT ?').all(branch, effectiveLimit) as FileRow[];
   }
-  return db.prepare(`SELECT * FROM ${ft} LIMIT ?`).all(effectiveLimit) as FileRow[];
+  return db.prepare('SELECT * FROM effective_files LIMIT ?').all(effectiveLimit) as FileRow[];
 }
 
 /** Return indexed files matching an exact path or directory prefix. */
@@ -70,7 +67,7 @@ export function listFilesByPathPrefix(
   if (branch !== undefined) {
     return db
       .prepare(
-        `SELECT * FROM ${filesTable(db)}
+        `SELECT * FROM effective_files
          WHERE branch = ? AND (path = ? OR path LIKE ? ESCAPE '\\')
          ORDER BY path ASC, branch ASC
          LIMIT ?`,
@@ -79,7 +76,7 @@ export function listFilesByPathPrefix(
   }
   return db
     .prepare(
-      `SELECT * FROM ${filesTable(db)}
+      `SELECT * FROM effective_files
        WHERE path = ? OR path LIKE ? ESCAPE '\\'
        ORDER BY path ASC, branch ASC
        LIMIT ?`,

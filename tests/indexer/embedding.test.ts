@@ -32,7 +32,6 @@ function makeCtx(overrides?: Partial<PipelineContext>): PipelineContext {
     embedder: null,
     log: initLogger({ level: LogLevel.SILENT }),
     files: [],
-    indexDependencies: false,
     history: false,
     staleSymbolIds: [],
     changedSourcePaths: [],
@@ -138,11 +137,6 @@ describe('EmbeddingStage', () => {
     const hashBefore = db.prepare('SELECT * FROM symbol_embeddings_hashes WHERE rowid = ?').get(symId);
     expect(hashBefore).toBeDefined();
     expect(db.prepare('SELECT rowid FROM symbol_embeddings WHERE rowid = ?').get(symId)).toBeDefined();
-    db.prepare(
-      'INSERT INTO symbol_semantic_embeddings(rowid, embedding) VALUES (CAST(? AS INTEGER), json(?))',
-    ).run(symId, JSON.stringify([0.4, 0.3, 0.2, 0.1]));
-    expect(db.prepare('SELECT rowid FROM symbol_semantic_embeddings WHERE rowid = ?').get(symId))
-      .toBeDefined();
 
     // Update with staleSymbolIds including our symbol
     const updateCtx = makeCtx({
@@ -155,8 +149,6 @@ describe('EmbeddingStage', () => {
     expect(db.prepare('SELECT * FROM symbol_embeddings_hashes WHERE rowid = ?').get(symId))
       .toBeDefined();
     expect(db.prepare('SELECT rowid FROM symbol_embeddings WHERE rowid = ?').get(symId))
-      .toBeDefined();
-    expect(db.prepare('SELECT rowid FROM symbol_semantic_embeddings WHERE rowid = ?').get(symId))
       .toBeDefined();
   });
 

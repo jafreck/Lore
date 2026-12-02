@@ -1,7 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
   DEFAULT_RESPONSE_FILE_LIMITS,
-  MAX_RESPONSE_FILE_BYTES,
   compilationIncludePathsForFile,
   detectBuildSystem,
   discoverCompilationDatabase,
@@ -411,14 +410,14 @@ describe('compiler argument and include-path loading', () => {
       '/project/msvc response',
       '/project/response-system',
     ]);
-    expect(limits.slice(1).every(limit => limit <= MAX_RESPONSE_FILE_BYTES)).toBe(true);
+    expect(limits.slice(1).every(limit => limit <= DEFAULT_RESPONSE_FILE_LIMITS.maxBytesPerFile)).toBe(true);
   });
 
   it('retains every oversized response operand even when injected I/O ignores the requested limit', () => {
     const loaded = loadCompilationDatabase('/project/compile_commands.json', {
       existsSync: filePath => filePath === '/project' || filePath === '/project/src/main.c',
       readFileSync: filePath => filePath.endsWith('.rsp')
-        ? `-I${'x'.repeat(MAX_RESPONSE_FILE_BYTES + 1)}`
+        ? `-I${'x'.repeat(DEFAULT_RESPONSE_FILE_LIMITS.maxBytesPerFile + 1)}`
         : JSON.stringify([{
             directory: '/project',
             file: '/project/src/main.c',

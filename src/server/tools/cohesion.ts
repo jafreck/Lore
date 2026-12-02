@@ -6,16 +6,31 @@
  * alongside a simple cohesion ratio.
  */
 
+import { z } from 'zod';
 import type { Database } from '../../db/read-only.js';
 import { escapeLikeWildcards } from '../../db/queries/helpers.js';
 import {
-  getIndexRootDir,
-  inferCommonRootFromPaths,
+  resolveEffectiveRootDir,
   resolveDirectorySegment,
   toIndexedPathPrefix,
 } from '../path-resolution.js';
 
 // ─── Tool definition ──────────────────────────────────────────────────────────
+
+const inputSchema = {
+  depth: z
+    .number()
+    .int()
+    .min(1)
+    .optional()
+    .describe('Number of repo-relative directory path segments to group by (default 2).'),
+  limit: z.number().optional().describe('Max directories to return (default 20, max 200).'),
+  branch: z.string().optional().describe('Optional branch name to filter call edges by source branch.'),
+  path_prefix: z
+    .string()
+    .optional()
+    .describe('Optional file-path prefix (repo-relative or absolute) to scope analysis.'),
+};
 
 export const toolDef = {
   name: 'lore_cohesion',
@@ -24,39 +39,12 @@ export const toolDef = {
     'Directory paths are normalized relative to the indexed repository root before grouping. ' +
     'Use depth to control directory grouping granularity, branch/path_prefix to scope analysis, and limit to cap results. ' +
     'Directories are ordered by cohesion ascending (lowest cohesion first).',
-  inputSchema: {
-    type: 'object',
-    properties: {
-      depth: {
-        type: 'integer',
-        minimum: 1,
-        description: 'Number of repo-relative directory path segments to group by (default 2).',
-      },
-      limit: {
-        type: 'number',
-        description: 'Max directories to return (default 20, max 200).',
-      },
-      branch: {
-        type: 'string',
-        description: 'Optional branch name to filter call edges by source branch.',
-      },
-      path_prefix: {
-        type: 'string',
-        description: 'Optional file-path prefix (repo-relative or absolute) to scope analysis.',
-      },
-    },
-    required: [],
-  },
+  inputSchema,
 } as const;
 
 // ─── Handler ──────────────────────────────────────────────────────────────────
 
-export interface CohesionArgs {
-  depth?: number;
-  limit?: number;
-  branch?: string;
-  path_prefix?: string;
-}
+export type CohesionArgs = z.infer<z.ZodObject<typeof inputSchema>>;
 
 export interface DirectoryCohesion {
   directory: string;
@@ -111,9 +99,11 @@ export function handler(db: Database.Database, args: CohesionArgs): CohesionResu
     .all(...params, MAX_EDGES) as Array<{ caller_path: string; callee_path: string }>;
 
   const truncated = rows.length >= MAX_EDGES;
-  const rootDir =
-    getIndexRootDir(db, args.branch)
-    ?? inferCommonRootFromPaths(rows.flatMap((row) => [row.caller_path, row.callee_path]));
+  const rootDir = resolveEffectiveRootDir(
+    db,
+    args.branch,
+    rows.flatMap((row) => [row.caller_path, row.callee_path]),
+  );
 
   // Accumulate per-directory counters.
   const dirMap = new Map<

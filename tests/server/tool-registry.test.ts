@@ -1,132 +1,13 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { openDb, type Database } from '../../src/db/schema.js';
-import { inputSchemaToZodShape, buildToolModules, registerTools, type ToolModule, type ToolDefinition, type ToolDependencies } from '../../src/server/tool-registry.js';
+import { describe, it, expect } from 'vitest';
+import { openDb } from '../../src/db/schema.js';
+import { buildToolModules, registerTools, type ToolModule, type ToolDependencies } from '../../src/server/tool-registry.js';
 import { z } from 'zod';
-
-// ─── inputSchemaToZodShape ────────────────────────────────────────────────────
-
-describe('inputSchemaToZodShape', () => {
-  it('converts string properties', () => {
-    const shape = inputSchemaToZodShape({
-      type: 'object',
-      properties: { name: { type: 'string', description: 'A name' } },
-      required: ['name'],
-    });
-    expect(shape.name).toBeDefined();
-    const parsed = z.object(shape).parse({ name: 'hello' });
-    expect(parsed.name).toBe('hello');
-  });
-
-  it('converts number properties with min/max', () => {
-    const shape = inputSchemaToZodShape({
-      type: 'object',
-      properties: {
-        count: { type: 'number', description: 'A count', minimum: 1, maximum: 100 },
-      },
-      required: ['count'],
-    });
-    const schema = z.object(shape);
-    expect(schema.parse({ count: 50 }).count).toBe(50);
-    expect(() => schema.parse({ count: 0 })).toThrow();
-    expect(() => schema.parse({ count: 101 })).toThrow();
-  });
-
-  it('converts integer properties', () => {
-    const shape = inputSchemaToZodShape({
-      type: 'object',
-      properties: {
-        limit: { type: 'integer', description: 'Limit', minimum: 0 },
-      },
-      required: ['limit'],
-    });
-    const schema = z.object(shape);
-    expect(schema.parse({ limit: 10 }).limit).toBe(10);
-    expect(() => schema.parse({ limit: 1.5 })).toThrow();
-  });
-
-  it('converts boolean properties', () => {
-    const shape = inputSchemaToZodShape({
-      type: 'object',
-      properties: { flag: { type: 'boolean' } },
-      required: ['flag'],
-    });
-    expect(z.object(shape).parse({ flag: true }).flag).toBe(true);
-  });
-
-  it('converts enum properties', () => {
-    const shape = inputSchemaToZodShape({
-      type: 'object',
-      properties: { mode: { type: 'string', enum: ['a', 'b', 'c'] } },
-      required: ['mode'],
-    });
-    const schema = z.object(shape);
-    expect(schema.parse({ mode: 'a' }).mode).toBe('a');
-    expect(() => schema.parse({ mode: 'x' })).toThrow();
-  });
-
-  it('converts array properties', () => {
-    const shape = inputSchemaToZodShape({
-      type: 'object',
-      properties: {
-        tags: { type: 'array', items: { type: 'string' } },
-      },
-      required: ['tags'],
-    });
-    expect(z.object(shape).parse({ tags: ['a', 'b'] }).tags).toEqual(['a', 'b']);
-  });
-
-  it('converts number array properties', () => {
-    const shape = inputSchemaToZodShape({
-      type: 'object',
-      properties: {
-        vec: { type: 'array', items: { type: 'number' } },
-      },
-      required: ['vec'],
-    });
-    expect(z.object(shape).parse({ vec: [1.0, 2.0] }).vec).toEqual([1.0, 2.0]);
-  });
-
-  it('makes non-required properties optional', () => {
-    const shape = inputSchemaToZodShape({
-      type: 'object',
-      properties: {
-        required_field: { type: 'string' },
-        optional_field: { type: 'string' },
-      },
-      required: ['required_field'],
-    });
-    const schema = z.object(shape);
-    expect(schema.parse({ required_field: 'yes' })).toEqual({ required_field: 'yes' });
-    expect(() => schema.parse({})).toThrow();
-  });
-
-  it('handles unknown types as z.any()', () => {
-    const shape = inputSchemaToZodShape({
-      type: 'object',
-      properties: {
-        mystery: { type: 'unknown_type' as any },
-      },
-      required: ['mystery'],
-    });
-    const schema = z.object(shape);
-    expect(schema.parse({ mystery: 42 }).mystery).toBe(42);
-  });
-
-  it('handles empty properties', () => {
-    const shape = inputSchemaToZodShape({
-      type: 'object',
-      properties: {},
-      required: [],
-    });
-    expect(Object.keys(shape)).toHaveLength(0);
-  });
-});
 
 // ─── buildToolModules ─────────────────────────────────────────────────────────
 
 describe('buildToolModules', () => {
-  it('returns all expected tool modules', async () => {
-    const modules = await buildToolModules();
+  it('returns all expected tool modules', () => {
+    const modules = buildToolModules();
     expect(modules.length).toBe(13);
 
     const names = modules.map((m) => m.def.name);
@@ -145,24 +26,26 @@ describe('buildToolModules', () => {
     expect(names).toContain('lore_metrics');
   });
 
-  it('each module has def with name, description, and inputSchema', async () => {
-    const modules = await buildToolModules();
+  it('each module has valid Zod inputSchema fields with preserved Zod v4 descriptions', () => {
+    const modules = buildToolModules();
     for (const mod of modules) {
       expect(mod.def.name.length).toBeGreaterThan(0);
       expect(mod.def.description.length).toBeGreaterThan(0);
       expect(mod.def.inputSchema).toBeDefined();
-      expect(mod.def.inputSchema.type).toBe('object');
-      expect(mod.def.inputSchema.properties).toBeDefined();
+      const objSchema = z.object(mod.def.inputSchema);
+      expect(objSchema).toBeDefined();
+      for (const [fieldName, fieldSchema] of Object.entries(mod.def.inputSchema)) {
+        expect(fieldSchema.description, `${mod.def.name}.${fieldName} missing description`).toBeTruthy();
+      }
     }
   });
 
-  it('each module has a handlerFactory that returns a function', async () => {
-    const modules = await buildToolModules();
+  it('each module has a handlerFactory that returns a function', () => {
+    const modules = buildToolModules();
     const db = openDb(':memory:');
     try {
-      const deps = {
+      const deps: ToolDependencies = {
         db,
-        dbPath: ':memory:',
         logger: {
           toolCall: () => {},
           info: () => {},
@@ -199,11 +82,7 @@ describe('registerTools', () => {
         name: 'test_tool',
         description: 'A test tool',
         inputSchema: {
-          type: 'object',
-          properties: {
-            query: { type: 'string', description: 'test query' },
-          },
-          required: ['query'],
+          query: z.string().describe('test query'),
         },
       },
       handlerFactory: () => async (args: any) => ({ result: args.query }),
@@ -211,7 +90,6 @@ describe('registerTools', () => {
 
     const deps: ToolDependencies = {
       db,
-      dbPath: ':memory:',
       logger: {
         toolCall: () => {},
         info: () => {},
@@ -245,9 +123,7 @@ describe('registerTools', () => {
         name: 'test_logged',
         description: 'Test logged handler',
         inputSchema: {
-          type: 'object',
-          properties: { msg: { type: 'string' } },
-          required: ['msg'],
+          msg: z.string(),
         },
       },
       handlerFactory: () => async (args: any) => ({ echo: args.msg }),
@@ -255,7 +131,6 @@ describe('registerTools', () => {
 
     const deps: ToolDependencies = {
       db,
-      dbPath: ':memory:',
       logger: {
         toolCall: () => {},
         info: () => {},
@@ -293,17 +168,13 @@ describe('registerTools', () => {
       def: {
         name: 'test_freshness',
         description: 'Test freshness injection',
-        inputSchema: {
-          type: 'object',
-          properties: {},
-        },
+        inputSchema: {},
       },
       handlerFactory: () => async () => ({ data: 'test' }),
     };
 
     const deps: ToolDependencies = {
       db,
-      dbPath: ':memory:',
       logger: {
         toolCall: () => {},
         info: () => {},
@@ -342,17 +213,13 @@ describe('registerTools', () => {
       def: {
         name: 'test_error',
         description: 'Test error handling',
-        inputSchema: {
-          type: 'object',
-          properties: {},
-        },
+        inputSchema: {},
       },
       handlerFactory: () => async () => { throw new Error('boom'); },
     };
 
     const deps: ToolDependencies = {
       db,
-      dbPath: ':memory:',
       logger: {
         toolCall: (entry: any) => { if (entry.status === 'error') loggedErrors.push(entry); },
         info: () => {},
@@ -380,18 +247,17 @@ describe('registerTools', () => {
 
     const modules: ToolModule[] = [
       {
-        def: { name: 'tool_a', description: 'A', inputSchema: { type: 'object', properties: {} } },
+        def: { name: 'tool_a', description: 'A', inputSchema: {} },
         handlerFactory: () => async () => ({}),
       },
       {
-        def: { name: 'tool_b', description: 'B', inputSchema: { type: 'object', properties: {} } },
+        def: { name: 'tool_b', description: 'B', inputSchema: {} },
         handlerFactory: () => async () => ({}),
       },
     ];
 
     const deps: ToolDependencies = {
       db,
-      dbPath: ':memory:',
       logger: { toolCall: () => {}, info: () => {}, warn: () => {}, error: () => {}, debug: () => {}, close: () => {}, indexing: () => {} } as any,
     };
 

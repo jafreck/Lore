@@ -40,7 +40,7 @@ describe('lore_graph toolDef', () => {
   it('has required fields', () => {
     expect(toolDef.name).toBe('lore_graph');
     expect(toolDef.description).toBeTruthy();
-    expect(toolDef.inputSchema.required).toContain('kind');
+    expect(toolDef.inputSchema.kind.safeParse(undefined).success).toBe(false);
   });
 });
 
@@ -56,8 +56,8 @@ describe('lore_graph handler — call edges', () => {
     db.close();
   });
 
-  it('returns call edges for source_id', () => {
-    const result = handler(db, { kind: 'call', source_id: 1 });
+  it('returns call edges for source_id', async () => {
+    const result = await handler(db, { kind: 'call', source_id: 1 });
     expect(result.edges.length).toBeGreaterThanOrEqual(1);
     const edge = result.edges[0]!;
     expect(edge.source_name).toBe('a');
@@ -65,21 +65,21 @@ describe('lore_graph handler — call edges', () => {
     expect(result.mode_used).toBe('structural');
   });
 
-  it('returns inbound call edges for target_id', () => {
-    const result = handler(db, { kind: 'call', target_id: 2 });
+  it('returns inbound call edges for target_id', async () => {
+    const result = await handler(db, { kind: 'call', target_id: 2 });
     expect(result.edges.length).toBeGreaterThanOrEqual(1);
     const edge = result.edges[0]!;
     expect(edge.source_name).toBe('a');
     expect(edge.target_name).toBe('b');
   });
 
-  it('returns empty for non-existent source_id', () => {
-    const result = handler(db, { kind: 'call', source_id: 999 });
+  it('returns empty for non-existent source_id', async () => {
+    const result = await handler(db, { kind: 'call', source_id: 999 });
     expect(result.edges).toHaveLength(0);
   });
 
-  it('supports compact mode', () => {
-    const result = handler(db, { kind: 'call', source_id: 1, compact: true });
+  it('supports compact mode', async () => {
+    const result = await handler(db, { kind: 'call', source_id: 1, compact: true });
     expect(result.edges.length).toBeGreaterThanOrEqual(1);
     const edge = result.edges[0] as any;
     // compact omits line, character, resolution_method
@@ -90,20 +90,20 @@ describe('lore_graph handler — call edges', () => {
     expect(edge.target_name).toBeDefined();
   });
 
-  it('returns depth_used', () => {
-    const result = handler(db, { kind: 'call', source_id: 1 });
+  it('returns depth_used', async () => {
+    const result = await handler(db, { kind: 'call', source_id: 1 });
     expect(result.depth_used).toBeDefined();
     expect(typeof result.depth_used).toBe('number');
     expect(result.depth_used).toBeGreaterThanOrEqual(1);
   });
 
-  it('handles point-to-point query', () => {
-    const result = handler(db, { kind: 'call', source_id: 1, target_id: 2 });
+  it('handles point-to-point query', async () => {
+    const result = await handler(db, { kind: 'call', source_id: 1, target_id: 2 });
     expect(result.edges.length).toBeGreaterThanOrEqual(1);
   });
 
-  it('converts line numbers to 1-based', () => {
-    const result = handler(db, { kind: 'call', source_id: 1 });
+  it('converts line numbers to 1-based', async () => {
+    const result = await handler(db, { kind: 'call', source_id: 1 });
     const edge = result.edges[0] as any;
     // call_line=0 in DB → line=1 in response
     expect(edge.line).toBe(1);
@@ -125,25 +125,25 @@ describe('lore_graph handler — import edges', () => {
     db.close();
   });
 
-  it('returns import edges for source_id', () => {
-    const result = handler(db, { kind: 'import', source_id: 1 });
+  it('returns import edges for source_id', async () => {
+    const result = await handler(db, { kind: 'import', source_id: 1 });
     expect(result.edges.length).toBeGreaterThanOrEqual(1);
     const edge = result.edges[0]!;
     expect(edge.source_name).toBe('src/index.ts');
     expect(edge.target_name).toBe('src/utils.ts');
   });
 
-  it('returns import edges for target_id', () => {
-    const result = handler(db, { kind: 'import', target_id: 2 });
+  it('returns import edges for target_id', async () => {
+    const result = await handler(db, { kind: 'import', target_id: 2 });
     expect(result.edges.length).toBeGreaterThanOrEqual(1);
   });
 });
 
 describe('lore_graph handler — empty DB', () => {
-  it('returns empty edges', () => {
+  it('returns empty edges', async () => {
     const db = openDb(':memory:');
     try {
-      const result = handler(db, { kind: 'call' });
+      const result = await handler(db, { kind: 'call' });
       expect(result.edges).toHaveLength(0);
     } finally {
       db.close();
@@ -169,14 +169,14 @@ describe('lore_graph handler — inheritance edges', () => {
     db.close();
   });
 
-  it('returns inheritance edges', () => {
-    const result = handler(db, { kind: 'inheritance', source_id: 2 });
+  it('returns inheritance edges', async () => {
+    const result = await handler(db, { kind: 'inheritance', source_id: 2 });
     expect(result.edges.length).toBeGreaterThanOrEqual(1);
     expect(result.edges[0]!.target_name).toBe('Base');
   });
 
-  it('returns inbound inheritance edges', () => {
-    const result = handler(db, { kind: 'inheritance', target_id: 1 });
+  it('returns inbound inheritance edges', async () => {
+    const result = await handler(db, { kind: 'inheritance', target_id: 1 });
     expect(result.edges.length).toBeGreaterThanOrEqual(1);
     expect(result.edges[0]!.source_name).toBe('Child');
   });
@@ -200,16 +200,16 @@ describe('lore_graph handler — type_dependency edges', () => {
     db.close();
   });
 
-  it('returns type dependency edges', () => {
-    const result = handler(db, { kind: 'type_dependency', source_id: 1 });
+  it('returns type dependency edges', async () => {
+    const result = await handler(db, { kind: 'type_dependency', source_id: 1 });
     expect(result.edges.length).toBeGreaterThanOrEqual(1);
     const edge = result.edges[0]! as any;
     expect(edge.target_name).toBe('MyType');
     expect(edge.ref_kind).toBe('parameter');
   });
 
-  it('returns inbound type dependency edges for target_id', () => {
-    const result = handler(db, { kind: 'type_dependency', target_id: 2 });
+  it('returns inbound type dependency edges for target_id', async () => {
+    const result = await handler(db, { kind: 'type_dependency', target_id: 2 });
     expect(result.edges.length).toBeGreaterThanOrEqual(1);
     const edge = result.edges[0]! as any;
     expect(edge.source_name).toBe('myFunc');
@@ -231,25 +231,25 @@ describe('lore_graph handler — branch filtering', () => {
     db.close();
   });
 
-  it('call edges filtered by matching branch', () => {
-    const result = handler(db, { kind: 'call', source_id: 1, branch: 'main' });
+  it('call edges filtered by matching branch', async () => {
+    const result = await handler(db, { kind: 'call', source_id: 1, branch: 'main' });
     expect(result.edges.length).toBeGreaterThanOrEqual(1);
   });
 
-  it('call edges filtered by non-matching branch returns empty', () => {
-    const result = handler(db, { kind: 'call', source_id: 1, branch: 'other' });
+  it('call edges filtered by non-matching branch returns empty', async () => {
+    const result = await handler(db, { kind: 'call', source_id: 1, branch: 'other' });
     expect(result.edges).toHaveLength(0);
   });
 
-  it('import edges filtered by branch', () => {
+  it('import edges filtered by branch', async () => {
     db.close();
     db = openDb(':memory:');
     seedImportGraph(db);
-    const result = handler(db, { kind: 'import', source_id: 1, branch: 'main' });
+    const result = await handler(db, { kind: 'import', source_id: 1, branch: 'main' });
     expect(result.edges.length).toBeGreaterThanOrEqual(1);
   });
 
-  it('inheritance edges filtered by branch', () => {
+  it('inheritance edges filtered by branch', async () => {
     db.close();
     db = openDb(':memory:');
     db.prepare(`INSERT INTO files (id, path, branch, language, source) VALUES (1, 'src/a.ts', 'main', 'typescript', '')`).run();
@@ -259,11 +259,11 @@ describe('lore_graph handler — branch filtering', () => {
       `INSERT INTO symbol_relationships (file_id, source_symbol_id, target_symbol_id, target_symbol_name, relationship_type, line, resolution_method)
        VALUES (1, 2, 1, 'Base', 'extends', 6, 'resolved')`,
     ).run();
-    const result = handler(db, { kind: 'inheritance', source_id: 2, branch: 'main' });
+    const result = await handler(db, { kind: 'inheritance', source_id: 2, branch: 'main' });
     expect(result.edges.length).toBeGreaterThanOrEqual(1);
   });
 
-  it('type_dependency edges filtered by branch', () => {
+  it('type_dependency edges filtered by branch', async () => {
     db.close();
     db = openDb(':memory:');
     db.prepare(`INSERT INTO files (id, path, branch, language, source) VALUES (1, 'src/a.ts', 'main', 'typescript', '')`).run();
@@ -273,7 +273,7 @@ describe('lore_graph handler — branch filtering', () => {
       `INSERT INTO type_refs (file_id, symbol_id, type_id, type_name, type_name_bare, ref_kind, ref_line, resolution_method)
        VALUES (1, 1, 2, 'MyType', 'MyType', 'parameter', 2, 'resolved')`,
     ).run();
-    const result = handler(db, { kind: 'type_dependency', source_id: 1, branch: 'main' });
+    const result = await handler(db, { kind: 'type_dependency', source_id: 1, branch: 'main' });
     expect(result.edges.length).toBeGreaterThanOrEqual(1);
   });
 });
@@ -300,8 +300,8 @@ describe('lore_graph handler — compact edge optional fields', () => {
     db.close();
   });
 
-  it('compact mode preserves parent symbol fields when present', () => {
-    const result = handler(db, { kind: 'call', source_id: 2, compact: true });
+  it('compact mode preserves parent symbol fields when present', async () => {
+    const result = await handler(db, { kind: 'call', source_id: 2, compact: true });
     expect(result.edges.length).toBeGreaterThanOrEqual(1);
     const edge = result.edges[0] as any;
     expect(edge.source_parent_symbol_id).toBe(1);
@@ -311,12 +311,12 @@ describe('lore_graph handler — compact edge optional fields', () => {
     expect(edge.target_file_path).toBe('src/a.ts');
   });
 
-  it('compact mode with type_dependency preserves ref_kind', () => {
+  it('compact mode with type_dependency preserves ref_kind', async () => {
     db.prepare(
       `INSERT INTO type_refs (file_id, symbol_id, type_id, type_name, type_name_bare, ref_kind, ref_line, resolution_method)
        VALUES (1, 2, 3, 'target', 'target', 'field', 6, 'resolved')`,
     ).run();
-    const result = handler(db, { kind: 'type_dependency', source_id: 2, compact: true });
+    const result = await handler(db, { kind: 'type_dependency', source_id: 2, compact: true });
     expect(result.edges.length).toBeGreaterThanOrEqual(1);
     const edge = result.edges[0] as any;
     expect(edge.ref_kind).toBe('field');
@@ -343,8 +343,8 @@ describe('lore_graph handler — multi-hop expansion', () => {
     db.close();
   });
 
-  it('follows transitive outbound edges across hops', () => {
-    const result = handler(db, { kind: 'call', source_id: 1 });
+  it('follows transitive outbound edges across hops', async () => {
+    const result = await handler(db, { kind: 'call', source_id: 1 });
     // Should find a→b and b→c
     expect(result.edges.length).toBe(2);
     const targetNames = result.edges.map(e => e.target_name);
@@ -353,8 +353,8 @@ describe('lore_graph handler — multi-hop expansion', () => {
     expect(result.depth_used).toBe(2);
   });
 
-  it('follows transitive inbound edges across hops', () => {
-    const result = handler(db, { kind: 'call', target_id: 3 });
+  it('follows transitive inbound edges across hops', async () => {
+    const result = await handler(db, { kind: 'call', target_id: 3 });
     // Should find b→c and a→b
     expect(result.edges.length).toBe(2);
     const sourceNames = result.edges.map(e => e.source_name);
@@ -362,23 +362,23 @@ describe('lore_graph handler — multi-hop expansion', () => {
     expect(sourceNames).toContain('b');
   });
 
-  it('deduplicates edges in multi-hop traversal', () => {
+  it('deduplicates edges in multi-hop traversal', async () => {
     // Add a diamond: a→b, a→c, b→d, c→d
     db.prepare(`INSERT INTO symbols (id, file_id, name, kind, start_line, end_line) VALUES (4, 1, 'd', 'function', 4, 4)`).run();
     db.prepare(`INSERT INTO symbol_refs (caller_id, file_id, callee_id, callee_name, call_line, resolution_method) VALUES (3, 1, 4, 'd', 2, 'resolved')`).run();
     // Also add a→c directly so we create potential duplicate path
     db.prepare(`INSERT INTO symbol_refs (caller_id, file_id, callee_id, callee_name, call_line, resolution_method) VALUES (1, 1, 3, 'c', 3, 'resolved')`).run();
 
-    const result = handler(db, { kind: 'call', source_id: 1 });
+    const result = await handler(db, { kind: 'call', source_id: 1 });
     // Edges should be unique
     const edgeKeys = result.edges.map(e => `${e.source_name}:${e.target_name}`);
     const uniqueKeys = [...new Set(edgeKeys)];
     expect(edgeKeys.length).toBe(uniqueKeys.length);
   });
 
-  it('truncated flag set when edges reach limit', () => {
+  it('truncated flag set when edges reach limit', async () => {
     // The INTERNAL_LIMIT is 1000, so we just verify the truncated field logic
-    const result = handler(db, { kind: 'call', source_id: 1 });
+    const result = await handler(db, { kind: 'call', source_id: 1 });
     expect(result.truncated).toBe(false);
   });
 });
@@ -397,27 +397,27 @@ describe('lore_graph handler — semantic mode', () => {
     db.close();
   });
 
-  it('semantic mode without query_vector falls back', () => {
-    const result = handler(db, { kind: 'call', source_id: 1, mode: 'semantic' });
+  it('semantic mode without query_vector falls back', async () => {
+    const result = await handler(db, { kind: 'call', source_id: 1, mode: 'semantic' });
     expect(result.mode_used).toContain('structural');
     expect(result.mode_used).toContain('missing query_vector');
     expect(result.semantic_nodes).toEqual([]);
   });
 
-  it('semantic mode with empty query_vector falls back', () => {
-    const result = handler(db, { kind: 'call', source_id: 1, mode: 'semantic', query_vector: [] });
+  it('semantic mode with empty query_vector falls back', async () => {
+    const result = await handler(db, { kind: 'call', source_id: 1, mode: 'semantic', query_vector: [] });
     expect(result.mode_used).toContain('structural');
     expect(result.mode_used).toContain('missing query_vector');
   });
 
-  it('semantic mode with query_vector but no embeddings table falls back', () => {
-    const result = handler(db, { kind: 'call', source_id: 1, mode: 'semantic', query_vector: [0.1, 0.2, 0.3] });
+  it('semantic mode with query_vector but no embeddings table falls back', async () => {
+    const result = await handler(db, { kind: 'call', source_id: 1, mode: 'semantic', query_vector: [0.1, 0.2, 0.3] });
     expect(result.mode_used).toContain('structural');
     expect(result.mode_used).toContain('no embeddings');
     expect(result.semantic_nodes).toEqual([]);
   });
 
-  it('semantic mode with embeddings table returns semantic results', () => {
+  it('semantic mode with embeddings table returns semantic results', async () => {
     // Check if vec0 is available
     try {
       db.prepare("CREATE VIRTUAL TABLE symbol_embeddings USING vec0(embedding float[3])").run();
@@ -428,7 +428,7 @@ describe('lore_graph handler — semantic mode', () => {
     db.prepare("INSERT INTO symbol_embeddings (rowid, embedding) VALUES (1, ?)").run(JSON.stringify([0.1, 0.2, 0.3]));
     db.prepare("INSERT INTO symbol_embeddings (rowid, embedding) VALUES (2, ?)").run(JSON.stringify([0.4, 0.5, 0.6]));
 
-    const result = handler(db, {
+    const result = await handler(db, {
       kind: 'call',
       source_id: 1,
       mode: 'semantic',
@@ -444,7 +444,7 @@ describe('lore_graph handler — semantic mode', () => {
     expect(typeof node.score).toBe('number');
   });
 
-  it('semantic mode respects semantic_max_distance filter', () => {
+  it('semantic mode respects semantic_max_distance filter', async () => {
     try {
       db.prepare("CREATE VIRTUAL TABLE symbol_embeddings USING vec0(embedding float[3])").run();
     } catch {
@@ -453,7 +453,7 @@ describe('lore_graph handler — semantic mode', () => {
     db.prepare("INSERT INTO symbol_embeddings (rowid, embedding) VALUES (1, ?)").run(JSON.stringify([0.1, 0.2, 0.3]));
     db.prepare("INSERT INTO symbol_embeddings (rowid, embedding) VALUES (2, ?)").run(JSON.stringify([0.9, 0.9, 0.9]));
 
-    const result = handler(db, {
+    const result = await handler(db, {
       kind: 'call',
       source_id: 1,
       mode: 'semantic',
@@ -469,7 +469,7 @@ describe('lore_graph handler — semantic mode', () => {
     }
   });
 
-  it('semantic mode respects semantic_limit', () => {
+  it('semantic mode respects semantic_limit', async () => {
     try {
       db.prepare("CREATE VIRTUAL TABLE symbol_embeddings USING vec0(embedding float[3])").run();
     } catch {
@@ -478,7 +478,7 @@ describe('lore_graph handler — semantic mode', () => {
     db.prepare("INSERT INTO symbol_embeddings (rowid, embedding) VALUES (1, ?)").run(JSON.stringify([0.1, 0.2, 0.3]));
     db.prepare("INSERT INTO symbol_embeddings (rowid, embedding) VALUES (2, ?)").run(JSON.stringify([0.4, 0.5, 0.6]));
 
-    const result = handler(db, {
+    const result = await handler(db, {
       kind: 'call',
       source_id: 1,
       mode: 'semantic',
@@ -529,8 +529,8 @@ describe('lore_graph semantic via fakeVec0', () => {
     db.close();
   });
 
-  it('returns semantic nodes without real vec0', () => {
-    const result = handler(db, {
+  it('returns semantic nodes without real vec0', async () => {
+    const result = await handler(db, {
       kind: 'call',
       source_id: 1,
       mode: 'semantic',
@@ -541,8 +541,8 @@ describe('lore_graph semantic via fakeVec0', () => {
     expect(result.semantic_nodes!.length).toBeGreaterThanOrEqual(1);
   });
 
-  it('respects semantic_max_distance filter', () => {
-    const result = handler(db, {
+  it('respects semantic_max_distance filter', async () => {
+    const result = await handler(db, {
       kind: 'call',
       source_id: 1,
       mode: 'semantic',
@@ -555,8 +555,8 @@ describe('lore_graph semantic via fakeVec0', () => {
     }
   });
 
-  it('respects semantic_limit parameter', () => {
-    const result = handler(db, {
+  it('respects semantic_limit parameter', async () => {
+    const result = await handler(db, {
       kind: 'call',
       source_id: 1,
       mode: 'semantic',

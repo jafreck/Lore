@@ -11,12 +11,44 @@
  *   3. Point-to-point: `from` + `to` (BFS shortest path)
  */
 
+import { z } from 'zod';
 import type { Database } from '../../db/read-only.js';
-import { getSymbolsByName } from '../../db/read-only.js';
 import { storageLineToPresentation } from '../../source-coordinates.js';
-import { resolveIndexedFile } from '../path-resolution.js';
+import { resolveUniqueSymbol } from '../path-resolution.js';
 
 // ─── Tool definition ──────────────────────────────────────────────────────────
+
+const inputSchema = {
+  from: z.number().optional().describe('Symbol ID to start the trace from (forward trace).'),
+  from_name: z
+    .string()
+    .optional()
+    .describe('Symbol name to start the trace from. Use `from_path` to disambiguate if multiple symbols share the name.'),
+  from_path: z.string().optional().describe('Optional file path (repo-relative or absolute) to disambiguate `from_name`.'),
+  to: z
+    .number()
+    .optional()
+    .describe(
+      'Optional target symbol ID. When provided, returns the shortest call path from `from` to `to` instead of a full forward trace.',
+    ),
+  to_name: z.string().optional().describe('Optional target symbol name. Use `to_path` to disambiguate if needed.'),
+  to_path: z.string().optional().describe('Optional file path (repo-relative or absolute) to disambiguate `to_name`.'),
+  depth: z.number().min(1).max(10).optional().describe('Max call depth to trace (default 5, max 10).'),
+  max_nodes: z
+    .number()
+    .int()
+    .min(1)
+    .max(200)
+    .optional()
+    .describe('Maximum number of nodes to include in a forward trace (default 50, max 200).'),
+  max_source_lines: z
+    .number()
+    .optional()
+    .describe(
+      'Max source lines per step (default 50). Larger functions are truncated with a comment indicating remaining lines.',
+    ),
+  branch: z.string().optional().describe('Optional branch name to filter symbols and call edges.'),
+};
 
 export const toolDef = {
   name: 'lore_trace',
@@ -26,76 +58,12 @@ export const toolDef = {
     'reasoning about data flow, config propagation, and side effects. ' +
     'Use `from_path`/`to_path` (repo-relative or absolute) to disambiguate common symbol names, ' +
     'and `max_nodes` to bound forward traces on high-fan-out entry points.',
-  inputSchema: {
-    type: 'object',
-    properties: {
-      from: {
-        type: 'number',
-        description: 'Symbol ID to start the trace from (forward trace).',
-      },
-      from_name: {
-        type: 'string',
-        description:
-          'Symbol name to start the trace from. Use `from_path` to disambiguate if multiple symbols share the name.',
-      },
-      from_path: {
-        type: 'string',
-        description:
-          'Optional file path (repo-relative or absolute) to disambiguate `from_name`.',
-      },
-      to: {
-        type: 'number',
-        description:
-          'Optional target symbol ID. When provided, returns the shortest call path from `from` to `to` instead of a full forward trace.',
-      },
-      to_name: {
-        type: 'string',
-        description: 'Optional target symbol name. Use `to_path` to disambiguate if needed.',
-      },
-      to_path: {
-        type: 'string',
-        description:
-          'Optional file path (repo-relative or absolute) to disambiguate `to_name`.',
-      },
-      depth: {
-        type: 'number',
-        description: 'Max call depth to trace (default 5, max 10).',
-        minimum: 1,
-        maximum: 10,
-      },
-      max_nodes: {
-        type: 'integer',
-        description: 'Maximum number of nodes to include in a forward trace (default 50, max 200).',
-        minimum: 1,
-        maximum: 200,
-      },
-      max_source_lines: {
-        type: 'number',
-        description:
-          'Max source lines per step (default 50). Larger functions are truncated with a comment indicating remaining lines.',
-      },
-      branch: {
-        type: 'string',
-        description: 'Optional branch name to filter symbols and call edges.',
-      },
-    },
-  },
+  inputSchema,
 } as const;
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
-export interface TraceArgs {
-  from?: number;
-  from_name?: string;
-  from_path?: string;
-  to?: number;
-  to_name?: string;
-  to_path?: string;
-  depth?: number;
-  max_nodes?: number;
-  max_source_lines?: number;
-  branch?: string;
-}
+export type TraceArgs = z.infer<z.ZodObject<typeof inputSchema>>;
 
 export interface TraceStep {
   depth: number;
@@ -147,25 +115,20 @@ function resolveSymbolName(
   branch?: string,
   filePath?: string,
 ): number {
-  let rows = getSymbolsByName(db, name, branch);
-  if (filePath?.trim()) {
-    const file = resolveIndexedFile(db, filePath, branch);
-    rows = file ? rows.filter((r) => r.file_id === file.id) : [];
-  }
-  if (rows.length === 0) {
-    const pathHint = filePath ? ` in "${filePath}"` : '';
-    throw new Error(`Symbol not found: "${name}"${pathHint}`);
-  }
-  if (rows.length > 1) {
-    const locations = rows
-      .slice(0, 5)
-      .map((r) => `  id=${r.id} kind=${r.kind} file=${r.file_path ?? ''}`)
-      .join('\n');
-    throw new Error(
-      `Ambiguous symbol name "${name}" (${rows.length} matches). Provide \`from_path\`/\`to_path\` or a specific symbol ID instead.\n${locations}`,
-    );
-  }
-  return rows[0]!.id;
+  const pathHint = filePath ? ` in "${filePath}"` : '';
+  return resolveUniqueSymbol(db, {
+    name,
+    path: filePath,
+    branch,
+    notFoundMessage: `Symbol not found: "${name}"${pathHint}`,
+    ambiguousMessage: (count, candidates) => {
+      const locations = candidates
+        .slice(0, 5)
+        .map((c) => `  id=${c.id} kind=${c.kind} file=${c.file}`)
+        .join('\n');
+      return `Ambiguous symbol name "${name}" (${count} matches). Provide \`from_path\`/\`to_path\` or a specific symbol ID instead.\n${locations}`;
+    },
+  }).id;
 }
 
 /** Fetch full symbol info with source for a batch of symbol IDs. */

@@ -65,11 +65,9 @@ import {
   type PipelineStage,
 } from '../pipeline.js';
 import { normalizeTypeName } from '../../resolution/call-graph.js';
-import { SCIP_SUPPORTED_LANGUAGES } from '../../scip/registry.js';
-import { extractReturnType } from '../../scip/index-reader.js';
+import { extractReturnType } from '../../enrichment-types.js';
 import {
   buildCFamilyLanguageEvidence,
-  detectLanguageForPath,
   type CFamilyLanguageEvidence,
   walkFiles,
 } from '../../discovery/walker.js';
@@ -88,7 +86,6 @@ import {
 } from './scip-helpers/symbol-kinds.js';
 
 import {
-  createLoreScipTsconfig,
   loadScipIndexes,
   type ScipIndexLoadDiagnostics,
 } from './scip-helpers/process.js';
@@ -105,14 +102,11 @@ import { CSourceSpanResolver } from './scip-helpers/source-spans.js';
 import { recoverCHeaderDeclarations, type DeclarationRecoveryDiagnostics } from './scip-helpers/declarations.js';
 import { normalizeScipDocumentPositions } from '../../scip/source-position.js';
 import {
-  mergeScipDocuments,
   mergeScipDocumentsDetailed,
   type ScipDocumentMergeStats,
 } from './scip-helpers/documents.js';
-import {
-  LORE_META_SCIP_C_CPP_REPRODUCIBILITY,
-  recordIndexerRun,
-} from '../../db/schema.js';
+import { LORE_META_SCIP_C_CPP_REPRODUCIBILITY } from '../../db/meta.js';
+import { recordIndexerRun } from '../../db/index-runs.js';
 
 interface PositionConversionDiagnostics {
   documents: number;
@@ -142,10 +136,6 @@ function positionEncodingName(encoding: PositionEncoding): string {
     default: return 'unspecified';
   }
 }
-
-// Re-export createLoreScipTsconfig for tests
-export { createLoreScipTsconfig };
-export { mergeScipDocuments, mergeScipDocumentsDetailed };
 
 function recordCppReproducibilityMetadata(
   context: PipelineContext,
@@ -315,7 +305,7 @@ function recordScipRunProvenance(
 export class ScipIndexerStage implements PipelineStage {
   readonly name = 'scip-indexer';
 
-  async execute(context: PipelineContext, mode: 'build' | 'update'): Promise<void> {
+  async execute(context: PipelineContext, _mode: 'build' | 'update'): Promise<void> {
     if (!context.scip?.enabled) {
       if (context.runId) {
         recordIndexerRun(context.db, {
@@ -347,36 +337,11 @@ export class ScipIndexerStage implements PipelineStage {
     const rootDir = context.walkerConfig.rootDir;
     const selectedFiles = context.walkedFiles ?? await walkFiles(context.walkerConfig);
 
-    // In update mode, determine which SCIP-supported languages have changed
-    // files so we only re-run the indexers that are actually stale.
-    let staleLanguages: Set<string> | null = null;
-    if (mode === 'update' && context.changedFiles && context.changedFiles.length > 0) {
-      staleLanguages = new Set<string>();
-      const configuredLanguages = context.scip.indexers
-        ? new Set(Object.keys(context.scip.indexers))
-        : SCIP_SUPPORTED_LANGUAGES;
-      for (const filePath of context.changedFiles) {
-        const dotIdx = filePath.lastIndexOf('.');
-        if (dotIdx >= 0) {
-          const lang = detectLanguageForPath(filePath);
-          if (lang && configuredLanguages.has(lang)) {
-            staleLanguages.add(lang);
-          }
-        }
-      }
-      if (staleLanguages.size === 0) {
-        log.indexing('scip-indexer: no SCIP-supported languages in changed files, skipping');
-        return;
-      }
-      log.indexing('scip-indexer: stale languages', { languages: [...staleLanguages] });
-    }
-
     // Load SCIP indexes (one per indexer that succeeds)
     const loadDiagnostics: ScipIndexLoadDiagnostics = {};
     const indexBuffers = await loadScipIndexes(
       context.scip,
       rootDir,
-      staleLanguages,
       undefined,
       loadDiagnostics,
       context.signal,

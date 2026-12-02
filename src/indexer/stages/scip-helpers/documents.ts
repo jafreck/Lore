@@ -186,13 +186,6 @@ export function mergeScipDocumentsDetailed(
   };
 }
 
-export function mergeScipDocuments(
-  parsedIndexes: ReadonlyArray<ScipIndexLike>,
-  workspaceRoot: string,
-): ScipDocument[] {
-  return mergeScipDocumentsDetailed(parsedIndexes, workspaceRoot).documents;
-}
-
 function resolveDocument(
   document: ScipDocument,
   workspaceRoot: string,

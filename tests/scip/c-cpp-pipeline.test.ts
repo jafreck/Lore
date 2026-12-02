@@ -67,7 +67,6 @@ async function buildFixture(language: FixtureLanguage): Promise<BuiltFixture> {
     },
     execution: { allowedCwdRoots: [indexDirectory] },
     lsp: resolveEffectiveLspSettings({}, { enabled: false }),
-    maxWorkers: 0,
     validation: false,
   });
   await builder.build();
@@ -336,7 +335,7 @@ describe.each([
     const search = await searchHandler(fixture.db, { query: entry, mode: 'structural' });
     expect(search.results.some((result) => result.name === entry)).toBe(true);
 
-    const graph = graphHandler(fixture.db, { kind: 'call', source_id: entryRow.id });
+    const graph = await graphHandler(fixture.db, { kind: 'call', source_id: entryRow.id });
     expect(graph.edges.some((edge) => edge.target_name === target)).toBe(true);
 
     const dependents = dependentsHandler(fixture.db, { kind: 'symbol', query: target });

@@ -8,9 +8,7 @@ import type Database from 'better-sqlite3';
 import { presentSymbolRow, type SymbolRow } from './symbols.js';
 import {
   escapeLikeWildcards,
-  filesTable,
   hasSymbolEmbeddingsTable,
-  symbolsTable,
 } from './helpers.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -90,9 +88,9 @@ export function semanticSearchSymbols(
               f.language AS file_language,
               distance AS score
          FROM symbol_embeddings se
-         JOIN ${symbolsTable(db)} s ON s.id = se.rowid
-         JOIN ${filesTable(db)} f ON f.id = s.file_id
-         LEFT JOIN ${symbolsTable(db)} sp ON sp.id = s.parent_symbol_id
+         JOIN effective_symbols s ON s.id = se.rowid
+         JOIN effective_files f ON f.id = s.file_id
+         LEFT JOIN effective_symbols sp ON sp.id = s.parent_symbol_id
         WHERE ${where.join(' AND ')}
         ORDER BY distance ASC,
                  f.path ASC,

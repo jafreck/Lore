@@ -23,8 +23,8 @@ describe('lore_dependents toolDef', () => {
   it('has required fields', () => {
     expect(toolDef.name).toBe('lore_dependents');
     expect(toolDef.description).toBeTruthy();
-    expect(toolDef.inputSchema.required).toContain('query');
-    expect(toolDef.inputSchema.required).toContain('kind');
+    expect(toolDef.inputSchema.query.safeParse(undefined).success).toBe(false);
+    expect(toolDef.inputSchema.kind.safeParse(undefined).success).toBe(false);
   });
 });
 

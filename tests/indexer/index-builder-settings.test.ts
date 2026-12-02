@@ -86,7 +86,9 @@ describe('IndexBuilder default settings', () => {
         return { path: null };
       },
     };
-    await loadScipIndexes(configuration.scip!, root, new Set(['c']), io);
+    await loadScipIndexes(configuration.scip!, root, io, undefined, undefined, undefined, {
+      files: [{ path: path.join(root, 'main.c'), language: 'c' }],
+    });
     expect(calls).toEqual({ indexer: 0, install: 0, build: 0 });
   });
 

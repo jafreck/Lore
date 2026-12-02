@@ -78,7 +78,8 @@ function writeLoreMcpConfig(dbPath: string, repoPath: string): string {
         type: 'stdio',
         command: 'node',
         args: [
-          join(repoPath, 'dist', 'server', 'server.js'),
+          join(repoPath, 'dist', 'cli.js'),
+          'mcp',
           '--db', dbPath,
         ],
       },
@@ -305,7 +306,7 @@ export async function runCopilotAgent(
         throw new Error(
           'Lore MCP server appears to have failed: copilot CLI produced no output ' +
           '(0 tokens, empty answer). The MCP server may have crashed on startup. ' +
-          'Check that dist/server/server.js exists and the DB path is valid.',
+          'Check that dist/cli.js exists and the DB path is valid.',
         );
       }
     }
@@ -371,19 +372,17 @@ export async function runCopilotAgent(
 // ─── Helpers ────────────────────────────────────────────────────────────────
 
 /**
- * Resolve the Lore project root that contains `dist/server/server.js`.
+ * Resolve the Lore project root that contains `dist/cli.js`.
  *
  * The MCP server must always come from the **current checkout** — never from
- * a cloned target repo, even when that target is Lore itself.  A pinned-SHA
- * clone may lack fixes present in the running build (e.g. the realpathSync
- * entry-guard fix), which would cause the server to silently fail.
+ * a cloned target repo, even when that target is Lore itself.
  */
 function findLoreProjectRoot(): string {
   // Relative to this file: tests/benchmark/util/ → project root
   const root = join(import.meta.dirname, '..', '..', '..');
-  if (!existsSync(join(root, 'dist', 'server', 'server.js'))) {
+  if (!existsSync(join(root, 'dist', 'cli.js'))) {
     throw new Error(
-      'Cannot find dist/server/server.js — run `npm run build` before the benchmark.',
+      'Cannot find dist/cli.js — run `npm run build` before the benchmark.',
     );
   }
   return root;

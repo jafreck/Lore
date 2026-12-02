@@ -10,6 +10,7 @@ import {
   explicitLspEnabled,
   explicitScipEnabled,
   executionOptionsFromArgs,
+  historyOptionFromArgs,
   walkerConfigFromArgs,
 } from '../args.js';
 import type { LoreLogger } from '../../logger.js';
@@ -27,42 +28,9 @@ export async function runRefreshCommand(args: string[], log: LoreLogger): Promis
 
   const watchMode = parsedArgs.has('--watch');
   const pollMode = parsedArgs.has('--poll');
-  const indexDependencies = parsedArgs.has('--index-deps');
-
-  const historyEnabled = parsedArgs.has('--history');
-  const historyAll = parsedArgs.has('--history-all');
-  const historyDepthRaw = parsedArgs.value('--history-depth');
-
-  let historyDepth: number | undefined;
-  if (historyDepthRaw !== undefined) {
-    const parsed = Number(historyDepthRaw);
-    if (!Number.isFinite(parsed) || parsed <= 0) {
-      console.error('Error: --history-depth must be a positive number.\n');
-      usage();
-      return;
-    }
-    historyDepth = Math.floor(parsed);
-  }
-
-  let lspEnabled: boolean | undefined;
-  let scipEnabled: boolean | undefined;
-  try {
-    lspEnabled = explicitLspEnabled(parsedArgs);
-    scipEnabled = explicitScipEnabled(parsedArgs);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    console.error(`Error: ${message}.\n`);
-    usage();
-    return;
-  }
-
-  const shouldEnableHistory = historyEnabled || historyAll || historyDepth !== undefined;
-  const historyOption = shouldEnableHistory
-    ? {
-        ...(historyDepth !== undefined && { depth: historyDepth }),
-        ...(historyAll && { all: true }),
-      }
-    : false;
+  const lspEnabled = explicitLspEnabled(parsedArgs);
+  const scipEnabled = explicitScipEnabled(parsedArgs);
+  const history = historyOptionFromArgs(parsedArgs);
 
   const embeddingModel = parsedArgs.value('--embedding-model');
   const embeddingPreference = parsedArgs.has('--no-embeddings')
@@ -70,13 +38,12 @@ export async function runRefreshCommand(args: string[], log: LoreLogger): Promis
     : (parsedArgs.has('--embeddings') || embeddingModel !== undefined ? true : undefined);
   const walkerConfig = walkerConfigFromArgs(parsedArgs, rootDir);
   const refreshOptions = {
-    indexDependencies,
     ...(embeddingPreference !== undefined && { embeddings: embeddingPreference }),
     execution: executionOptionsFromArgs(parsedArgs),
     ...(embeddingModel && { embeddingModel }),
     ...(lspEnabled !== undefined && { lsp: lspEnabled }),
     ...(scipEnabled !== undefined && { scip: scipEnabled }),
-    ...(shouldEnableHistory && { history: historyOption }),
+    ...(history && { history }),
   };
 
   // Build an optional long-lived embedder for watch/poll modes.
@@ -93,8 +60,7 @@ export async function runRefreshCommand(args: string[], log: LoreLogger): Promis
       lsp: configuration.lsp,
       scip: configuration.scip,
       execution: refreshOptions.execution,
-      history: shouldEnableHistory ? historyOption : false,
-      indexDependencies,
+      history: history ?? false,
       ...(embeddingPreference !== undefined && { embeddings: embeddingPreference }),
       embeddingModel: embeddingModel ?? undefined,
       refreshMode: watchMode ? 'watch' : 'poll',

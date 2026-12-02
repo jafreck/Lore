@@ -5,7 +5,6 @@
  */
 
 import type Database from 'better-sqlite3';
-import { annotationsTable, filesTable, symbolsTable } from './helpers.js';
 import { storageLineToPresentation } from '../../source-coordinates.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -37,18 +36,18 @@ export function listAnnotations(
                 a.text,
                 s.name AS symbol_name,
                 s.kind AS symbol_kind
-           FROM ${annotationsTable(db)} a
-           JOIN ${filesTable(db)} f ON f.id = a.file_id
-      LEFT JOIN ${symbolsTable(db)} s ON s.id = a.symbol_id
+           FROM effective_annotations a
+           JOIN effective_files f ON f.id = a.file_id
+      LEFT JOIN effective_symbols s ON s.id = a.symbol_id
           WHERE a.kind = ? AND f.path = ?
           ORDER BY a.line ASC, a.id ASC
           LIMIT ?`,
       )
       .all(kind, path, limit) as AnnotationRow[];
-      return rows.map(presentAnnotationRow);
+    return rows.map(presentAnnotationRow);
   }
 
-      const rows = db
+  const rows = db
     .prepare(
       `SELECT f.path AS file_path,
               a.line,
@@ -56,9 +55,9 @@ export function listAnnotations(
               a.text,
               s.name AS symbol_name,
               s.kind AS symbol_kind
-         FROM ${annotationsTable(db)} a
-         JOIN ${filesTable(db)} f ON f.id = a.file_id
-    LEFT JOIN ${symbolsTable(db)} s ON s.id = a.symbol_id
+         FROM effective_annotations a
+         JOIN effective_files f ON f.id = a.file_id
+    LEFT JOIN effective_symbols s ON s.id = a.symbol_id
         WHERE a.kind = ?
         ORDER BY f.path ASC, a.line ASC, a.id ASC
         LIMIT ?`,

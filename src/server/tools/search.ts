@@ -12,7 +12,10 @@
  * is supplied, clearly indicating the degradation in `mode_used`.
  */
 
+import { z } from 'zod';
 import type { Database } from '../../db/read-only.js';
+import { escapeLikeWildcards } from '../../db/queries/helpers.js';
+import { semanticSearchSymbols, type SemanticSymbolRow } from '../../db/queries/semantic.js';
 import type { EmbeddingProvider } from '../../embeddings/embedder.js';
 import {
   nullableStorageCharacterToPresentation,
@@ -20,14 +23,9 @@ import {
   storageLineToPresentation,
 } from '../../source-coordinates.js';
 import { toIndexedPathPrefix } from '../path-resolution.js';
+import { clearQueryEmbeddingCache, embedQuery } from '../query-embedding-cache.js';
 
-const queryEmbeddingCache = new Map<string, { vector: number[]; ts: number }>();
-const CACHE_MAX_SIZE = 1000;
-const CACHE_TTL_MS = 60 * 60 * 1000; // 1 hour
-
-export function clearQueryEmbeddingCache(): void {
-  queryEmbeddingCache.clear();
-}
+export { clearQueryEmbeddingCache };
 
 // ─── Observability ────────────────────────────────────────────────────────────
 
@@ -59,6 +57,19 @@ export type SearchObserver = (observation: SearchObservation) => void;
 
 // ─── Tool definition ──────────────────────────────────────────────────────────
 
+const inputSchema = {
+  query: z.string().describe('Search query string.'),
+  mode: z.enum(['structural', 'semantic', 'fused']).optional().describe('Search mode (default: "structural").'),
+  limit: z.number().optional().describe('Maximum number of results to return (default 20).'),
+  path_prefix: z.string().optional().describe('Optional source file path prefix filter for symbol results.'),
+  language: z.string().optional().describe('Optional source language filter for symbol results.'),
+  kind: z.string().optional().describe('Optional symbol kind filter for symbol results.'),
+  branch: z
+    .string()
+    .optional()
+    .describe('Optional branch to filter results. Query-time retrieval uses SQLite-only persisted data.'),
+};
+
 export const toolDef = {
   name: 'lore_search',
   description:
@@ -66,54 +77,12 @@ export const toolDef = {
     'mode="structural" uses BM25 FTS5 (fast, exact-ish). ' +
     'mode="semantic" uses cosine similarity over embedding vectors (requires indexed embeddings). ' +
     'mode="fused" combines both with Reciprocal Rank Fusion (RRF k=60).',
-  inputSchema: {
-    type: 'object',
-    properties: {
-      query: {
-        type: 'string',
-        description: 'Search query string.',
-      },
-      mode: {
-        type: 'string',
-        enum: ['structural', 'semantic', 'fused'],
-        description: 'Search mode (default: "structural").',
-      },
-      limit: {
-        type: 'number',
-        description: 'Maximum number of results to return (default 20).',
-      },
-      path_prefix: {
-        type: 'string',
-        description: 'Optional source file path prefix filter for symbol results.',
-      },
-      language: {
-        type: 'string',
-        description: 'Optional source language filter for symbol results.',
-      },
-      kind: {
-        type: 'string',
-        description: 'Optional symbol kind filter for symbol results.',
-      },
-      branch: {
-        type: 'string',
-        description: 'Optional branch to filter results. Query-time retrieval uses SQLite-only persisted data.',
-      },
-    },
-    required: ['query'],
-  },
+  inputSchema,
 } as const;
 
 // ─── Handler ──────────────────────────────────────────────────────────────────
 
-export interface SearchArgs {
-  query: string;
-  mode?: 'structural' | 'semantic' | 'fused';
-  limit?: number;
-  branch?: string;
-  path_prefix?: string;
-  language?: string;
-  kind?: string;
-}
+export type SearchArgs = z.infer<z.ZodObject<typeof inputSchema>>;
 
 export interface SearchResult {
   results: SearchResultItem[];
@@ -182,31 +151,8 @@ function buildFts5Queries(query: string): string[] {
   ];
 }
 
-/** Escape SQL LIKE wildcard characters (`%` and `_`) so they match literally. */
-function escapeLikeWildcards(value: string): string {
-  return value.replace(/[%_]/g, (ch) => `\\${ch}`);
-}
-
-function symbolEnrichmentProjection(db: Database.Database): string {
-  let columns = new Set<string>();
-  try {
-    const rows = db.prepare('PRAGMA table_info(symbols)').all() as Array<{ name: string }>;
-    columns = new Set(rows.map((row) => row.name));
-  } catch {
-    columns = new Set<string>();
-  }
-
-  const column = (name: string): string => (
-    columns.has(name) ? `s.${name} AS ${name}` : `NULL AS ${name}`
-  );
-
-  return [
-    column('resolved_type_signature'),
-    column('resolved_return_type'),
-    column('definition_uri'),
-    column('definition_path'),
-  ].join(',\n                ');
-}
+const SYMBOL_ENRICHMENT_COLUMNS =
+  's.resolved_type_signature, s.resolved_return_type, s.definition_uri, s.definition_path';
 
 /** Filters for structural/symbol search. */
 interface SymbolSearchFilters {
@@ -214,9 +160,6 @@ interface SymbolSearchFilters {
   language?: string;
   kind?: string;
 }
-
-/** Bound the extra KNN work used to recover rows hidden by join-time filters. */
-const MAX_FILTERED_SEMANTIC_CANDIDATES = 4096;
 
 function matchesSemanticFilters(
   row: SearchResultItem,
@@ -248,12 +191,11 @@ function structuralSearch(
   if (filters?.language) { extraClauses.push('f.language = ?'); extraParams.push(filters.language); }
   if (filters?.kind) { extraClauses.push('s.kind = ?'); extraParams.push(filters.kind); }
   const extraSql = extraClauses.length > 0 ? ` AND ${extraClauses.join(' AND ')}` : '';
-  const enrichmentProjection = symbolEnrichmentProjection(db);
   const ftsSql = `SELECT 'symbol' AS result_type,
                 s.id AS symbol_id, s.name, s.kind, f.path AS file_path, f.language,
                 s.start_line, s.start_character, s.end_line, s.end_character,
                 s.selection_line, s.selection_character,
-                ${enrichmentProjection},
+                ${SYMBOL_ENRICHMENT_COLUMNS},
                 bm25(symbols_fts) AS score,
                 f.branch AS branch
            FROM symbols_fts
@@ -278,7 +220,7 @@ function structuralSearch(
                 s.id AS symbol_id, s.name, s.kind, f.path AS file_path, f.language,
                 s.start_line, s.start_character, s.end_line, s.end_character,
                 s.selection_line, s.selection_character,
-                ${enrichmentProjection},
+                ${SYMBOL_ENRICHMENT_COLUMNS},
                 0.0 AS score,
                 f.branch AS branch
            FROM effective_symbols s
@@ -291,80 +233,27 @@ function structuralSearch(
   }
 }
 
-function hasVirtualTable(db: Database.Database, name: string): boolean {
-  const row = db
-    .prepare(
-      "SELECT 1 AS present FROM sqlite_master WHERE type IN ('table', 'virtual table') AND name = ? LIMIT 1",
-    )
-    .get(name) as { present: number } | undefined;
-  return row?.present === 1;
-}
-
-function semanticSymbolSearch(
-  db: Database.Database,
-  queryVector: number[],
-  limit: number,
-  branch?: string,
-  filters?: SymbolSearchFilters,
-): SearchSymbolResult[] {
-  if (!hasVirtualTable(db, 'symbol_embeddings')) {
-    return [];
-  }
-
-  const extraClauses: string[] = [];
-  const extraParams: Array<string | number> = [];
-  if (branch !== undefined) { extraClauses.push('f.branch = ?'); extraParams.push(branch); }
-  if (filters?.path_prefix) { extraClauses.push(`f.path LIKE ? ESCAPE '\\'`); extraParams.push(`${escapeLikeWildcards(filters.path_prefix)}%`); }
-  if (filters?.language) { extraClauses.push('f.language = ?'); extraParams.push(filters.language); }
-  if (filters?.kind) { extraClauses.push('s.kind = ?'); extraParams.push(filters.kind); }
-  const extraSql = extraClauses.length > 0 ? ` AND ${extraClauses.join(' AND ')}` : '';
-
-  const enrichment = symbolEnrichmentProjection(db);
-  const sql = `SELECT 'symbol' AS result_type,
-              s.id AS symbol_id, s.name, s.kind, f.path AS file_path, f.language,
-              s.start_line, s.start_character, s.end_line, s.end_character,
-              s.selection_line, s.selection_character,
-              ${enrichment},
-              distance AS score,
-              f.branch AS branch
-         FROM symbol_embeddings
-         JOIN effective_symbols s ON s.id = symbol_embeddings.rowid
-         JOIN effective_files   f ON f.id   = s.file_id
-        WHERE embedding MATCH ?
-          AND k = ?${extraSql}
-        ORDER BY distance
-        LIMIT ?`;
-  try {
-    const statement = db.prepare(sql);
-    const filtered = branch !== undefined
-      || !!filters?.path_prefix
-      || !!filters?.language
-      || !!filters?.kind;
-    const candidateCap = filtered
-      ? Math.max(limit, MAX_FILTERED_SEMANTIC_CANDIDATES)
-      : limit;
-    let candidateLimit = limit;
-
-    while (true) {
-      const candidateRows = statement.all(
-        JSON.stringify(queryVector),
-        candidateLimit,
-        ...extraParams,
-        limit,
-      ) as SearchSymbolResult[];
-      const rows = candidateRows
-        .filter((row) => matchesSemanticFilters(row, branch, filters))
-        .slice(0, limit);
-
-      if (!filtered || rows.length >= limit || candidateLimit >= candidateCap) {
-        return rows.map(presentSearchSymbol);
-      }
-
-      candidateLimit = Math.min(candidateCap, candidateLimit * 2);
-    }
-  } catch {
-    return [];
-  }
+function toSearchSymbolResult(row: SemanticSymbolRow): SearchSymbolResult {
+  return {
+    result_type: 'symbol',
+    symbol_id: row.id,
+    name: row.name,
+    kind: row.kind,
+    file_path: row.file_path,
+    language: row.file_language,
+    start_line: row.start_line,
+    start_character: row.start_character,
+    end_line: row.end_line,
+    end_character: row.end_character,
+    selection_line: row.selection_line,
+    selection_character: row.selection_character,
+    ...(row.resolved_type_signature !== undefined && { resolved_type_signature: row.resolved_type_signature }),
+    ...(row.resolved_return_type !== undefined && { resolved_return_type: row.resolved_return_type }),
+    ...(row.definition_uri !== undefined && { definition_uri: row.definition_uri }),
+    ...(row.definition_path !== undefined && { definition_path: row.definition_path }),
+    score: row.score,
+    branch: row.file_branch,
+  };
 }
 
 function presentSearchSymbol(row: SearchSymbolResult): SearchSymbolResult {
@@ -406,25 +295,17 @@ async function semanticSearch(
   filters?: SymbolSearchFilters,
 ): Promise<SearchResultItem[] | null> {
   try {
-    const cacheKey = query;
-    const now = Date.now();
-    const cached = queryEmbeddingCache.get(cacheKey);
-    let queryVec: number[] | undefined;
-    if (cached && now - cached.ts < CACHE_TTL_MS) {
-      queryVec = cached.vector;
-    } else {
-      const [embedded] = await embedder.embed([query]);
-      if (!embedded) return null;
-      queryVec = embedded;
-      // Evict oldest if at capacity
-      if (queryEmbeddingCache.size >= CACHE_MAX_SIZE) {
-        const oldestKey = queryEmbeddingCache.keys().next().value;
-        if (oldestKey !== undefined) queryEmbeddingCache.delete(oldestKey);
-      }
-      queryEmbeddingCache.set(cacheKey, { vector: queryVec, ts: now });
-    }
+    const queryVec = await embedQuery(embedder, query);
+    if (!queryVec) return null;
 
-    const rows = semanticSymbolSearch(db, queryVec, limit, branch, filters);
+    const rows = semanticSearchSymbols(db, {
+      queryVector: queryVec,
+      branch,
+      kind: filters?.kind,
+      pathPrefix: filters?.path_prefix,
+      language: filters?.language,
+      limit,
+    }).map(toSearchSymbolResult);
 
     return rows.length > 0 ? rows : null;
   } catch {

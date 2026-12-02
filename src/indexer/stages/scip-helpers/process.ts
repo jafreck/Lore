@@ -311,7 +311,6 @@ function resolveContainedPrecomputedFile(
 export async function loadScipIndexes(
   settings: EffectiveScipSettings,
   rootDir: string,
-  staleLanguages: Set<string> | null = null,
   io: ScipProcessIO = createDefaultScipProcessIO(),
   diagnostics?: ScipIndexLoadDiagnostics,
   signal?: AbortSignal,
@@ -323,8 +322,7 @@ export async function loadScipIndexes(
     ? (diagnostics.indexers ??= [])
     : undefined;
   const selectedLanguages = selection
-    ? new Set(selection.files.map((file) => file.language).filter((language) =>
-        staleLanguages === null || staleLanguages.has(language)))
+    ? new Set(selection.files.map((file) => file.language))
     : undefined;
   if (selectedLanguages?.size === 0) {
     if (diagnostics) diagnostics.detectedLanguages = [];
@@ -341,10 +339,8 @@ export async function loadScipIndexes(
     const findPrecomputed = (fileName: string): string | null => (
       resolveContainedPrecomputedFile(approvedRoots, join(indexRoot, fileName), io)
     );
-    // When staleLanguages is set, prefer per-language index files so
-    // we only load the languages that actually need re-processing.
-    if (selectedLanguages ?? staleLanguages) {
-      for (const lang of (selectedLanguages ?? staleLanguages)!) {
+    if (selectedLanguages) {
+      for (const lang of selectedLanguages) {
         const candidate = findPrecomputed(`${lang}.scip`);
         if (candidate) {
           const data = io.readFileSync(candidate);
@@ -406,7 +402,7 @@ export async function loadScipIndexes(
 
   // Determine which SCIP-supported languages actually exist in the project
   // so we don't waste time running irrelevant indexers (e.g., scip-go on a C project).
-  const projectLanguages = selectedLanguages ?? staleLanguages
+  const projectLanguages = selectedLanguages
     ?? detectProjectLanguages(resolve(rootDir), configuredLanguages);
   if (diagnostics) diagnostics.detectedLanguages = [...projectLanguages].sort();
 

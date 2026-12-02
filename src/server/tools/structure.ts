@@ -9,10 +9,11 @@
  *   - **outliers**: Unusually weak/tenuous cross-directory links by edge-count statistics.
  */
 
+import { z } from 'zod';
 import type { Database } from '../../db/read-only.js';
+import { findStronglyConnectedComponents } from '../../resolution/graph-analysis.js';
 import {
-  getIndexRootDir,
-  inferCommonRootFromPaths,
+  resolveEffectiveRootDir,
   resolveDirectorySegment,
   toRepoRelativePath,
 } from '../path-resolution.js';
@@ -21,6 +22,30 @@ import {
 const MAX_EDGES = 10_000;
 
 // ─── Tool definition ──────────────────────────────────────────────────────────
+
+const inputSchema = {
+  analysis: z
+    .enum(['cycles', 'layers', 'outliers', 'all'])
+    .optional()
+    .describe(
+      'Which analysis to run. "cycles" detects directory-level import cycles, ' +
+        '"layers" detects topological layering violations, ' +
+        '"outliers" detects unusually weak/tenuous cross-directory links (directories with far fewer imports than average — not excessive coupling), ' +
+        '"all" runs all three. Default: "all".',
+    ),
+  depth: z
+    .number()
+    .min(1)
+    .max(10)
+    .optional()
+    .describe(
+      'Directory aggregation depth. Controls how many path segments from the repo root ' +
+        'are used to group files into directories (e.g., depth=2 maps src/server/tools/graph.ts ' +
+        'to src/server). Default: 2.',
+    ),
+  branch: z.string().optional().describe('Optional branch name to filter file_imports by source file branch.'),
+  limit: z.number().min(1).max(500).optional().describe('Maximum number of results per analysis (default 20).'),
+};
 
 export const toolDef = {
   name: 'lore_structure',
@@ -33,52 +58,14 @@ export const toolDef = {
     'Set `analysis` to "cycles", "layers", "outliers", or "all" (default). ' +
     'Use `depth` to control directory aggregation depth (default 2). ' +
     'Use `branch` to filter by source branch.',
-  inputSchema: {
-    type: 'object' as const,
-    properties: {
-      analysis: {
-        type: 'string',
-        enum: ['cycles', 'layers', 'outliers', 'all'] as const,
-        description:
-          'Which analysis to run. "cycles" detects directory-level import cycles, ' +
-          '"layers" detects topological layering violations, ' +
-          '"outliers" detects unusually weak/tenuous cross-directory links (directories with far fewer imports than average — not excessive coupling), ' +
-          '"all" runs all three. Default: "all".',
-      },
-      depth: {
-        type: 'number',
-        description:
-          'Directory aggregation depth. Controls how many path segments from the repo root ' +
-          'are used to group files into directories (e.g., depth=2 maps src/server/tools/graph.ts ' +
-          'to src/server). Default: 2.',
-        minimum: 1,
-        maximum: 10,
-      },
-      branch: {
-        type: 'string',
-        description: 'Optional branch name to filter file_imports by source file branch.',
-      },
-      limit: {
-        type: 'number',
-        description: 'Maximum number of results per analysis (default 20).',
-        minimum: 1,
-        maximum: 500,
-      },
-    },
-    required: [] as readonly string[],
-  },
+  inputSchema,
 } as const;
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 type AnalysisMode = 'cycles' | 'layers' | 'outliers' | 'all';
 
-export interface StructureArgs {
-  analysis?: AnalysisMode;
-  depth?: number;
-  branch?: string;
-  limit?: number;
-}
+export type StructureArgs = z.infer<z.ZodObject<typeof inputSchema>>;
 
 export interface StructureCycle {
   directories: string[];
@@ -154,9 +141,11 @@ function buildDirGraph(db: Database.Database, depth: number, branch?: string): D
   ).all(...params, MAX_EDGES) as Array<{ src_path: string; dst_path: string }>;
 
   const truncated = rows.length >= MAX_EDGES;
-  const rootDir =
-    getIndexRootDir(db, branch)
-    ?? inferCommonRootFromPaths(rows.flatMap((row) => [row.src_path, row.dst_path]));
+  const rootDir = resolveEffectiveRootDir(
+    db,
+    branch,
+    rows.flatMap((row) => [row.src_path, row.dst_path]),
+  );
 
   const directories = new Set<string>();
   const adjacency = new Map<string, Map<string, DirEdge>>();
@@ -198,58 +187,13 @@ function buildDirGraph(db: Database.Database, depth: number, branch?: string): D
 // ─── Analysis A: Tarjan's SCC for directory-level cycles ──────────────────────
 
 function detectDirCycles(graph: DirGraph, limit: number): StructureCycle[] {
-  let index = 0;
-  const indices = new Map<string, number>();
-  const lowlink = new Map<string, number>();
-  const onStack = new Map<string, boolean>();
-  const stack: string[] = [];
-  const sccs: string[][] = [];
-
-  function strongConnect(v: string): void {
-    indices.set(v, index);
-    lowlink.set(v, index);
-    index++;
-    stack.push(v);
-    onStack.set(v, true);
-
-    const targets = graph.adjacency.get(v);
-    if (targets) {
-      for (const w of targets.keys()) {
-        if (!indices.has(w)) {
-          strongConnect(w);
-          lowlink.set(v, Math.min(lowlink.get(v)!, lowlink.get(w)!));
-        } else if (onStack.get(w)) {
-          lowlink.set(v, Math.min(lowlink.get(v)!, indices.get(w)!));
-        }
-      }
-    }
-
-    if (lowlink.get(v) === indices.get(v)) {
-      const scc: string[] = [];
-      let w: string;
-      do {
-        w = stack.pop()!;
-        onStack.set(w, false);
-        scc.push(w);
-      } while (w !== v);
-
-      if (scc.length > 1) {
-        sccs.push(scc);
-      } else {
-        // Single-node SCC: only a cycle if there's a self-loop
-        const selfTargets = graph.adjacency.get(scc[0]!);
-        if (selfTargets?.has(scc[0]!)) {
-          sccs.push(scc);
-        }
-      }
-    }
+  const neighborLists = new Map<string, string[]>();
+  for (const [dir, targets] of graph.adjacency) {
+    neighborLists.set(dir, [...targets.keys()]);
   }
-
-  for (const dir of graph.directories) {
-    if (!indices.has(dir)) {
-      strongConnect(dir);
-    }
-  }
+  const sccs = findStronglyConnectedComponents(graph.directories, neighborLists, {
+    includeSelfLoops: true,
+  });
 
   // Convert SCCs to StructureCycle with edge counts
   const cycles: StructureCycle[] = sccs

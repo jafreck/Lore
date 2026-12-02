@@ -18,7 +18,7 @@ describe('lore_metrics toolDef', () => {
   it('has required fields', () => {
     expect(toolDef.name).toBe('lore_metrics');
     expect(toolDef.description).toBeTruthy();
-    expect(toolDef.inputSchema.type).toBe('object');
+    expect(toolDef.inputSchema).toHaveProperty('sort_by');
   });
 });
 

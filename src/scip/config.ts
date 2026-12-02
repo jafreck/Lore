@@ -9,9 +9,13 @@
  * host-supplied `IndexExecutionOptions` argument.
  */
 
-import { existsSync, readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { z } from 'zod';
+import {
+  CommandOverrideSchema,
+  mergeCommandOverrides,
+  readRawLoreConfig,
+  type RawLoreConfig,
+} from '../config/lore-config.js';
 import {
   resolveIndexExecutionPolicy,
   type IndexExecutionOptions,
@@ -64,17 +68,6 @@ export interface ScipSettingsOverrides {
 
 // ─── Zod schema for .lore.config → scip section ──────────────────────────────
 
-const IndexerOverrideSchema = z
-  .object({
-    command: z.string().trim().min(1).optional(),
-    args: z.array(z.string()).optional(),
-    cwd: z.string().optional(),
-  })
-  .strict()
-  .refine((v) => v.command !== undefined || v.args !== undefined || v.cwd !== undefined, {
-    message: 'must provide at least one of "command", "args", or "cwd"',
-  });
-
 const ScipSchema = z
   .object({
     enabled: z.boolean().optional(),
@@ -82,29 +75,18 @@ const ScipSchema = z
     allowBuildExecution: z.boolean().optional(),
     autoInstall: z.boolean().optional(),
     indexDir: z.string().optional(),
-    indexers: z.record(z.string(), IndexerOverrideSchema).optional(),
+    indexers: z.record(z.string(), CommandOverrideSchema).optional(),
   })
   .strict();
 
 // ─── Config loaders ───────────────────────────────────────────────────────────
 
-export function loadScipSettingsFromLoreConfig(rootDir: string): ScipSettingsOverrides {
-  const configPath = join(rootDir, '.lore.config');
-  if (!existsSync(configPath)) return {};
-
-  let parsedConfig: unknown;
-  try {
-    const raw = readFileSync(configPath, 'utf8');
-    parsedConfig = JSON.parse(raw) as unknown;
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    throw new Error(`Invalid .lore.config: ${message}`);
-  }
-
-  if (!isRecord(parsedConfig)) {
-    throw new Error('Invalid .lore.config: root must be a JSON object');
-  }
-  if (!Object.prototype.hasOwnProperty.call(parsedConfig, 'scip')) {
+export function loadScipSettingsFromLoreConfig(
+  rootDir: string,
+  rawConfig?: RawLoreConfig | null,
+): ScipSettingsOverrides {
+  const parsedConfig = rawConfig !== undefined ? rawConfig : readRawLoreConfig(rootDir);
+  if (!parsedConfig || !Object.prototype.hasOwnProperty.call(parsedConfig, 'scip')) {
     return {};
   }
 
@@ -133,29 +115,13 @@ export function resolveEffectiveScipSettings(
   trustedExecution: IndexExecutionOptions = {},
 ): EffectiveScipSettings {
   const execution = resolveIndexExecutionPolicy(trustedExecution);
-  // Merge per-language indexer overrides.
   // Command/argument/cwd changes are inert unless the host explicitly trusts
-  // custom SCIP commands. This applies equally to repository requests and to
-  // partial settings objects passed through an untrusted adapter.
-  const configIndexers = execution.allowCustomIndexerCommands
-    ? (configSettings.indexers ?? {})
-    : {};
-  const overrideIndexers = execution.allowCustomIndexerCommands
-    ? (explicitOverrides.indexers ?? {})
-    : {};
-  const mergedOverrides: ScipIndexerRegistryOverrides = { ...configIndexers };
-  for (const [lang, override] of Object.entries(overrideIndexers)) {
-    const existing = mergedOverrides[lang];
-    if (existing && override) {
-      mergedOverrides[lang] = {
-        command: override.command ?? existing.command,
-        args: override.args ?? existing.args,
-        ...(override.cwd !== undefined ? { cwd: override.cwd } : existing.cwd ? { cwd: existing.cwd } : {}),
-      };
-    } else {
-      mergedOverrides[lang] = override;
-    }
-  }
+  // custom SCIP commands.
+  const mergedOverrides = mergeCommandOverrides(
+    configSettings.indexers,
+    explicitOverrides.indexers,
+    execution.allowCustomIndexerCommands,
+  );
 
   return {
     enabled: explicitOverrides.enabled ?? configSettings.enabled ?? DEFAULT_SCIP_ENABLED,
@@ -173,8 +139,4 @@ export function resolveEffectiveScipSettings(
     indexers: mergeScipIndexerRegistry(mergedOverrides),
     indexDir: explicitOverrides.indexDir ?? configSettings.indexDir ?? null,
   };
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }

@@ -2,156 +2,60 @@
  * @module lore-server/tool-registry
  *
  * Single-source tool registration. Each MCP tool module exports a `toolDef`
- * (or `writeToolDef` / `readToolDef`) object with its name, description, and
- * JSON-schema.  The registry converts those to Zod schemas and wires them into
- * the `McpServer` automatically — no duplicate Zod definitions in server.ts.
- *
- * ## ToolModule contract
- *
- * Every tool file must export **at least**:
- *   - `toolDef` containing `name`, `description`, and `inputSchema`
- *   - `handler(db, args, ...)`
- *
- * The registry iterates over a list of declared `ToolModule` descriptors and
- * calls `server.tool()` for each, using a standard `loggedHandler` wrapper.
+ * with its name, description, and direct Zod `inputSchema` shape, plus a
+ * `handler(db, args, ...)`. The registry wires all 13 tool modules into the
+ * `McpServer` with a standard `loggedHandler` wrapper.
  */
 
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import { z, type ZodType } from 'zod';
-import type { Database } from '../db/read-only.js';
+import type { ZodType } from 'zod';
+import { getFreshness, type Database } from '../db/read-only.js';
 import type { EmbeddingProvider } from '../embeddings/embedder.js';
 import type { LoreLogger } from '../logger.js';
+import * as architecture from './tools/architecture.js';
+import * as blame from './tools/blame.js';
+import * as cohesion from './tools/cohesion.js';
+import * as dependents from './tools/dependents.js';
+import * as diff from './tools/diff.js';
+import * as graph from './tools/graph.js';
+import * as history from './tools/history.js';
+import * as lookup from './tools/lookup.js';
+import * as metrics from './tools/metrics.js';
+import * as search from './tools/search.js';
+import * as snippet from './tools/snippet.js';
+import * as structure from './tools/structure.js';
+import * as trace from './tools/trace.js';
 import type { SearchObserver } from './tools/search.js';
-import { getFreshness } from '../db/read-only.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
-/**
- * JSON-schema → Zod bridge.
- *
- * We convert the plain JSON-schema style `inputSchema` that every tool file
- * already declares into Zod objects that `McpServer.tool()` expects.  This is
- * the single authoritative conversion point — server.ts no longer needs its
- * own Zod literals.
- */
-
-/** Shape of a single property in a toolDef.inputSchema. */
-interface JsonSchemaProperty {
-  type: string;
-  enum?: readonly string[];
-  description?: string;
-  items?: { type: string };
-  /** JSON-Schema minimum (inclusive). */
-  minimum?: number;
-  /** JSON-Schema maximum (inclusive). */
-  maximum?: number;
-}
-
-/** The fragment of inputSchema that every toolDef carries. */
-interface ToolInputSchema {
-  type: 'object';
-  properties: Record<string, JsonSchemaProperty>;
-  required?: readonly string[];
-}
+/** Direct Zod raw-shape accepted by `McpServer.tool()`. */
+export type ToolInputShape = Record<string, ZodType>;
 
 /** The shape that every tool file exports as `toolDef`. */
 export interface ToolDefinition {
   name: string;
   description: string;
-  inputSchema: ToolInputSchema;
+  inputSchema: ToolInputShape;
 }
 
 /**
  * Descriptor registered with the tool registry.
  *
  * `handlerFactory` is a function that produces the concrete handler from the
- * shared session dependencies (db, dbPath, embedder, etc.).
+ * shared session dependencies (db, embedder, etc.).
  */
 export interface ToolModule {
   def: ToolDefinition;
-  /**
-   * Build and return the handler function for this tool.
-   * Receives session-level dependencies.
-   */
   handlerFactory: (deps: ToolDependencies) => (args: any) => unknown | Promise<unknown>;
 }
 
 /** Dependencies that handler factories may draw from. */
 export interface ToolDependencies {
   db: Database.Database;
-  dbPath: string;
   embedder?: EmbeddingProvider;
   searchObserver?: SearchObserver;
   logger: LoreLogger;
-}
-
-// ─── JSON-Schema → Zod conversion ────────────────────────────────────────────
-
-/**
- * Converts a single JSON-schema property definition into the corresponding Zod
- * type.  Handles the subset of JSON-Schema we actually use in tool definitions.
- */
-function propertyToZod(prop: JsonSchemaProperty): ZodType {
-  if (prop.enum && prop.enum.length > 0) {
-    const enumSchema = z.enum(prop.enum as [string, ...string[]]);
-    return prop.description ? enumSchema.describe(prop.description) : enumSchema;
-  }
-
-  let base: ZodType;
-  switch (prop.type) {
-    case 'string':
-      base = z.string();
-      break;
-    case 'number': {
-      let num = z.number();
-      if (prop.minimum !== undefined) num = num.min(prop.minimum);
-      if (prop.maximum !== undefined) num = num.max(prop.maximum);
-      base = num;
-      break;
-    }
-    case 'integer': {
-      let num = z.number().int();
-      if (prop.minimum !== undefined) num = num.min(prop.minimum);
-      if (prop.maximum !== undefined) num = num.max(prop.maximum);
-      base = num;
-      break;
-    }
-    case 'boolean':
-      base = z.boolean();
-      break;
-    case 'array':
-      base = z.array(
-        prop.items?.type === 'number' ? z.number() : z.string(),
-      );
-      break;
-    default:
-      base = z.any();
-  }
-
-  return prop.description ? base.describe(prop.description) : base;
-}
-
-/**
- * Convert an entire `toolDef.inputSchema` into a Zod shape suitable for
- * passing to `server.tool()`.
- */
-export function inputSchemaToZodShape(schema: ToolInputSchema): Record<string, ZodType> {
-  const shape: Record<string, ZodType> = {};
-  const requiredSet = new Set(schema.required ?? []);
-
-  for (const [key, prop] of Object.entries(schema.properties)) {
-    const zodProp = propertyToZod(prop);
-    if (!requiredSet.has(key)) {
-      // In zod v4, .describe() before .optional() loses the description.
-      // We apply .optional() first then re-describe if needed.
-      const optProp = zodProp.optional();
-      shape[key] = prop.description ? optProp.describe(prop.description) : optProp;
-    } else {
-      shape[key] = zodProp;
-    }
-  }
-
-  return shape;
 }
 
 // ─── Logged handler wrapper ───────────────────────────────────────────────────
@@ -169,7 +73,7 @@ function loggedHandler<A>(
   return async (args: A) => {
     const start = performance.now();
     try {
-      let result = await fn(args);
+      const result = await fn(args);
       const durationMs = Math.round((performance.now() - start) * 100) / 100;
 
       // Inject freshness metadata into the response if result is an object.
@@ -206,71 +110,27 @@ function loggedHandler<A>(
 
 // ─── Registry ─────────────────────────────────────────────────────────────────
 
-/**
- * Register all tool modules onto the MCP server.
- *
- * This replaces the long hand-coded `server.tool(...)` block in
- * `createLoreMcpServer()` with a data-driven loop.
- */
+/** Register all tool modules onto the MCP server. */
 export function registerTools(
   server: McpServer,
   modules: ToolModule[],
   deps: ToolDependencies,
 ): void {
   for (const mod of modules) {
-    const zodShape = inputSchemaToZodShape(mod.def.inputSchema);
     const handler = mod.handlerFactory(deps);
     server.tool(
       mod.def.name,
       mod.def.description,
-      zodShape,
+      mod.def.inputSchema,
       loggedHandler(mod.def.name, handler, deps.logger, deps.db),
     );
   }
 }
 
-// ─── Tool module declarations (importers) ─────────────────────────────────────
+// ─── Tool module declarations ─────────────────────────────────────────────────
 
-/**
- * Builds the complete list of tool modules to register.
- *
- * Each entry pairs the existing `toolDef` with a handler factory that
- * receives session dependencies.  The handler factory closures mirror the
- * existing `server.ts` call‐sites exactly — this is a lift-and-shift, not a
- * rewrite.
- */
-export async function buildToolModules(): Promise<ToolModule[]> {
-  // Dynamic imports so the registry can be tree-shaken independently.
-  const [
-    architecture,
-    lookup,
-    graph,
-    search,
-    snippet,
-    blame,
-    history,
-    trace,
-    diff,
-    cohesion,
-    structure,
-    dependents,
-    metrics,
-  ] = await Promise.all([
-    import('./tools/architecture.js'),
-    import('./tools/lookup.js'),
-    import('./tools/graph.js'),
-    import('./tools/search.js'),
-    import('./tools/snippet.js'),
-    import('./tools/blame.js'),
-    import('./tools/history.js'),
-    import('./tools/trace.js'),
-    import('./tools/diff.js'),
-    import('./tools/cohesion.js'),
-    import('./tools/structure.js'),
-    import('./tools/dependents.js'),
-    import('./tools/metrics.js'),
-  ]);
-
+/** Builds the complete list of tool modules to register. */
+export function buildToolModules(): ToolModule[] {
   return [
     {
       def: architecture.toolDef,
@@ -282,7 +142,7 @@ export async function buildToolModules(): Promise<ToolModule[]> {
     },
     {
       def: graph.toolDef,
-      handlerFactory: (deps) => (args) => graph.handlerAsync(deps.db, args, deps.embedder),
+      handlerFactory: (deps) => (args) => graph.handler(deps.db, args, deps.embedder),
     },
     {
       def: search.toolDef,
