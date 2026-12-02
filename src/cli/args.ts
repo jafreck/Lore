@@ -52,6 +52,8 @@ Options:
   --language <lang>        Language name to filter by, e.g. typescript (repeatable)
   --watch                  Enable fs-event watch mode (low-latency, may miss events on some platforms)
   --poll                   Enable polling mode (reliable but higher CPU/IO cost)
+  --http                   Serve MCP over Streamable HTTP instead of stdio (mcp subcommand)
+  --port <n>               TCP port for --http mode (default: 0 for ephemeral port)
   --lsp / --no-lsp         Force-enable/disable index-time LSP support (enabled by default)
   --scip / --no-scip       Force-enable/disable index-time SCIP indexing (enabled by default)
   --scip-scope-language <lang>  Host SCIP scope language (repeatable; index/doctor/validate)
@@ -264,6 +266,8 @@ const COMMAND_SCHEMAS: Readonly<Record<CliSubcommand, CliCommandSchema>> = {
       '--db': valueOption,
       '--watch': booleanOption,
       '--poll': booleanOption,
+      '--http': booleanOption,
+      '--port': { kind: 'value', validate: nonNegativeInteger },
     },
     conflicts: [['--watch', '--poll']],
   },
