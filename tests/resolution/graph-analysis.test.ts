@@ -215,9 +215,36 @@ describe('clusterSymbols', () => {
     const clusters = clusterSymbols(db);
     // Same-file symbols get merged into one cluster (step 2)
     expect(clusters.length).toBe(1);
+    expect(clusters[0]!.fileIds).toEqual([fid]);
     // Total lines should be the sum
     const totalLines = clusters.reduce((s, c) => s + c.totalLines, 0);
     expect(totalLines).toBe(21); // (10-1+1) + (30-20+1) = 10 + 11 = 21
+  });
+
+  it('keeps unconnected symbols in separate files in distinct clusters with populated fileIds', () => {
+    const fid1 = insertFile(db, { path: 'a.ts' });
+    const fid2 = insertFile(db, { path: 'b.ts' });
+    const a = insertSymbol(db, { fileId: fid1, name: 'fnA', startLine: 1, endLine: 40 });
+    const b = insertSymbol(db, { fileId: fid2, name: 'fnB', startLine: 1, endLine: 40 });
+
+    const clusters = clusterSymbols(db);
+    expect(clusters).toHaveLength(2);
+    const clusterA = clusters.find(c => c.symbolIds.includes(a));
+    const clusterB = clusters.find(c => c.symbolIds.includes(b));
+    expect(clusterA?.fileIds).toEqual([fid1]);
+    expect(clusterB?.fileIds).toEqual([fid2]);
+  });
+
+  it('populates fileIds when filtering by branch', () => {
+    const fidMain = insertFile(db, { path: 'a.ts', branch: 'main' });
+    const fidFeat = insertFile(db, { path: 'b.ts', branch: 'feature' });
+    const a = insertSymbol(db, { fileId: fidMain, name: 'mainFn', startLine: 1, endLine: 40 });
+    insertSymbol(db, { fileId: fidFeat, name: 'featFn', startLine: 1, endLine: 40 });
+
+    const clusters = clusterSymbols(db, { branch: 'main' });
+    expect(clusters).toHaveLength(1);
+    expect(clusters[0]!.symbolIds).toEqual([a]);
+    expect(clusters[0]!.fileIds).toEqual([fidMain]);
   });
 
   it('merges SCC members into the same cluster', () => {
@@ -313,6 +340,7 @@ describe('buildCodebaseSummary', () => {
     const mod = summary.modules[0]!;
     expect(mod.symbolCount).toBe(1);
     expect(mod.totalLines).toBe(10);
+    expect(mod.files).toEqual(['src/util.ts']);
   });
 
   it('filters by branch when provided', () => {
