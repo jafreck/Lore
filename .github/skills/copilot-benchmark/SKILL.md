@@ -123,6 +123,6 @@ Both arms answer the same question about the target codebase, then results are s
 ## Troubleshooting
 
 - **All tests skipped**: `BENCHMARK_COPILOT=1` is not set.
-- **`lore calls: (none)` on all tasks**: The Lore MCP server may not be starting. Verify that `dist/server/server.js` exists (`npm run build`) and can start cleanly against the generated DB.
+- **`lore calls: (none)` on all tasks**: The Lore MCP server may not be starting. Verify that `dist/cli.js` exists (`npm run build`) and that `node dist/cli.js mcp --db <path>` starts cleanly against the generated DB.
 - **Timeouts**: Each arm defaults to 360s; `jackson-databind` uses 720s. Each Vitest case allows both arm budgets plus 60s.
 - **`copilot` not found**: Install the Copilot CLI and authenticate first.
