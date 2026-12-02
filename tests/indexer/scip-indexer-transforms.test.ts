@@ -5,6 +5,7 @@ import {
   isExternalSymbol,
   buildContainmentIndex,
   findContainingSymbol,
+  resolveScipReferenceTarget,
 } from '../../src/indexer/stages/scip-indexer.js';
 import { classifyScipReference } from '../../src/indexer/stages/scip-helpers/symbol-kinds.js';
 import { SymbolRole } from '../../src/scip/scip_pb.js';
@@ -206,9 +207,59 @@ describe('buildSymbolDefinitionMap', () => {
     expect(map.get('sym1')!.filePath).toContain('include/api.h');
   });
 
+  it('prefers non-forward C/C++ header definition over duplicate non-forward .c definition', () => {
+    const indexes = [{
+      documents: [
+        {
+          relativePath: 'lib/legacy/zstd_v02.c',
+          occurrences: [
+            { symbolRoles: SymbolRole.Definition, symbol: 'cxx . . $ ZSTD_CCtx#', range: [813, 0] },
+          ],
+        },
+        {
+          relativePath: 'lib/zstd.h',
+          occurrences: [
+            { symbolRoles: SymbolRole.Definition, symbol: 'cxx . . $ ZSTD_CCtx#', range: [279, 0] },
+          ],
+        },
+      ],
+    }];
+    const map = buildSymbolDefinitionMap(indexes, '/root');
+    expect(map.get('cxx . . $ ZSTD_CCtx#')).toEqual({
+      filePath: '/root/lib/zstd.h',
+      line: 279,
+      character: 0,
+    });
+  });
+
   it('handles empty indexes', () => {
     const map = buildSymbolDefinitionMap([], '/root');
     expect(map.size).toBe(0);
+  });
+});
+
+describe('resolveScipReferenceTarget', () => {
+  it('resolves duplicate non-forward C definitions to same-file locally and header cross-file', () => {
+    const candidates = [
+      { id: 1, filePath: '/root/lib/legacy/zstd_v02.c', line: 813, character: 0, name: 'ZSTD_CCtx', isForward: false },
+      { id: 2, filePath: '/root/lib/legacy/zstd_v03.c', line: 813, character: 0, name: 'ZSTD_CCtx', isForward: false },
+      { id: 3, filePath: '/root/lib/zstd.h', line: 279, character: 0, name: 'ZSTD_CCtx', isForward: false },
+    ];
+
+    expect(resolveScipReferenceTarget('/root/lib/legacy/zstd_v02.c', candidates, 3)?.id).toBe(1);
+    expect(resolveScipReferenceTarget('/root/lib/legacy/zstd_v03.c', candidates, 3)?.id).toBe(2);
+    expect(resolveScipReferenceTarget('/root/lib/zstd.h', candidates, 3)?.id).toBe(3);
+    expect(resolveScipReferenceTarget('/root/lib/compress/zstd_compress.c', candidates, 3)?.id).toBe(3);
+  });
+
+  it('still prefers a real implementation over a same-file forward declaration', () => {
+    const candidates = [
+      { id: 10, filePath: '/root/lib/zstd.h', line: 100, character: 0, name: 'ZSTD_createCCtx', isForward: true },
+      { id: 11, filePath: '/root/lib/compress/zstd_compress.c', line: 500, character: 0, name: 'ZSTD_createCCtx', isForward: false },
+    ];
+
+    expect(resolveScipReferenceTarget('/root/lib/zstd.h', candidates, 11)?.id).toBe(11);
+    expect(resolveScipReferenceTarget('/root/programs/zstdcli.c', candidates, 11)?.id).toBe(11);
   });
 });
 

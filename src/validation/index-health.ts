@@ -1381,6 +1381,39 @@ interface InternalUnresolvedRow {
   reason: UnresolvedInternalSample['reason'];
 }
 
+const CASE_INSENSITIVE_LANGUAGES = new Set([
+  'abap',
+  'ada',
+  'cobol',
+  'fortran',
+  'pascal',
+  'plsql',
+  'sql',
+  'tsql',
+  'vb',
+  'vbnet',
+]);
+
+const CASE_INSENSITIVE_LANG_SQL = [...CASE_INSENSITIVE_LANGUAGES].map((lang) => `'${lang}'`).join(', ');
+
+const TYPE_SYMBOL_KINDS_SQL = [
+  'annotation',
+  'class',
+  'delegate',
+  'enum',
+  'interface',
+  'module',
+  'namespace',
+  'protocol',
+  'record',
+  'struct',
+  'trait',
+  'type',
+  'type_alias',
+  'typedef',
+  'union',
+].map((kind) => `'${kind}'`).join(', ');
+
 function readInternalUnresolved(
   db: Database.Database,
   relations: Relations,
@@ -1390,10 +1423,18 @@ function readInternalUnresolved(
   const params = branch !== undefined ? [branch] : [];
   return db.prepare(`
     WITH scoped_files AS MATERIALIZED (
-      SELECT id, path FROM ${relations.files} ${branchWhere}
-    ), internal_symbol_names AS MATERIALIZED (
-      SELECT DISTINCT lower(s.name) AS name
+      SELECT id, path, lower(language) AS language FROM ${relations.files} ${branchWhere}
+    ), internal_symbols AS MATERIALIZED (
+      SELECT DISTINCT s.name AS name, lower(s.name) AS lower_name, lower(s.kind) AS kind
       FROM ${relations.symbols} s JOIN scoped_files f ON f.id = s.file_id
+    ), internal_symbol_names_exact AS MATERIALIZED (
+      SELECT DISTINCT name FROM internal_symbols
+    ), internal_symbol_names_lower AS MATERIALIZED (
+      SELECT DISTINCT lower_name FROM internal_symbols
+    ), internal_type_names_exact AS MATERIALIZED (
+      SELECT DISTINCT name FROM internal_symbols WHERE kind IN (${TYPE_SYMBOL_KINDS_SQL})
+    ), internal_type_names_lower AS MATERIALIZED (
+      SELECT DISTINCT lower_name FROM internal_symbols WHERE kind IN (${TYPE_SYMBOL_KINDS_SQL})
     )
     SELECT 'call' AS entity, r.id, r.file_id, r.callee_name AS target,
            CASE WHEN r.definition_path IS NOT NULL AND EXISTS (
@@ -1406,9 +1447,16 @@ function readInternalUnresolved(
       AND ((r.definition_path IS NOT NULL AND EXISTS (
              SELECT 1 FROM scoped_files candidate_file
              WHERE candidate_file.path = r.definition_path
-           )) OR EXISTS (
-             SELECT 1 FROM internal_symbol_names
-             WHERE name = lower(r.callee_name)
+           )) OR (
+             f.language IN (${CASE_INSENSITIVE_LANG_SQL}) AND EXISTS (
+               SELECT 1 FROM internal_symbol_names_lower
+               WHERE lower_name = lower(r.callee_name)
+             )
+           ) OR (
+             f.language NOT IN (${CASE_INSENSITIVE_LANG_SQL}) AND EXISTS (
+               SELECT 1 FROM internal_symbol_names_exact
+               WHERE name = r.callee_name
+             )
            ))
     UNION ALL
     SELECT 'type', r.id, r.file_id, r.type_name,
@@ -1422,9 +1470,16 @@ function readInternalUnresolved(
       AND ((r.definition_path IS NOT NULL AND EXISTS (
              SELECT 1 FROM scoped_files candidate_file
              WHERE candidate_file.path = r.definition_path
-           )) OR EXISTS (
-             SELECT 1 FROM internal_symbol_names
-             WHERE name = lower(r.type_name_bare)
+           )) OR (
+             f.language IN (${CASE_INSENSITIVE_LANG_SQL}) AND EXISTS (
+               SELECT 1 FROM internal_type_names_lower
+               WHERE lower_name = lower(r.type_name_bare)
+             )
+           ) OR (
+             f.language NOT IN (${CASE_INSENSITIVE_LANG_SQL}) AND EXISTS (
+               SELECT 1 FROM internal_type_names_exact
+               WHERE name = r.type_name_bare
+             )
            ))
     UNION ALL
     SELECT 'relationship', r.id, r.file_id, r.target_symbol_name,
@@ -1438,9 +1493,16 @@ function readInternalUnresolved(
       AND ((r.definition_path IS NOT NULL AND EXISTS (
              SELECT 1 FROM scoped_files candidate_file
              WHERE candidate_file.path = r.definition_path
-           )) OR EXISTS (
-             SELECT 1 FROM internal_symbol_names
-             WHERE name = lower(r.target_symbol_name)
+           )) OR (
+             f.language IN (${CASE_INSENSITIVE_LANG_SQL}) AND EXISTS (
+               SELECT 1 FROM internal_symbol_names_lower
+               WHERE lower_name = lower(r.target_symbol_name)
+             )
+           ) OR (
+             f.language NOT IN (${CASE_INSENSITIVE_LANG_SQL}) AND EXISTS (
+               SELECT 1 FROM internal_symbol_names_exact
+               WHERE name = r.target_symbol_name
+             )
            ))
     ORDER BY 1, 3, 2
   `).all(...params) as InternalUnresolvedRow[];

@@ -613,6 +613,7 @@ export class ScipIndexerStage implements PipelineStage {
       line: number;
       character: number;
       name: string;
+      isForward: boolean;
     }>>();
     const documentSymbolKey = (filePath: string, scipSymbol: string): string =>
       `${filePath}\0${scipSymbol}`;
@@ -893,6 +894,7 @@ export class ScipIndexerStage implements PipelineStage {
             line: defLoc.line,
             character: defLoc.character,
             name,
+            isForward: isForwardDef,
           });
 
           const canonical = symbolDefinitions.get(symInfo.symbol);
@@ -1131,14 +1133,22 @@ export class ScipIndexerStage implements PipelineStage {
             continue;
           }
 
-          const calleeId = scipToLoreId.get(occ.symbol) ?? null;
-          const calleeName = scipToLoreName.get(occ.symbol) ?? extractNameFromScipSymbol(occ.symbol);
+          const canonicalId = scipToLoreId.get(occ.symbol) ?? null;
+          const resolvedTarget = resolveScipReferenceTarget(
+            absPath,
+            symbolRows.get(occ.symbol),
+            canonicalId,
+          );
+          const calleeId = resolvedTarget?.id ?? canonicalId;
+          const calleeName = resolvedTarget?.name ?? scipToLoreName.get(occ.symbol) ?? extractNameFromScipSymbol(occ.symbol);
           const isExternal = !calleeId && isExternalSymbolFn(occ.symbol);
           const method = calleeId ? 'scip_definition' : (isExternal ? 'external_definition' : 'unresolved');
+          const refDef = resolvedTarget
+            ? { filePath: resolvedTarget.filePath, line: resolvedTarget.line, character: resolvedTarget.character }
+            : symbolDefinitions.get(occ.symbol);
 
           if (refKind === 'type') {
             const typeRefKind = 'other';
-            const refDef = symbolDefinitions.get(occ.symbol);
             const refInfo = symbolInfoMap.get(occ.symbol);
             const refSig = refInfo ? extractSignatureFromDoc(refInfo.documentation[0] ?? '') || null : null;
             const refDefUri = refDef ? pathToFileURL(refDef.filePath).toString() : null;
@@ -1154,7 +1164,6 @@ export class ScipIndexerStage implements PipelineStage {
           } else {
             const resolvedCalleeName = calleeName;
 
-            const refDef = symbolDefinitions.get(occ.symbol);
             const refInfo = symbolInfoMap.get(occ.symbol);
             const refSig = refInfo ? extractSignatureFromDoc(refInfo.documentation[0] ?? '') || null : null;
             const refReturnType = extractReturnType(refSig);
@@ -1420,6 +1429,7 @@ export function buildSymbolDefinitionMap(
   for (const [symbol, symbolCandidates] of candidates) {
     const selected = [...symbolCandidates].sort((left, right) =>
       Number(left.forward) - Number(right.forward)
+        || cFamilyDefinitionPriority(left.filePath) - cFamilyDefinitionPriority(right.filePath)
         || compareStableText(left.filePath, right.filePath)
         || left.line - right.line
         || left.character - right.character,
@@ -1433,6 +1443,83 @@ export function buildSymbolDefinitionMap(
     }
   }
   return symbolDefinitions;
+}
+
+export interface ScipReferenceCandidate {
+  id: number;
+  filePath: string;
+  line: number;
+  character: number;
+  name: string;
+  isForward: boolean;
+}
+
+const C_FAMILY_HEADER_RE = /\.(?:h|hh|hpp|hxx|h\+\+|inl)$/i;
+const C_FAMILY_SOURCE_RE = /\.(?:c|cc|cpp|cxx|c\+\+|m|mm)$/i;
+
+/**
+ * When multiple non-forward definitions share a global C/C++ SCIP symbol
+ * (for example a shared typedef in a `.h` header and a private duplicate in a
+ * legacy `.c` translation unit), prefer the header over implementation files.
+ */
+function cFamilyDefinitionPriority(filePath: string): number {
+  if (C_FAMILY_HEADER_RE.test(filePath)) return 0;
+  if (C_FAMILY_SOURCE_RE.test(filePath)) return 2;
+  return 1;
+}
+
+function sharedDirectoryDepth(leftPath: string, rightPath: string): number {
+  const leftParts = leftPath.replace(/\\/g, '/').split('/').slice(0, -1);
+  const rightParts = rightPath.replace(/\\/g, '/').split('/').slice(0, -1);
+  const maxLen = Math.min(leftParts.length, rightParts.length);
+  let depth = 0;
+  while (depth < maxLen && leftParts[depth] === rightParts[depth]) {
+    depth++;
+  }
+  return depth;
+}
+
+/**
+ * Resolve a SCIP reference occurrence to the best matching Lore symbol row.
+ *
+ * Real (non-forward) definitions always take precedence over forward
+ * declarations. When multiple non-forward definitions share the same global
+ * SCIP symbol (common in C/C++ projects with vendored/legacy translation
+ * units), resolve in order:
+ *   1. Same-file definition
+ *   2. Shared C/C++ header definition over another translation unit's `.c`/`.cpp`
+ *   3. Longest shared directory prefix with the referencing file
+ *   4. Canonical symbol ID / stable path order
+ */
+export function resolveScipReferenceTarget(
+  referencingFilePath: string,
+  candidates: readonly ScipReferenceCandidate[] | undefined,
+  canonicalId: number | null,
+): ScipReferenceCandidate | null {
+  if (!candidates || candidates.length === 0) return null;
+  if (candidates.length === 1) return candidates[0]!;
+
+  const realDefinitions = candidates.filter(candidate => !candidate.isForward);
+  const pool = realDefinitions.length > 0 ? realDefinitions : candidates;
+  if (pool.length === 1) return pool[0]!;
+
+  const sameFile = pool.filter(candidate => candidate.filePath === referencingFilePath);
+  if (sameFile.length > 0) {
+    return [...sameFile].sort((left, right) =>
+      left.line - right.line || left.character - right.character || left.id - right.id,
+    )[0]!;
+  }
+
+  return [...pool].sort((left, right) =>
+    cFamilyDefinitionPriority(left.filePath) - cFamilyDefinitionPriority(right.filePath)
+      || sharedDirectoryDepth(referencingFilePath, right.filePath)
+         - sharedDirectoryDepth(referencingFilePath, left.filePath)
+      || Number(left.id !== canonicalId) - Number(right.id !== canonicalId)
+      || compareStableText(left.filePath, right.filePath)
+      || left.line - right.line
+      || left.character - right.character
+      || left.id - right.id,
+  )[0]!;
 }
 
 function compareStableText(left: string, right: string): number {
