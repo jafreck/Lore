@@ -40,26 +40,24 @@ an untrusted checkout.
 npm install @jafreck/lore
 ```
 
-## Upgrading to 0.4.2
+## Upgrading to 0.4.3
 
-Programmatic consumers can pin the scoped-indexing and validation release:
+Programmatic consumers can pin the TypeScript 7 native LSP and dependency refresh release:
 
 ```bash
-npm install --save-exact @jafreck/lore@0.4.2
+npm install --save-exact @jafreck/lore@0.4.3
 ```
 
-Version 0.4.2 adds host-owned `scipScope`, filtered C/C++ compilation databases,
-compiler-diagnostic evidence, and `validation.requiredSymbols` / `requiredCalls`.
+Version 0.4.3 migrates Lore builds and bundled TypeScript/JavaScript language
+services to native TypeScript 7 (`tsgo --lsp`), retains SCIP compiler APIs in
+an isolated TypeScript 6 dependency, refreshes runtime dependencies (including
+`simple-git` 4.1.0, `better-sqlite3` 13.2.0, `zod` 4.6.7, and
+`@modelcontextprotocol/sdk` 1.32.2), and raises the minimum Node.js engine to
+`>=22.23.4`.
+
+The database remains schema v3; no migration from 0.4.1 or 0.4.2 is required.
 Scope and execution grants remain separate; `lsp: false` still disables LSP.
 See [Host-owned SCIP scope](#host-owned-scip-scope) for the API and CLI examples.
-
-The database remains schema v3; no migration from 0.4.1 is required. Rebuild
-older executed native SCIP baselines before strict or migration-grade
-certification because they lack captured compiler-diagnostic evidence. Missing
-required facts or compiler errors now block certification even after process
-exit zero. Precomputed C/C++ inputs carry an unverified-compilation warning.
-These checks do not repair scip-clang's upstream reference loss or establish
-exhaustive reference completeness; exact cross-run counts are not required.
 
 ## Quick start
 
