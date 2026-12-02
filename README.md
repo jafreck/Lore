@@ -6,7 +6,7 @@
 [![codecov](https://codecov.io/gh/jafreck/Lore/branch/main/graph/badge.svg)](https://codecov.io/gh/jafreck/Lore)
 [![npm version](https://img.shields.io/npm/v/@jafreck/lore)](https://www.npmjs.com/package/@jafreck/lore)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Node.js](https://img.shields.io/badge/node-%3E%3D22.0.0-brightgreen)](https://nodejs.org)
+[![Node.js](https://img.shields.io/badge/node-%3E%3D22.23.4-brightgreen)](https://nodejs.org)
 [![TypeScript](https://img.shields.io/badge/TypeScript-6.0+-blue)](https://www.typescriptlang.org)
 
 </div>
@@ -30,7 +30,7 @@ an untrusted checkout.
 
 ## Prerequisites and installation
 
-- Node.js 22 or newer; the repository pins Node 22 in `.nvmrc`.
+- Node.js 22.23.4 or newer; the repository pins Node 22 in `.nvmrc`.
 - A native C/C++ toolchain when prebuilt `better-sqlite3` or `sqlite-vec`
   binaries are unavailable.
 - SCIP indexers and language servers for the languages that need structural
@@ -538,6 +538,10 @@ non-Lore hook content, retain the selected `--history`, `--history-depth`, and
 and rewrite.
 
 ## Build, test, and contribute
+
+Development uses TypeScript 6 because the current SCIP and TypeScript language
+server integrations require its compiler API and `tsserver`, which TypeScript 7
+does not provide.
 
 Use Node 22 for every Node/npm/Vitest command:
 
