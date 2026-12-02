@@ -380,7 +380,7 @@ Changing a path creates or replaces a generation-0 overlay row and inserts its
 selector without an overlay file row, hiding the baseline path.
 
 Replacing a file changes both file and symbol row IDs. Current-state edges in
-unchanged files may still point at the hidden IDs, so schema v3 repairs targets
+unchanged files may still point at the hidden IDs, so schema v4 repairs targets
 at three points: the dirty-file insertion trigger, file discovery after all
 changes, and symbol resolution before it counts unresolved work.
 
