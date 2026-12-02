@@ -8,12 +8,14 @@
  */
 
 import type { Database } from '../../db/read-only.js';
-import { semanticSearchSymbols } from '../../db/read-only.js';
+import { getFileById, getSymbolsByName, semanticSearchSymbols } from '../../db/read-only.js';
+import type { EmbeddingProvider } from '../../embeddings/embedder.js';
 import type { ResolutionMethod } from '../../resolution/resolution-method.js';
 import {
   nullableStorageCharacterToPresentation,
   nullableStorageLineToPresentation,
 } from '../../source-coordinates.js';
+import { resolveIndexedFile } from '../path-resolution.js';
 
 // ─── Tool definition ──────────────────────────────────────────────────────────
 
@@ -22,11 +24,11 @@ export const toolDef = {
   description:
     'Query call, import, inheritance, or type dependency graph edges stored in the knowledge-base index. ' +
     'Set `kind` to "call", "import", "inheritance", or "type_dependency". ' +
-    'Use source_id for outbound edges (what does X call?) and target_id for inbound edges (who calls X?). ' +
-    'Automatically follows transitive edges up to 5 hops. ' +
+    'Anchor by ID (`source_id`/`target_id`) OR directly by name/path (`source_name`/`target_name` with optional `source_path`/`target_path` for disambiguation). ' +
+    'Use `depth` (1..5, default 5) to control transitive expansion — set depth=1 for direct edges only. Anchored edges include their 1-based `hop` distance. ' +
     'Each stored edge includes its resolution provenance when compact=false; use that method to assess confidence. ' +
     'Set compact=true to omit provenance fields (line numbers, resolution details) and reduce token count. ' +
-    'Optionally set mode="semantic" with query_vector to retrieve semantically related symbol/module nodes alongside edges.',
+    'Optionally set mode="semantic" with `query` (natural-language text) or `query_vector` to retrieve semantically related symbols alongside edges.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -43,6 +45,16 @@ export const toolDef = {
         description:
           'Optional. If provided, only edges whose source matches this id are returned (outbound edges).',
       },
+      source_name: {
+        type: 'string',
+        description:
+          'Optional. Symbol name (or file path for kind="import") to anchor outbound traversal without needing a prior lookup for source_id.',
+      },
+      source_path: {
+        type: 'string',
+        description:
+          'Optional file path (repo-relative or absolute) to disambiguate `source_name` for symbol graphs.',
+      },
       target_id: {
         type: 'number',
         description:
@@ -51,11 +63,28 @@ export const toolDef = {
           'For kind="inheritance": find all classes that extend/implement a base. ' +
           'For kind="type_dependency": find all symbols that reference a type.',
       },
+      target_name: {
+        type: 'string',
+        description:
+          'Optional. Symbol name (or file path for kind="import") to anchor inbound traversal without needing a prior lookup for target_id.',
+      },
+      target_path: {
+        type: 'string',
+        description:
+          'Optional file path (repo-relative or absolute) to disambiguate `target_name` for symbol graphs.',
+      },
+      depth: {
+        type: 'integer',
+        minimum: 1,
+        maximum: 5,
+        description:
+          'Maximum transitive hop depth when anchored (1 = direct edges only, default 5, max 5).',
+      },
       compact: {
         type: 'boolean',
         description:
           'If true, omit provenance fields (line, character, resolution_method, definition_path/line/character) ' +
-          'from edge records. IDs and names are preserved for follow-up queries. Default false.',
+          'from edge records. IDs, names, hop, and call_kind/ref_kind are preserved. Default false.',
       },
       branch: {
         type: 'string',
@@ -66,10 +95,14 @@ export const toolDef = {
         enum: ['structural', 'semantic'],
         description: 'Query mode. "structural" (default) returns edges only; "semantic" also returns related nodes.',
       },
+      query: {
+        type: 'string',
+        description: 'Natural-language text query for semantic mode (embedded automatically when a query-time embedder is available).',
+      },
       query_vector: {
         type: 'array',
         items: { type: 'number' },
-        description: 'Embedding vector used by semantic mode to find related nodes.',
+        description: 'Precomputed embedding vector used by semantic mode to find related nodes.',
       },
       semantic_limit: {
         type: 'number',
@@ -91,11 +124,17 @@ type GraphKind = 'call' | 'import' | 'inheritance' | 'type_dependency';
 export interface GraphArgs {
   kind: GraphKind;
   source_id?: number;
+  source_name?: string;
+  source_path?: string;
   target_id?: number;
+  target_name?: string;
+  target_path?: string;
+  depth?: number;
 
   compact?: boolean;
   branch?: string;
   mode?: 'structural' | 'semantic';
+  query?: string;
   query_vector?: number[];
   semantic_limit?: number;
   semantic_max_distance?: number;
@@ -111,7 +150,9 @@ export interface GraphEdge {
   target_id: number | null;
   target_name: string;
   target_file_path?: string | null;
+  call_kind?: string;
   ref_kind?: string;
+  hop?: number;
   line?: number | null;
   character?: number | null;
   resolution_method?: ResolutionMethod;
@@ -130,7 +171,9 @@ export interface CompactGraphEdge {
   target_id: number | null;
   target_name: string;
   target_file_path?: string | null;
+  call_kind?: string;
   ref_kind?: string;
+  hop?: number;
 }
 
 export interface GraphResult {
@@ -195,7 +238,7 @@ function getStructuralEdges(
               f_caller.branch AS source_branch,
               sr.callee_id  AS target_id,
               sr.callee_name AS target_name,
-              sr.definition_path AS target_file_path,
+              COALESCE(f_callee.path, sr.definition_path) AS target_file_path,
               sr.call_kind  AS call_kind,
               sr.call_line AS line,
               sr.call_character AS character,
@@ -208,6 +251,7 @@ function getStructuralEdges(
          JOIN effective_files f_caller ON f_caller.id = s_caller.file_id
          LEFT JOIN effective_symbols sp_caller ON sp_caller.id = s_caller.parent_symbol_id
          LEFT JOIN effective_symbols s_callee ON s_callee.id = sr.callee_id
+         LEFT JOIN effective_files f_callee ON f_callee.id = s_callee.file_id
         ${whereClause}
         LIMIT ?`;
 
@@ -280,7 +324,8 @@ function getStructuralEdges(
               f_src.branch AS source_branch,
               rel.target_symbol_id AS target_id,
               COALESCE(s_dst.name, rel.target_symbol_name) AS target_name,
-              rel.definition_path AS target_file_path,
+              COALESCE(f_dst.path, rel.definition_path) AS target_file_path,
+              rel.relationship_type AS ref_kind,
               rel.line AS line,
               rel.character AS character,
               rel.resolution_method AS resolution_method,
@@ -291,6 +336,7 @@ function getStructuralEdges(
          JOIN effective_symbols s_src ON s_src.id = rel.source_symbol_id
          JOIN effective_files f_src ON f_src.id = s_src.file_id
          LEFT JOIN effective_symbols s_dst ON s_dst.id = rel.target_symbol_id
+         LEFT JOIN effective_files f_dst ON f_dst.id = s_dst.file_id
         ${whereClause}
         LIMIT ?`;
 
@@ -325,7 +371,7 @@ function getStructuralEdges(
               f_src.branch AS source_branch,
               tr.type_id AS target_id,
               COALESCE(s_dst.name, tr.type_name) AS target_name,
-              tr.definition_path AS target_file_path,
+              COALESCE(f_dst.path, tr.definition_path) AS target_file_path,
               tr.ref_kind AS ref_kind,
               tr.ref_line AS line,
               tr.ref_character AS character,
@@ -337,6 +383,7 @@ function getStructuralEdges(
          JOIN effective_files f_src ON f_src.id = tr.file_id
          LEFT JOIN effective_symbols s_src ON s_src.id = tr.symbol_id
          LEFT JOIN effective_symbols s_dst ON s_dst.id = tr.type_id
+         LEFT JOIN effective_files f_dst ON f_dst.id = s_dst.file_id
         ${whereClause}
         LIMIT ?`;
 
@@ -375,8 +422,54 @@ function compactEdge(edge: GraphEdge): CompactGraphEdge {
   if (edge.source_parent_name != null) compact.source_parent_name = edge.source_parent_name;
   if (edge.source_file_path != null) compact.source_file_path = edge.source_file_path;
   if (edge.target_file_path != null) compact.target_file_path = edge.target_file_path;
+  if (edge.call_kind !== undefined) compact.call_kind = edge.call_kind;
   if (edge.ref_kind !== undefined) compact.ref_kind = edge.ref_kind;
+  if (edge.hop !== undefined) compact.hop = edge.hop;
   return compact;
+}
+
+function resolveAnchorId(
+  db: Database.Database,
+  kind: GraphKind,
+  explicitId: number | undefined,
+  anchorName: string | undefined,
+  anchorPath: string | undefined,
+  branch: string | undefined,
+  role: 'source' | 'target',
+): number | undefined {
+  if (explicitId !== undefined) return explicitId;
+  const trimmedName = anchorName?.trim();
+  if (!trimmedName) return undefined;
+
+  if (kind === 'import') {
+    const file = resolveIndexedFile(db, trimmedName, branch);
+    if (!file) {
+      throw new Error(`No indexed file found matching ${role}_name "${trimmedName}"`);
+    }
+    return file.id;
+  }
+
+  let symbols = getSymbolsByName(db, trimmedName, { branch, matchMode: 'exact' });
+  if (anchorPath?.trim()) {
+    const file = resolveIndexedFile(db, anchorPath, branch);
+    symbols = file ? symbols.filter((s) => s.file_id === file.id) : [];
+  }
+  if (symbols.length === 0) {
+    const pathHint = anchorPath ? ` in "${anchorPath}"` : '';
+    throw new Error(`No symbol found matching ${role}_name "${trimmedName}"${pathHint}`);
+  }
+  if (symbols.length > 1) {
+    const candidates = symbols.slice(0, 10).map((s) => ({
+      id: s.id,
+      name: s.name,
+      kind: s.kind,
+      file: getFileById(db, s.file_id, branch)?.path ?? '',
+    }));
+    throw new Error(
+      `Ambiguous ${role}_name "${trimmedName}" (${symbols.length} matches). Provide \`${role}_path\` or \`${role}_id\` to disambiguate. Candidates: ${JSON.stringify(candidates)}`,
+    );
+  }
+  return symbols[0]!.id;
 }
 
 const INTERNAL_LIMIT = 1000;
@@ -384,28 +477,42 @@ const INTERNAL_LIMIT = 1000;
 /** Return adjacency-list edges from the call graph or import graph. */
 export function handler(db: Database.Database, args: GraphArgs): GraphResult {
   const limit = INTERNAL_LIMIT;
-  const depth = 5;
+  const depth = Math.max(1, Math.min(Math.floor(args.depth ?? 5), 5));
   const compact = args.compact ?? false;
 
-  // Point-to-point: when both source_id and target_id are provided, query
+  const resolvedSourceId = resolveAnchorId(
+    db, args.kind, args.source_id, args.source_name, args.source_path, args.branch, 'source',
+  );
+  const resolvedTargetId = resolveAnchorId(
+    db, args.kind, args.target_id, args.target_name, args.target_path, args.branch, 'target',
+  );
+
+  // Point-to-point: when both source and target are provided, query
   // direct edges between the two and return immediately (no multi-hop).
-  if (args.source_id !== undefined && args.target_id !== undefined) {
-    const edges = getStructuralEdges(db, args, limit);
-    return finishResult(db, args, edges, limit, compact, depth);
+  if (resolvedSourceId !== undefined && resolvedTargetId !== undefined) {
+    const edges = getStructuralEdges(
+      db,
+      { ...args, source_id: resolvedSourceId, target_id: resolvedTargetId },
+      limit,
+    ).map((edge) => ({ ...edge, hop: 1 }));
+    return finishResult(db, args, edges, limit, compact, 1);
   }
 
   // Multi-hop transitive expansion
   const allEdges: GraphEdge[] = [];
   const seenEdgeKeys = new Set<string>();
+  const visitedNodes = new Set<number>();
   // Track frontier IDs for outbound traversal (source_id → target expansion)
   // or inbound traversal (target_id → source expansion)
-  const isOutbound = args.source_id !== undefined;
+  const isOutbound = resolvedSourceId !== undefined;
 
   let frontier: number[];
   if (isOutbound) {
-    frontier = [args.source_id!];
-  } else if (args.target_id !== undefined) {
-    frontier = [args.target_id];
+    frontier = [resolvedSourceId!];
+    visitedNodes.add(resolvedSourceId!);
+  } else if (resolvedTargetId !== undefined) {
+    frontier = [resolvedTargetId];
+    visitedNodes.add(resolvedTargetId);
   } else {
     // No anchor → just run one hop with the given limit
     const edges = getStructuralEdges(db, args, limit);
@@ -414,6 +521,7 @@ export function handler(db: Database.Database, args: GraphArgs): GraphResult {
 
   let hopsUsed = 0;
   for (let hop = 0; hop < depth && frontier.length > 0 && allEdges.length < limit; hop++) {
+    const currentHop = hop + 1;
     const hopArgs: GraphArgs = {
       kind: args.kind,
       branch: args.branch,
@@ -432,18 +540,19 @@ export function handler(db: Database.Database, args: GraphArgs): GraphResult {
       hopEdges.push(...edges);
     }
 
-    // Deduplicate edges
+    // Deduplicate edges and expand only unvisited frontier nodes
     const nextFrontier: number[] = [];
     let addedInHop = 0;
     for (const edge of hopEdges) {
       const key = `${edge.source_id}:${edge.target_id}:${edge.source_name}:${edge.target_name}`;
       if (seenEdgeKeys.has(key)) continue;
       seenEdgeKeys.add(key);
-      allEdges.push(edge);
+      allEdges.push({ ...edge, hop: currentHop });
       addedInHop++;
       // Expand in the traversal direction
       const nextId = isOutbound ? edge.target_id : edge.source_id;
-      if (nextId !== null) {
+      if (nextId !== null && !visitedNodes.has(nextId)) {
+        visitedNodes.add(nextId);
         nextFrontier.push(nextId);
       }
     }
@@ -454,6 +563,33 @@ export function handler(db: Database.Database, args: GraphArgs): GraphResult {
   }
 
   return finishResult(db, args, allEdges, limit, compact, hopsUsed);
+}
+
+/**
+ * Async wrapper used by the MCP tool registry so `mode="semantic"` can embed
+ * natural-language `query` strings automatically via the server's embedder.
+ */
+export async function handlerAsync(
+  db: Database.Database,
+  args: GraphArgs,
+  embedder?: EmbeddingProvider,
+): Promise<GraphResult> {
+  if (
+    args.mode === 'semantic'
+    && (!args.query_vector || args.query_vector.length === 0)
+    && args.query?.trim()
+    && embedder
+  ) {
+    try {
+      const [queryVector] = await embedder.embed([args.query.trim()]);
+      if (queryVector && queryVector.length > 0) {
+        return handler(db, { ...args, query_vector: queryVector });
+      }
+    } catch {
+      // Fall through to structural fallback in handler().
+    }
+  }
+  return handler(db, args);
 }
 
 function finishResult(

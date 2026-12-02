@@ -274,7 +274,7 @@ export async function buildToolModules(): Promise<ToolModule[]> {
     },
     {
       def: graph.toolDef,
-      handlerFactory: (deps) => (args) => graph.handler(deps.db, args),
+      handlerFactory: (deps) => (args) => graph.handlerAsync(deps.db, args, deps.embedder),
     },
     {
       def: search.toolDef,
