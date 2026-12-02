@@ -17,7 +17,8 @@ Lore may:
 - read precomputed SCIP files selected by `scip.indexDir` when their canonical
   targets remain inside the indexed root or a host-approved root;
 - discover, parse, validate, and use an existing `compile_commands.json`;
-- perform SQLite-only import, edge, FTS, validation, and promotion work; and
+- perform SQLite-only import, edge, reverse-dependency, complexity-metric, FTS,
+  validation, and promotion work; and
 - read Git data when the process owner explicitly selected history ingestion.
 
 Lore does not:
@@ -188,6 +189,14 @@ await builder.build();
 Constructing `IndexBuilder` does not parse repository configuration or open the
 database. `resolveConfiguration()` validates and returns effective settings;
 `build()`, `refresh()`, and `baselineRebuild()` resolve them on first use.
+
+## HTTP MCP serving boundary
+
+`LoreHttpServer` (exposed by `lore mcp --http`) binds only to `127.0.0.1`,
+validates the `Host` header against loopback addresses, enforces request body
+limits (default 4 MiB), caps concurrent sessions (default 64), evicts idle
+sessions (default 30 minutes), and opens the database read-only. MCP query
+handlers never start language servers or SCIP indexers.
 
 ## Installer command
 
