@@ -367,12 +367,12 @@ export function clusterSymbols(
   const symbolRows = (
     branch !== undefined
       ? db.prepare(
-          `SELECT s.id, s.file_id, (s.end_line - s.start_line + 1) AS lines
+          `SELECT s.id, s.file_id AS fileId, (s.end_line - s.start_line + 1) AS lines
              FROM effective_symbols s JOIN effective_files f ON f.id = s.file_id
             WHERE f.branch = ?`,
         ).all(branch)
       : db.prepare(
-          'SELECT id, file_id, (end_line - start_line + 1) AS lines FROM effective_symbols',
+          'SELECT id, file_id AS fileId, (end_line - start_line + 1) AS lines FROM effective_symbols',
         ).all()
   ) as SymbolInfo[];
 
