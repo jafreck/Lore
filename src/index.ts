@@ -14,6 +14,7 @@
 export { IndexBuilder } from './indexer/index.js';
 export type {
   IndexBuilderOptions,
+  IndexBuilderRunOptions,
   ResolvedIndexBuilderConfiguration,
 } from './indexer/index.js';
 export {

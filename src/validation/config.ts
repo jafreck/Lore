@@ -54,6 +54,8 @@ export interface IndexValidationPolicy {
   requireValidSpans?: boolean;
   requireIndexerSuccess?: boolean;
   requireProvenance?: boolean;
+  /** Require executed C/C++ SCIP compiler diagnostics (rejecting precomputed-only or unverified native baselines). */
+  requireExecutedCompilerDiagnostics?: boolean;
   failOnWarnings?: boolean;
   maxBaselineAgeSeconds?: number;
   maxDirtyFiles?: number;
@@ -70,6 +72,7 @@ export interface ResolvedIndexValidationPolicy extends IndexValidationPolicy {
   requireValidSpans: boolean;
   requireIndexerSuccess: boolean;
   requireProvenance: boolean;
+  requireExecutedCompilerDiagnostics: boolean;
   failOnWarnings: boolean;
 }
 
@@ -117,6 +120,7 @@ const ValidationSchema = z.object({
   requireValidSpans: z.boolean().optional(),
   requireIndexerSuccess: z.boolean().optional(),
   requireProvenance: z.boolean().optional(),
+  requireExecutedCompilerDiagnostics: z.boolean().optional(),
   failOnWarnings: z.boolean().optional(),
   maxBaselineAgeSeconds: CountSchema.optional(),
   maxDirtyFiles: CountSchema.optional(),
@@ -205,6 +209,10 @@ export function resolveIndexValidationPolicy(
       explicit.requireProvenance
       ?? configured.requireProvenance
       ?? migrationGrade,
+    requireExecutedCompilerDiagnostics:
+      explicit.requireExecutedCompilerDiagnostics
+      ?? configured.requireExecutedCompilerDiagnostics
+      ?? false,
     failOnWarnings:
       explicit.failOnWarnings
       ?? configured.failOnWarnings
