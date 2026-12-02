@@ -3,17 +3,17 @@
 ## Project
 
 Lore is a pre-release code-intelligence service. It stores recognized source
-snapshots and SCIP/LSP-derived facts in SQLite, can add Git history and vector
-embeddings, and serves the effective index through 11 MCP tools. It has no
-tree-sitter extraction path, documentation corpus, dependency crawler, or
-active complexity-metrics producer.
+snapshots and SCIP/LSP-derived facts in SQLite, computes deterministic symbol
+complexity metrics and export visibility, can add Git history and vector
+embeddings, and serves the effective index through MCP tools. It has no
+tree-sitter extraction path, documentation corpus, or dependency crawler.
 
 ## Architecture invariants
 
 - The active stage order is `ScipIndexerStage` → `FileDiscoveryStage` →
   `LspExtractionStage` → `ImportResolutionStage` →
   [`LspEnrichmentStage` + `git-history`] → `symbol-resolution` →
-  `ReverseDepsStage` → `EmbeddingStage` → `FtsRefreshStage`.
+  `ReverseDepsStage` → `MetricsStage` → `EmbeddingStage` → `FtsRefreshStage`.
 - Baseline validation and generation promotion occur after the stage pipeline.
   Promotion is not an active pipeline stage.
 - SCIP is the primary baseline structural source and does not run for overlay

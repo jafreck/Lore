@@ -141,16 +141,45 @@ export interface SearchSymbolResult {
 export type SearchResultItem = SearchSymbolResult;
 
 /**
- * Sanitise a user-provided query string for FTS5 MATCH.
+ * Build ordered FTS5 MATCH expressions for a user query.
  *
- * FTS5 has its own query grammar where characters like `*`, `OR`, `NOT`, `-`,
- * `^`, `"`, `(`, `)` carry special meaning.  Wrapping the query in escaped
- * double-quotes forces FTS5 to treat it as a literal phrase, preventing
- * syntax errors and injection from symbol names like `operator+` or `T*`.
+ * Every individual term is double-quoted so FTS5 operators (`OR`, `NOT`, `*`,
+ * `+`, `-`, `^`, `(`, `)`) and symbol names like `operator+` or `T*` never
+ * cause syntax errors.
+ *
+ * - Single-term queries try an exact token match first, then a prefix match
+ *   (`"term"*`) for alphanumeric tokens if exact yields no hits.
+ * - Multi-word queries split on whitespace and try conjunctive (`AND`) first
+ *   for precision, falling back to disjunctive (`OR`, ranked by BM25) when AND
+ *   returns no rows.
  */
-function sanitizeFts5Query(query: string): string {
-  // Escape interior double-quotes, then wrap in double-quotes for a phrase query.
-  return `"${query.replace(/"/g, '""')}"`;
+function buildFts5Queries(query: string): string[] {
+  const trimmed = query.trim();
+  if (!trimmed) return [];
+
+  const quote = (term: string): string => `"${term.replace(/"/g, '""')}"`;
+
+  // If the caller explicitly wrapped the entire query in double quotes, honor phrase intent.
+  if (trimmed.length >= 2 && trimmed.startsWith('"') && trimmed.endsWith('"')) {
+    const inner = trimmed.slice(1, -1).trim();
+    return inner ? [quote(inner)] : [];
+  }
+
+  const terms = trimmed.split(/\s+/u).filter((t) => t.length > 0);
+  if (terms.length <= 1) {
+    const term = terms[0] ?? trimmed;
+    const queries = [quote(term)];
+    if (/^[A-Za-z0-9_]+$/u.test(term) && term.length >= 2) {
+      queries.push(`${quote(term)}*`);
+    }
+    return queries;
+  }
+
+  const quotedTerms = terms.map(quote);
+  return [
+    quotedTerms.join(' AND '),
+    quotedTerms.join(' OR '),
+  ];
 }
 
 /** Escape SQL LIKE wildcard characters (`%` and `_`) so they match literally. */
@@ -209,7 +238,9 @@ function structuralSearch(
   branch?: string,
   filters?: SymbolSearchFilters,
 ): SearchSymbolResult[] {
-  const safeQuery = sanitizeFts5Query(query);
+  const ftsQueries = buildFts5Queries(query);
+  if (ftsQueries.length === 0) return [];
+
   const extraClauses: string[] = [];
   const extraParams: Array<string | number> = [];
   if (branch !== undefined) { extraClauses.push('f.branch = ?'); extraParams.push(branch); }
@@ -218,8 +249,7 @@ function structuralSearch(
   if (filters?.kind) { extraClauses.push('s.kind = ?'); extraParams.push(filters.kind); }
   const extraSql = extraClauses.length > 0 ? ` AND ${extraClauses.join(' AND ')}` : '';
   const enrichmentProjection = symbolEnrichmentProjection(db);
-  try {
-    const sql = `SELECT 'symbol' AS result_type,
+  const ftsSql = `SELECT 'symbol' AS result_type,
                 s.id AS symbol_id, s.name, s.kind, f.path AS file_path, f.language,
                 s.start_line, s.start_character, s.end_line, s.end_character,
                 s.selection_line, s.selection_character,
@@ -232,9 +262,15 @@ function structuralSearch(
           WHERE symbols_fts MATCH ?${extraSql}
           ORDER BY score
            LIMIT ?`;
-    const params = [safeQuery, ...extraParams, limit];
-    const rows = db.prepare(sql).all(...params) as SearchSymbolResult[];
-    return rows.map(presentSearchSymbol);
+  try {
+    const stmt = db.prepare(ftsSql);
+    for (const ftsQuery of ftsQueries) {
+      const rows = stmt.all(ftsQuery, ...extraParams, limit) as SearchSymbolResult[];
+      if (rows.length > 0) {
+        return rows.map(presentSearchSymbol);
+      }
+    }
+    return [];
   } catch {
     // FTS5 parse error — fall back to LIKE-based prefix search.
     const likeQuery = `${escapeLikeWildcards(query)}%`;
