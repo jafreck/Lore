@@ -28,6 +28,9 @@ import { mergeScipIndexerRegistry } from './registry.js';
 export const DEFAULT_SCIP_ENABLED = true;
 export const DEFAULT_SCIP_TIMEOUT_MS = 120_000; // 2 minutes per indexer run
 export const DEFAULT_SCIP_C_FAMILY_TIMEOUT_MS = 600_000; // 10 minutes
+export const DEFAULT_SCIP_CONCURRENCY = 2;
+export const MIN_SCIP_CONCURRENCY = 1;
+export const MAX_SCIP_CONCURRENCY = 16;
 
 export interface EffectiveScipSettings {
   enabled: boolean;
@@ -35,6 +38,8 @@ export interface EffectiveScipSettings {
   timeoutMs: number;
   /** False only when timeoutMs came from Lore's default rather than configuration. */
   timeoutMsExplicit?: boolean;
+  /** Maximum number of SCIP indexer invocations to run concurrently (1..16). */
+  concurrency?: number;
   /** Host-authorized permission to start configured SCIP indexers. */
   allowIndexerExecution: boolean;
   /** Host-authorized permission to run configure/build tools. */
@@ -58,6 +63,8 @@ export interface ScipSettingsOverrides {
   timeoutMs?: number;
   /** Internal provenance retained when adapting EffectiveScipSettings. */
   timeoutMsExplicit?: boolean;
+  /** Maximum number of SCIP indexer invocations to run concurrently (1..16). */
+  concurrency?: number;
   /** Repository request only; cannot grant build execution without host permission. */
   allowBuildExecution?: boolean;
   /** Repository request only; cannot grant installation without host permission. */
@@ -72,12 +79,18 @@ const ScipSchema = z
   .object({
     enabled: z.boolean().optional(),
     timeoutMs: z.number().int().positive().optional(),
+    concurrency: z.number().int().min(MIN_SCIP_CONCURRENCY).max(MAX_SCIP_CONCURRENCY).optional(),
     allowBuildExecution: z.boolean().optional(),
     autoInstall: z.boolean().optional(),
     indexDir: z.string().optional(),
     indexers: z.record(z.string(), CommandOverrideSchema).optional(),
   })
   .strict();
+
+function normalizeScipConcurrency(value: number | undefined): number {
+  if (value === undefined || !Number.isFinite(value)) return DEFAULT_SCIP_CONCURRENCY;
+  return Math.max(MIN_SCIP_CONCURRENCY, Math.min(MAX_SCIP_CONCURRENCY, Math.trunc(value)));
+}
 
 // ─── Config loaders ───────────────────────────────────────────────────────────
 
@@ -91,6 +104,7 @@ export function loadScipSettingsFromLoreConfig(
   return {
     ...(scip.enabled !== undefined && { enabled: scip.enabled }),
     ...(scip.timeoutMs !== undefined && { timeoutMs: scip.timeoutMs }),
+    ...(scip.concurrency !== undefined && { concurrency: scip.concurrency }),
     ...(scip.allowBuildExecution !== undefined && { allowBuildExecution: scip.allowBuildExecution }),
     ...(scip.autoInstall !== undefined && { autoInstall: scip.autoInstall }),
     ...(scip.indexDir !== undefined && { indexDir: scip.indexDir }),
@@ -117,6 +131,9 @@ export function resolveEffectiveScipSettings(
     timeoutMs: explicitOverrides.timeoutMs ?? configSettings.timeoutMs ?? DEFAULT_SCIP_TIMEOUT_MS,
     timeoutMsExplicit: explicitOverrides.timeoutMsExplicit
       ?? (explicitOverrides.timeoutMs !== undefined || configSettings.timeoutMs !== undefined),
+    concurrency: normalizeScipConcurrency(
+      explicitOverrides.concurrency ?? configSettings.concurrency,
+    ),
     allowIndexerExecution: execution.allowIndexerExecution,
     allowBuildExecution:
       execution.allowBuildExecution

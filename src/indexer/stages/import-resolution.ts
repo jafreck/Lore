@@ -11,7 +11,11 @@ import {
   type PipelineContext,
   type PipelineStage,
 } from '../pipeline.js';
-import { ImportResolver } from '../../resolution/resolver.js';
+import {
+  ImportResolver,
+  type ImportResolveContext,
+  type ResolverUnitContext,
+} from '../../resolution/resolver.js';
 import { realpathSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import {
@@ -31,6 +35,22 @@ const SOURCE_BATCH_SIZE = 128;
 const IMPORT_BATCH_SIZE = 512;
 const PATH_SCOPE_BATCH_SIZE = 128;
 
+const NON_C_SOURCE_IMPORT_LANGUAGES = [
+  'typescript',
+  'javascript',
+  'python',
+  'go',
+  'rust',
+  'java',
+  'kotlin',
+  'scala',
+  'objc',
+] as const;
+
+const NON_C_SOURCE_IMPORT_LANGUAGE_SQL = NON_C_SOURCE_IMPORT_LANGUAGES
+  .map(lang => `'${lang}'`)
+  .join(', ');
+
 /** Extract literal C/C++ include directives. Macro-computed includes are skipped. */
 export function extractCIncludes(source: string): string[] {
   const includes: string[] = [];
@@ -48,6 +68,539 @@ export function extractCIncludes(source: string): string[] {
     includes.push(rawImport);
   }
   return includes;
+}
+
+/**
+ * Lightweight deterministic import extraction directly from source text.
+ * Used for C/C++ includes and for non-SCIP / LSP-only files that have zero
+ * existing rows in `effective_file_imports`.
+ */
+export function extractSourceImports(source: string, language: string): string[] {
+  switch (language) {
+    case 'c':
+    case 'cpp':
+      return extractCIncludes(source);
+    case 'objc':
+      return extractObjCIncludes(source);
+    case 'typescript':
+    case 'javascript':
+      return extractJsTsImports(source);
+    case 'python':
+      return extractPythonImports(source);
+    case 'go':
+      return extractGoImports(source);
+    case 'rust':
+      return extractRustImports(source);
+    case 'java':
+    case 'kotlin':
+    case 'scala':
+      return extractJvmImports(source, language);
+    default:
+      return [];
+  }
+}
+
+function extractObjCIncludes(source: string): string[] {
+  const includes: string[] = [];
+  const seen = new Set<string>();
+  const visibleSource = maskCComments(source.replace(/\\\r?\n/gu, ''));
+  const directive = /^[\t ]*#[\t ]*(?:include|import)[\t ]*(?:"([^"\r\n]+)"|<([^>\r\n]+)>)[\t ]*$/gmu;
+  for (let match = directive.exec(visibleSource); match; match = directive.exec(visibleSource)) {
+    const quoted = match[1];
+    const angled = match[2];
+    if (quoted === undefined && angled === undefined) continue;
+    const rawImport = angled !== undefined ? `<${angled}>` : quoted!;
+    if (seen.has(rawImport)) continue;
+    seen.add(rawImport);
+    includes.push(rawImport);
+  }
+  return includes;
+}
+
+function extractJsTsImports(source: string): string[] {
+  const masked = maskSlashComments(source, { backtickStrings: true });
+  const results: string[] = [];
+  const seen = new Set<string>();
+  const add = (spec: string | undefined): void => {
+    if (!spec || seen.has(spec)) return;
+    seen.add(spec);
+    results.push(spec);
+  };
+
+  // Static `import ... from '...'` (default, named, namespace, type, multi-line)
+  const importFromRe =
+    /(?:^|[;\r\n])[\t ]*import\s+(?:type\s+)?[A-Za-z0-9_$,\s*{}]+?\s+from\s*['"]([^'"\r\n]+)['"]/gu;
+  for (const m of masked.matchAll(importFromRe)) add(m[1]);
+
+  // Side-effect `import '...'`
+  const sideEffectRe = /(?:^|[;\r\n])[\t ]*import[\t ]+['"]([^'"\r\n]+)['"]/gu;
+  for (const m of masked.matchAll(sideEffectRe)) add(m[1]);
+
+  // Re-export `export ... from '...'`
+  const exportFromRe =
+    /(?:^|[;\r\n])[\t ]*export\s+(?:type\s+)?(?:\*(?:\s+as\s+[A-Za-z0-9_$]+)?|\{[A-Za-z0-9_$,\s]*\})\s+from\s*['"]([^'"\r\n]+)['"]/gu;
+  for (const m of masked.matchAll(exportFromRe)) add(m[1]);
+
+  // CommonJS `require('...')`
+  const requireRe = /(?<!\.)\brequire\s*\(\s*['"]([^'"\r\n]+)['"]\s*\)/gu;
+  for (const m of masked.matchAll(requireRe)) add(m[1]);
+
+  // Dynamic `import('...')`
+  const dynamicImportRe = /(?<!\.)\bimport\s*\(\s*['"]([^'"\r\n]+)['"]/gu;
+  for (const m of masked.matchAll(dynamicImportRe)) add(m[1]);
+
+  return results;
+}
+
+function extractPythonImports(source: string): string[] {
+  const masked = maskPythonCommentsAndTripleStrings(source);
+  const results: string[] = [];
+  const seen = new Set<string>();
+  const add = (spec: string): void => {
+    if (!spec || seen.has(spec)) return;
+    seen.add(spec);
+    results.push(spec);
+  };
+
+  // `from .rel import x` and `from a.b import c`
+  const fromImportRe =
+    /^[\t ]*from[\t ]+(\.+[A-Za-z0-9_.]*|[A-Za-z_][A-Za-z0-9_.]*)[\t ]+import[\t ]+(\([^)]*\)|[^\r\n;]+)/gmu;
+  for (const m of masked.matchAll(fromImportRe)) {
+    const mod = m[1]?.trim();
+    const namesClause = m[2]?.trim() ?? '';
+    if (!mod) continue;
+    if (/^\.+$/u.test(mod)) {
+      // Bare-dot relative import like `from . import utils, models`
+      const inner = namesClause.replace(/^\(|\)$/gu, '');
+      let emitted = false;
+      for (const rawPart of inner.split(',')) {
+        const part = rawPart.trim();
+        if (!part) continue;
+        if (part === '*') {
+          add(mod);
+          emitted = true;
+          continue;
+        }
+        const ident = part.split(/\s+as\s+/u)[0]?.trim();
+        if (ident && /^[A-Za-z_][A-Za-z0-9_]*$/u.test(ident)) {
+          add(`${mod}${ident}`);
+          emitted = true;
+        }
+      }
+      if (!emitted) add(mod);
+    } else {
+      add(mod);
+    }
+  }
+
+  // `import a.b` and `import a.b as ab, c.d`
+  const importRe = /^[\t ]*import[\t ]+([^\r\n;]+)/gmu;
+  for (const m of masked.matchAll(importRe)) {
+    const clause = m[1];
+    if (!clause) continue;
+    for (const rawPart of clause.split(',')) {
+      const mod = rawPart.trim().split(/\s+as\s+/u)[0]?.trim();
+      if (mod && /^[A-Za-z_][A-Za-z0-9_.]*$/u.test(mod)) {
+        add(mod);
+      }
+    }
+  }
+
+  return results;
+}
+
+function extractGoImports(source: string): string[] {
+  const masked = maskSlashComments(source, { backtickStrings: true, rawBacktickStrings: true });
+  const results: string[] = [];
+  const seen = new Set<string>();
+  const add = (spec: string | undefined): void => {
+    if (!spec || seen.has(spec)) return;
+    seen.add(spec);
+    results.push(spec);
+  };
+
+  // Grouped `import ( "pkg1"\n alias "pkg2" )`
+  const groupedRe = /\bimport\s*\(([\s\S]*?)\)/gu;
+  for (const groupMatch of masked.matchAll(groupedRe)) {
+    const body = groupMatch[1] ?? '';
+    const entryRe =
+      /(?:^|[\r\n;])[\t ]*(?:(?:_|\.|[A-Za-z_][A-Za-z0-9_]*)[\t ]+)?(?:"([^"\r\n]+)"|`([^`\r\n]+)`)/gu;
+    for (const entryMatch of body.matchAll(entryRe)) {
+      add(entryMatch[1] ?? entryMatch[2]);
+    }
+  }
+
+  // Single `import "pkg"` or `import alias "pkg"`
+  const singleRe =
+    /(?:^|[\r\n;])[\t ]*import[\t ]+(?:(?:_|\.|[A-Za-z_][A-Za-z0-9_]*)[\t ]+)?(?:"([^"\r\n]+)"|`([^`\r\n]+)`)/gu;
+  for (const m of masked.matchAll(singleRe)) {
+    add(m[1] ?? m[2]);
+  }
+
+  return results;
+}
+
+function extractRustImports(source: string): string[] {
+  const masked = maskSlashComments(source, { nestedBlockComments: true, rustRawStrings: true });
+  const results: string[] = [];
+  const seen = new Set<string>();
+  const add = (spec: string): void => {
+    if (!spec || seen.has(spec)) return;
+    seen.add(spec);
+    results.push(spec);
+  };
+
+  // `use foo::bar;` and grouped `use foo::{bar, baz};`
+  const useRe = /(?:^|[;\r\n{])[\t ]*(?:pub(?:\s*\([^)]*\))?\s+)?use\s+([^;]+);/gu;
+  for (const m of masked.matchAll(useRe)) {
+    const tree = m[1]?.trim();
+    if (!tree) continue;
+    for (const expanded of expandRustUseTree(tree)) {
+      add(expanded);
+    }
+  }
+
+  // External module declarations `mod baz;` (skips inline `mod baz { ... }`)
+  const modRe = /(?:^|[;\r\n{])[\t ]*(?:pub(?:\s*\([^)]*\))?\s+)?mod[\t ]+([A-Za-z_][A-Za-z0-9_]*)[\t ]*;/gu;
+  for (const m of masked.matchAll(modRe)) {
+    const modName = m[1];
+    if (modName) add(`self::${modName}`);
+  }
+
+  return results;
+}
+
+function expandRustUseTree(rawTree: string): string[] {
+  const tree = rawTree.trim().replace(/^::/u, '');
+  if (!tree) return [];
+
+  const braceStart = tree.indexOf('{');
+  if (braceStart === -1) {
+    const withoutAlias = tree.replace(/\s+as\s+[A-Za-z0-9_]+$/u, '').trim();
+    const cleaned = withoutAlias.replace(/::\*$/u, '').replace(/\s+/gu, '');
+    if (!cleaned || cleaned === '*') return [];
+    return [cleaned];
+  }
+
+  const prefix = tree.slice(0, braceStart).replace(/::\s*$/u, '').replace(/\s+/gu, '');
+  const braceEnd = tree.lastIndexOf('}');
+  if (braceEnd <= braceStart) return [];
+
+  const inner = tree.slice(braceStart + 1, braceEnd);
+  const items = splitTopLevelCommas(inner);
+  const out: string[] = [];
+
+  for (const item of items) {
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    if (trimmed === 'self' || /^self\s+as\s+/u.test(trimmed)) {
+      if (prefix) out.push(prefix);
+      continue;
+    }
+    if (trimmed === '*') {
+      if (prefix) out.push(prefix);
+      continue;
+    }
+    const subPaths = expandRustUseTree(trimmed);
+    for (const sub of subPaths) {
+      out.push(prefix ? `${prefix}::${sub}` : sub);
+    }
+  }
+
+  return out;
+}
+
+function splitTopLevelCommas(input: string): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i]!;
+    if (ch === '{') depth++;
+    else if (ch === '}' && depth > 0) depth--;
+    else if (ch === ',' && depth === 0) {
+      parts.push(input.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(input.slice(start));
+  return parts;
+}
+
+function extractJvmImports(source: string, language: 'java' | 'kotlin' | 'scala'): string[] {
+  const masked = maskSlashComments(source, {});
+  const results: string[] = [];
+  const seen = new Set<string>();
+  const add = (spec: string): void => {
+    if (!spec || seen.has(spec)) return;
+    seen.add(spec);
+    results.push(spec);
+  };
+
+  const importRe = /^[\t ]*import[\t ]+(?:static[\t ]+)?([^\r\n;]+)/gmu;
+  for (const m of masked.matchAll(importRe)) {
+    const rawClause = m[1]?.trim();
+    if (!rawClause) continue;
+
+    // Scala grouped imports: `import scala.math.{PI, sqrt}` or `import pkg.{A => B, C}`
+    const braceStart = rawClause.indexOf('{');
+    if (language === 'scala' && braceStart !== -1) {
+      const braceEnd = rawClause.indexOf('}', braceStart);
+      if (braceEnd === -1) continue;
+      const prefix = rawClause.slice(0, braceStart).replace(/\.\s*$/u, '').trim();
+      const body = rawClause.slice(braceStart + 1, braceEnd);
+      for (const part of body.split(',')) {
+        const cleaned = part
+          .trim()
+          .split(/\s*(?:=>|\bas\b)\s*/u)[0]
+          ?.trim();
+        if (!cleaned || cleaned === '_' || cleaned === '*') continue;
+        if (/^[A-Za-z_][A-Za-z0-9_]*$/u.test(cleaned)) {
+          add(prefix ? `${prefix}.${cleaned}` : cleaned);
+        }
+      }
+      continue;
+    }
+
+    // Strip Kotlin / Scala `as Alias`
+    const target = rawClause.split(/\s+as\s+/u)[0]?.trim() ?? '';
+    if (!target) continue;
+
+    if (target.endsWith('.*') || target.endsWith('._')) {
+      const stripped = target.slice(0, -2);
+      const lastSeg = stripped.split('.').at(-1) ?? '';
+      // Keep class-level wildcard imports (e.g. `com.example.Foo.*` -> `com.example.Foo`),
+      // skip package-level wildcard imports (e.g. `java.util.*`, `scala.collection._`).
+      if (/^[A-Z]/u.test(lastSeg) && /^[A-Za-z_][A-Za-z0-9_.]*$/u.test(stripped)) {
+        add(stripped);
+      }
+      continue;
+    }
+
+    if (/^[A-Za-z_][A-Za-z0-9_.]*$/u.test(target)) {
+      add(target);
+    }
+  }
+
+  return results;
+}
+
+interface SlashCommentMaskOptions {
+  readonly backtickStrings?: boolean;
+  readonly rawBacktickStrings?: boolean;
+  readonly nestedBlockComments?: boolean;
+  readonly rustRawStrings?: boolean;
+}
+
+/**
+ * Replace `//` and `/* ... *\/` comments with spaces while preserving line
+ * structure and string literals so import specifiers remain intact.
+ */
+function maskSlashComments(source: string, options: SlashCommentMaskOptions): string {
+  const {
+    backtickStrings = false,
+    rawBacktickStrings = false,
+    nestedBlockComments = false,
+    rustRawStrings = false,
+  } = options;
+
+  let result = '';
+  let state:
+    | 'code'
+    | 'line-comment'
+    | 'block-comment'
+    | 'double-string'
+    | 'single-string'
+    | 'backtick-string'
+    | 'rust-raw-string' = 'code';
+  let escaped = false;
+  let blockDepth = 0;
+  let rustRawHashes = 0;
+
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i]!;
+    const next = source[i + 1];
+
+    if (state === 'line-comment') {
+      if (ch === '\n' || ch === '\r') {
+        result += ch;
+        state = 'code';
+      } else {
+        result += ' ';
+      }
+      continue;
+    }
+
+    if (state === 'block-comment') {
+      if (nestedBlockComments && ch === '/' && next === '*') {
+        result += '  ';
+        i++;
+        blockDepth++;
+      } else if (ch === '*' && next === '/') {
+        result += '  ';
+        i++;
+        blockDepth--;
+        if (blockDepth <= 0) state = 'code';
+      } else {
+        result += ch === '\n' || ch === '\r' ? ch : ' ';
+      }
+      continue;
+    }
+
+    if (state === 'rust-raw-string') {
+      result += ch;
+      if (ch === '"') {
+        let hashes = 0;
+        while (hashes < rustRawHashes && source[i + 1 + hashes] === '#') hashes++;
+        if (hashes === rustRawHashes) {
+          result += '#'.repeat(hashes);
+          i += hashes;
+          state = 'code';
+        }
+      }
+      continue;
+    }
+
+    if (state === 'double-string' || state === 'single-string' || state === 'backtick-string') {
+      result += ch;
+      const isRaw = state === 'backtick-string' && rawBacktickStrings;
+      if (!isRaw && escaped) {
+        escaped = false;
+      } else if (!isRaw && ch === '\\') {
+        escaped = true;
+      } else if (
+        (state === 'double-string' && ch === '"')
+        || (state === 'single-string' && ch === "'")
+        || (state === 'backtick-string' && ch === '`')
+      ) {
+        state = 'code';
+      } else if (
+        (state === 'double-string' || state === 'single-string')
+        && (ch === '\n' || ch === '\r')
+      ) {
+        state = 'code';
+        escaped = false;
+      }
+      continue;
+    }
+
+    if (ch === '/' && next === '/') {
+      result += '  ';
+      i++;
+      state = 'line-comment';
+      continue;
+    }
+
+    if (ch === '/' && next === '*') {
+      result += '  ';
+      i++;
+      blockDepth = 1;
+      state = 'block-comment';
+      continue;
+    }
+
+    if (rustRawStrings && (ch === 'r' || (ch === 'b' && next === 'r'))) {
+      const start = ch === 'b' ? i + 2 : i + 1;
+      let hashes = 0;
+      while (source[start + hashes] === '#') hashes++;
+      if (source[start + hashes] === '"') {
+        const endPrefix = start + hashes;
+        result += source.slice(i, endPrefix + 1);
+        i = endPrefix;
+        rustRawHashes = hashes;
+        state = 'rust-raw-string';
+        continue;
+      }
+    }
+
+    result += ch;
+    if (ch === '"') state = 'double-string';
+    else if (ch === "'" && !rustRawStrings) state = 'single-string';
+    else if (ch === '`' && backtickStrings) state = 'backtick-string';
+  }
+
+  return result;
+}
+
+/**
+ * Replace Python `#` comments and triple-quoted strings (`"""..."""`, `'''...'''`)
+ * with whitespace while preserving newlines and normal string literals.
+ */
+function maskPythonCommentsAndTripleStrings(source: string): string {
+  let result = '';
+  let state: 'code' | 'comment' | 'single' | 'double' | 'triple-single' | 'triple-double' = 'code';
+  let escaped = false;
+
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i]!;
+    const next = source[i + 1];
+    const next2 = source[i + 2];
+
+    if (state === 'comment') {
+      if (ch === '\n' || ch === '\r') {
+        result += ch;
+        state = 'code';
+      } else {
+        result += ' ';
+      }
+      continue;
+    }
+
+    if (state === 'triple-single' || state === 'triple-double') {
+      const quote = state === 'triple-double' ? '"' : "'";
+      if (escaped) {
+        result += ch === '\n' || ch === '\r' ? ch : ' ';
+        escaped = false;
+      } else if (ch === '\\') {
+        result += ' ';
+        escaped = true;
+      } else if (ch === quote && next === quote && next2 === quote) {
+        result += '   ';
+        i += 2;
+        state = 'code';
+      } else {
+        result += ch === '\n' || ch === '\r' ? ch : ' ';
+      }
+      continue;
+    }
+
+    if (state === 'single' || state === 'double') {
+      result += ch;
+      if (ch === '\n' || ch === '\r') {
+        state = 'code';
+        escaped = false;
+      } else if (escaped) {
+        escaped = false;
+      } else if (ch === '\\') {
+        escaped = true;
+      } else if (
+        (state === 'double' && ch === '"')
+        || (state === 'single' && ch === "'")
+      ) {
+        state = 'code';
+      }
+      continue;
+    }
+
+    if (ch === '#') {
+      result += ' ';
+      state = 'comment';
+    } else if (ch === '"' && next === '"' && next2 === '"') {
+      result += '   ';
+      i += 2;
+      state = 'triple-double';
+    } else if (ch === "'" && next === "'" && next2 === "'") {
+      result += '   ';
+      i += 2;
+      state = 'triple-single';
+    } else {
+      result += ch;
+      if (ch === '"') state = 'double';
+      else if (ch === "'") state = 'single';
+    }
+  }
+
+  return result;
 }
 
 /** Replace C/C++ comments with whitespace while preserving strings and lines. */
@@ -256,7 +809,7 @@ export class ImportResolutionStage implements PipelineStage {
   readonly name = 'import-resolution';
 
   async execute(context: PipelineContext, _mode: 'build' | 'update'): Promise<void> {
-    const { db, branch, walkerConfig } = context;
+    const { db, branch, walkerConfig, projectUnits, compilationDatabasesByUnit } = context;
     const rootDir = walkerConfig.rootDir;
     const resolver = new ImportResolver();
 
@@ -275,6 +828,30 @@ export class ImportResolutionStage implements PipelineStage {
        WHERE branch = ? AND language IN ('c', 'cpp')
          AND layer = 'overlay' AND path IN (${scopePlaceholders})
        ORDER BY id`,
+    );
+    const selectBaselineNonCSources = db.prepare(
+      `SELECT f.id, f.path, f.language, f.source
+       FROM effective_files f
+       WHERE f.branch = ?
+         AND f.language IN (${NON_C_SOURCE_IMPORT_LANGUAGE_SQL})
+         AND f.id > ?
+         AND NOT EXISTS (
+           SELECT 1 FROM effective_file_imports fi WHERE fi.file_id = f.id
+         )
+       ORDER BY f.id
+       LIMIT ?`,
+    );
+    const selectOverlayNonCSources = db.prepare(
+      `SELECT f.id, f.path, f.language, f.source
+       FROM effective_files f
+       WHERE f.branch = ?
+         AND f.language IN (${NON_C_SOURCE_IMPORT_LANGUAGE_SQL})
+         AND f.layer = 'overlay'
+         AND f.path IN (${scopePlaceholders})
+         AND NOT EXISTS (
+           SELECT 1 FROM effective_file_imports fi WHERE fi.file_id = f.id
+         )
+       ORDER BY f.id`,
     );
     const selectExistingImports = db.prepare(
       `SELECT file_id, raw_import
@@ -303,11 +880,22 @@ export class ImportResolutionStage implements PipelineStage {
       }
       return inserted;
     });
+    const insertSourceImports = db.transaction((sourceFiles: readonly SourceImportRow[]) => {
+      let inserted = 0;
+      for (const file of sourceFiles) {
+        for (const rawImport of extractSourceImports(file.source, file.language)) {
+          insertImport.run(file.id, rawImport, context.layer, context.generation);
+          inserted++;
+        }
+      }
+      return inserted;
+    });
 
     // scip-clang does not emit SCIP Import-role occurrences. Populate literal
     // include directives from stored source snapshots before resolution. Blob
     // reads are bounded and overlay runs query only files in the current run.
     let includesExtracted = 0;
+    let sourceImportsExtracted = 0;
     if (context.layer === 'overlay') {
       const overlayPaths = scopedPaths(context);
       for (let offset = 0; offset < overlayPaths.length; offset += PATH_SCOPE_BATCH_SIZE) {
@@ -316,6 +904,12 @@ export class ImportResolutionStage implements PipelineStage {
         const parameters = padParameters(pathBatch, PATH_SCOPE_BATCH_SIZE, null);
         const sourceFiles = selectOverlaySources.all(branch, ...parameters) as CSourceRow[];
         if (sourceFiles.length > 0) includesExtracted += insertIncludes(sourceFiles);
+
+        const nonCFiles = selectOverlayNonCSources.all(
+          branch,
+          ...parameters,
+        ) as SourceImportRow[];
+        if (nonCFiles.length > 0) sourceImportsExtracted += insertSourceImports(nonCFiles);
       }
     } else {
       let afterId = 0;
@@ -331,6 +925,22 @@ export class ImportResolutionStage implements PipelineStage {
         afterId = sourceFiles.at(-1)!.id;
         if (sourceFiles.length < SOURCE_BATCH_SIZE) break;
       }
+
+      // Populate source imports for non-SCIP / LSP-only files that currently
+      // have zero rows in `effective_file_imports`.
+      let afterNonCId = 0;
+      for (;;) {
+        throwIfPipelineCancelled(context);
+        const nonCFiles = selectBaselineNonCSources.all(
+          branch,
+          afterNonCId,
+          SOURCE_BATCH_SIZE,
+        ) as SourceImportRow[];
+        if (nonCFiles.length === 0) break;
+        sourceImportsExtracted += insertSourceImports(nonCFiles);
+        afterNonCId = nonCFiles.at(-1)!.id;
+        if (nonCFiles.length < SOURCE_BATCH_SIZE) break;
+      }
     }
 
     // Build exact and suffix indexes in one streaming pass. Only path metadata
@@ -343,14 +953,17 @@ export class ImportResolutionStage implements PipelineStage {
     let indexedPathCount = 0;
     for (const file of selectIndexedPaths.iterate(branch) as IterableIterator<IndexedFileRow>) {
       fileIdByPath.set(file.path, file.id);
-      if (file.language === 'c' || file.language === 'cpp') {
+      if (file.language === 'c' || file.language === 'cpp' || file.language === 'objc') {
         includePathIndex.add(file.id, file.path);
       }
       if ((++indexedPathCount & 1023) === 0) throwIfPipelineCancelled(context);
     }
 
     let compdbLogged = false;
-    const compilationPathsBySource = new Map<string, readonly string[] | null>();
+    const compilationPathsCacheByDb = new WeakMap<
+      CompilationIncludePaths,
+      Map<string, readonly string[] | null>
+    >();
     const canonicalPathCache = new Map<string, string | null>();
     const getCompilationIncludePaths = (): CompilationIncludePaths | null => {
       const discovery = context.compilationDatabase
@@ -373,6 +986,41 @@ export class ImportResolutionStage implements PipelineStage {
       return discovery.database?.includePaths ?? null;
     };
 
+    const resolveCompdbForRow = (
+      fromFile: string,
+      includeName: string,
+      unit: ResolverUnitContext | undefined,
+    ): { id: number; path: string } | null => {
+      const unitIncludePaths = unit
+        ? compilationDatabasesByUnit?.get(unit.id)?.database?.includePaths ?? null
+        : null;
+      if (unitIncludePaths) {
+        const hit = resolveFromCompilationIncludes(
+          fromFile,
+          includeName,
+          unitIncludePaths,
+          fileIdByPath,
+          getPathsBySourceCache(compilationPathsCacheByDb, unitIncludePaths),
+          canonicalPathCache,
+        );
+        if (hit) return hit;
+      }
+
+      const repoIncludePaths = getCompilationIncludePaths();
+      if (repoIncludePaths && repoIncludePaths !== unitIncludePaths) {
+        return resolveFromCompilationIncludes(
+          fromFile,
+          includeName,
+          repoIncludePaths,
+          fileIdByPath,
+          getPathsBySourceCache(compilationPathsCacheByDb, repoIncludePaths),
+          canonicalPathCache,
+        );
+      }
+
+      return null;
+    };
+
     const updateResolved = db.prepare(
       'UPDATE file_imports SET resolved_id = ?, resolution_method = ? WHERE id = ?',
     );
@@ -389,11 +1037,21 @@ export class ImportResolutionStage implements PipelineStage {
     let heuristicResolved = 0;
     const processImports = db.transaction((rows: readonly UnresolvedImportRow[]) => {
       for (const row of rows) {
+        let unit = projectUnits?.fileToUnit.get(row.path);
+        if (!unit && projectUnits) {
+          const canonical = canonicalPath(row.path, canonicalPathCache);
+          if (canonical) unit = projectUnits.fileToUnit.get(canonical);
+        }
+        const resolveContext: ImportResolveContext | undefined = projectUnits
+          ? { unit, allUnits: projectUnits.units }
+          : undefined;
+
         const resolved = resolver.resolve(
           { source: row.raw_import, importedNames: [] },
           row.path,
           rootDir,
           row.language,
+          resolveContext,
         );
 
         if (resolved.resolvedPath) {
@@ -407,18 +1065,10 @@ export class ImportResolutionStage implements PipelineStage {
             internalResolved++;
             continue;
           }
-        } else if (row.language === 'c' || row.language === 'cpp') {
+        } else if (row.language === 'c' || row.language === 'cpp' || row.language === 'objc') {
           // Build-system include paths are not represented in the source text.
           const includeName = row.raw_import.replace(/^<|>$/g, '').replace(/\\/g, '/');
-          const compilationIncludePaths = getCompilationIncludePaths();
-          const compileResolved = compilationIncludePaths && resolveFromCompilationIncludes(
-            row.path,
-            includeName,
-            compilationIncludePaths,
-            fileIdByPath,
-            compilationPathsBySource,
-            canonicalPathCache,
-          );
+          const compileResolved = resolveCompdbForRow(row.path, includeName, unit);
           if (compileResolved) {
             updateResolved.run(compileResolved.id, 'compilation_database', row.id);
             internalResolved++;
@@ -503,6 +1153,7 @@ export class ImportResolutionStage implements PipelineStage {
     context.log.indexing('imports resolved', {
       totalUnresolved,
       includesExtracted,
+      sourceImportsExtracted,
       indexedPaths: fileIdByPath.size,
       includeIndex: includePathIndex.stats,
       internalResolved,
@@ -515,6 +1166,13 @@ export class ImportResolutionStage implements PipelineStage {
 interface CSourceRow {
   id: number;
   path: string;
+  source: string;
+}
+
+interface SourceImportRow {
+  id: number;
+  path: string;
+  language: string;
   source: string;
 }
 
@@ -535,6 +1193,18 @@ interface UnresolvedImportRow {
   raw_import: string;
   path: string;
   language: string;
+}
+
+function getPathsBySourceCache(
+  cacheByDb: WeakMap<CompilationIncludePaths, Map<string, readonly string[] | null>>,
+  compilationPaths: CompilationIncludePaths,
+): Map<string, readonly string[] | null> {
+  let map = cacheByDb.get(compilationPaths);
+  if (!map) {
+    map = new Map();
+    cacheByDb.set(compilationPaths, map);
+  }
+  return map;
 }
 
 function scopedPaths(context: PipelineContext): string[] {

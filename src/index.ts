@@ -67,6 +67,22 @@ export type {
 } from './resolution/graph-analysis.js';
 export { walkFiles, detectLanguageForPath } from './discovery/walker.js';
 export type { WalkerConfig, FileEntry } from './discovery/walker.js';
+export {
+  discoverProjectUnits,
+  persistProjectUnits,
+} from './discovery/units.js';
+export type {
+  ProjectUnit,
+  ProjectUnitTier,
+  ProjectUnitSource,
+  UnitDiscoveryOptions,
+  ResolvedProjectUnits,
+} from './discovery/units.js';
+export { loadUnitsSettingsFromLoreConfig } from './config/units-config.js';
+export type {
+  UnitConfigEntry,
+  UnitsSettingsOverrides,
+} from './config/units-config.js';
 export { ImportResolver } from './resolution/resolver.js';
 
 export { installGitHooks } from './git/hooks.js';

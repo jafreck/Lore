@@ -43,6 +43,11 @@ import {
 } from '../scip/config.js';
 import { readRawLoreConfig, type RawLoreConfig } from '../config/lore-config.js';
 import {
+  loadUnitsSettingsFromLoreConfig,
+  mergeUnitsSettings,
+  type UnitsSettingsOverrides,
+} from '../config/units-config.js';
+import {
   resolveIndexExecutionPolicy,
   type IndexExecutionOptions,
 } from '../execution-policy.js';
@@ -91,6 +96,8 @@ export interface IndexBuilderOptions {
   validation?: IndexValidationPolicy | ValidationProfile | false;
   /** Compilation response-file budgets, applied independently to each entry. */
   responseFileLimits?: Partial<ResponseFileLimits>;
+  /** Project-unit discovery overrides merged over repository `.lore.config`. */
+  units?: UnitsSettingsOverrides;
 }
 
 /** Per-call execution options for `IndexBuilder.build()`, `update()`, `baselineRebuild()`, and `refresh()`. */
@@ -211,8 +218,13 @@ export class IndexBuilder {
       : configuredValidation !== undefined || this.options.validation !== undefined
         ? resolveIndexValidationPolicy(configuredValidation, explicitValidation)
         : null;
+    const configuredUnits = loadUnitsSettingsFromLoreConfig(
+      this.walkerConfig.rootDir,
+      getRawConfig(),
+    );
+    const units = mergeUnitsSettings(configuredUnits, this.options.units) ?? null;
 
-    this._resolvedConfiguration = { lsp, scip, scipScope, execution, validation };
+    this._resolvedConfiguration = { lsp, scip, scipScope, execution, validation, units };
     return this._resolvedConfiguration;
   }
 

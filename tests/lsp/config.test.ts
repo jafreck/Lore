@@ -3,6 +3,7 @@ import {
   resolveEffectiveLspSettings,
   loadLspSettingsFromLoreConfig,
   DEFAULT_LSP_ENABLED,
+  DEFAULT_LSP_MAX_CONCURRENT_SERVERS,
   DEFAULT_LSP_REQUEST_TIMEOUT_MS,
   DEFAULT_LSP_SUPPLEMENTATION_FILE_CONCURRENCY,
   DEFAULT_LSP_SUPPLEMENTATION_MAX_FILES,
@@ -27,6 +28,7 @@ describe('resolveEffectiveLspSettings', () => {
     const settings = resolveEffectiveLspSettings();
     expect(settings.enabled).toBe(DEFAULT_LSP_ENABLED);
     expect(settings.requestTimeoutMs).toBe(DEFAULT_LSP_REQUEST_TIMEOUT_MS);
+    expect(settings.maxConcurrentServers).toBe(DEFAULT_LSP_MAX_CONCURRENT_SERVERS);
     expect(settings.allowServerExecution).toBe(false);
     expect(typeof settings.servers).toBe('object');
     expect(settings.servers).toHaveProperty('typescript');
@@ -35,6 +37,14 @@ describe('resolveEffectiveLspSettings', () => {
       fileConcurrency: DEFAULT_LSP_SUPPLEMENTATION_FILE_CONCURRENCY,
       strict: false,
     });
+  });
+
+  it('resolves maxConcurrentServers with explicit override precedence', () => {
+    expect(resolveEffectiveLspSettings({ maxConcurrentServers: 4 }).maxConcurrentServers).toBe(4);
+    expect(
+      resolveEffectiveLspSettings({ maxConcurrentServers: 4 }, { maxConcurrentServers: 6 })
+        .maxConcurrentServers,
+    ).toBe(6);
   });
 
   it('applies config settings', () => {
@@ -125,6 +135,7 @@ describe('loadLspSettingsFromLoreConfig', () => {
         lsp: {
           enabled: true,
           timeoutMs: 8000,
+          maxConcurrentServers: 4,
           supplementation: { maxFiles: 40, fileConcurrency: 6, strict: true },
         },
       }),
@@ -132,7 +143,22 @@ describe('loadLspSettingsFromLoreConfig', () => {
     const result = loadLspSettingsFromLoreConfig(tmpDir);
     expect(result.enabled).toBe(true);
     expect(result.requestTimeoutMs).toBe(8000);
+    expect(result.maxConcurrentServers).toBe(4);
     expect(result.supplementation).toEqual({ maxFiles: 40, fileConcurrency: 6, strict: true });
+  });
+
+  it('rejects out-of-range maxConcurrentServers in .lore.config', () => {
+    fs.writeFileSync(
+      path.join(tmpDir, '.lore.config'),
+      JSON.stringify({ lsp: { maxConcurrentServers: 0 } }),
+    );
+    expect(() => loadLspSettingsFromLoreConfig(tmpDir)).toThrow();
+
+    fs.writeFileSync(
+      path.join(tmpDir, '.lore.config'),
+      JSON.stringify({ lsp: { maxConcurrentServers: 17 } }),
+    );
+    expect(() => loadLspSettingsFromLoreConfig(tmpDir)).toThrow();
   });
 
   it('throws on invalid JSON', () => {

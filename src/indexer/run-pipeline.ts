@@ -58,6 +58,7 @@ import type { ResponseFileLimits } from '../scip/compdb.js';
 import type { ResolvedScipScope, ScipScope } from '../scip/scope.js';
 import type { EffectiveLspSettings } from '../lsp/config.js';
 import type { EffectiveScipSettings } from '../scip/config.js';
+import type { UnitsSettingsOverrides } from '../config/units-config.js';
 import type { ResolvedIndexExecutionPolicy } from '../execution-policy.js';
 import type { ResolvedIndexValidationPolicy } from '../validation/config.js';
 
@@ -68,6 +69,7 @@ export interface ResolvedIndexBuilderConfiguration {
   scipScope: ScipScope | null;
   execution: ResolvedIndexExecutionPolicy;
   validation: ResolvedIndexValidationPolicy | null;
+  units: UnitsSettingsOverrides | null;
 }
 
 export type IndexRunMode =
@@ -342,6 +344,7 @@ function buildRunConfigSnapshot(params: RunIndexPipelineParams): Record<string, 
       supplementation: lspSettings.supplementation ?? null,
     } : null,
     validation: validationPolicy,
+    units: configuration.units,
     execution: configuration.execution,
     responseFileLimits: responseFileLimits ?? null,
     pipelineTimeoutMs: pipelineTimeoutMs ?? null,
@@ -403,6 +406,7 @@ function createPipelineContext(input: {
     })),
     approvedExternalBuildRoots: configuration.execution.allowedCwdRoots,
     responseFileLimits,
+    ...(configuration.units !== null && { unitsConfig: configuration.units }),
     embedder,
     log,
     files: [],

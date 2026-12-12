@@ -23,6 +23,21 @@ export interface BaselineSupplementationOptions {
   strict: boolean;
 }
 
+export interface SupplementationUnitInfo {
+  id: string;
+  tier: 'required' | 'best-effort';
+  rootPath?: string;
+}
+
+export interface LspProjectUnitInfo extends SupplementationUnitInfo {
+  absRootPath?: string;
+  lspEnabled?: boolean;
+}
+
+export interface LspProjectUnitsContext {
+  fileToUnit: ReadonlyMap<string, LspProjectUnitInfo>;
+}
+
 export interface BaselineSupplementationFile {
   fileId: number;
   path: string;
@@ -31,6 +46,8 @@ export interface BaselineSupplementationFile {
   symbolCount: number;
   degenerateSymbolCount: number;
   scipSourced: boolean;
+  unitId?: string;
+  tier?: 'required' | 'best-effort';
 }
 
 export interface BaselineSupplementationPlan {
@@ -56,11 +73,23 @@ interface PlannerRow {
   end_line: number | null;
 }
 
+const TIER_ORDER: ReadonlyArray<'required' | 'best-effort'> = ['required', 'best-effort'];
+const REASON_ORDER: readonly BaselineSupplementationReason[] = [
+  'unsourced',
+  'zero-symbols',
+  'degenerate-spans',
+];
+
 /**
  * Select the small, explicit set of baseline files for which LSP can add
  * structural information. SCIP-sourced files outside the C family are never
  * reconsidered: their indexer is authoritative and does not need the
  * scip-clang span workaround.
+ *
+ * When multiple `(unit, language)` buckets compete for `maxFiles`, required
+ * units are budgeted before best-effort units and slots within each priority
+ * tier are allocated via deterministic round-robin so one large language cannot
+ * starve others.
  */
 export function planBaselineLspSupplementation(
   db: Database.Database,
@@ -68,6 +97,7 @@ export function planBaselineLspSupplementation(
   files: ReadonlyArray<{ path: string; language: string }>,
   scipSourcedFiles: ReadonlySet<string> | undefined,
   options: BaselineSupplementationOptions,
+  unitLookup?: ReadonlyMap<string, SupplementationUnitInfo>,
 ): BaselineSupplementationPlan {
   const normalizedOptions: BaselineSupplementationOptions = {
     maxFiles: Math.max(1, Math.floor(options.maxFiles)),
@@ -127,6 +157,7 @@ export function planBaselineLspSupplementation(
     }
 
     if (reasons.length === 0) continue;
+    const unit = unitLookup?.get(file.path);
     eligible.push({
       fileId,
       path: file.path,
@@ -135,21 +166,18 @@ export function planBaselineLspSupplementation(
       symbolCount: symbolRows.length,
       degenerateSymbolCount,
       scipSourced,
+      ...(unit ? { unitId: unit.id, tier: unit.tier } : {}),
     });
   }
 
-  eligible.sort((a, b) => {
-    const priority = reasonPriority(a.reasons[0]!) - reasonPriority(b.reasons[0]!);
-    return priority || a.path.localeCompare(b.path);
-  });
-
-  const selected = eligible.slice(0, normalizedOptions.maxFiles);
-  const skippedFiles = eligible.slice(normalizedOptions.maxFiles);
-  const skippedByCap = eligible.length - selected.length;
+  const ordered = orderEligibleFairly(eligible);
+  const selected = ordered.slice(0, normalizedOptions.maxFiles);
+  const skippedFiles = ordered.slice(normalizedOptions.maxFiles);
+  const skippedByCap = ordered.length - selected.length;
   return {
     files: selected,
     skippedFiles,
-    eligibleFiles: eligible.length,
+    eligibleFiles: ordered.length,
     skippedByCap,
     skippedScipFiles,
     unsourcedFiles,
@@ -160,12 +188,43 @@ export function planBaselineLspSupplementation(
   };
 }
 
-function reasonPriority(reason: BaselineSupplementationReason): number {
-  switch (reason) {
-    case 'unsourced': return 0;
-    case 'zero-symbols': return 1;
-    case 'degenerate-spans': return 2;
+function orderEligibleFairly(
+  eligible: readonly BaselineSupplementationFile[],
+): BaselineSupplementationFile[] {
+  const ordered: BaselineSupplementationFile[] = [];
+  for (const tier of TIER_ORDER) {
+    for (const reason of REASON_ORDER) {
+      const buckets = new Map<string, BaselineSupplementationFile[]>();
+      for (const file of eligible) {
+        const fileTier = file.tier ?? 'required';
+        if (fileTier !== tier || file.reasons[0] !== reason) continue;
+        const bucketKey = `${file.unitId ?? '.'}\0${file.language}`;
+        const list = buckets.get(bucketKey) ?? [];
+        list.push(file);
+        buckets.set(bucketKey, list);
+      }
+      if (buckets.size === 0) continue;
+      const sortedBucketKeys = [...buckets.keys()].sort((a, b) => a.localeCompare(b));
+      const sortedBuckets = sortedBucketKeys.map((key) => {
+        const list = buckets.get(key)!;
+        list.sort((a, b) => a.path.localeCompare(b.path));
+        return list;
+      });
+      let index = 0;
+      while (true) {
+        let pushedAny = false;
+        for (const bucket of sortedBuckets) {
+          if (index < bucket.length) {
+            ordered.push(bucket[index]!);
+            pushedAny = true;
+          }
+        }
+        if (!pushedAny) break;
+        index++;
+      }
+    }
   }
+  return ordered;
 }
 
 export function spanNeedsRepair(symbol: {

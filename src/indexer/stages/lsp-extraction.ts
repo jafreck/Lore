@@ -20,15 +20,17 @@
  * Authoritative SCIP multiline spans are never replaced by LSP ranges.
  */
 
+import { resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { PipelineContext, PipelineStage } from '../pipeline.js';
 import type { Database } from '../../db/schema.js';
 import { recordIndexerRun } from '../../db/index-runs.js';
-import { LspEnrichmentCoordinator } from '../../lsp/enrichment.js';
+import { LspEnrichmentCoordinator, type LspClientFactory } from '../../lsp/enrichment.js';
 import { enrichProjectRefs } from './lsp-enrichment.js';
 import type { CallHierarchyOutgoingCall } from '../../lsp/client.js';
 import { extractReturnType } from '../../enrichment-types.js';
 import {
+  DEFAULT_LSP_MAX_CONCURRENT_SERVERS,
   DEFAULT_LSP_SUPPLEMENTATION_FILE_CONCURRENCY,
   DEFAULT_LSP_SUPPLEMENTATION_MAX_FILES,
 } from '../../lsp/config.js';
@@ -43,6 +45,8 @@ import {
   type BaselineSupplementationPlan,
   type ExistingSupplementSymbol,
   type IncomingSupplementSymbol,
+  type LspProjectUnitInfo,
+  type LspProjectUnitsContext,
 } from './lsp-supplementation.js';
 import {
   extractPreprocessorMacros,
@@ -86,6 +90,11 @@ export function buildSyntheticId(
 export class LspExtractionStage implements PipelineStage {
   readonly name = 'lsp-extraction';
 
+  constructor(
+    private readonly clientFactory?: LspClientFactory,
+    private readonly processEnv?: NodeJS.ProcessEnv,
+  ) {}
+
   async execute(context: PipelineContext, _mode: 'build' | 'update'): Promise<void> {
     const lspSettings = context.lsp;
     if (!lspSettings?.enabled) {
@@ -107,6 +116,7 @@ export class LspExtractionStage implements PipelineStage {
     const branch = context.branch;
     const layer = context.layer;
     const generation = context.generation;
+    const fileToUnit = getProjectUnits(context)?.fileToUnit;
     const supplementation = {
       maxFiles: positiveInteger(
         lspSettings.supplementation?.maxFiles,
@@ -120,7 +130,11 @@ export class LspExtractionStage implements PipelineStage {
       strict: lspSettings.supplementation?.strict ?? false,
     };
 
-    const { filesToProcess, baselinePlan } = selectExtractionFiles(context, supplementation);
+    const { filesToProcess, baselinePlan } = selectExtractionFiles(
+      context,
+      supplementation,
+      fileToUnit,
+    );
     if (filesToProcess.length === 0) {
       if (context.runId) {
         recordIndexerRun(db, {
@@ -135,9 +149,11 @@ export class LspExtractionStage implements PipelineStage {
       return;
     }
 
-    // One coordinator serves symbol collection, call hierarchy, and metadata
-    // enrichment. File-level requests are pipelined with a bounded cap.
-    const coordinator = new LspEnrichmentCoordinator(lspSettings, rootDir);
+    // One coordinator manages unit-scoped pooled servers across symbol
+    // collection, call hierarchy, and fallback metadata enrichment.
+    const coordinator = this.clientFactory || this.processEnv
+      ? new LspEnrichmentCoordinator(lspSettings, rootDir, this.clientFactory, this.processEnv)
+      : new LspEnrichmentCoordinator(lspSettings, rootDir);
     const insertCallRef = db.prepare(
       `INSERT INTO symbol_refs (caller_id, file_id, callee_id, callee_name, call_line, call_character, call_kind, resolution_method, resolved_type_signature, resolved_return_type, definition_uri, definition_path, definition_line, definition_character, layer, generation)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -161,108 +177,152 @@ export class LspExtractionStage implements PipelineStage {
       fallbackEnrichmentFailed: false,
     };
 
+    const serverGroups = groupExtractionFiles(filesToProcess, coordinator, rootDir, fileToUnit);
+    const maxConcurrentServers = positiveInteger(
+      lspSettings.maxConcurrentServers,
+      DEFAULT_LSP_MAX_CONCURRENT_SERVERS,
+      16,
+    );
+
     try {
-      await coordinator.start(new Set(filesToProcess.map((file) => file.language)));
-      const prepared = await mapWithConcurrency(
-        filesToProcess,
-        supplementation.fileConcurrency,
-        async (file): Promise<PreparedFile | null> => {
-          const source = context.sourceCache.get(file.path);
-          if (source === undefined) {
-            metrics.sourceMissing++;
-            incrementCount(metrics.sourceMissingByLanguage, file.language);
-            return null;
-          }
-          const fileId = file.fileId ?? getFileId(db, file.path, branch, layer, generation);
-          if (fileId === null) {
-            metrics.fileRowsMissing++;
-            incrementCount(metrics.fileRowsMissingByLanguage, file.language);
-            return null;
-          }
+      await mapWithConcurrency(
+        serverGroups,
+        maxConcurrentServers,
+        async (group) => {
+          try {
+            await coordinator.start(group.languages, group.unitRoot, group.unitKey);
+            const prepared = await mapWithConcurrency(
+              group.files,
+              supplementation.fileConcurrency,
+              async (file): Promise<PreparedFile | null> => {
+                const source = context.sourceCache.get(file.path);
+                if (source === undefined) {
+                  metrics.sourceMissing++;
+                  incrementCount(metrics.sourceMissingByLanguage, file.language);
+                  return null;
+                }
+                const fileId = file.fileId ?? getFileId(db, file.path, branch, layer, generation);
+                if (fileId === null) {
+                  metrics.fileRowsMissing++;
+                  incrementCount(metrics.fileRowsMissingByLanguage, file.language);
+                  return null;
+                }
 
-          const documentSymbols = await coordinator.documentSymbol(file.path, file.language, source);
-          const providerResult = getLanguageSupplementProvider(file.language)?.collect({
-            filePath: file.path,
-            language: file.language,
-            source,
-            documentSymbols,
-            nextIndex: 0,
-          });
-          const genericSymbols = flattenDocumentSymbols(
-            file.path,
-            documentSymbols,
-            providerResult?.consumedDocumentSymbols,
-          );
-          const providerSymbols = (providerResult?.symbols ?? []).map((symbol, offset) => ({
-            ...symbol,
-            index: genericSymbols.length + offset,
-          }));
-          for (const [key, value] of Object.entries(providerResult?.diagnostics ?? {})) {
-            metrics.macroDiagnostics[key] = (metrics.macroDiagnostics[key] ?? 0) + value;
-          }
-          metrics.candidateCounts.set(file.path, genericSymbols.length + providerSymbols.length);
-          return {
-            ...file,
-            fileId,
-            source,
-            candidates: [...genericSymbols, ...providerSymbols],
-          };
-        },
-      );
+                const documentSymbols = await coordinator.documentSymbol(
+                  file.path,
+                  file.language,
+                  source,
+                  group.unitRoot,
+                  group.unitKey,
+                );
+                const providerResult = getLanguageSupplementProvider(file.language)?.collect({
+                  filePath: file.path,
+                  language: file.language,
+                  source,
+                  documentSymbols,
+                  nextIndex: 0,
+                });
+                const genericSymbols = flattenDocumentSymbols(
+                  file.path,
+                  documentSymbols,
+                  providerResult?.consumedDocumentSymbols,
+                );
+                const providerSymbols = (providerResult?.symbols ?? []).map((symbol, offset) => ({
+                  ...symbol,
+                  index: genericSymbols.length + offset,
+                }));
+                for (const [key, value] of Object.entries(providerResult?.diagnostics ?? {})) {
+                  metrics.macroDiagnostics[key] = (metrics.macroDiagnostics[key] ?? 0) + value;
+                }
+                metrics.candidateCounts.set(file.path, genericSymbols.length + providerSymbols.length);
+                return {
+                  ...file,
+                  fileId,
+                  source,
+                  candidates: [...genericSymbols, ...providerSymbols],
+                };
+              },
+            );
 
-      const readyFiles = prepared.filter((file): file is PreparedFile => file !== null);
-      const callableWork = persistExtractedSymbols(db, readyFiles, layer, generation, metrics);
-
-      const outgoingResults = await mapWithConcurrency(
-        callableWork,
-        supplementation.fileConcurrency,
-        async (work) => ({
-          work,
-          calls: await coordinator.outgoingCalls(
-            work.file.path,
-            work.file.language,
-            work.file.source,
-            {
-              line: work.candidate.selectionLine ?? work.candidate.range.startLine,
-              character: work.candidate.selectionCharacter
-                ?? work.candidate.range.startCharacter
-                ?? 0,
-            },
-          ),
-        }),
-      );
-
-      db.transaction(() => {
-        for (const { work, calls } of outgoingResults) {
-          for (const call of calls) {
-            metrics.callRefsInserted += insertOutgoingCallRefs(
+            const readyFiles = prepared.filter((file): file is PreparedFile => file !== null);
+            const groupFallbackFiles: Array<{ path: string; language: string }> = [];
+            const callableWork = persistExtractedSymbols(
               db,
-              insertCallRef,
-              call,
-              work.callerId,
-              work.file.fileId,
-              branch,
-              rootDir,
+              readyFiles,
               layer,
               generation,
+              metrics,
+              groupFallbackFiles,
             );
-          }
-        }
-      })();
 
-      if (metrics.fallbackFiles.length > 0) {
-        try {
-          await enrichProjectRefs(db, branch, metrics.fallbackFiles, coordinator, context.sourceCache);
-          context.lspEnrichedFiles ??= new Set();
-          for (const file of metrics.fallbackFiles) context.lspEnrichedFiles.add(file.path);
-          log.indexing('lsp-extraction: fallback enrichment complete', {
-            filesEnriched: metrics.fallbackFiles.length,
-          });
-        } catch (enrichErr) {
-          metrics.fallbackEnrichmentFailed = true;
-          log.indexing('lsp-extraction: fallback enrichment failed', { error: String(enrichErr) });
-        }
-      }
+            const outgoingResults = await mapWithConcurrency(
+              callableWork,
+              supplementation.fileConcurrency,
+              async (work) => ({
+                work,
+                calls: await coordinator.outgoingCalls(
+                  work.file.path,
+                  work.file.language,
+                  work.file.source,
+                  {
+                    line: work.candidate.selectionLine ?? work.candidate.range.startLine,
+                    character: work.candidate.selectionCharacter
+                      ?? work.candidate.range.startCharacter
+                      ?? 0,
+                  },
+                  group.unitRoot,
+                  group.unitKey,
+                ),
+              }),
+            );
+
+            db.transaction(() => {
+              for (const { work, calls } of outgoingResults) {
+                for (const call of calls) {
+                  metrics.callRefsInserted += insertOutgoingCallRefs(
+                    db,
+                    insertCallRef,
+                    call,
+                    work.callerId,
+                    work.file.fileId,
+                    branch,
+                    rootDir,
+                    layer,
+                    generation,
+                  );
+                }
+              }
+            })();
+
+            if (groupFallbackFiles.length > 0) {
+              try {
+                await enrichProjectRefs(
+                  db,
+                  branch,
+                  groupFallbackFiles,
+                  coordinator,
+                  context.sourceCache,
+                  group.unitRoot,
+                  group.unitKey,
+                );
+                context.lspEnrichedFiles ??= new Set();
+                for (const file of groupFallbackFiles) context.lspEnrichedFiles.add(file.path);
+                log.indexing('lsp-extraction: fallback enrichment complete', {
+                  filesEnriched: groupFallbackFiles.length,
+                  ...(group.unitKey ? { unitKey: group.unitKey } : {}),
+                });
+              } catch (enrichErr) {
+                metrics.fallbackEnrichmentFailed = true;
+                log.indexing('lsp-extraction: fallback enrichment failed', { error: String(enrichErr) });
+              }
+            }
+          } finally {
+            if (typeof coordinator.disposeUnitServer === 'function') {
+              await coordinator.disposeUnitServer(group.representativeLanguage, group.unitRoot);
+            }
+          }
+        },
+      );
     } finally {
       await coordinator.dispose();
     }
@@ -317,19 +377,79 @@ interface ExtractionRunMetrics {
   fallbackEnrichmentFailed: boolean;
 }
 
+function getProjectUnits(
+  context: PipelineContext & { projectUnits?: LspProjectUnitsContext },
+): LspProjectUnitsContext | undefined {
+  return context.projectUnits;
+}
+
+interface ExtractionServerGroup {
+  groupKey: string;
+  languages: Set<string>;
+  representativeLanguage: string;
+  unitRoot: string | undefined;
+  unitKey: string | undefined;
+  files: WorkFile[];
+}
+
+function groupExtractionFiles(
+  files: readonly WorkFile[],
+  coordinator: LspEnrichmentCoordinator,
+  rootDir: string,
+  fileToUnit: ReadonlyMap<string, LspProjectUnitInfo> | undefined,
+): ExtractionServerGroup[] {
+  const groups = new Map<string, ExtractionServerGroup>();
+  for (const file of files) {
+    const unit = fileToUnit?.get(file.path);
+    if (unit?.lspEnabled === false) continue;
+    const unitRoot = unit?.absRootPath;
+    const unitKey = unit?.id ?? file.unitKey;
+    const groupKey = typeof coordinator.getServerGroupKey === 'function'
+      ? coordinator.getServerGroupKey(file.language, unitRoot)
+      : `${file.language}\0${unitRoot ?? rootDir}`;
+    let group = groups.get(groupKey);
+    if (!group) {
+      group = {
+        groupKey,
+        languages: new Set([file.language]),
+        representativeLanguage: file.language,
+        unitRoot,
+        unitKey,
+        files: [],
+      };
+      groups.set(groupKey, group);
+    } else {
+      group.languages.add(file.language);
+      if (!group.unitKey && unitKey) group.unitKey = unitKey;
+    }
+    group.files.push(file);
+  }
+  return [...groups.values()];
+}
+
 function selectExtractionFiles(
   context: PipelineContext,
   supplementation: { maxFiles: number; fileConcurrency: number; strict: boolean },
+  fileToUnit: ReadonlyMap<string, LspProjectUnitInfo> | undefined,
 ): { filesToProcess: WorkFile[]; baselinePlan: BaselineSupplementationPlan | null } {
+  const canonicalRoot = resolve(context.walkerConfig.rootDir);
+  const eligibleContextFiles = context.files.filter(
+    (file) => fileToUnit?.get(file.path)?.lspEnabled !== false,
+  );
   if (context.layer !== 'baseline') {
-    const unique = new Map(context.files.map((file) => [file.path, file]));
+    const unique = new Map(eligibleContextFiles.map((file) => [file.path, file]));
     return {
-      filesToProcess: [...unique.values()].map((file) => ({
-        fileId: null,
-        path: file.path,
-        language: file.language,
-        scipSourced: false,
-      })),
+      filesToProcess: [...unique.values()].map((file) => {
+        const unit = fileToUnit?.get(file.path);
+        return {
+          fileId: null,
+          path: file.path,
+          language: file.language,
+          scipSourced: false,
+          ...(unit ? { unitKey: unit.id } : {}),
+          unitRoot: unit?.absRootPath ? resolve(unit.absRootPath) : canonicalRoot,
+        };
+      }),
       baselinePlan: null,
     };
   }
@@ -337,9 +457,10 @@ function selectExtractionFiles(
   const plan = planBaselineLspSupplementation(
     context.db,
     context.branch,
-    context.files,
+    eligibleContextFiles,
     context.scipSourcedFiles,
     supplementation,
+    fileToUnit,
   );
   context.log.indexing('lsp-extraction: baseline supplementation planned', {
     eligibleFiles: plan.eligibleFiles,
@@ -371,12 +492,17 @@ function selectExtractionFiles(
     context.log.warn('lsp-extraction', 'baseline supplementation is incomplete because maxFiles was reached', diagnostics);
   }
   return {
-    filesToProcess: plan.files.map((file) => ({
-      fileId: file.fileId,
-      path: file.path,
-      language: file.language,
-      scipSourced: file.scipSourced,
-    })),
+    filesToProcess: plan.files.map((file) => {
+      const unit = fileToUnit?.get(file.path);
+      return {
+        fileId: file.fileId,
+        path: file.path,
+        language: file.language,
+        scipSourced: file.scipSourced,
+        ...(unit ? { unitKey: unit.id } : {}),
+        unitRoot: unit?.absRootPath ? resolve(unit.absRootPath) : canonicalRoot,
+      };
+    }),
     baselinePlan: plan,
   };
 }
@@ -387,6 +513,7 @@ function persistExtractedSymbols(
   layer: 'baseline' | 'overlay',
   generation: number,
   metrics: ExtractionRunMetrics,
+  groupFallbackFiles: Array<{ path: string; language: string }>,
 ): CallableWork[] {
   const insertSymbol = db.prepare(
     `INSERT INTO symbols (file_id, name, kind, start_line, start_character, end_line, end_character, selection_line, selection_character, signature, doc_comment, resolved_type_signature, resolved_return_type, definition_uri, definition_path, is_exported, parent_symbol_id, layer, generation)
@@ -515,7 +642,9 @@ function persistExtractedSymbols(
     })();
 
     if (!file.scipSourced) {
-      metrics.fallbackFiles.push({ path: file.path, language: file.language });
+      const fallbackEntry = { path: file.path, language: file.language };
+      metrics.fallbackFiles.push(fallbackEntry);
+      groupFallbackFiles.push(fallbackEntry);
       for (const candidate of file.candidates) {
         const callerId = candidateIds.get(candidate.index);
         if (callerId !== undefined && candidate.documentSymbol && isCallable(candidate.kind)) {
@@ -535,8 +664,14 @@ function recordExtractionProvenance(
   baselinePlan: BaselineSupplementationPlan | null,
   metrics: ExtractionRunMetrics,
 ): void {
-  for (const diagnostic of coordinator.getDiagnostics()) {
-    const languageFiles = filesToProcess.filter((file) => file.language === diagnostic.language);
+  const diagnostics = typeof coordinator.getDiagnostics === 'function'
+    ? coordinator.getDiagnostics()
+    : [];
+  for (const diagnostic of diagnostics) {
+    const languageFiles = filesToProcess.filter(
+      (file) => file.language === diagnostic.language
+        && (!diagnostic.unitRoot || file.unitRoot === diagnostic.unitRoot),
+    );
     const fallbackLanguageFiles = languageFiles.filter((file) => !file.scipSourced);
     const emptyStructuralResultFiles = languageFiles.filter(
       (file) => (metrics.candidateCounts.get(file.path) ?? 0) === 0,
@@ -545,7 +680,8 @@ function recordExtractionProvenance(
       (file) => (metrics.candidateCounts.get(file.path) ?? 0) === 0,
     );
     const skippedByCapForLanguage = baselinePlan?.skippedFiles.filter(
-      (file) => file.language === diagnostic.language,
+      (file) => file.language === diagnostic.language
+        && (!diagnostic.unitKey || !file.unitId || file.unitId === diagnostic.unitKey),
     ).length ?? 0;
     const supplementationDegraded = skippedByCapForLanguage > 0
       || (metrics.sourceMissingByLanguage.get(diagnostic.language) ?? 0) > 0
@@ -557,6 +693,8 @@ function recordExtractionProvenance(
       provider: 'lsp',
       indexer: diagnostic.command,
       languages: [diagnostic.language],
+      ...(diagnostic.unitKey !== undefined && { unitKey: diagnostic.unitKey }),
+      ...(diagnostic.unitRoot !== undefined && { unitRoot: diagnostic.unitRoot }),
       status: diagnostic.status === 'succeeded'
         && (emptyStructuralResultFiles.length > 0 || supplementationDegraded)
         ? 'degraded'
@@ -619,6 +757,8 @@ interface WorkFile {
   path: string;
   language: string;
   scipSourced: boolean;
+  unitKey?: string;
+  unitRoot?: string;
 }
 
 interface PreparedFile extends WorkFile {

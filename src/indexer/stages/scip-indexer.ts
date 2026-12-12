@@ -71,6 +71,11 @@ import {
   type CFamilyLanguageEvidence,
   walkFiles,
 } from '../../discovery/walker.js';
+import {
+  discoverProjectUnits,
+  persistProjectUnits,
+} from '../../discovery/units.js';
+import type { CompdbDiscoveryResult } from '../../scip/compdb.js';
 
 import {
   buildContainmentIndex,
@@ -116,6 +121,7 @@ import { normalizeScipDocumentPositions } from '../../scip/source-position.js';
 import {
   compareStableText,
   mergeScipDocumentsDetailed,
+  resolveScipIndexProjectRoot,
   type ScipDocumentMergeStats,
 } from './scip-helpers/documents.js';
 import { createFileDeleter } from './stage-helpers.js';
@@ -237,6 +243,7 @@ function recordScipRunProvenance(
   parsedIndexes: readonly ScipIndex[],
   positionConversion: PositionConversionDiagnostics = emptyPositionConversionDiagnostics(),
   declarationRecovery: DeclarationRecoveryDiagnostics = { files: 0, declarations: 0 },
+  coveredFilesByIndex?: ReadonlyMap<number, readonly string[]>,
 ): void {
   if (!context.runId) return;
 
@@ -249,11 +256,16 @@ function recordScipRunProvenance(
           inferLoreLanguage(document.language, document.relativePath)).filter((language): language is string => Boolean(language)))]
       : [];
     const toolInfo = index?.metadata?.toolInfo;
+    const coveredFiles = diagnostic.bufferIndex !== undefined && coveredFilesByIndex?.has(diagnostic.bufferIndex)
+      ? [...coveredFilesByIndex.get(diagnostic.bufferIndex)!]
+      : [...new Set(index?.documents.map((document) => document.relativePath) ?? [])].sort();
     recordIndexerRun(context.db, {
       runId: context.runId,
       provider: 'scip',
       indexer: toolInfo?.name || diagnostic.indexer,
       languages: inferredLanguages.length > 0 ? inferredLanguages : diagnostic.languages,
+      ...(diagnostic.unitKey !== undefined && { unitKey: diagnostic.unitKey }),
+      ...(diagnostic.unitRoot !== undefined && { unitRoot: diagnostic.unitRoot }),
       status: diagnostic.status === 'succeeded'
         && (index?.documents.length === 0 || positionConversion.skippedMissingSource > 0)
         ? 'degraded'
@@ -268,7 +280,7 @@ function recordScipRunProvenance(
         source: diagnostic.source,
         command: diagnostic.indexer,
         compilerDiagnostics: diagnostic.compilerDiagnostics ?? null,
-        coveredFiles: [...new Set(index?.documents.map((document) => document.relativePath) ?? [])].sort(),
+        coveredFiles,
         outputPath: diagnostic.outputPath,
         outputBytes: diagnostic.outputBytes,
         outputSha256: diagnostic.outputSha256,
@@ -281,15 +293,19 @@ function recordScipRunProvenance(
     });
   }
 
-  const cCpp = diagnostics.cCpp;
-  if (cCpp) {
-    const result = cCpp.compilationDatabase;
+  const recordCompdbRun = (
+    result: NonNullable<ScipIndexLoadDiagnostics['cCpp']>['compilationDatabase'],
+    unitKey?: string,
+    unitRoot?: string,
+  ): void => {
     const validation = result.database?.validation;
     recordIndexerRun(context.db, {
-      runId: context.runId,
+      runId: context.runId!,
       provider: 'compdb',
       indexer: result.buildSystem ?? 'compile_commands',
       languages: ['c', 'cpp'],
+      ...(unitKey !== undefined && { unitKey }),
+      ...(unitRoot !== undefined && { unitRoot }),
       status: !result.path
         ? 'failed'
         : validation?.status === 'valid' ? 'succeeded' : 'degraded',
@@ -311,6 +327,17 @@ function recordScipRunProvenance(
         })) ?? [],
       },
     });
+  };
+
+  const cCppUnitEntries = diagnostics.cCppByUnit
+    ? Object.entries(diagnostics.cCppByUnit)
+    : [];
+  if (cCppUnitEntries.length > 0) {
+    for (const [unitKey, entry] of cCppUnitEntries) {
+      recordCompdbRun(entry.compilationDatabase, unitKey, entry.unitRoot);
+    }
+  } else if (diagnostics.cCpp) {
+    recordCompdbRun(diagnostics.cCpp.compilationDatabase);
   }
 }
 
@@ -351,7 +378,21 @@ export class ScipIndexerStage implements PipelineStage {
     const rootDir = context.walkerConfig.rootDir;
     const selectedFiles = context.walkedFiles ?? await walkFiles(context.walkerConfig);
 
-    // Load SCIP indexes (one per indexer that succeeds)
+    if (!context.projectUnits) {
+      context.projectUnits = discoverProjectUnits(rootDir, selectedFiles, {
+        config: context.unitsConfig,
+        allowedRoots: context.approvedExternalBuildRoots,
+      });
+    }
+    context.unitRowIds = persistProjectUnits(
+      context.db,
+      context.branch,
+      context.layer,
+      context.generation,
+      context.projectUnits.units,
+    );
+
+    // Load SCIP indexes (one per indexer/unit that succeeds)
     const loadDiagnostics: ScipIndexLoadDiagnostics = {};
     const indexBuffers = await loadScipIndexes(
       context.scip,
@@ -360,7 +401,11 @@ export class ScipIndexerStage implements PipelineStage {
       loadDiagnostics,
       context.signal,
       context.responseFileLimits,
-      { files: selectedFiles, scope: context.scipScope },
+      {
+        files: selectedFiles,
+        scope: context.scipScope,
+        units: context.projectUnits.units,
+      },
     );
     const compilationDatabase = loadDiagnostics.cCpp?.compilationDatabase;
     if (compilationDatabase?.database !== undefined) {
@@ -368,6 +413,21 @@ export class ScipIndexerStage implements PipelineStage {
         database: compilationDatabase.database ?? null,
         candidates: compilationDatabase.candidateDiagnostics ?? [],
       };
+    }
+    if (loadDiagnostics.cCppByUnit) {
+      const byUnit = context.compilationDatabasesByUnit ?? new Map<string, CompdbDiscoveryResult>();
+      for (const [unitKey, entry] of Object.entries(loadDiagnostics.cCppByUnit)) {
+        const result = entry.compilationDatabase;
+        if (result.database !== undefined || result.path === null) {
+          byUnit.set(unitKey, {
+            database: result.database ?? null,
+            candidates: result.candidateDiagnostics ?? [],
+          });
+        }
+      }
+      if (byUnit.size > 0) {
+        context.compilationDatabasesByUnit = byUnit;
+      }
     }
     if (indexBuffers.length === 0) {
       recordScipRunProvenance(context, loadDiagnostics, []);
@@ -554,24 +614,59 @@ async function prepareScopedNormalizedDocuments(
   const canonicalRoot = fs.realpathSync(rootDir);
   const selectedPaths = new Map(selectedFiles.map((file) => [file.path, file.language]));
 
-  for (const index of parsedIndexes) {
-    index.documents = index.documents.filter((document) => {
-      try {
-        const canonicalPath = fs.realpathSync(resolve(rootDir, document.relativePath));
-        const language = selectedPaths.get(canonicalPath);
-        if (!language) return false;
-        document.relativePath = relative(canonicalRoot, canonicalPath).split(sep).join('/');
-        if (context.scipScope) document.language = language;
-        return true;
-      } catch {
-        return false;
-      }
-    });
+  const fallbackProjectRoots: Array<string | undefined> = new Array(parsedIndexes.length);
+  for (const diagnostic of loadDiagnostics.indexers ?? []) {
+    if (
+      diagnostic.bufferIndex !== undefined
+      && diagnostic.unitRoot
+      && diagnostic.unitRoot !== '.'
+    ) {
+      fallbackProjectRoots[diagnostic.bufferIndex] = resolve(rootDir, diagnostic.unitRoot);
+    }
   }
+
+  const coveredFilesByIndex = new Map<number, string[]>();
+  parsedIndexes.forEach((index, indexOrdinal) => {
+    const effectiveProjectRoot = resolveScipIndexProjectRoot(
+      index.metadata?.projectRoot,
+      canonicalRoot,
+      { fallbackProjectRoot: fallbackProjectRoots[indexOrdinal] },
+    );
+    const coveredFiles = new Set<string>();
+    index.documents = index.documents.filter((document) => {
+      const resolveCanonical = (): string | null => {
+        try {
+          return fs.realpathSync(resolve(effectiveProjectRoot, document.relativePath));
+        } catch {
+          if (effectiveProjectRoot !== canonicalRoot) {
+            try {
+              return fs.realpathSync(resolve(canonicalRoot, document.relativePath));
+            } catch {
+              return null;
+            }
+          }
+          return null;
+        }
+      };
+
+      const canonicalPath = resolveCanonical();
+      if (!canonicalPath) return false;
+      const language = selectedPaths.get(canonicalPath);
+      if (!language) return false;
+      const workspaceRelative = relative(canonicalRoot, canonicalPath).split(sep).join('/');
+      coveredFiles.add(workspaceRelative);
+      if (effectiveProjectRoot === canonicalRoot) {
+        document.relativePath = workspaceRelative;
+      }
+      if (context.scipScope) document.language = language;
+      return true;
+    });
+    coveredFilesByIndex.set(indexOrdinal, [...coveredFiles].sort());
+  });
 
   const totalDocuments = parsedIndexes.reduce((n, idx) => n + idx.documents.length, 0);
   const totalExternalSymbols = parsedIndexes.reduce((n, idx) => n + idx.externalSymbols.length, 0);
-  const mergeResult = mergeScipDocumentsDetailed(parsedIndexes, rootDir);
+  const mergeResult = mergeScipDocumentsDetailed(parsedIndexes, rootDir, fallbackProjectRoots);
   const cFamilyOptions = {
     rootDir,
     compilationDatabase: context.compilationDatabase?.database,
@@ -632,7 +727,14 @@ async function prepareScopedNormalizedDocuments(
       )
     : { files: 0, declarations: 0 };
 
-  recordScipRunProvenance(context, loadDiagnostics, parsedIndexes, positionConversion, declarationRecovery);
+  recordScipRunProvenance(
+    context,
+    loadDiagnostics,
+    parsedIndexes,
+    positionConversion,
+    declarationRecovery,
+    coveredFilesByIndex,
+  );
   recordCppReproducibilityMetadata(
     context,
     loadDiagnostics,
@@ -764,6 +866,22 @@ function resolveParentLoreId(
   return null;
 }
 
+function resolveFileUnitRowId(context: PipelineContext, absPath: string): number | null {
+  const projectUnits = context.projectUnits;
+  const unitRowIds = context.unitRowIds;
+  if (!projectUnits || !unitRowIds) return null;
+  let unit = projectUnits.fileToUnit.get(absPath);
+  if (!unit) {
+    try {
+      unit = projectUnits.fileToUnit.get(fs.realpathSync(absPath));
+    } catch {
+      unit = undefined;
+    }
+  }
+  if (!unit) return null;
+  return unitRowIds.get(unit.id) ?? null;
+}
+
 function ingestFilesSymbolsAndImports(
   context: PipelineContext,
   allDocuments: readonly ScipDocument[],
@@ -774,8 +892,8 @@ function ingestFilesSymbolsAndImports(
   const rootDir = context.walkerConfig.rootDir;
 
   const insertFile = db.prepare(
-    `INSERT INTO files (path, branch, language, size_bytes, last_hash, source, layer, generation)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO files (path, branch, language, size_bytes, last_hash, source, unit_id, layer, generation)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   const insertSymbol = db.prepare(
     `INSERT INTO symbols (file_id, name, kind, start_line, start_character, end_line, end_character, selection_line, selection_character, signature, doc_comment, resolved_type_signature, resolved_return_type, definition_uri, definition_path, is_exported, parent_symbol_id, layer, generation)
@@ -831,7 +949,8 @@ function ingestFilesSymbolsAndImports(
         deleteExistingFile(existing.id);
       }
 
-      const fileInfo = insertFile.run(absPath, branch, loreLang, sizeBytes, hash, source, layer, generation) as { lastInsertRowid: number | bigint };
+      const unitId = resolveFileUnitRowId(context, absPath);
+      const fileInfo = insertFile.run(absPath, branch, loreLang, sizeBytes, hash, source, unitId, layer, generation) as { lastInsertRowid: number | bigint };
       const fileId = Number(fileInfo.lastInsertRowid);
       state.fileIdMap.set(absPath, fileId);
       state.coveredFiles.add(absPath);

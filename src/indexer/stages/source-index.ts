@@ -27,6 +27,12 @@ import {
 import { LORE_META_INDEX_CHECKPOINT } from '../../db/meta.js';
 import { recordIndexerRun } from '../../db/index-runs.js';
 import { walkFiles, detectLanguageForPath } from '../../discovery/walker.js';
+import {
+  discoverProjectUnits,
+  persistProjectUnits,
+  type ResolvedProjectUnits,
+} from '../../discovery/units.js';
+import { getLanguageEcosystem } from '../../languages/registry.js';
 import { discoverCompilationDatabase } from '../../scip/compdb.js';
 import { reconcileEffectiveTargets } from '../../resolution/effective-targets.js';
 import { createFileDeleter } from './stage-helpers.js';
@@ -93,14 +99,74 @@ function canonicalizeChangedPath(changedPath: string): string {
   }
 }
 
+interface EffectiveProjectUnitRow {
+  id: number;
+  unit_key: string;
+  root_path: string;
+  ecosystem: string;
+}
+
+function lookupUnitForPath(projectUnits: ResolvedProjectUnits, absPath: string) {
+  const direct = projectUnits.fileToUnit.get(absPath);
+  if (direct) return direct;
+  try {
+    return projectUnits.fileToUnit.get(fs.realpathSync(absPath));
+  } catch {
+    return undefined;
+  }
+}
+
+function findEnclosingEffectiveUnitId(
+  effectiveUnits: readonly EffectiveProjectUnitRow[],
+  canonicalRoot: string,
+  absPath: string,
+  ecosystem: string,
+): number | null {
+  let canonicalPath = absPath;
+  try {
+    canonicalPath = fs.realpathSync(absPath);
+  } catch {
+    // Keep lexical path if file cannot be realpath'd.
+  }
+  const rel = path.relative(canonicalRoot, canonicalPath);
+  if (path.isAbsolute(rel) || rel === '..' || rel.startsWith(`..${path.sep}`)) {
+    return null;
+  }
+  const relPosix = rel === '' ? '.' : rel.split(path.sep).join('/');
+
+  let best: EffectiveProjectUnitRow | null = null;
+  let bestDepth = -1;
+  for (const unit of effectiveUnits) {
+    if (unit.ecosystem !== ecosystem) continue;
+    const matches = unit.root_path === '.'
+      || relPosix === unit.root_path
+      || relPosix.startsWith(`${unit.root_path}/`);
+    if (!matches) continue;
+    const depth = unit.root_path === '.' ? 0 : unit.root_path.split('/').length;
+    if (depth > bestDepth || (depth === bestDepth && best !== null && unit.root_path.length > best.root_path.length)) {
+      best = unit;
+      bestDepth = depth;
+    }
+  }
+  return best ? best.id : null;
+}
+
 async function executeOverlayDiscovery(
   context: PipelineContext,
   cFamilyOptions: Parameters<typeof walkFiles>[1],
 ): Promise<DiscoveryStats> {
   const { db, log, branch, layer, generation } = context;
+  const rootDir = context.walkerConfig.rootDir;
+  let canonicalRoot = path.resolve(rootDir);
+  try {
+    canonicalRoot = fs.realpathSync(canonicalRoot);
+  } catch {
+    // Keep resolved path when synthetic.
+  }
+
   const insertFile = db.prepare(
-    `INSERT INTO files (path, branch, language, size_bytes, last_hash, source, layer, generation)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO files (path, branch, language, size_bytes, last_hash, source, unit_id, layer, generation)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   const selectExistingFile = db.prepare(
     'SELECT id FROM files WHERE path = ? AND branch = ? AND layer = ? AND generation = ?',
@@ -121,10 +187,47 @@ async function executeOverlayDiscovery(
     for (const symbol of staleSymbols) context.staleSymbolIds.push(symbol.id);
   };
 
+  const walkedScopedFiles = context.walkedFiles ?? await walkFiles(context.walkerConfig, cFamilyOptions);
   const scopedFiles = new Map(
-    (context.walkedFiles ?? await walkFiles(context.walkerConfig, cFamilyOptions))
-      .map((file) => [file.path, file.language]),
+    walkedScopedFiles.map((file) => [file.path, file.language]),
   );
+
+  context.projectUnits ??= discoverProjectUnits(rootDir, walkedScopedFiles, {
+    config: context.unitsConfig,
+    allowedRoots: context.approvedExternalBuildRoots,
+  });
+  const effectiveUnits = db.prepare(
+    `SELECT id, unit_key, root_path, ecosystem
+       FROM effective_project_units
+      WHERE branch = ?`,
+  ).all(branch) as EffectiveProjectUnitRow[];
+  const effectiveUnitIdByKey = new Map(effectiveUnits.map((unit) => [unit.unit_key, unit.id]));
+  const overlayUnitRowIds = new Map<string, number>();
+
+  const resolveOverlayUnitId = (absPath: string, language: string): number | null => {
+    const discovered = lookupUnitForPath(context.projectUnits!, absPath);
+    if (discovered) {
+      const baselineId = effectiveUnitIdByKey.get(discovered.id);
+      if (baselineId !== undefined) return baselineId;
+    }
+    const enclosingId = findEnclosingEffectiveUnitId(
+      effectiveUnits,
+      canonicalRoot,
+      absPath,
+      getLanguageEcosystem(language),
+    );
+    if (enclosingId !== null) return enclosingId;
+    if (discovered) {
+      const cached = overlayUnitRowIds.get(discovered.id);
+      if (cached !== undefined) return cached;
+      const persisted = persistProjectUnits(db, branch, layer, generation, [discovered]);
+      const rowId = persisted.get(discovered.id) ?? null;
+      if (rowId !== null) overlayUnitRowIds.set(discovered.id, rowId);
+      return rowId;
+    }
+    return null;
+  };
+
   context.affectedFilePaths ??= [];
   const affectedPathSet = new Set(context.affectedFilePaths);
   const recordAffectedPath = (filePath: string): void => {
@@ -177,7 +280,8 @@ async function executeOverlayDiscovery(
     const existing = selectExistingFile.get(absPath, branch, layer, generation) as { id: number } | undefined;
     if (existing) deleteExistingFile(existing.id);
 
-    insertFile.run(absPath, branch, language, sizeBytes, hash, source, layer, generation);
+    const unitId = resolveOverlayUnitId(absPath, language);
+    insertFile.run(absPath, branch, language, sizeBytes, hash, source, unitId, layer, generation);
     recordAffectedPath(absPath);
     markDirty.run(absPath, branch, generation);
 
@@ -202,8 +306,8 @@ async function executeBaselineDiscovery(
   const { db, log, branch, layer, generation } = context;
   const rootDir = context.walkerConfig.rootDir;
   const insertFile = db.prepare(
-    `INSERT INTO files (path, branch, language, size_bytes, last_hash, source, layer, generation)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO files (path, branch, language, size_bytes, last_hash, source, unit_id, layer, generation)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   const selectExistingFile = db.prepare(
     'SELECT id FROM files WHERE path = ? AND branch = ? AND layer = ? AND generation = ?',
@@ -214,17 +318,36 @@ async function executeBaselineDiscovery(
   });
 
   const allFiles = context.walkedFiles ?? await walkFiles(context.walkerConfig, cFamilyOptions);
+  context.projectUnits ??= discoverProjectUnits(rootDir, allFiles, {
+    config: context.unitsConfig,
+    allowedRoots: context.approvedExternalBuildRoots,
+  });
+  context.unitRowIds ??= persistProjectUnits(
+    db,
+    branch,
+    layer,
+    generation,
+    context.projectUnits.units,
+  );
+
   let filesProcessed = 0;
   let filesSkippedScip = 0;
 
   const BATCH_SIZE = 200;
-  const batch: Array<{ absPath: string; language: string; source: string; sizeBytes: number; hash: string }> = [];
+  const batch: Array<{
+    absPath: string;
+    language: string;
+    source: string;
+    sizeBytes: number;
+    hash: string;
+    unitId: number | null;
+  }> = [];
 
   const processBatch = db.transaction((items: typeof batch) => {
-    for (const { absPath, language, source, sizeBytes, hash } of items) {
+    for (const { absPath, language, source, sizeBytes, hash, unitId } of items) {
       const existing = selectExistingFile.get(absPath, branch, layer, generation) as { id: number } | undefined;
       if (existing) deleteExistingFile(existing.id);
-      insertFile.run(absPath, branch, language, sizeBytes, hash, source, layer, generation);
+      insertFile.run(absPath, branch, language, sizeBytes, hash, source, unitId, layer, generation);
       context.files.push({ path: absPath, language });
       filesProcessed++;
     }
@@ -268,8 +391,10 @@ async function executeBaselineDiscovery(
     context.sourceCache.set(absPath, source);
     const sizeBytes = Buffer.byteLength(source, 'utf8');
     const hash = crypto.createHash('sha256').update(source).digest('hex');
+    const unit = lookupUnitForPath(context.projectUnits, absPath);
+    const unitId = unit ? (context.unitRowIds.get(unit.id) ?? null) : null;
 
-    batch.push({ absPath, language, source, sizeBytes, hash });
+    batch.push({ absPath, language, source, sizeBytes, hash, unitId });
     if (batch.length >= BATCH_SIZE) {
       throwIfPipelineCancelled(context);
       processBatch(batch);

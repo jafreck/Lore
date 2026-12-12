@@ -26,7 +26,9 @@
  */
 
 import type { Database } from '../db/schema.js';
+import type { ResolvedProjectUnits } from '../discovery/units.js';
 import type { WalkerConfig } from '../discovery/walker.js';
+import type { UnitsSettingsOverrides } from '../config/units-config.js';
 import type { EmbeddingProvider } from '../embeddings/embedder.js';
 import type { EffectiveLspSettings } from '../lsp/config.js';
 import type { EffectiveScipSettings } from '../scip/config.js';
@@ -76,6 +78,18 @@ export interface PipelineContext {
    * database so later include resolution does not parse it again.
    */
   compilationDatabase?: CompdbDiscoveryResult;
+
+  /** Resolved polyglot project units for this run. */
+  projectUnits?: ResolvedProjectUnits;
+
+  /** Database row IDs for persisted `project_units` (`unit.id` → `project_units.id`). */
+  unitRowIds?: Map<string, number>;
+
+  /** Per-unit compilation-database snapshots keyed by `unit.id`. */
+  compilationDatabasesByUnit?: Map<string, CompdbDiscoveryResult>;
+
+  /** Repository and explicit overrides for project-unit discovery. */
+  unitsConfig?: UnitsSettingsOverrides;
 
   /** Optional cooperative cancellation signal for long-running stages. */
   signal?: AbortSignal;

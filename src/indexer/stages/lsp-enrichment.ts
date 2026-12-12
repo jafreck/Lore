@@ -26,10 +26,21 @@
 import * as fs from 'node:fs';
 import type { PipelineContext, PipelineStage } from '../pipeline.js';
 import type { Database } from '../../db/schema.js';
-import { LspEnrichmentCoordinator } from '../../lsp/enrichment.js';
+import { DEFAULT_LSP_MAX_CONCURRENT_SERVERS } from '../../lsp/config.js';
+import { LspEnrichmentCoordinator, type LspClientFactory } from '../../lsp/enrichment.js';
+import type { LspProjectUnitInfo, LspProjectUnitsContext } from './lsp-supplementation.js';
 
 /** Number of files enriched concurrently per LSP request batch. */
 const FILE_CONCURRENCY = 3;
+
+interface EnrichmentServerGroup {
+  groupKey: string;
+  languages: Set<string>;
+  representativeLanguage: string;
+  unitRoot: string | undefined;
+  unitKey: string | undefined;
+  files: Array<{ path: string; language: string }>;
+}
 
 /**
  * Enriches indexed artefacts with LSP-derived metadata.
@@ -42,11 +53,18 @@ export class LspEnrichmentStage implements PipelineStage {
 
   private coordinator: LspEnrichmentCoordinator | null = null;
 
+  constructor(
+    private readonly clientFactory?: LspClientFactory,
+    private readonly processEnv?: NodeJS.ProcessEnv,
+  ) {}
+
   async execute(context: PipelineContext, _mode: 'build' | 'update'): Promise<void> {
     if (!context.lsp?.enabled || context.files.length === 0 || context.layer === 'overlay') {
       context.sourceCache.clear();
       return;
     }
+
+    const fileToUnit = getProjectUnits(context)?.fileToUnit;
 
     // In baseline builds, SCIP is primary. LSP still enriches files in
     // languages that SCIP did not source or cover.
@@ -54,6 +72,7 @@ export class LspEnrichmentStage implements PipelineStage {
     const scipCovered = context.scipCoveredLanguages;
     const sourcedFiles = context.scipSourcedFiles;
     const nonScipFiles = context.files.filter((file) => {
+      if (fileToUnit?.get(file.path)?.lspEnabled === false) return false;
       if (context.lspEnrichedFiles?.has(file.path)) return false;
       if (sourcedFiles) return !sourcedFiles.has(file.path);
       return !(scipSourced?.has(file.language) || scipCovered?.has(file.language));
@@ -63,14 +82,53 @@ export class LspEnrichmentStage implements PipelineStage {
       return;
     }
 
-    const languages = new Set(nonScipFiles.map(f => f.language));
-
-    this.coordinator = new LspEnrichmentCoordinator(context.lsp, context.walkerConfig.rootDir);
-    await this.coordinator.start(languages);
+    const coordinator = this.clientFactory || this.processEnv
+      ? new LspEnrichmentCoordinator(
+          context.lsp,
+          context.walkerConfig.rootDir,
+          this.clientFactory,
+          this.processEnv,
+        )
+      : new LspEnrichmentCoordinator(context.lsp, context.walkerConfig.rootDir);
+    this.coordinator = coordinator;
 
     await preCacheFiles(nonScipFiles, context.sourceCache);
 
-    await enrichProjectRefs(context.db, context.branch, nonScipFiles, this.coordinator, context.sourceCache);
+    const serverGroups = groupEnrichmentFiles(
+      nonScipFiles,
+      coordinator,
+      context.walkerConfig.rootDir,
+      fileToUnit,
+    );
+    const maxConcurrentServers = positiveInteger(
+      context.lsp.maxConcurrentServers,
+      DEFAULT_LSP_MAX_CONCURRENT_SERVERS,
+      16,
+    );
+
+    await mapWithConcurrency(
+      serverGroups,
+      maxConcurrentServers,
+      async (group) => {
+        try {
+          await coordinator.start(group.languages, group.unitRoot, group.unitKey);
+          await enrichProjectRefs(
+            context.db,
+            context.branch,
+            group.files,
+            coordinator,
+            context.sourceCache,
+            group.unitRoot,
+            group.unitKey,
+          );
+        } finally {
+          if (typeof coordinator.disposeUnitServer === 'function') {
+            await coordinator.disposeUnitServer(group.representativeLanguage, group.unitRoot);
+          }
+        }
+      },
+    );
+
     // sourceCache is no longer needed — release memory.
     context.sourceCache.clear();
   }
@@ -81,6 +139,76 @@ export class LspEnrichmentStage implements PipelineStage {
       this.coordinator = null;
     }
   }
+}
+
+function getProjectUnits(
+  context: PipelineContext & { projectUnits?: LspProjectUnitsContext },
+): LspProjectUnitsContext | undefined {
+  return context.projectUnits;
+}
+
+function groupEnrichmentFiles(
+  files: ReadonlyArray<{ path: string; language: string }>,
+  coordinator: LspEnrichmentCoordinator,
+  rootDir: string,
+  fileToUnit: ReadonlyMap<string, LspProjectUnitInfo> | undefined,
+): EnrichmentServerGroup[] {
+  const groups = new Map<string, EnrichmentServerGroup>();
+  for (const file of files) {
+    const unit = fileToUnit?.get(file.path);
+    if (unit?.lspEnabled === false) continue;
+    const unitRoot = unit?.absRootPath;
+    const unitKey = unit?.id;
+    const groupKey = typeof coordinator.getServerGroupKey === 'function'
+      ? coordinator.getServerGroupKey(file.language, unitRoot)
+      : `${file.language}\0${unitRoot ?? rootDir}`;
+    let group = groups.get(groupKey);
+    if (!group) {
+      group = {
+        groupKey,
+        languages: new Set([file.language]),
+        representativeLanguage: file.language,
+        unitRoot,
+        unitKey,
+        files: [],
+      };
+      groups.set(groupKey, group);
+    } else {
+      group.languages.add(file.language);
+      if (!group.unitKey && unitKey) group.unitKey = unitKey;
+    }
+    group.files.push(file);
+  }
+  return [...groups.values()];
+}
+
+async function mapWithConcurrency<T, R>(
+  values: readonly T[],
+  requestedConcurrency: number,
+  mapper: (value: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (values.length === 0) return [];
+  const concurrency = Math.max(1, Math.min(Math.floor(requestedConcurrency), values.length));
+  const results = new Array<R>(values.length);
+  let nextIndex = 0;
+  const workers = Array.from({ length: concurrency }, async () => {
+    while (true) {
+      const index = nextIndex++;
+      if (index >= values.length) return;
+      results[index] = await mapper(values[index]!, index);
+    }
+  });
+  await Promise.all(workers);
+  return results;
+}
+
+function positiveInteger(
+  value: number | undefined,
+  fallback: number,
+  maximum = Number.MAX_SAFE_INTEGER,
+): number {
+  if (value === undefined || !Number.isFinite(value) || value < 1) return fallback;
+  return Math.min(Math.floor(value), maximum);
 }
 
 // ─── Cache pre-population ──────────────────────────────────────────────────────
@@ -125,6 +253,8 @@ export async function enrichProjectRefs(
   files: Array<{ path: string; language: string }>,
   coordinator: LspEnrichmentCoordinator,
   sourceCache?: Map<string, string>,
+  unitRoot?: string,
+  unitKey?: string,
 ): Promise<void> {
 
   const selectSymbols = db.prepare(
@@ -260,6 +390,8 @@ export async function enrichProjectRefs(
       language: file.language,
       source,
       targets: tagged.map(t => ({ line: t.line, character: t.character })),
+      ...(unitRoot !== undefined && { unitRoot }),
+      ...(unitKey !== undefined && { unitKey }),
     });
 
     const updates: Array<() => void> = [];

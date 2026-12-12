@@ -77,9 +77,39 @@ interface ResolvedDocument {
  * rest of ingestion to use one root without collapsing same-named files from
  * different monorepo projects.
  */
+export function resolveScipIndexProjectRoot(
+  metadataRoot: string | undefined,
+  workspaceRoot: string,
+  options?: {
+    preserveExternalProjectName?: boolean;
+    fallbackProjectRoot?: string;
+  },
+): string {
+  const canonicalWorkspace = canonicalPath(resolve(workspaceRoot));
+  if (metadataRoot) {
+    return resolveProjectRoot(
+      metadataRoot,
+      canonicalWorkspace,
+      options?.preserveExternalProjectName ?? false,
+    );
+  }
+  if (options?.fallbackProjectRoot) {
+    const candidate = canonicalPath(
+      isAbsolute(options.fallbackProjectRoot)
+        ? options.fallbackProjectRoot
+        : resolve(canonicalWorkspace, options.fallbackProjectRoot),
+    );
+    if (isPathInside(canonicalWorkspace, candidate)) {
+      return candidate;
+    }
+  }
+  return canonicalWorkspace;
+}
+
 export function mergeScipDocumentsDetailed(
   parsedIndexes: ReadonlyArray<ScipIndexLike>,
   workspaceRoot: string,
+  fallbackProjectRoots?: ReadonlyArray<string | undefined>,
 ): ScipDocumentMergeResult {
   const canonicalWorkspace = canonicalPath(resolve(workspaceRoot));
   const records: ResolvedDocument[] = [];
@@ -96,10 +126,13 @@ export function mergeScipDocumentsDetailed(
   let skippedDocuments = 0;
 
   parsedIndexes.forEach((index, indexOrdinal) => {
-    const effectiveProjectRoot = resolveProjectRoot(
-      index.metadata?.projectRoot ?? '',
+    const effectiveProjectRoot = resolveScipIndexProjectRoot(
+      index.metadata?.projectRoot,
       canonicalWorkspace,
-      preserveExternalProjectName,
+      {
+        preserveExternalProjectName,
+        fallbackProjectRoot: fallbackProjectRoots?.[indexOrdinal],
+      },
     );
     index.documents.forEach((document, documentOrdinal) => {
       inputDocuments++;
@@ -203,8 +236,20 @@ function resolveDocument(
     return null;
   }
 
-  const lexicalPath = resolve(projectRoot, ...components);
-  if (!isPathInside(projectRoot, lexicalPath)) return null;
+  let effectiveRoot = projectRoot;
+  let lexicalPath = resolve(effectiveRoot, ...components);
+  if (
+    !index.metadata?.projectRoot
+    && effectiveRoot !== workspaceRoot
+    && !existsSync(lexicalPath)
+  ) {
+    const workspaceCandidate = resolve(workspaceRoot, ...components);
+    if (isPathInside(workspaceRoot, workspaceCandidate) && existsSync(workspaceCandidate)) {
+      effectiveRoot = workspaceRoot;
+      lexicalPath = workspaceCandidate;
+    }
+  }
+  if (!isPathInside(effectiveRoot, lexicalPath)) return null;
   const key = canonicalPath(lexicalPath);
   if (!isPathInside(workspaceRoot, key)) return null;
 
@@ -221,7 +266,7 @@ function resolveDocument(
     index,
     indexOrdinal,
     documentOrdinal,
-    effectiveProjectRoot: projectRoot,
+    effectiveProjectRoot: effectiveRoot,
   };
 }
 
