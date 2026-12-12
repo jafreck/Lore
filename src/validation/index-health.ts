@@ -10,6 +10,7 @@
 import { extname, resolve } from 'node:path';
 import type Database from 'better-sqlite3';
 import { openReadOnly } from '../db/read-only.js';
+import { clampInt } from '../db/queries/helpers.js';
 import {
   inspectLoreSchema,
   tableHasColumns,
@@ -401,8 +402,7 @@ function toFileSample(row: InternalFileCoverageRow): FileHealthSample {
 }
 
 function normalizeSampleLimit(value: number | undefined): number {
-  if (value === undefined || !Number.isFinite(value)) return 50;
-  return Math.max(0, Math.min(1000, Math.floor(value)));
+  return clampInt(value, 50, 0, 1000);
 }
 
 function incompatibleSchemaReport(
@@ -475,27 +475,20 @@ function incompatibleSchemaReport(
   };
 }
 
+const POLICY_OPTION_KEYS: ReadonlyArray<keyof IndexValidationPolicy> = [
+  'profile', 'includeGlobs', 'excludeGlobs', 'requiredGlobs', 'requiredSymbols',
+  'requiredCalls', 'thresholds', 'languages', 'requireStructuralIndex',
+  'requireValidSpans', 'requireIndexerSuccess', 'requireProvenance',
+  'requireExecutedCompilerDiagnostics', 'failOnWarnings', 'maxBaselineAgeSeconds',
+  'maxDirtyFiles',
+];
+
 function policyFieldsFromOptions(options: ValidateIndexOptions): IndexValidationPolicy {
-  return {
-    ...(options.profile !== undefined && { profile: options.profile }),
-    ...(options.includeGlobs !== undefined && { includeGlobs: options.includeGlobs }),
-    ...(options.excludeGlobs !== undefined && { excludeGlobs: options.excludeGlobs }),
-    ...(options.requiredGlobs !== undefined && { requiredGlobs: options.requiredGlobs }),
-    ...(options.requiredSymbols !== undefined && { requiredSymbols: options.requiredSymbols }),
-    ...(options.requiredCalls !== undefined && { requiredCalls: options.requiredCalls }),
-    ...(options.thresholds !== undefined && { thresholds: options.thresholds }),
-    ...(options.languages !== undefined && { languages: options.languages }),
-    ...(options.requireStructuralIndex !== undefined && { requireStructuralIndex: options.requireStructuralIndex }),
-    ...(options.requireValidSpans !== undefined && { requireValidSpans: options.requireValidSpans }),
-    ...(options.requireIndexerSuccess !== undefined && { requireIndexerSuccess: options.requireIndexerSuccess }),
-    ...(options.requireProvenance !== undefined && { requireProvenance: options.requireProvenance }),
-    ...(options.requireExecutedCompilerDiagnostics !== undefined && {
-      requireExecutedCompilerDiagnostics: options.requireExecutedCompilerDiagnostics,
-    }),
-    ...(options.failOnWarnings !== undefined && { failOnWarnings: options.failOnWarnings }),
-    ...(options.maxBaselineAgeSeconds !== undefined && { maxBaselineAgeSeconds: options.maxBaselineAgeSeconds }),
-    ...(options.maxDirtyFiles !== undefined && { maxDirtyFiles: options.maxDirtyFiles }),
-  };
+  const result: Record<string, unknown> = {};
+  for (const key of POLICY_OPTION_KEYS) {
+    if (options[key] !== undefined) result[key] = options[key];
+  }
+  return result as IndexValidationPolicy;
 }
 
 /** Render a compact terminal-oriented summary; JSON consumers should use the report directly. */

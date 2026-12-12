@@ -7,6 +7,13 @@
  */
 
 import { basename, dirname, isAbsolute, resolve } from 'node:path';
+import {
+  addDirectoryConsensus,
+  createDirectoryConsensusNode,
+  lookupDirectoryConsensus,
+  portablePathComponents,
+  type DirectoryConsensusNode,
+} from '../path-trie.js';
 
 // ─── Types & limits ───────────────────────────────────────────────────────────
 
@@ -49,11 +56,7 @@ export interface CompilationIncludePaths {
   directoryIndex?: CompilationDirectoryIndexNode;
 }
 
-export interface CompilationDirectoryIndexNode {
-  children: Map<string, CompilationDirectoryIndexNode>;
-  candidateCount: number;
-  commonIncludePaths: readonly string[] | null;
-}
+export type CompilationDirectoryIndexNode = DirectoryConsensusNode<readonly string[]>;
 
 /** Injectable I/O seam for testing. */
 export interface CompdbIO {
@@ -541,12 +544,13 @@ export function buildIncludePathIndex(entries: readonly CompilationCommandEntry[
     byFile.set(entry.filePath, paths);
   }
   const mergedEntries = [...byFile].map(([filePath, includePaths]) => ({ filePath, includePaths }));
-  const directoryIndex = createCompilationDirectoryNode();
+  const directoryIndex = createDirectoryConsensusNode<readonly string[]>();
   for (const entry of mergedEntries) {
-    addCompilationDirectory(
+    addDirectoryConsensus(
       directoryIndex,
       portablePathComponents(dirname(entry.filePath)),
       entry.includePaths,
+      samePathList,
     );
   }
   return { byFile, entries: mergedEntries, directoryIndex };
@@ -556,7 +560,7 @@ export function emptyCompilationIncludePaths(): CompilationIncludePaths {
   return {
     byFile: new Map(),
     entries: [],
-    directoryIndex: createCompilationDirectoryNode(),
+    directoryIndex: createDirectoryConsensusNode<readonly string[]>(),
   };
 }
 
@@ -573,13 +577,10 @@ export function compilationIncludePathsForFile(
   if (exact !== undefined) return exact;
 
   if (compilationPaths.directoryIndex) {
-    let node = compilationPaths.directoryIndex;
-    for (const segment of portablePathComponents(dirname(fromFile))) {
-      const child = node.children.get(segment);
-      if (!child) break;
-      node = child;
-    }
-    return node.commonIncludePaths;
+    return lookupDirectoryConsensus(
+      compilationPaths.directoryIndex,
+      portablePathComponents(dirname(fromFile)),
+    );
   }
 
   const sourceSegments = portablePathComponents(dirname(fromFile));
@@ -600,48 +601,6 @@ export function compilationIncludePathsForFile(
     }
   }
   return ambiguous ? null : best;
-}
-
-function createCompilationDirectoryNode(): CompilationDirectoryIndexNode {
-  return {
-    children: new Map(),
-    candidateCount: 0,
-    commonIncludePaths: null,
-  };
-}
-
-function addCompilationDirectory(
-  root: CompilationDirectoryIndexNode,
-  segments: readonly string[],
-  includePaths: readonly string[],
-): void {
-  let node = root;
-  recordCompilationDirectory(node, includePaths);
-  for (const segment of segments) {
-    let child = node.children.get(segment);
-    if (!child) {
-      child = createCompilationDirectoryNode();
-      node.children.set(segment, child);
-    }
-    node = child;
-    recordCompilationDirectory(node, includePaths);
-  }
-}
-
-function recordCompilationDirectory(
-  node: CompilationDirectoryIndexNode,
-  includePaths: readonly string[],
-): void {
-  if (node.candidateCount === 0) {
-    node.commonIncludePaths = includePaths;
-  } else if (node.commonIncludePaths && !samePathList(node.commonIncludePaths, includePaths)) {
-    node.commonIncludePaths = null;
-  }
-  node.candidateCount++;
-}
-
-function portablePathComponents(filePath: string): string[] {
-  return filePath.replace(/\\/gu, '/').split('/').filter(component => component && component !== '.');
 }
 
 function commonPathPrefixLength(left: readonly string[], right: readonly string[]): number {

@@ -108,21 +108,6 @@ export function resolveLspServerRegistry(
   return resolvedEntries;
 }
 
-export function getMissingLanguageServerCommands(
-  registry: LspServerRegistry = DEFAULT_LSP_SERVER_REGISTRY,
-  env: NodeJS.ProcessEnv = process.env,
-): string[] {
-  return Object.values(resolveLspServerRegistry(registry, env))
-    .filter((entry) => !entry.available)
-    .map((entry) => entry.language)
-    .sort();
-}
-
-export function hasCompleteLanguageCoverage(registry: LspServerRegistry = DEFAULT_LSP_SERVER_REGISTRY): boolean {
-  const languages = Object.keys(registry).sort();
-  return JSON.stringify(languages) === JSON.stringify([...SUPPORTED_LANGUAGES].sort());
-}
-
 function cloneRegistry(registry: LspServerRegistry): LspServerRegistry {
   const cloned: LspServerRegistry = {};
   for (const [language, command] of Object.entries(registry)) {

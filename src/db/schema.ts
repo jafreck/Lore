@@ -24,6 +24,117 @@ const esmRequire = createRequire(import.meta.url);
 // Re-export the Database type so callers don't need to import better-sqlite3.
 export type { Database };
 
+// ─── Shared incremental / view / trigger DDL specs ───────────────────────────
+
+const INCREMENTAL_TABLES_DDL = `
+-- The baseline generation currently visible to readers, scoped by branch.
+-- New baseline generations are populated while hidden; a short promotion
+-- transaction changes this pointer after the complete candidate succeeds.
+CREATE TABLE IF NOT EXISTS baseline_generations (
+  branch     TEXT PRIMARY KEY,
+  generation INTEGER NOT NULL
+);
+
+-- Tracks files with active overlay data.
+CREATE TABLE IF NOT EXISTS dirty_files (
+  path        TEXT NOT NULL,
+  branch      TEXT NOT NULL DEFAULT '',
+  dirty_since INTEGER NOT NULL DEFAULT (unixepoch()),
+  overlay_gen INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (path, branch)
+);
+CREATE INDEX IF NOT EXISTS idx_dirty_files_path ON dirty_files(path);
+CREATE INDEX IF NOT EXISTS idx_dirty_files_branch ON dirty_files(branch);
+
+-- Reverse dependency graph: "file X is depended on by file Y".
+CREATE TABLE IF NOT EXISTS reverse_deps (
+  file_id      INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+  dependent_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
+  dep_kind     TEXT    NOT NULL DEFAULT 'import',
+  PRIMARY KEY (file_id, dependent_id, dep_kind)
+);
+CREATE INDEX IF NOT EXISTS idx_reverse_deps_file ON reverse_deps(file_id);
+CREATE INDEX IF NOT EXISTS idx_reverse_deps_dependent ON reverse_deps(dependent_id);
+`;
+
+const FILE_SCOPED_EFFECTIVE_TABLES = [
+  'symbols',
+  'symbol_refs',
+  'type_refs',
+  'symbol_relationships',
+  'annotations',
+  'file_imports',
+] as const;
+
+/** Drop order for `effective_*` views (reverse dependency order). */
+export const EFFECTIVE_VIEW_NAMES = [
+  'effective_symbol_metrics',
+  ...[...FILE_SCOPED_EFFECTIVE_TABLES].reverse().map((table) => `effective_${table}`),
+  'effective_files',
+] as const;
+
+/** Generate the dependent `effective_*` views for either main or TEMP staging scope. */
+export function buildDependentEffectiveViewsSql(temp: boolean): string {
+  const viewKind = temp ? 'TEMP VIEW' : 'VIEW';
+  const tablePrefix = temp ? 'main.' : '';
+  const fileViews = FILE_SCOPED_EFFECTIVE_TABLES.map(
+    (table) =>
+      `CREATE ${viewKind} effective_${table} AS\nSELECT t.* FROM ${tablePrefix}${table} t\nJOIN effective_files f ON f.id = t.file_id;`,
+  );
+  fileViews.push(
+    `CREATE ${viewKind} effective_symbol_metrics AS\nSELECT sm.* FROM ${tablePrefix}symbol_metrics sm\nJOIN effective_symbols s ON s.id = sm.symbol_id;`,
+  );
+  return fileViews.join('\n\n');
+}
+
+const SYMBOL_TARGET_EDGE_SPECS = [
+  {
+    trigger: 'reset_symbol_ref_resolution_on_target_delete',
+    table: 'symbol_refs',
+    effectiveView: 'effective_symbol_refs',
+    targetCol: 'callee_id',
+  },
+  {
+    trigger: 'reset_type_ref_resolution_on_target_delete',
+    table: 'type_refs',
+    effectiveView: 'effective_type_refs',
+    targetCol: 'type_id',
+  },
+  {
+    trigger: 'reset_symbol_relationship_resolution_on_target_delete',
+    table: 'symbol_relationships',
+    effectiveView: 'effective_symbol_relationships',
+    targetCol: 'target_symbol_id',
+  },
+] as const;
+
+const RESET_TARGET_DELETE_TRIGGERS_SQL = SYMBOL_TARGET_EDGE_SPECS.map(
+  ({ trigger, table, targetCol }) => `
+    CREATE TRIGGER IF NOT EXISTS ${trigger}
+    AFTER UPDATE OF ${targetCol} ON ${table}
+    WHEN OLD.${targetCol} IS NOT NULL AND NEW.${targetCol} IS NULL
+    BEGIN
+      UPDATE ${table} SET resolution_method = 'unresolved' WHERE id = NEW.id;
+    END;`,
+).join('\n');
+
+const RECONCILE_SYMBOL_TARGETS_SQL = SYMBOL_TARGET_EDGE_SPECS.map(
+  ({ table, effectiveView, targetCol }) => `
+      UPDATE ${table}
+         SET ${targetCol} = NULL,
+             resolution_method = 'unresolved'
+       WHERE id IN (
+         SELECT edge.id
+           FROM ${effectiveView} edge
+           JOIN symbols target ON target.id = edge.${targetCol}
+           JOIN files target_file ON target_file.id = target.file_id
+           LEFT JOIN effective_symbols effective_target ON effective_target.id = target.id
+          WHERE target_file.path = NEW.path
+            AND target_file.branch = NEW.branch
+            AND effective_target.id IS NULL
+       );`,
+).join('\n');
+
 // ─── DDL ─────────────────────────────────────────────────────────────────────
 
 const DDL = `
@@ -191,14 +302,6 @@ CREATE TABLE IF NOT EXISTS lore_meta (
   value TEXT NOT NULL
 );
 
--- The baseline generation currently visible to readers, scoped by branch.
--- New baseline generations are populated while hidden; a short promotion
--- transaction changes this pointer after the complete candidate succeeds.
-CREATE TABLE IF NOT EXISTS baseline_generations (
-  branch     TEXT PRIMARY KEY,
-  generation INTEGER NOT NULL
-);
-
 -- One row per full build, overlay update, or baseline reconciliation.
 CREATE TABLE IF NOT EXISTS index_runs (
   id                TEXT PRIMARY KEY,
@@ -294,30 +397,7 @@ CREATE INDEX IF NOT EXISTS idx_symbols_layer ON symbols(layer);
 CREATE INDEX IF NOT EXISTS idx_symbol_refs_layer ON symbol_refs(layer);
 CREATE INDEX IF NOT EXISTS idx_type_refs_layer ON type_refs(layer);
 CREATE INDEX IF NOT EXISTS idx_symbol_relationships_layer ON symbol_relationships(layer);
-
--- ─── Incremental indexing: new tables ──────────────────────────────────────────
-
--- Tracks files with active overlay data.
-CREATE TABLE IF NOT EXISTS dirty_files (
-  path        TEXT NOT NULL,
-  branch      TEXT NOT NULL DEFAULT '',
-  dirty_since INTEGER NOT NULL DEFAULT (unixepoch()),
-  overlay_gen INTEGER NOT NULL DEFAULT 0,
-  PRIMARY KEY (path, branch)
-);
-CREATE INDEX IF NOT EXISTS idx_dirty_files_path ON dirty_files(path);
-CREATE INDEX IF NOT EXISTS idx_dirty_files_branch ON dirty_files(branch);
-
--- Reverse dependency graph: "file X is depended on by file Y".
-CREATE TABLE IF NOT EXISTS reverse_deps (
-  file_id      INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
-  dependent_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
-  dep_kind     TEXT    NOT NULL DEFAULT 'import',
-  PRIMARY KEY (file_id, dependent_id, dep_kind)
-);
-CREATE INDEX IF NOT EXISTS idx_reverse_deps_file ON reverse_deps(file_id);
-CREATE INDEX IF NOT EXISTS idx_reverse_deps_dependent ON reverse_deps(dependent_id);
-`;
+${INCREMENTAL_TABLES_DDL}`;
 
 const LEGACY_COLUMN_MIGRATIONS: ReadonlyArray<{
   table: string;
@@ -616,10 +696,7 @@ function ensureIncrementalSchema(
   db.exec('DROP TRIGGER IF EXISTS reset_file_import_resolution_on_target_delete');
 
   db.exec(`
-    CREATE TABLE IF NOT EXISTS baseline_generations (
-      branch      TEXT PRIMARY KEY,
-      generation  INTEGER NOT NULL
-    );
+    ${INCREMENTAL_TABLES_DDL}
     CREATE INDEX IF NOT EXISTS idx_files_layer ON files(layer);
     CREATE INDEX IF NOT EXISTS idx_files_layer_path ON files(layer, path);
     CREATE INDEX IF NOT EXISTS idx_files_branch_generation ON files(branch, layer, generation);
@@ -660,42 +737,7 @@ function ensureIncrementalSchema(
          )
        WHERE resolved_id = OLD.id;
     END;
-    CREATE TRIGGER IF NOT EXISTS reset_symbol_ref_resolution_on_target_delete
-    AFTER UPDATE OF callee_id ON symbol_refs
-    WHEN OLD.callee_id IS NOT NULL AND NEW.callee_id IS NULL
-    BEGIN
-      UPDATE symbol_refs SET resolution_method = 'unresolved' WHERE id = NEW.id;
-    END;
-    CREATE TRIGGER IF NOT EXISTS reset_type_ref_resolution_on_target_delete
-    AFTER UPDATE OF type_id ON type_refs
-    WHEN OLD.type_id IS NOT NULL AND NEW.type_id IS NULL
-    BEGIN
-      UPDATE type_refs SET resolution_method = 'unresolved' WHERE id = NEW.id;
-    END;
-    CREATE TRIGGER IF NOT EXISTS reset_symbol_relationship_resolution_on_target_delete
-    AFTER UPDATE OF target_symbol_id ON symbol_relationships
-    WHEN OLD.target_symbol_id IS NOT NULL AND NEW.target_symbol_id IS NULL
-    BEGIN
-      UPDATE symbol_relationships SET resolution_method = 'unresolved' WHERE id = NEW.id;
-    END;
-    CREATE TABLE IF NOT EXISTS dirty_files (
-      path        TEXT NOT NULL,
-      branch      TEXT NOT NULL DEFAULT '',
-      dirty_since INTEGER NOT NULL DEFAULT (unixepoch()),
-      overlay_gen INTEGER NOT NULL DEFAULT 0,
-      PRIMARY KEY (path, branch)
-    );
-    CREATE INDEX IF NOT EXISTS idx_dirty_files_path ON dirty_files(path);
-    CREATE INDEX IF NOT EXISTS idx_dirty_files_branch ON dirty_files(branch);
-
-    CREATE TABLE IF NOT EXISTS reverse_deps (
-      file_id      INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
-      dependent_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
-      dep_kind     TEXT    NOT NULL DEFAULT 'import',
-      PRIMARY KEY (file_id, dependent_id, dep_kind)
-    );
-    CREATE INDEX IF NOT EXISTS idx_reverse_deps_file ON reverse_deps(file_id);
-    CREATE INDEX IF NOT EXISTS idx_reverse_deps_dependent ON reverse_deps(dependent_id);
+    ${RESET_TARGET_DELETE_TRIGGERS_SQL}
   `);
 
   if (bootstrapLegacyPromotion) bootstrapPromotedGenerations(db);
@@ -703,17 +745,8 @@ function ensureIncrementalSchema(
   // Create effective_* views (DROP + CREATE to pick up any schema changes).
   // Wrapped in a transaction so concurrent readers never see missing views.
   db.transaction(() => {
+    dropEffectiveViews(db);
     db.exec(`
-    DROP TRIGGER IF EXISTS reconcile_targets_after_dirty_file_insert;
-    DROP VIEW IF EXISTS effective_symbol_metrics;
-    DROP VIEW IF EXISTS effective_file_imports;
-    DROP VIEW IF EXISTS effective_annotations;
-    DROP VIEW IF EXISTS effective_symbol_relationships;
-    DROP VIEW IF EXISTS effective_type_refs;
-    DROP VIEW IF EXISTS effective_symbol_refs;
-    DROP VIEW IF EXISTS effective_symbols;
-    DROP VIEW IF EXISTS effective_files;
-
     CREATE VIEW effective_files AS
     SELECT f.* FROM files f
     WHERE (f.layer = 'overlay'
@@ -732,78 +765,12 @@ function ensureIncrementalSchema(
               WHERE bg.branch = f.branch
            ));
 
-    CREATE VIEW effective_symbols AS
-    SELECT s.* FROM symbols s
-    JOIN effective_files f ON f.id = s.file_id;
-
-    CREATE VIEW effective_symbol_refs AS
-    SELECT sr.* FROM symbol_refs sr
-    JOIN effective_files f ON f.id = sr.file_id;
-
-    CREATE VIEW effective_type_refs AS
-    SELECT tr.* FROM type_refs tr
-    JOIN effective_files f ON f.id = tr.file_id;
-
-    CREATE VIEW effective_symbol_relationships AS
-    SELECT rel.* FROM symbol_relationships rel
-    JOIN effective_files f ON f.id = rel.file_id;
-
-    CREATE VIEW effective_annotations AS
-    SELECT a.* FROM annotations a
-    JOIN effective_files f ON f.id = a.file_id;
-
-    CREATE VIEW effective_file_imports AS
-    SELECT fi.* FROM file_imports fi
-    JOIN effective_files f ON f.id = fi.file_id;
-
-    CREATE VIEW effective_symbol_metrics AS
-    SELECT sm.* FROM symbol_metrics sm
-    JOIN effective_symbols s ON s.id = sm.symbol_id;
+    ${buildDependentEffectiveViewsSql(false)}
 
     CREATE TRIGGER reconcile_targets_after_dirty_file_insert
     AFTER INSERT ON dirty_files
     BEGIN
-      UPDATE symbol_refs
-         SET callee_id = NULL,
-             resolution_method = 'unresolved'
-       WHERE id IN (
-         SELECT edge.id
-           FROM effective_symbol_refs edge
-           JOIN symbols target ON target.id = edge.callee_id
-           JOIN files target_file ON target_file.id = target.file_id
-           LEFT JOIN effective_symbols effective_target ON effective_target.id = target.id
-          WHERE target_file.path = NEW.path
-            AND target_file.branch = NEW.branch
-            AND effective_target.id IS NULL
-       );
-
-      UPDATE type_refs
-         SET type_id = NULL,
-             resolution_method = 'unresolved'
-       WHERE id IN (
-         SELECT edge.id
-           FROM effective_type_refs edge
-           JOIN symbols target ON target.id = edge.type_id
-           JOIN files target_file ON target_file.id = target.file_id
-           LEFT JOIN effective_symbols effective_target ON effective_target.id = target.id
-          WHERE target_file.path = NEW.path
-            AND target_file.branch = NEW.branch
-            AND effective_target.id IS NULL
-       );
-
-      UPDATE symbol_relationships
-         SET target_symbol_id = NULL,
-             resolution_method = 'unresolved'
-       WHERE id IN (
-         SELECT edge.id
-           FROM effective_symbol_relationships edge
-           JOIN symbols target ON target.id = edge.target_symbol_id
-           JOIN files target_file ON target_file.id = target.file_id
-           LEFT JOIN effective_symbols effective_target ON effective_target.id = target.id
-          WHERE target_file.path = NEW.path
-            AND target_file.branch = NEW.branch
-            AND effective_target.id IS NULL
-       );
+      ${RECONCILE_SYMBOL_TARGETS_SQL}
 
       UPDATE file_imports
          SET resolved_id = (
@@ -903,17 +870,8 @@ function quoteDoubleIdentifier(identifier: string): string {
 }
 
 function dropEffectiveViews(db: Database.Database): void {
-  db.exec(`
-    DROP TRIGGER IF EXISTS reconcile_targets_after_dirty_file_insert;
-    DROP VIEW IF EXISTS effective_symbol_metrics;
-    DROP VIEW IF EXISTS effective_file_imports;
-    DROP VIEW IF EXISTS effective_annotations;
-    DROP VIEW IF EXISTS effective_symbol_relationships;
-    DROP VIEW IF EXISTS effective_type_refs;
-    DROP VIEW IF EXISTS effective_symbol_refs;
-    DROP VIEW IF EXISTS effective_symbols;
-    DROP VIEW IF EXISTS effective_files;
-  `);
+  const dropViews = EFFECTIVE_VIEW_NAMES.map((view) => `DROP VIEW IF EXISTS ${view};`).join('\n');
+  db.exec(`DROP TRIGGER IF EXISTS reconcile_targets_after_dirty_file_insert;\n${dropViews}`);
 }
 
 /** Seed per-branch promotion state for databases that predate the table. */

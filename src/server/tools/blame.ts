@@ -6,7 +6,11 @@
 
 import { z } from 'zod';
 import type { Database } from '../../db/read-only.js';
-import { getCommitBySha } from '../../db/queries/commits.js';
+import {
+  enrichCommitsWithContext,
+  getCommitBySha,
+  type CommitWithFiles,
+} from '../../db/queries/commits.js';
 import { listFilesByPathPrefix } from '../../db/queries/files.js';
 import { resolveSymbolRangeByName, type SymbolRangeMatch } from '../../db/queries/symbols.js';
 import {
@@ -24,7 +28,6 @@ import {
   type BlameLine,
   type BlameRiskSignals,
 } from '../../git/blame.js';
-import { enrichCommitsWithContext, type CommitWithFiles } from './history.js';
 import { resolveIndexedFile, toIndexedPathPrefix } from '../path-resolution.js';
 
 export {

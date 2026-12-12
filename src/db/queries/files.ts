@@ -19,22 +19,36 @@ export interface FileRow {
   indexed_at: number;
 }
 
+// ─── Private helpers ──────────────────────────────────────────────────────────
+
+function branchCondition(branch: string | undefined): { clause: string; params: string[] } {
+  return branch !== undefined
+    ? { clause: 'branch = ?', params: [branch] }
+    : { clause: '', params: [] };
+}
+
+function combineWhere(...clauses: string[]): string {
+  const active = clauses.filter(Boolean);
+  return active.length > 0 ? `WHERE ${active.join(' AND ')}` : '';
+}
+
 // ─── Public API ───────────────────────────────────────────────────────────────
 
 /** Fetch a single file row by primary key. */
 export function getFileById(db: Database.Database, id: number, branch?: string): FileRow | undefined {
-  if (branch !== undefined) {
-    return db.prepare('SELECT * FROM effective_files WHERE id = ? AND branch = ?').get(id, branch) as FileRow | undefined;
-  }
-  return db.prepare('SELECT * FROM effective_files WHERE id = ?').get(id) as FileRow | undefined;
+  const b = branchCondition(branch);
+  return db
+    .prepare(`SELECT * FROM effective_files ${combineWhere('id = ?', b.clause)}`)
+    .get(id, ...b.params) as FileRow | undefined;
 }
 
 /** Fetch a single file row by its path. */
 export function getFileByPath(db: Database.Database, path: string, branch?: string): FileRow | undefined {
-  if (branch !== undefined) {
-    return db.prepare('SELECT * FROM effective_files WHERE path = ? AND branch = ? LIMIT 1').get(path, branch) as FileRow | undefined;
-  }
-  return db.prepare('SELECT * FROM effective_files WHERE path = ? ORDER BY indexed_at DESC, id DESC LIMIT 1').get(path) as FileRow | undefined;
+  const b = branchCondition(branch);
+  const orderBy = branch !== undefined ? '' : ' ORDER BY indexed_at DESC, id DESC';
+  return db
+    .prepare(`SELECT * FROM effective_files ${combineWhere('path = ?', b.clause)}${orderBy} LIMIT 1`)
+    .get(path, ...b.params) as FileRow | undefined;
 }
 
 /**
@@ -46,11 +60,54 @@ export function getFileByPath(db: Database.Database, path: string, branch?: stri
  * to retrieve a different number of rows (still subject to the hard cap).
  */
 export function listFiles(db: Database.Database, limit?: number, branch?: string): FileRow[] {
-  const effectiveLimit = clampLimit(limit);
-  if (branch !== undefined) {
-    return db.prepare('SELECT * FROM effective_files WHERE branch = ? LIMIT ?').all(branch, effectiveLimit) as FileRow[];
-  }
-  return db.prepare('SELECT * FROM effective_files LIMIT ?').all(effectiveLimit) as FileRow[];
+  const b = branchCondition(branch);
+  return db
+    .prepare(`SELECT * FROM effective_files ${combineWhere(b.clause)} LIMIT ?`)
+    .all(...b.params, clampLimit(limit)) as FileRow[];
+}
+
+/** Return up to `limit` indexed file paths, optionally scoped to `branch`. */
+export function listSampleFilePaths(db: Database.Database, branch?: string, limit = 500): string[] {
+  const b = branchCondition(branch);
+  const rows = db
+    .prepare(`SELECT path FROM effective_files ${combineWhere(b.clause)} LIMIT ?`)
+    .all(...b.params, limit) as Array<{ path: string }>;
+  return rows.map((row) => row.path);
+}
+
+/** Return the single file matching `/<suffix>` when unambiguous, else `undefined`. */
+export function findUniqueFileByPathSuffix(
+  db: Database.Database,
+  normalizedRelativePath: string,
+  branch?: string,
+): FileRow | undefined {
+  const b = branchCondition(branch);
+  const matches = db
+    .prepare(
+      `SELECT * FROM effective_files
+       ${combineWhere(b.clause, `path LIKE ? ESCAPE '\\'`)}
+       ORDER BY indexed_at DESC, id DESC
+       LIMIT 2`,
+    )
+    .all(...b.params, `%/${escapeLikeWildcards(normalizedRelativePath)}`) as FileRow[];
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+/** Return true if any indexed file path starts with `prefix`. */
+export function hasFileMatchingPathPrefix(
+  db: Database.Database,
+  prefix: string,
+  branch?: string,
+): boolean {
+  const b = branchCondition(branch);
+  const hit = db
+    .prepare(
+      `SELECT 1 AS ok FROM effective_files
+       ${combineWhere(b.clause, `path LIKE ? ESCAPE '\\'`)}
+       LIMIT 1`,
+    )
+    .get(...b.params, `${escapeLikeWildcards(prefix)}%`) as { ok: number } | undefined;
+  return hit?.ok === 1;
 }
 
 /** Return indexed files matching an exact path or directory prefix. */
@@ -64,22 +121,13 @@ export function listFilesByPathPrefix(
   if (!trimmed) return [];
   const normalized = trimmed.endsWith('/') && trimmed.length > 1 ? trimmed.slice(0, -1) : trimmed;
   const likePattern = normalized === '/' ? '/%' : `${escapeLikeWildcards(normalized)}/%`;
-  if (branch !== undefined) {
-    return db
-      .prepare(
-        `SELECT * FROM effective_files
-         WHERE branch = ? AND (path = ? OR path LIKE ? ESCAPE '\\')
-         ORDER BY path ASC, branch ASC
-         LIMIT ?`,
-      )
-      .all(branch, normalized, likePattern, limit) as FileRow[];
-  }
+  const b = branchCondition(branch);
   return db
     .prepare(
       `SELECT * FROM effective_files
-       WHERE path = ? OR path LIKE ? ESCAPE '\\'
+       ${combineWhere(b.clause, `(path = ? OR path LIKE ? ESCAPE '\\')`)}
        ORDER BY path ASC, branch ASC
        LIMIT ?`,
     )
-    .all(normalized, likePattern, limit) as FileRow[];
+    .all(...b.params, normalized, likePattern, limit) as FileRow[];
 }

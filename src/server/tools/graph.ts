@@ -9,7 +9,7 @@
 
 import { z } from 'zod';
 import type { Database } from '../../db/read-only.js';
-import { hasTable } from '../../db/queries/helpers.js';
+import { clampInt, hasTable } from '../../db/queries/helpers.js';
 import { semanticSearchSymbols } from '../../db/queries/semantic.js';
 import type { EmbeddingProvider } from '../../embeddings/embedder.js';
 import type { ResolutionMethod } from '../../resolution/resolution-method.js';
@@ -148,20 +148,10 @@ export interface GraphEdge {
   definition_character?: number | null;
 }
 
-export interface CompactGraphEdge {
-  source_id: number | null;
-  source_name: string;
-  source_parent_symbol_id?: number | null;
-  source_parent_name?: string | null;
-  source_file_path?: string | null;
-  source_branch: string;
-  target_id: number | null;
-  target_name: string;
-  target_file_path?: string | null;
-  call_kind?: string;
-  ref_kind?: string;
-  hop?: number;
-}
+export type CompactGraphEdge = Omit<
+  GraphEdge,
+  'line' | 'character' | 'resolution_method' | 'definition_path' | 'definition_line' | 'definition_character'
+>;
 
 export interface GraphResult {
   edges: GraphEdge[] | CompactGraphEdge[];
@@ -413,7 +403,7 @@ export async function handler(
   }
 
   const limit = INTERNAL_LIMIT;
-  const depth = Math.max(1, Math.min(Math.floor(effectiveArgs.depth ?? 5), 5));
+  const depth = clampInt(effectiveArgs.depth, 5, 1, 5);
   const compact = effectiveArgs.compact ?? false;
 
   const resolvedSourceId = resolveAnchorId(
@@ -509,32 +499,19 @@ function finishResult(
   compact: boolean,
   depth: number,
 ): GraphResult {
-  const mode = args.mode ?? 'structural';
   const finalEdges = compact ? edges.map(compactEdge) : edges;
+  const base = { edges: finalEdges, depth_used: depth, truncated: edges.length >= limit };
 
-  if (mode !== 'semantic') {
-    return { edges: finalEdges, mode_used: 'structural', depth_used: depth, truncated: edges.length >= limit };
+  if ((args.mode ?? 'structural') !== 'semantic') {
+    return { ...base, mode_used: 'structural' };
   }
 
   const queryVector = args.query_vector;
   if (!queryVector || queryVector.length === 0) {
-    return {
-      edges: finalEdges,
-      semantic_nodes: [],
-      mode_used: 'structural (fallback: missing query_vector)',
-      depth_used: depth,
-      truncated: edges.length >= limit,
-    };
+    return { ...base, semantic_nodes: [], mode_used: 'structural (fallback: missing query_vector)' };
   }
-
   if (!hasTable(db, 'symbol_embeddings')) {
-    return {
-      edges: finalEdges,
-      semantic_nodes: [],
-      mode_used: 'structural (fallback: no embeddings)',
-      depth_used: depth,
-      truncated: edges.length >= limit,
-    };
+    return { ...base, semantic_nodes: [], mode_used: 'structural (fallback: no embeddings)' };
   }
 
   const semanticLimit = Math.max(1, Math.floor(args.semantic_limit ?? Math.min(limit, 20)));
@@ -558,11 +535,5 @@ function finishResult(
     file_path: row.file_path,
   }));
 
-  return {
-    edges: finalEdges,
-    semantic_nodes: symbolNodes,
-    mode_used: 'semantic',
-    depth_used: depth,
-    truncated: edges.length >= limit,
-  };
+  return { ...base, semantic_nodes: symbolNodes, mode_used: 'semantic' };
 }

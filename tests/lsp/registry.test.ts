@@ -5,8 +5,6 @@ import {
   mergeLspServerRegistry,
   resolveLspServerRegistry,
   resolveExecutableOnPath,
-  getMissingLanguageServerCommands,
-  hasCompleteLanguageCoverage,
 } from '../../src/lsp/registry.js';
 
 describe('DEFAULT_LSP_SERVER_REGISTRY', () => {
@@ -118,21 +116,5 @@ describe('resolveLspServerRegistry', () => {
       expect(entry).toHaveProperty('resolvedPath');
       expect(typeof entry.available).toBe('boolean');
     }
-  });
-});
-
-describe('getMissingLanguageServerCommands', () => {
-  it('returns sorted list of missing languages', () => {
-    const missing = getMissingLanguageServerCommands();
-    expect(Array.isArray(missing)).toBe(true);
-    // Verify it is sorted
-    const sorted = [...missing].sort();
-    expect(missing).toEqual(sorted);
-  });
-});
-
-describe('hasCompleteLanguageCoverage', () => {
-  it('returns a boolean', () => {
-    expect(typeof hasCompleteLanguageCoverage()).toBe('boolean');
   });
 });

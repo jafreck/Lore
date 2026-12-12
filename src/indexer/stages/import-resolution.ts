@@ -19,6 +19,13 @@ import {
   discoverCompilationDatabase,
   type CompilationIncludePaths,
 } from '../../scip/compdb.js';
+import {
+  addDirectoryConsensus,
+  createDirectoryConsensusNode,
+  lookupDirectoryConsensus,
+  portablePathComponents,
+  type DirectoryConsensusNode,
+} from '../../path-trie.js';
 
 const SOURCE_BATCH_SIZE = 128;
 const IMPORT_BATCH_SIZE = 512;
@@ -119,13 +126,7 @@ interface SuffixNode {
 
 interface CandidateBucket {
   ids: number[];
-  directoryIndex?: CandidateDirectoryNode;
-}
-
-interface CandidateDirectoryNode {
-  children: Map<string, CandidateDirectoryNode>;
-  candidateCount: number;
-  soleCandidateId: number | null;
+  directoryIndex?: DirectoryConsensusNode<number>;
 }
 
 export interface IncludeFallbackMatch {
@@ -153,7 +154,7 @@ export class IncludePathIndex {
   private nodes = 1;
 
   add(id: number, filePath: string): void {
-    const components = portableComponents(filePath);
+    const components = portablePathComponents(filePath);
     const name = components.at(-1);
     if (!name || this.candidates.has(id)) return;
 
@@ -180,7 +181,7 @@ export class IncludePathIndex {
   }
 
   resolve(fromFile: string, includeName: string): IncludeFallbackMatch | null {
-    const components = portableComponents(includeName);
+    const components = portablePathComponents(includeName);
     if (components.length === 0 || components.includes('..')) return null;
 
     const isSuffix = components.length > 1;
@@ -220,23 +221,19 @@ export class IncludePathIndex {
     if (bucket.ids.length === 1) return this.candidates.get(bucket.ids[0]!) ?? null;
 
     if (!bucket.directoryIndex) {
-      const root = createCandidateDirectoryNode();
+      const root = createDirectoryConsensusNode<number>();
       for (const id of bucket.ids) {
         const candidate = this.candidates.get(id);
-        if (candidate) addDirectoryCandidate(root, candidate.directorySegments, id);
+        if (candidate) addDirectoryConsensus(root, candidate.directorySegments, id);
       }
       bucket.directoryIndex = root;
     }
 
-    let node = bucket.directoryIndex;
-    for (const segment of portableComponents(dirname(fromFile))) {
-      const child = node.children.get(segment);
-      if (!child) break;
-      node = child;
-    }
-    return node.candidateCount === 1 && node.soleCandidateId !== null
-      ? (this.candidates.get(node.soleCandidateId) ?? null)
-      : null;
+    const soleId = lookupDirectoryConsensus(
+      bucket.directoryIndex,
+      portablePathComponents(dirname(fromFile)),
+    );
+    return soleId !== null ? (this.candidates.get(soleId) ?? null) : null;
   }
 }
 
@@ -247,41 +244,6 @@ function appendCandidate(index: Map<string, CandidateBucket>, key: string, id: n
     existing.directoryIndex = undefined;
   }
   else index.set(key, { ids: [id] });
-}
-
-function createCandidateDirectoryNode(): CandidateDirectoryNode {
-  return {
-    children: new Map(),
-    candidateCount: 0,
-    soleCandidateId: null,
-  };
-}
-
-function addDirectoryCandidate(
-  root: CandidateDirectoryNode,
-  segments: readonly string[],
-  id: number,
-): void {
-  let node = root;
-  recordDirectoryCandidate(node, id);
-  for (const segment of segments) {
-    let child = node.children.get(segment);
-    if (!child) {
-      child = createCandidateDirectoryNode();
-      node.children.set(segment, child);
-    }
-    node = child;
-    recordDirectoryCandidate(node, id);
-  }
-}
-
-function recordDirectoryCandidate(node: CandidateDirectoryNode, id: number): void {
-  node.candidateCount++;
-  node.soleCandidateId = node.candidateCount === 1 ? id : null;
-}
-
-function portableComponents(filePath: string): string[] {
-  return filePath.replace(/\\/gu, '/').split('/').filter(component => component && component !== '.');
 }
 
 // ─── Stage ────────────────────────────────────────────────────────────────────

@@ -121,91 +121,107 @@ export function resolveSymbolEdges(db: Database.Database, options?: { overlayOnl
     if (unresolvedCount === 0) return;
 
     // Pass 1: LSP containment mapping (highest confidence)
-    resolveByContainment(db, 'symbol_refs', 'callee_id', 'definition_path', 'definition_line', 'definition_character', 'callee_name', extractBareName, options?.branch);
-    resolveByContainment(db, 'type_refs', 'type_id', 'definition_path', 'definition_line', 'definition_character', 'type_name_bare', normalizeTypeName, options?.branch);
-    resolveByContainment(db, 'symbol_relationships', 'target_symbol_id', 'definition_path', 'definition_line', 'definition_character', 'target_symbol_name', normalizeTypeName, options?.branch);
+    for (const spec of CONTAINMENT_SPECS) {
+      resolveByContainment(db, spec, options?.branch);
+    }
 
     // Pass 2: Name-based fallback for remaining unresolved refs
     const nameMap = buildNameMap(db, options?.branch);
     const sourceBranchClause = options?.branch === undefined ? '' : ' AND f.branch = ?';
     const sourceBranchParams = options?.branch === undefined ? [] : [options.branch];
 
-    resolveByNameFallback(db, nameMap, {
-      tableName: 'symbol_refs',
-      targetIdColumn: 'callee_id',
-      selectUnresolved: db.prepare(
-        `SELECT sr.id, sr.callee_name AS target_name, s.file_id AS source_file_id
-         FROM effective_symbol_refs sr
-         JOIN effective_symbols s ON s.id = sr.caller_id
-         JOIN effective_files f ON f.id = s.file_id
-         WHERE sr.callee_id IS NULL AND sr.resolution_method = 'unresolved'${sourceBranchClause}`,
-      ),
-      selectParams: sourceBranchParams,
-    });
-
-    // Pass 2b: Bare-name fallback for member-access call refs.
-    resolveByNameFallback(db, nameMap, {
-      tableName: 'symbol_refs',
-      targetIdColumn: 'callee_id',
-      selectUnresolved: db.prepare(
-        `SELECT sr.id, sr.callee_name AS target_name, s.file_id AS source_file_id
-         FROM effective_symbol_refs sr
-         JOIN effective_symbols s ON s.id = sr.caller_id
-         JOIN effective_files f ON f.id = s.file_id
-         WHERE sr.callee_id IS NULL AND sr.resolution_method = 'unresolved'${sourceBranchClause}
-           AND sr.callee_name LIKE '%.%'`,
-      ),
-      selectParams: sourceBranchParams,
-      normalizeTargetName: extractBareName,
-    });
-
-    resolveByNameFallback(db, nameMap, {
-      tableName: 'type_refs',
-      targetIdColumn: 'type_id',
-      selectUnresolved: db.prepare(
-        `SELECT tr.id, tr.type_name AS target_name, COALESCE(s.file_id, tr.file_id) AS source_file_id
-         FROM effective_type_refs tr
-         JOIN effective_files f ON f.id = tr.file_id
-         LEFT JOIN effective_symbols s ON s.id = tr.symbol_id
-         WHERE tr.type_id IS NULL AND tr.resolution_method = 'unresolved'${sourceBranchClause}`,
-      ),
-      selectParams: sourceBranchParams,
-    });
-
-    // type_refs bare-name fallback pass
-    resolveByNameFallback(db, nameMap, {
-      tableName: 'type_refs',
-      targetIdColumn: 'type_id',
-      selectUnresolved: db.prepare(
-        `SELECT tr.id, tr.type_name_bare AS target_name, COALESCE(s.file_id, tr.file_id) AS source_file_id
-         FROM effective_type_refs tr
-         JOIN effective_files f ON f.id = tr.file_id
-         LEFT JOIN effective_symbols s ON s.id = tr.symbol_id
-         WHERE tr.type_id IS NULL AND tr.resolution_method = 'unresolved'${sourceBranchClause}
-           AND tr.type_name_bare != tr.type_name`,
-      ),
-      selectParams: sourceBranchParams,
-    });
-
-    resolveByNameFallback(db, nameMap, {
-      tableName: 'symbol_relationships',
-      targetIdColumn: 'target_symbol_id',
-      selectUnresolved: db.prepare(
-        `SELECT sr.id, sr.target_symbol_name AS target_name, COALESCE(s.file_id, sr.file_id) AS source_file_id
-         FROM effective_symbol_relationships sr
-         JOIN effective_files f ON f.id = sr.file_id
-         LEFT JOIN effective_symbols s ON s.id = sr.source_symbol_id
-         WHERE sr.target_symbol_id IS NULL AND sr.resolution_method = 'unresolved'${sourceBranchClause}`,
-      ),
-      selectParams: sourceBranchParams,
-      normalizeTargetName: normalizeTypeName,
-    });
+    for (const spec of NAME_FALLBACK_SPECS) {
+      resolveByNameFallback(db, nameMap, {
+        tableName: spec.tableName,
+        targetIdColumn: spec.targetIdColumn,
+        selectUnresolved: db.prepare(spec.buildSql(sourceBranchClause)),
+        selectParams: sourceBranchParams,
+        normalizeTargetName: spec.normalizeTargetName,
+      });
+    }
   });
 
   runInTransaction();
 }
 
 // ─── Containment-based resolution ─────────────────────────────────────────────
+
+interface ContainmentSpec {
+  tableName: string;
+  targetIdColumn: string;
+  targetNameColumn: string;
+  normalizeTargetName: (raw: string) => string;
+}
+
+const CONTAINMENT_SPECS: readonly ContainmentSpec[] = [
+  { tableName: 'symbol_refs', targetIdColumn: 'callee_id', targetNameColumn: 'callee_name', normalizeTargetName: extractBareName },
+  { tableName: 'type_refs', targetIdColumn: 'type_id', targetNameColumn: 'type_name_bare', normalizeTargetName: normalizeTypeName },
+  { tableName: 'symbol_relationships', targetIdColumn: 'target_symbol_id', targetNameColumn: 'target_symbol_name', normalizeTargetName: normalizeTypeName },
+];
+
+interface NameFallbackSpec {
+  tableName: string;
+  targetIdColumn: string;
+  buildSql: (branchClause: string) => string;
+  normalizeTargetName?: (raw: string) => string;
+}
+
+const NAME_FALLBACK_SPECS: readonly NameFallbackSpec[] = [
+  {
+    tableName: 'symbol_refs',
+    targetIdColumn: 'callee_id',
+    buildSql: (b) =>
+      `SELECT sr.id, sr.callee_name AS target_name, s.file_id AS source_file_id
+       FROM effective_symbol_refs sr
+       JOIN effective_symbols s ON s.id = sr.caller_id
+       JOIN effective_files f ON f.id = s.file_id
+       WHERE sr.callee_id IS NULL AND sr.resolution_method = 'unresolved'${b}`,
+  },
+  {
+    tableName: 'symbol_refs',
+    targetIdColumn: 'callee_id',
+    buildSql: (b) =>
+      `SELECT sr.id, sr.callee_name AS target_name, s.file_id AS source_file_id
+       FROM effective_symbol_refs sr
+       JOIN effective_symbols s ON s.id = sr.caller_id
+       JOIN effective_files f ON f.id = s.file_id
+       WHERE sr.callee_id IS NULL AND sr.resolution_method = 'unresolved'${b}
+         AND sr.callee_name LIKE '%.%'`,
+    normalizeTargetName: extractBareName,
+  },
+  {
+    tableName: 'type_refs',
+    targetIdColumn: 'type_id',
+    buildSql: (b) =>
+      `SELECT tr.id, tr.type_name AS target_name, COALESCE(s.file_id, tr.file_id) AS source_file_id
+       FROM effective_type_refs tr
+       JOIN effective_files f ON f.id = tr.file_id
+       LEFT JOIN effective_symbols s ON s.id = tr.symbol_id
+       WHERE tr.type_id IS NULL AND tr.resolution_method = 'unresolved'${b}`,
+  },
+  {
+    tableName: 'type_refs',
+    targetIdColumn: 'type_id',
+    buildSql: (b) =>
+      `SELECT tr.id, tr.type_name_bare AS target_name, COALESCE(s.file_id, tr.file_id) AS source_file_id
+       FROM effective_type_refs tr
+       JOIN effective_files f ON f.id = tr.file_id
+       LEFT JOIN effective_symbols s ON s.id = tr.symbol_id
+       WHERE tr.type_id IS NULL AND tr.resolution_method = 'unresolved'${b}
+         AND tr.type_name_bare != tr.type_name`,
+  },
+  {
+    tableName: 'symbol_relationships',
+    targetIdColumn: 'target_symbol_id',
+    buildSql: (b) =>
+      `SELECT sr.id, sr.target_symbol_name AS target_name, COALESCE(s.file_id, sr.file_id) AS source_file_id
+       FROM effective_symbol_relationships sr
+       JOIN effective_files f ON f.id = sr.file_id
+       LEFT JOIN effective_symbols s ON s.id = sr.source_symbol_id
+       WHERE sr.target_symbol_id IS NULL AND sr.resolution_method = 'unresolved'${b}`,
+    normalizeTargetName: normalizeTypeName,
+  },
+];
 
 interface UnresolvedRefRow {
   id: number;
@@ -227,56 +243,39 @@ interface SymbolCandidate {
 }
 
 /**
- * Resolves refs in `tableName` by mapping `definition_path`+`definition_line`
+ * Resolves refs in `spec.tableName` by mapping `definition_path`+`definition_line`
  * to the narrowest enclosing symbol in the indexed files.
- *
- * Uses batched lookups: groups refs by definition_path, resolves the file and
- * its symbols once per path, then resolves all refs for that path in memory.
  */
 function resolveByContainment(
   db: Database.Database,
-  tableName: string,
-  targetIdColumn: string,
-  defPathColumn: string,
-  defLineColumn: string,
-  defCharacterColumn: string,
-  targetNameColumn: string,
-  normalizeTargetName: (raw: string) => string,
+  spec: ContainmentSpec,
   branch?: string,
 ): void {
+  const { tableName, targetIdColumn, targetNameColumn, normalizeTargetName } = spec;
   const branchClause = branch === undefined ? '' : ' AND source_file.branch = ?';
   const branchParams = branch === undefined ? [] : [branch];
   const unresolvedWithDef = db.prepare(
-    `SELECT edge.id, edge.${defPathColumn} AS definition_path,
-            edge.${defLineColumn} AS definition_line,
-            edge.${defCharacterColumn} AS definition_character,
+    `SELECT edge.id, edge.definition_path, edge.definition_line, edge.definition_character,
             edge.${targetNameColumn} AS target_name
        FROM effective_${tableName} edge
        JOIN effective_files source_file ON source_file.id = edge.file_id
       WHERE edge.${targetIdColumn} IS NULL
         AND edge.resolution_method = 'unresolved'
-        AND edge.${defPathColumn} IS NOT NULL
-        AND edge.${defLineColumn} IS NOT NULL${branchClause}`,
+        AND edge.definition_path IS NOT NULL
+        AND edge.definition_line IS NOT NULL${branchClause}`,
   ).all(...branchParams) as UnresolvedRefRow[];
 
   if (unresolvedWithDef.length === 0) {
     return;
   }
 
-  // P6: Build a bulk path→fileId map so we do one query instead of N.
-  // When branch is provided, use effective_files to get the correct
-  // layer-resolved file for each path (overlay preferred over baseline).
-  const fileRows = branch
-    ? db.prepare('SELECT id, path FROM effective_files WHERE branch = ?').all(branch)
-    : db.prepare('SELECT id, path FROM effective_files').all();
-  const fileIdByPath = new Map<string, number>(
-    (fileRows as Array<{ id: number; path: string }>)
-      .map(r => [r.path, r.id]),
-  );
-  const dirtyPathRows = (branch === undefined
-    ? db.prepare('SELECT DISTINCT path FROM dirty_files').all()
-    : db.prepare('SELECT path FROM dirty_files WHERE branch = ?').all(branch)
-  ) as Array<{ path: string }>;
+  const fileRows = db
+    .prepare(`SELECT id, path FROM effective_files${branch ? ' WHERE branch = ?' : ''}`)
+    .all(...(branch ? [branch] : [])) as Array<{ id: number; path: string }>;
+  const fileIdByPath = new Map<string, number>(fileRows.map((r) => [r.path, r.id]));
+  const dirtyPathRows = db
+    .prepare(branch === undefined ? 'SELECT DISTINCT path FROM dirty_files' : 'SELECT path FROM dirty_files WHERE branch = ?')
+    .all(...branchParams) as Array<{ path: string }>;
   const dirtyPaths = new Set(dirtyPathRows.map((row) => row.path));
 
   // Group refs by definition_path for batched symbol lookup.
@@ -471,7 +470,7 @@ function buildNameMap(db: Database.Database, branch?: string): Map<string, NameM
   const query = branch
     ? 'SELECT s.id, s.name, s.file_id, s.kind FROM effective_symbols s JOIN effective_files f ON f.id = s.file_id WHERE f.branch = ?'
     : 'SELECT id, name, file_id, kind FROM effective_symbols';
-  const allSymbols = (branch ? db.prepare(query).all(branch) : db.prepare(query).all()) as Array<{ id: number; name: string; file_id: number; kind: string }>;
+  const allSymbols = db.prepare(query).all(...(branch ? [branch] : [])) as Array<{ id: number; name: string; file_id: number; kind: string }>;
   for (const row of allSymbols) {
     let list = nameToSymbols.get(row.name);
     if (!list) {
