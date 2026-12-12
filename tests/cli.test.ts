@@ -3,7 +3,6 @@ import {
   CliArgumentError,
   explicitLspEnabled,
   explicitScipEnabled,
-  explicitBuildExecutionAllowed,
   executionOptionsFromArgs,
   parseCliArgs,
   usage,
@@ -120,13 +119,6 @@ describe('CLI args', () => {
 
     it('returns undefined when --no-scip is absent', () => {
       expect(explicitScipEnabled(['--other'])).toBeUndefined();
-    });
-  });
-
-  describe('explicitBuildExecutionAllowed()', () => {
-    it('returns true only for the explicit opt-in flag', () => {
-      expect(explicitBuildExecutionAllowed(['--allow-build-execution'])).toBe(true);
-      expect(explicitBuildExecutionAllowed(['--other'])).toBeUndefined();
     });
   });
 

@@ -309,78 +309,53 @@ interface CallableSymbolRow {
   source: string;
 }
 
+const CALLABLE_SELECT_SQL = `SELECT s.id, s.file_id, s.kind, s.start_line, s.end_line, s.signature,
+              f.language, f.source
+         FROM effective_symbols s
+         JOIN effective_files f ON f.id = s.file_id`;
+
+function queryCallableSymbols(
+  db: Database.Database,
+  extraWhere = '',
+  params: ReadonlyArray<string | number> = [],
+): CallableSymbolRow[] {
+  return db
+    .prepare(
+      `${CALLABLE_SELECT_SQL}
+        WHERE s.kind IN ('function', 'method', 'constructor')${extraWhere ? ` AND ${extraWhere}` : ''}
+        ORDER BY s.file_id ASC, s.id ASC`,
+    )
+    .all(...params) as CallableSymbolRow[];
+}
+
 export class MetricsStage implements PipelineStage {
   readonly name = 'metrics';
 
   async execute(context: PipelineContext, mode: 'build' | 'update'): Promise<void> {
-    if (mode === 'build' || context.layer === 'baseline') {
-      computeMetricsForBaseline(context);
+    const { db, layer, generation, branch } = context;
+    if (mode === 'build' || layer === 'baseline') {
+      const rows = queryCallableSymbols(db);
+      if (rows.length === 0) return;
+      db.transaction(() => insertMetricRowsInTx(db, rows, layer, generation))();
       return;
     }
-    computeMetricsForOverlay(context);
+
+    const staleIds = uniqueIds(context.staleSymbolIds);
+    const changedPaths = [...new Set(context.changedSourcePaths)];
+    const rows: CallableSymbolRow[] = [];
+    for (let offset = 0; offset < changedPaths.length; offset += SQLITE_PARAMETER_BATCH) {
+      const batch = changedPaths.slice(offset, offset + SQLITE_PARAMETER_BATCH);
+      const placeholders = batch.map(() => '?').join(', ');
+      rows.push(...queryCallableSymbols(db, `f.branch = ? AND f.path IN (${placeholders})`, [branch, ...batch]));
+    }
+
+    const currentIds = uniqueIds(rows.map((row) => row.id));
+    db.transaction(() => {
+      deleteRowsByIds(db, 'symbol_metrics', 'symbol_id', staleIds);
+      deleteRowsByIds(db, 'symbol_metrics', 'symbol_id', currentIds);
+      insertMetricRowsInTx(db, rows, layer, generation);
+    })();
   }
-}
-
-function computeMetricsForBaseline(context: PipelineContext): void {
-  const { db, layer, generation } = context;
-  const rows = db
-    .prepare(
-      `SELECT s.id, s.file_id, s.kind, s.start_line, s.end_line, s.signature,
-              f.language, f.source
-         FROM effective_symbols s
-         JOIN effective_files f ON f.id = s.file_id
-        WHERE s.kind IN ('function', 'method', 'constructor')
-        ORDER BY s.file_id ASC, s.id ASC`,
-    )
-    .all() as CallableSymbolRow[];
-
-  if (rows.length === 0) return;
-
-  insertMetricRows(db, rows, layer, generation);
-}
-
-function computeMetricsForOverlay(context: PipelineContext): void {
-  const { db, layer, generation, branch } = context;
-  const staleIds = uniqueIds(context.staleSymbolIds);
-  const changedPaths = [...new Set(context.changedSourcePaths)];
-  const rows: CallableSymbolRow[] = [];
-
-  for (let offset = 0; offset < changedPaths.length; offset += SQLITE_PARAMETER_BATCH) {
-    const batch = changedPaths.slice(offset, offset + SQLITE_PARAMETER_BATCH);
-    const placeholders = batch.map(() => '?').join(', ');
-    rows.push(
-      ...(db
-        .prepare(
-          `SELECT s.id, s.file_id, s.kind, s.start_line, s.end_line, s.signature,
-                  f.language, f.source
-             FROM effective_symbols s
-             JOIN effective_files f ON f.id = s.file_id
-            WHERE f.branch = ?
-              AND f.path IN (${placeholders})
-              AND s.kind IN ('function', 'method', 'constructor')
-            ORDER BY s.file_id ASC, s.id ASC`,
-        )
-        .all(branch, ...batch) as CallableSymbolRow[]),
-    );
-  }
-
-  const currentIds = uniqueIds(rows.map((row) => row.id));
-  db.transaction(() => {
-    deleteMetricRows(db, staleIds);
-    deleteMetricRows(db, currentIds);
-    insertMetricRowsInTx(db, rows, layer, generation);
-  })();
-}
-
-function insertMetricRows(
-  db: Database.Database,
-  rows: CallableSymbolRow[],
-  layer: string,
-  generation: number,
-): void {
-  db.transaction(() => {
-    insertMetricRowsInTx(db, rows, layer, generation);
-  })();
 }
 
 function insertMetricRowsInTx(
@@ -419,8 +394,4 @@ function insertMetricRowsInTx(
       generation,
     );
   }
-}
-
-function deleteMetricRows(db: Database.Database, ids: readonly number[]): void {
-  deleteRowsByIds(db, 'symbol_metrics', 'symbol_id', ids);
 }

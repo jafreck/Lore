@@ -140,23 +140,26 @@ export class LoreRuntime {
       }
     }
 
+    const sharedOptions = {
+      history: this.config.history,
+      ...(this.config.embeddings !== undefined && { embeddings: this.config.embeddings }),
+      execution: this.config.execution,
+      responseFileLimits: this.config.responseFileLimits,
+    };
+
     // A live refresher must never begin by applying overlays to an
     // uninitialized database. Refresh performs a full hidden-generation build
     // when no promoted baseline exists and propagates a clear startup failure.
     if (this.config.refreshMode !== 'none') {
       const { IndexBuilder } = await import('./indexer/index.js');
-      const cfg = this.config;
       const initialBuilder = new IndexBuilder(
-        cfg.dbPath,
-        cfg.walkerConfig,
+        this.config.dbPath,
+        this.config.walkerConfig,
         this._embedder ?? undefined,
         {
-          history: cfg.history,
-          ...(cfg.embeddings !== undefined && { embeddings: cfg.embeddings }),
-          lsp: cfg.lsp ?? false,
-          scip: cfg.scip ?? false,
-          execution: cfg.execution,
-          responseFileLimits: cfg.responseFileLimits,
+          ...sharedOptions,
+          lsp: this.config.lsp ?? false,
+          scip: this.config.scip ?? false,
         },
       );
       try {
@@ -178,18 +181,14 @@ export class LoreRuntime {
     const refreshMode = this.config.refreshMode;
     if (refreshMode === 'watch' || refreshMode === 'poll') {
       const { LiveRefresher } = await import('./discovery/live-refresher.js');
-      const cfg = this.config;
       const refresher = new LiveRefresher({
+        ...sharedOptions,
         mode: refreshMode,
-        dbPath: cfg.dbPath,
-        walkerConfig: cfg.walkerConfig,
+        dbPath: this.config.dbPath,
+        walkerConfig: this.config.walkerConfig,
         embedder: this._embedder ?? undefined,
-        ...(cfg.embeddings !== undefined && { embeddings: cfg.embeddings }),
-        history: cfg.history,
-        lsp: cfg.lsp,
-        scip: cfg.scip,
-        execution: cfg.execution,
-        responseFileLimits: cfg.responseFileLimits,
+        lsp: this.config.lsp,
+        scip: this.config.scip,
         logger: this.log,
       });
       refresher.start();

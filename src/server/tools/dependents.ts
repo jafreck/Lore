@@ -97,15 +97,7 @@ interface CallerEntry {
   resolution_method?: string;
 }
 
-interface CompactCallerEntry {
-  caller_id: number;
-  caller_name: string;
-  caller_parent_symbol_id?: number | null;
-  caller_parent_name?: string | null;
-  caller_kind: string;
-  caller_file: string;
-  hop: number;
-}
+type CompactCallerEntry = Omit<CallerEntry, 'line' | 'character' | 'resolution_method'>;
 
 interface ImporterEntry {
   file_id: number;
@@ -114,11 +106,7 @@ interface ImporterEntry {
   hop: number;
 }
 
-interface CompactImporterEntry {
-  file_id: number;
-  file_path: string;
-  hop: number;
-}
+type CompactImporterEntry = Omit<ImporterEntry, 'raw_import'>;
 
 interface SubclassEntry {
   symbol_id: number;
@@ -132,14 +120,7 @@ interface SubclassEntry {
   resolution_method?: string;
 }
 
-interface CompactSubclassEntry {
-  symbol_id: number;
-  symbol_name: string;
-  symbol_kind: string;
-  file: string;
-  relationship_type: string;
-  hop: number;
-}
+type CompactSubclassEntry = Omit<SubclassEntry, 'line' | 'character' | 'resolution_method'>;
 
 interface TypeRefEntry {
   symbol_id: number;
@@ -152,13 +133,7 @@ interface TypeRefEntry {
   resolution_method?: string;
 }
 
-interface CompactTypeRefEntry {
-  symbol_id: number;
-  symbol_name: string;
-  symbol_kind: string;
-  file: string;
-  ref_kind: string;
-}
+type CompactTypeRefEntry = Omit<TypeRefEntry, 'line' | 'character' | 'resolution_method'>;
 
 export interface DependentsResult {
   target: DependentTarget;
@@ -285,63 +260,30 @@ function getSymbolIdsInFiles(
   return rows.map((r) => r.id);
 }
 
-// ─── Compact helpers ──────────────────────────────────────────────────────────
+// ─── Entry formatting helpers ────────────────────────────────────────────────
 
-function compactCaller(row: RawCallerRow): CompactCallerEntry {
-  const entry: CompactCallerEntry = {
+function formatCaller(row: RawCallerRow, compact: boolean): CallerEntry | CompactCallerEntry {
+  const base: CompactCallerEntry = {
     caller_id: row.caller_id,
     caller_name: row.caller_name,
     caller_kind: row.caller_kind,
     caller_file: row.caller_file,
     hop: row.hop,
+    ...(row.caller_parent_symbol_id != null && { caller_parent_symbol_id: row.caller_parent_symbol_id }),
+    ...(row.enclosing_name != null && { caller_parent_name: row.enclosing_name }),
   };
-  if (row.caller_parent_symbol_id != null) entry.caller_parent_symbol_id = row.caller_parent_symbol_id;
-  if (row.enclosing_name != null) entry.caller_parent_name = row.enclosing_name;
-  return entry;
+  return compact
+    ? base
+    : {
+        ...base,
+        line: storageLineToPresentation(row.line),
+        character: nullableStorageCharacterToPresentation(row.character),
+        resolution_method: row.resolution_method,
+      };
 }
 
-function fullCaller(row: RawCallerRow): CallerEntry {
-  const entry: CallerEntry = {
-    caller_id: row.caller_id,
-    caller_name: row.caller_name,
-    caller_kind: row.caller_kind,
-    caller_file: row.caller_file,
-    hop: row.hop,
-    line: storageLineToPresentation(row.line),
-    character: nullableStorageCharacterToPresentation(row.character),
-    resolution_method: row.resolution_method,
-  };
-  if (row.caller_parent_symbol_id != null) entry.caller_parent_symbol_id = row.caller_parent_symbol_id;
-  if (row.enclosing_name != null) entry.caller_parent_name = row.enclosing_name;
-  return entry;
-}
-
-function fullSubclass(row: RawSubclassRow): SubclassEntry {
-  return {
-    ...row,
-    line: nullableStorageLineToPresentation(row.line) ?? undefined,
-    character: nullableStorageCharacterToPresentation(row.character),
-  };
-}
-
-function fullTypeRef(row: RawTypeRefRow): TypeRefEntry {
-  return {
-    ...row,
-    line: storageLineToPresentation(row.line),
-    character: nullableStorageCharacterToPresentation(row.character),
-  };
-}
-
-function compactImporter(row: RawImporterRow): CompactImporterEntry {
-  return {
-    file_id: row.file_id,
-    file_path: row.file_path,
-    hop: row.hop,
-  };
-}
-
-function compactSubclass(row: RawSubclassRow): CompactSubclassEntry {
-  return {
+function formatSubclass(row: RawSubclassRow, compact: boolean): SubclassEntry | CompactSubclassEntry {
+  const base: CompactSubclassEntry = {
     symbol_id: row.symbol_id,
     symbol_name: row.symbol_name,
     symbol_kind: row.symbol_kind,
@@ -349,211 +291,171 @@ function compactSubclass(row: RawSubclassRow): CompactSubclassEntry {
     relationship_type: row.relationship_type,
     hop: row.hop,
   };
+  return compact
+    ? base
+    : {
+        ...base,
+        line: nullableStorageLineToPresentation(row.line) ?? undefined,
+        character: nullableStorageCharacterToPresentation(row.character),
+        resolution_method: row.resolution_method,
+      };
 }
 
-function compactTypeRef(row: RawTypeRefRow): CompactTypeRefEntry {
-  return {
+function formatTypeRef(row: RawTypeRefRow, compact: boolean): TypeRefEntry | CompactTypeRefEntry {
+  const base: CompactTypeRefEntry = {
     symbol_id: row.symbol_id,
     symbol_name: row.symbol_name,
     symbol_kind: row.symbol_kind,
     file: row.file,
     ref_kind: row.ref_kind,
   };
+  return compact
+    ? base
+    : {
+        ...base,
+        line: storageLineToPresentation(row.line),
+        character: nullableStorageCharacterToPresentation(row.character),
+        resolution_method: row.resolution_method,
+      };
 }
 
 // ─── Multi-hop expansion ──────────────────────────────────────────────────────
 
-function expandCallers(
-  db: Database.Database,
-  seedIds: number[],
-  branch: string | undefined,
-  depth: number,
-  limit: number,
-): RawCallerRow[] {
-  if (seedIds.length === 0) return [];
-
-  const seedPlaceholders = seedIds.map(() => '(?)').join(', ');
-  const params: Array<string | number> = [...seedIds];
-
-  // Branch filter applied in recursive step (filter callers by their file's branch)
-  const recursiveBranchJoin = branch !== undefined ? 'JOIN effective_files f_r ON f_r.id = s_r.file_id' : '';
-  const recursiveBranchCond = branch !== undefined ? 'AND f_r.branch = ?' : '';
-
-  params.push(depth); // max depth for WHERE r.depth < ? (must come before branch in SQL)
-  if (branch !== undefined) params.push(branch);
-
-  // Branch filter applied in outer query
-  const outerBranchCond = branch !== undefined ? 'AND f.branch = ?' : '';
-  if (branch !== undefined) params.push(branch);
-
-  params.push(limit);
-
-  return db
-    .prepare(
-      `WITH RECURSIVE
-         seeds(id) AS (VALUES ${seedPlaceholders}),
-         reachable(symbol_id, depth) AS (
-           SELECT id, 0 FROM seeds
-           UNION
-           SELECT sr.caller_id, r.depth + 1
-             FROM reachable r
-             JOIN effective_symbol_refs sr ON sr.callee_id = r.symbol_id
-             JOIN effective_symbols s_r ON s_r.id = sr.caller_id
-             ${recursiveBranchJoin}
-            WHERE r.depth < ?
-              ${recursiveBranchCond}
-         ),
-         min_depths(symbol_id, hop) AS (
-           SELECT symbol_id, MIN(depth) FROM reachable GROUP BY symbol_id
-         )
-       SELECT
-         e.symbol_id AS caller_id,
-         e.hop AS hop,
-         s.name AS caller_name,
-         s.kind AS caller_kind,
-         f.path AS caller_file,
-         s.parent_symbol_id AS caller_parent_symbol_id,
-         sp.name AS enclosing_name,
-         MIN(sr.call_line) AS line,
-         MIN(sr.call_character) AS character,
-         MIN(sr.resolution_method) AS resolution_method
-       FROM min_depths e
-      JOIN effective_symbols s ON s.id = e.symbol_id
-      JOIN effective_files f ON f.id = s.file_id
-      LEFT JOIN effective_symbols sp ON sp.id = s.parent_symbol_id
-      JOIN effective_symbol_refs sr ON sr.caller_id = e.symbol_id
-      JOIN min_depths tgt ON tgt.symbol_id = sr.callee_id AND tgt.hop < e.hop
-       WHERE e.hop > 0 ${outerBranchCond}
-       GROUP BY e.symbol_id, e.hop, s.name, s.kind, f.path, s.parent_symbol_id, sp.name
-       ORDER BY e.hop ASC, f.path ASC, s.name ASC
-       LIMIT ?`,
-    )
-    .all(...params) as RawCallerRow[];
+interface ReverseGraphSpec {
+  nodeCol: string;
+  recursiveSelect: string;
+  recursiveJoins: string;
+  recursiveBranchJoin?: string;
+  recursiveExtraWhere?: string;
+  outerSelect: string;
+  outerJoins: string;
+  outerExtraWhere?: string;
+  groupBy: string;
+  orderBy: string;
 }
 
-function expandImporters(
+const CALLERS_SPEC: ReverseGraphSpec = {
+  nodeCol: 'symbol_id',
+  recursiveSelect: 'sr.caller_id',
+  recursiveJoins: `
+    JOIN effective_symbol_refs sr ON sr.callee_id = r.symbol_id
+    JOIN effective_symbols s_r ON s_r.id = sr.caller_id`,
+  recursiveBranchJoin: 'JOIN effective_files f_r ON f_r.id = s_r.file_id',
+  outerSelect: `
+    e.symbol_id AS caller_id,
+    e.hop AS hop,
+    s.name AS caller_name,
+    s.kind AS caller_kind,
+    f.path AS caller_file,
+    s.parent_symbol_id AS caller_parent_symbol_id,
+    sp.name AS enclosing_name,
+    MIN(sr.call_line) AS line,
+    MIN(sr.call_character) AS character,
+    MIN(sr.resolution_method) AS resolution_method`,
+  outerJoins: `
+    JOIN effective_symbols s ON s.id = e.symbol_id
+    JOIN effective_files f ON f.id = s.file_id
+    LEFT JOIN effective_symbols sp ON sp.id = s.parent_symbol_id
+    JOIN effective_symbol_refs sr ON sr.caller_id = e.symbol_id
+    JOIN min_depths tgt ON tgt.symbol_id = sr.callee_id AND tgt.hop < e.hop`,
+  groupBy: 'e.symbol_id, e.hop, s.name, s.kind, f.path, s.parent_symbol_id, sp.name',
+  orderBy: 'e.hop ASC, f.path ASC, s.name ASC',
+};
+
+const IMPORTERS_SPEC: ReverseGraphSpec = {
+  nodeCol: 'file_id',
+  recursiveSelect: 'fi.file_id',
+  recursiveJoins: `
+    JOIN effective_file_imports fi ON fi.resolved_id = r.file_id
+    JOIN effective_files f_r ON f_r.id = fi.file_id`,
+  outerSelect: `
+    e.file_id,
+    e.hop,
+    f.path AS file_path,
+    MIN(fi.raw_import) AS raw_import`,
+  outerJoins: `
+    JOIN effective_files f ON f.id = e.file_id
+    JOIN effective_file_imports fi ON fi.file_id = e.file_id
+    JOIN min_depths tgt ON tgt.file_id = fi.resolved_id AND tgt.hop < e.hop`,
+  groupBy: 'e.file_id, e.hop, f.path',
+  orderBy: 'e.hop ASC, f.path ASC',
+};
+
+const SUBCLASSES_SPEC: ReverseGraphSpec = {
+  nodeCol: 'symbol_id',
+  recursiveSelect: 'rel.source_symbol_id',
+  recursiveJoins: `
+    JOIN effective_symbol_relationships rel ON rel.target_symbol_id = r.symbol_id
+    JOIN effective_symbols s_r ON s_r.id = rel.source_symbol_id`,
+  recursiveBranchJoin: 'JOIN effective_files f_r ON f_r.id = s_r.file_id',
+  recursiveExtraWhere: "AND rel.relationship_type IN ('extends', 'implements')",
+  outerSelect: `
+    e.symbol_id,
+    e.hop,
+    s.name AS symbol_name,
+    s.kind AS symbol_kind,
+    f.path AS file,
+    MIN(rel.relationship_type) AS relationship_type,
+    MIN(rel.line) AS line,
+    MIN(rel.character) AS character,
+    MIN(rel.resolution_method) AS resolution_method`,
+  outerJoins: `
+    JOIN effective_symbols s ON s.id = e.symbol_id
+    JOIN effective_files f ON f.id = s.file_id
+    JOIN effective_symbol_relationships rel ON rel.source_symbol_id = e.symbol_id
+    JOIN min_depths tgt ON tgt.symbol_id = rel.target_symbol_id AND tgt.hop < e.hop`,
+  outerExtraWhere: "AND rel.relationship_type IN ('extends', 'implements')",
+  groupBy: 'e.symbol_id, e.hop, s.name, s.kind, f.path',
+  orderBy: 'e.hop ASC, f.path ASC, s.name ASC',
+};
+
+function expandReverseGraph<TRow>(
   db: Database.Database,
+  spec: ReverseGraphSpec,
   seedIds: number[],
   branch: string | undefined,
   depth: number,
   limit: number,
-): RawImporterRow[] {
+): TRow[] {
   if (seedIds.length === 0) return [];
 
   const seedPlaceholders = seedIds.map(() => '(?)').join(', ');
-  const params: Array<string | number> = [...seedIds];
-
-  // Branch filter applied in recursive step (filter importers by their file's branch)
+  const params: Array<string | number> = [...seedIds, depth];
+  const recursiveBranchJoin = branch !== undefined ? (spec.recursiveBranchJoin ?? '') : '';
   const recursiveBranchCond = branch !== undefined ? 'AND f_r.branch = ?' : '';
-
-  params.push(depth); // max depth for WHERE r.depth < ? (must come before branch in SQL)
-  if (branch !== undefined) params.push(branch);
-
-  // Branch filter applied in outer query
   const outerBranchCond = branch !== undefined ? 'AND f.branch = ?' : '';
-  if (branch !== undefined) params.push(branch);
-
+  if (branch !== undefined) {
+    params.push(branch, branch);
+  }
   params.push(limit);
 
   return db
     .prepare(
       `WITH RECURSIVE
          seeds(id) AS (VALUES ${seedPlaceholders}),
-         reachable(file_id, depth) AS (
+         reachable(${spec.nodeCol}, depth) AS (
            SELECT id, 0 FROM seeds
            UNION
-           SELECT fi.file_id, r.depth + 1
+           SELECT ${spec.recursiveSelect}, r.depth + 1
              FROM reachable r
-             JOIN effective_file_imports fi ON fi.resolved_id = r.file_id
-             JOIN effective_files f_r ON f_r.id = fi.file_id
-            WHERE r.depth < ?
-              ${recursiveBranchCond}
-         ),
-         min_depths(file_id, hop) AS (
-           SELECT file_id, MIN(depth) FROM reachable GROUP BY file_id
-         )
-       SELECT
-         e.file_id,
-         e.hop,
-         f.path AS file_path,
-         MIN(fi.raw_import) AS raw_import
-       FROM min_depths e
-      JOIN effective_files f ON f.id = e.file_id
-      JOIN effective_file_imports fi ON fi.file_id = e.file_id
-      JOIN min_depths tgt ON tgt.file_id = fi.resolved_id AND tgt.hop < e.hop
-       WHERE e.hop > 0 ${outerBranchCond}
-       GROUP BY e.file_id, e.hop, f.path
-       ORDER BY e.hop ASC, f.path ASC
-       LIMIT ?`,
-    )
-    .all(...params) as RawImporterRow[];
-}
-
-function expandSubclasses(
-  db: Database.Database,
-  seedIds: number[],
-  branch: string | undefined,
-  depth: number,
-  limit: number,
-): RawSubclassRow[] {
-  if (seedIds.length === 0) return [];
-
-  const seedPlaceholders = seedIds.map(() => '(?)').join(', ');
-  const params: Array<string | number> = [...seedIds];
-
-  // Branch filter applied in recursive step (filter subclasses by their file's branch)
-  const recursiveBranchJoin = branch !== undefined ? 'JOIN effective_files f_r ON f_r.id = s_r.file_id' : '';
-  const recursiveBranchCond = branch !== undefined ? 'AND f_r.branch = ?' : '';
-
-  params.push(depth); // max depth for WHERE r.depth < ? (must come before branch in SQL)
-  if (branch !== undefined) params.push(branch);
-
-  // Branch filter applied in outer query
-  const outerBranchCond = branch !== undefined ? 'AND f.branch = ?' : '';
-  if (branch !== undefined) params.push(branch);
-
-  params.push(limit);
-
-  return db
-    .prepare(
-      `WITH RECURSIVE
-         seeds(id) AS (VALUES ${seedPlaceholders}),
-         reachable(symbol_id, depth) AS (
-           SELECT id, 0 FROM seeds
-           UNION
-           SELECT rel.source_symbol_id, r.depth + 1
-             FROM reachable r
-             JOIN effective_symbol_relationships rel ON rel.target_symbol_id = r.symbol_id
-             JOIN effective_symbols s_r ON s_r.id = rel.source_symbol_id
+             ${spec.recursiveJoins}
              ${recursiveBranchJoin}
             WHERE r.depth < ?
-              AND rel.relationship_type IN ('extends', 'implements')
+              ${spec.recursiveExtraWhere ?? ''}
               ${recursiveBranchCond}
          ),
-         min_depths(symbol_id, hop) AS (
-           SELECT symbol_id, MIN(depth) FROM reachable GROUP BY symbol_id
+         min_depths(${spec.nodeCol}, hop) AS (
+           SELECT ${spec.nodeCol}, MIN(depth) FROM reachable GROUP BY ${spec.nodeCol}
          )
-       SELECT
-         e.symbol_id,
-         e.hop,
-         s.name AS symbol_name,
-         s.kind AS symbol_kind,
-         f.path AS file,
-         MIN(rel.relationship_type) AS relationship_type,
-         MIN(rel.line) AS line,
-         MIN(rel.character) AS character,
-         MIN(rel.resolution_method) AS resolution_method
+       SELECT ${spec.outerSelect}
        FROM min_depths e
-      JOIN effective_symbols s ON s.id = e.symbol_id
-      JOIN effective_files f ON f.id = s.file_id
-      JOIN effective_symbol_relationships rel ON rel.source_symbol_id = e.symbol_id
-      JOIN min_depths tgt ON tgt.symbol_id = rel.target_symbol_id AND tgt.hop < e.hop
-       WHERE e.hop > 0 AND rel.relationship_type IN ('extends', 'implements') ${outerBranchCond}
-       GROUP BY e.symbol_id, e.hop, s.name, s.kind, f.path
-       ORDER BY e.hop ASC, f.path ASC, s.name ASC
+       ${spec.outerJoins}
+       WHERE e.hop > 0 ${spec.outerExtraWhere ?? ''} ${outerBranchCond}
+       GROUP BY ${spec.groupBy}
+       ORDER BY ${spec.orderBy}
        LIMIT ?`,
     )
-    .all(...params) as RawSubclassRow[];
+    .all(...params) as TRow[];
 }
 
 // ─── Handler ──────────────────────────────────────────────────────────────────
@@ -595,16 +497,16 @@ function handleFileDependents(
   };
 
   // Get importers of this file
-  const importerRows = expandImporters(db, [file.id], args.branch, depth, limit);
+  const importerRows = expandReverseGraph<RawImporterRow>(db, IMPORTERS_SPEC, [file.id], args.branch, depth, limit);
 
   // Get symbols defined in this file, then find callers from other files
   const symbolIds = getSymbolIdsInFiles(db, [file.id], args.branch);
-  const callerRows = expandCallers(db, symbolIds, args.branch, depth, limit)
+  const callerRows = expandReverseGraph<RawCallerRow>(db, CALLERS_SPEC, symbolIds, args.branch, depth, limit)
     // Exclude callers that are within the same file
     .filter((row) => row.caller_file !== file.path);
 
   // For files, subclasses and type_references target symbols within the file
-  const subclassRows = expandSubclasses(db, symbolIds, args.branch, depth, limit);
+  const subclassRows = expandReverseGraph<RawSubclassRow>(db, SUBCLASSES_SPEC, symbolIds, args.branch, depth, limit);
   const typeRefRows = queryTypeReferences(db, symbolIds, args.branch, limit);
 
   return buildResult(target, callerRows, importerRows, subclassRows, typeRefRows, compact, depth, limit);
@@ -646,12 +548,12 @@ function handleSymbolDependents(
     file: primaryFile?.path,
   };
 
-  const callerRows = expandCallers(db, [primarySymbol.id], args.branch, depth, limit);
-  const subclassRows = expandSubclasses(db, [primarySymbol.id], args.branch, depth, limit);
+  const callerRows = expandReverseGraph<RawCallerRow>(db, CALLERS_SPEC, [primarySymbol.id], args.branch, depth, limit);
+  const subclassRows = expandReverseGraph<RawSubclassRow>(db, SUBCLASSES_SPEC, [primarySymbol.id], args.branch, depth, limit);
   const typeRefRows = queryTypeReferences(db, [primarySymbol.id], args.branch, limit);
 
   // For symbols, importers are files that import the file containing this symbol
-  const importerRows = expandImporters(db, [primarySymbol.file_id], args.branch, depth, limit);
+  const importerRows = expandReverseGraph<RawImporterRow>(db, IMPORTERS_SPEC, [primarySymbol.file_id], args.branch, depth, limit);
 
   return buildResult(target, callerRows, importerRows, subclassRows, typeRefRows, compact, depth, limit);
 }
@@ -666,10 +568,12 @@ function buildResult(
   depth: number,
   limit: number,
 ): DependentsResult {
-  const callers = compact ? callerRows.map(compactCaller) : callerRows.map(fullCaller);
-  const importers = compact ? importerRows.map(compactImporter) : importerRows;
-  const subclasses = compact ? subclassRows.map(compactSubclass) : subclassRows.map(fullSubclass);
-  const typeRefs = compact ? typeRefRows.map(compactTypeRef) : typeRefRows.map(fullTypeRef);
+  const callers = callerRows.map((row) => formatCaller(row, compact));
+  const importers = compact
+    ? importerRows.map(({ file_id, file_path, hop }): CompactImporterEntry => ({ file_id, file_path, hop }))
+    : importerRows;
+  const subclasses = subclassRows.map((row) => formatSubclass(row, compact));
+  const typeRefs = typeRefRows.map((row) => formatTypeRef(row, compact));
 
   const total = callers.length + importers.length + subclasses.length + typeRefs.length;
   const truncated =

@@ -13,9 +13,16 @@
 import { realpathSync } from 'node:fs';
 import { isAbsolute, posix, resolve } from 'node:path';
 import type { Database } from '../db/read-only.js';
-import { getFileById, getFileByPath, type FileRow } from '../db/queries/files.js';
+import {
+  findUniqueFileByPathSuffix,
+  getFileById,
+  getFileByPath,
+  hasFileMatchingPathPrefix,
+  listSampleFilePaths,
+  type FileRow,
+} from '../db/queries/files.js';
 import { getSymbolsByName, type SymbolRow } from '../db/queries/symbols.js';
-import { escapeLikeWildcards, hasTable } from '../db/queries/helpers.js';
+import { hasTable } from '../db/queries/helpers.js';
 
 /** Normalize path separators to POSIX `/` and strip trailing slashes (except root `/`). */
 function toPosix(value: string): string {
@@ -98,16 +105,7 @@ export function resolveEffectiveRootDir(
   const recorded = getIndexRootDir(db, branch);
   if (recorded) return recorded;
 
-  if (samplePaths !== undefined) {
-    return inferCommonRootFromPaths(samplePaths);
-  }
-
-  const rows = (
-    branch !== undefined
-      ? db.prepare('SELECT path FROM effective_files WHERE branch = ? LIMIT 500').all(branch)
-      : db.prepare('SELECT path FROM effective_files LIMIT 500').all()
-  ) as Array<{ path: string }>;
-  return inferCommonRootFromPaths(rows.map((row) => row.path));
+  return inferCommonRootFromPaths(samplePaths ?? listSampleFilePaths(db, branch));
 }
 
 export interface SymbolDisambiguationCandidate {
@@ -281,29 +279,7 @@ export function resolveIndexedFile(
 
     // Fallback for DBs with absolute paths but no index_runs row: accept a
     // unique '/<relPath>' suffix match only when unambiguous.
-    const suffixPattern = `%/${escapeLikeWildcards(normalizedRel)}`;
-    const matches = (
-      branch !== undefined
-        ? db
-            .prepare(
-              `SELECT * FROM effective_files
-                WHERE branch = ? AND path LIKE ? ESCAPE '\\'
-                ORDER BY indexed_at DESC, id DESC
-                LIMIT 2`,
-            )
-            .all(branch, suffixPattern)
-        : db
-            .prepare(
-              `SELECT * FROM effective_files
-                WHERE path LIKE ? ESCAPE '\\'
-                ORDER BY indexed_at DESC, id DESC
-                LIMIT 2`,
-            )
-            .all(suffixPattern)
-    ) as FileRow[];
-    if (matches.length === 1) {
-      return matches[0];
-    }
+    return findUniqueFileByPathSuffix(db, normalizedRel, branch);
   }
 
   return undefined;
@@ -322,21 +298,7 @@ export function toIndexedPathPrefix(
   const trimmed = inputPrefix.trim();
   if (!trimmed) return undefined;
 
-  if (isAbsoluteLikePath(trimmed)) {
-    return trimmed;
-  }
-
-  const directPattern = `${escapeLikeWildcards(trimmed)}%`;
-  const directHit = (
-    branch !== undefined
-      ? db
-          .prepare(`SELECT 1 AS ok FROM effective_files WHERE branch = ? AND path LIKE ? ESCAPE '\\' LIMIT 1`)
-          .get(branch, directPattern)
-      : db
-          .prepare(`SELECT 1 AS ok FROM effective_files WHERE path LIKE ? ESCAPE '\\' LIMIT 1`)
-          .get(directPattern)
-  ) as { ok: number } | undefined;
-  if (directHit?.ok === 1) {
+  if (isAbsoluteLikePath(trimmed) || hasFileMatchingPathPrefix(db, trimmed, branch)) {
     return trimmed;
   }
 
@@ -352,17 +314,7 @@ export function toIndexedPathPrefix(
     // Prefer whichever root candidate actually matches stored effective_files paths
     for (const base of rootCandidates) {
       const candidatePrefix = `${base}/${normalizedRel}${hasTrailingSlash ? '/' : ''}`;
-      const pattern = `${escapeLikeWildcards(candidatePrefix)}%`;
-      const hit = (
-        branch !== undefined
-          ? db
-              .prepare(`SELECT 1 AS ok FROM effective_files WHERE branch = ? AND path LIKE ? ESCAPE '\\' LIMIT 1`)
-              .get(branch, pattern)
-          : db
-              .prepare(`SELECT 1 AS ok FROM effective_files WHERE path LIKE ? ESCAPE '\\' LIMIT 1`)
-              .get(pattern)
-      ) as { ok: number } | undefined;
-      if (hit?.ok === 1) {
+      if (hasFileMatchingPathPrefix(db, candidatePrefix, branch)) {
         return candidatePrefix;
       }
     }

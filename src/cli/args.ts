@@ -180,7 +180,27 @@ const HISTORY_OPTIONS = {
   '--history-all': booleanOption,
 } satisfies Record<string, CliOptionSchema>;
 
-const VALIDATION_OPTIONS = {
+const VALIDATION_THRESHOLD_FLAGS: ReadonlyArray<readonly [
+  cliName: string,
+  policyName: keyof IndexCoverageThresholds,
+  kind: 'count' | 'rate',
+]> = [
+  ['--min-files', 'minFiles', 'count'],
+  ['--min-symbols', 'minSymbols', 'count'],
+  ['--min-call-refs', 'minCallRefs', 'count'],
+  ['--min-type-refs', 'minTypeRefs', 'count'],
+  ['--min-imports', 'minImports', 'count'],
+  ['--min-symbol-coverage', 'minSymbolCoverage', 'rate'],
+  ['--min-call-resolution-rate', 'minCallResolutionRate', 'rate'],
+  ['--min-type-resolution-rate', 'minTypeResolutionRate', 'rate'],
+  ['--min-import-resolution-rate', 'minImportResolutionRate', 'rate'],
+  ['--max-symbol-less-files', 'maxSymbolLessFiles', 'count'],
+  ['--max-invalid-spans', 'maxInvalidSpans', 'count'],
+  ['--max-duplicate-symbols', 'maxDuplicateSymbols', 'count'],
+  ['--max-unresolved-internal-refs', 'maxUnresolvedInternalRefs', 'count'],
+];
+
+const VALIDATION_OPTIONS: Record<string, CliOptionSchema> = {
   '--validation-profile': {
     kind: 'value',
     validate: choices('standard', 'strict', 'migration-grade'),
@@ -190,22 +210,29 @@ const VALIDATION_OPTIONS = {
     validate: choices('standard', 'strict', 'migration-grade'),
   },
   '--required': repeatableValueOption,
-  '--min-files': { kind: 'value', validate: nonNegativeInteger },
-  '--min-symbols': { kind: 'value', validate: nonNegativeInteger },
-  '--min-call-refs': { kind: 'value', validate: nonNegativeInteger },
-  '--min-type-refs': { kind: 'value', validate: nonNegativeInteger },
-  '--min-imports': { kind: 'value', validate: nonNegativeInteger },
-  '--min-symbol-coverage': { kind: 'value', validate: rate },
-  '--min-call-resolution-rate': { kind: 'value', validate: rate },
-  '--min-type-resolution-rate': { kind: 'value', validate: rate },
-  '--min-import-resolution-rate': { kind: 'value', validate: rate },
-  '--max-symbol-less-files': { kind: 'value', validate: nonNegativeInteger },
-  '--max-invalid-spans': { kind: 'value', validate: nonNegativeInteger },
-  '--max-duplicate-symbols': { kind: 'value', validate: nonNegativeInteger },
-  '--max-unresolved-internal-refs': { kind: 'value', validate: nonNegativeInteger },
+  ...Object.fromEntries(
+    VALIDATION_THRESHOLD_FLAGS.map(([cliName, , kind]) => [
+      cliName,
+      { kind: 'value', validate: kind === 'rate' ? rate : nonNegativeInteger },
+    ]),
+  ),
   '--max-baseline-age-seconds': { kind: 'value', validate: nonNegativeInteger },
   '--max-dirty-files': { kind: 'value', validate: nonNegativeInteger },
-} satisfies Record<string, CliOptionSchema>;
+};
+
+const DOCTOR_VALIDATE_SCHEMA: CliCommandSchema = {
+  options: {
+    ...COMMON_OPTIONS,
+    ...WALKER_OPTIONS,
+    ...SCIP_SCOPE_OPTIONS,
+    ...VALIDATION_OPTIONS,
+    '--db': valueOption,
+    '--root': valueOption,
+    '--branch': valueOption,
+    '--max-samples': { kind: 'value', validate: nonNegativeInteger },
+    '--json': booleanOption,
+  },
+};
 
 const PROVIDER_CONFLICTS = [
   ['--lsp', '--no-lsp'],
@@ -298,32 +325,8 @@ const COMMAND_SCHEMAS: Readonly<Record<CliSubcommand, CliCommandSchema>> = {
       '--list': booleanOption,
     },
   },
-  doctor: {
-    options: {
-      ...COMMON_OPTIONS,
-      ...WALKER_OPTIONS,
-      ...SCIP_SCOPE_OPTIONS,
-      ...VALIDATION_OPTIONS,
-      '--db': valueOption,
-      '--root': valueOption,
-      '--branch': valueOption,
-      '--max-samples': { kind: 'value', validate: nonNegativeInteger },
-      '--json': booleanOption,
-    },
-  },
-  validate: {
-    options: {
-      ...COMMON_OPTIONS,
-      ...WALKER_OPTIONS,
-      ...SCIP_SCOPE_OPTIONS,
-      ...VALIDATION_OPTIONS,
-      '--db': valueOption,
-      '--root': valueOption,
-      '--branch': valueOption,
-      '--max-samples': { kind: 'value', validate: nonNegativeInteger },
-      '--json': booleanOption,
-    },
-  },
+  doctor: DOCTOR_VALIDATE_SCHEMA,
+  validate: DOCTOR_VALIDATE_SCHEMA,
   migrate: {
     options: {
       ...COMMON_OPTIONS,
@@ -463,23 +466,48 @@ function hasOption(args: CliArgSource, name: string): boolean {
   return isParsedCliArgs(args) ? args.has(name) : args.includes(name);
 }
 
-export function explicitLspEnabled(args: CliArgSource): boolean | undefined {
-  const enabled = hasOption(args, '--lsp');
-  const disabled = hasOption(args, '--no-lsp');
-  if (enabled && disabled) throw new CliArgumentError('--lsp and --no-lsp cannot be used together');
+function intOption(args: CliArgSource, name: string): number | undefined {
+  return isParsedCliArgs(args) ? args.int(name) : parseOptionalInt(optionValue(args, name), name);
+}
+
+function rateOption(args: CliArgSource, name: string): number | undefined {
+  return isParsedCliArgs(args) ? args.rate(name) : parseOptionalRate(optionValue(args, name), name);
+}
+
+function explicitToggle(args: CliArgSource, onFlag: string, offFlag: string): boolean | undefined {
+  const enabled = hasOption(args, onFlag);
+  const disabled = hasOption(args, offFlag);
+  if (enabled && disabled) throw new CliArgumentError(`${onFlag} and ${offFlag} cannot be used together`);
   return enabled ? true : disabled ? false : undefined;
+}
+
+export function explicitLspEnabled(args: CliArgSource): boolean | undefined {
+  return explicitToggle(args, '--lsp', '--no-lsp');
 }
 
 export function explicitScipEnabled(args: CliArgSource): boolean | undefined {
-  const enabled = hasOption(args, '--scip');
-  const disabled = hasOption(args, '--no-scip');
-  if (enabled && disabled) throw new CliArgumentError('--scip and --no-scip cannot be used together');
-  return enabled ? true : disabled ? false : undefined;
+  return explicitToggle(args, '--scip', '--no-scip');
 }
 
-export function explicitBuildExecutionAllowed(args: CliArgSource): boolean | undefined {
-  if (hasOption(args, '--allow-build-execution')) return true;
-  return undefined;
+/** Shared execution/provider/history/embedding options used by index and refresh commands. */
+export function commonIndexOptionsFromArgs(args: ParsedCliArgs): {
+  execution: IndexExecutionOptions;
+  lsp?: boolean;
+  scip?: boolean;
+  history?: { depth?: number; all?: boolean };
+  embeddingModel?: string;
+} {
+  const lsp = explicitLspEnabled(args);
+  const scip = explicitScipEnabled(args);
+  const history = historyOptionFromArgs(args);
+  const embeddingModel = args.value('--embedding-model');
+  return {
+    execution: executionOptionsFromArgs(args),
+    ...(lsp !== undefined && { lsp }),
+    ...(scip !== undefined && { scip }),
+    ...(history && { history }),
+    ...(embeddingModel && { embeddingModel }),
+  };
 }
 
 export function scipScopeFromArgs(args: CliArgSource): ScipScope | undefined {
@@ -554,41 +582,16 @@ export function validationPolicyFromArgs(
 ): IndexValidationPolicy | undefined {
   const profileRaw = optionValue(args, '--validation-profile') ?? optionValue(args, '--profile');
   const requiredGlobs = [...optionValues(args, '--required')];
-  const numericFlags: Array<[
-    cliName: string,
-    policyName: keyof IndexCoverageThresholds,
-    kind: 'count' | 'rate',
-  ]> = [
-    ['--min-files', 'minFiles', 'count'],
-    ['--min-symbols', 'minSymbols', 'count'],
-    ['--min-call-refs', 'minCallRefs', 'count'],
-    ['--min-type-refs', 'minTypeRefs', 'count'],
-    ['--min-imports', 'minImports', 'count'],
-    ['--min-symbol-coverage', 'minSymbolCoverage', 'rate'],
-    ['--min-call-resolution-rate', 'minCallResolutionRate', 'rate'],
-    ['--min-type-resolution-rate', 'minTypeResolutionRate', 'rate'],
-    ['--min-import-resolution-rate', 'minImportResolutionRate', 'rate'],
-    ['--max-symbol-less-files', 'maxSymbolLessFiles', 'count'],
-    ['--max-invalid-spans', 'maxInvalidSpans', 'count'],
-    ['--max-duplicate-symbols', 'maxDuplicateSymbols', 'count'],
-    ['--max-unresolved-internal-refs', 'maxUnresolvedInternalRefs', 'count'],
-  ];
   const thresholds: IndexCoverageThresholds = {};
   let hasNumericFlag = false;
-  for (const [cliName, policyName, kind] of numericFlags) {
-    const parsed = kind === 'rate'
-      ? (isParsedCliArgs(args) ? args.rate(cliName) : parseOptionalRate(optionValue(args, cliName), cliName))
-      : (isParsedCliArgs(args) ? args.int(cliName) : parseOptionalInt(optionValue(args, cliName), cliName));
+  for (const [cliName, policyName, kind] of VALIDATION_THRESHOLD_FLAGS) {
+    const parsed = kind === 'rate' ? rateOption(args, cliName) : intOption(args, cliName);
     if (parsed === undefined) continue;
     thresholds[policyName] = parsed;
     hasNumericFlag = true;
   }
-  const maxBaselineAgeSeconds = isParsedCliArgs(args)
-    ? args.int('--max-baseline-age-seconds')
-    : parseOptionalInt(optionValue(args, '--max-baseline-age-seconds'), '--max-baseline-age-seconds');
-  const maxDirtyFiles = isParsedCliArgs(args)
-    ? args.int('--max-dirty-files')
-    : parseOptionalInt(optionValue(args, '--max-dirty-files'), '--max-dirty-files');
+  const maxBaselineAgeSeconds = intOption(args, '--max-baseline-age-seconds');
+  const maxDirtyFiles = intOption(args, '--max-dirty-files');
   const requested = options.always === true
     || profileRaw !== undefined
     || requiredGlobs.length > 0

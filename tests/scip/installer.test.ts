@@ -1,7 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import {
   getSpecsForLanguage,
-  getSpecForCommand,
   buildInstallSpecs,
   installScipIndexer,
   installAllMissing,
@@ -80,20 +79,6 @@ describe('getSpecsForLanguage', () => {
   it('returns empty for unsupported language', () => {
     const specs = getSpecsForLanguage('brainfuck');
     expect(specs).toEqual([]);
-  });
-});
-
-// ─── getSpecForCommand ────────────────────────────────────────────────────────
-
-describe('getSpecForCommand', () => {
-  it('finds spec by command name', () => {
-    const spec = getSpecForCommand('scip-typescript');
-    expect(spec).toBeDefined();
-    expect(spec!.command).toBe('scip-typescript');
-  });
-
-  it('returns undefined for unknown command', () => {
-    expect(getSpecForCommand('not-a-real-command')).toBeUndefined();
   });
 });
 

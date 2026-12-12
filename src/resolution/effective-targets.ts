@@ -56,47 +56,15 @@ export function reconcileEffectiveTargets(
     params,
   );
 
-  const symbolRefsInvalidated = db.prepare(
-    `UPDATE symbol_refs
-        SET callee_id = NULL,
-            resolution_method = 'unresolved'
-      WHERE id IN (
-        SELECT edge.id
-          FROM effective_symbol_refs edge
-          JOIN effective_files source_file ON source_file.id = edge.file_id
-          LEFT JOIN effective_symbols target ON target.id = edge.callee_id
-         WHERE edge.callee_id IS NOT NULL
-           AND target.id IS NULL${branchClause}
-      )`,
-  ).run(...params).changes;
-
-  const typeRefsInvalidated = db.prepare(
-    `UPDATE type_refs
-        SET type_id = NULL,
-            resolution_method = 'unresolved'
-      WHERE id IN (
-        SELECT edge.id
-          FROM effective_type_refs edge
-          JOIN effective_files source_file ON source_file.id = edge.file_id
-          LEFT JOIN effective_symbols target ON target.id = edge.type_id
-         WHERE edge.type_id IS NOT NULL
-           AND target.id IS NULL${branchClause}
-      )`,
-  ).run(...params).changes;
-
-  const relationshipsInvalidated = db.prepare(
-    `UPDATE symbol_relationships
-        SET target_symbol_id = NULL,
-            resolution_method = 'unresolved'
-      WHERE id IN (
-        SELECT edge.id
-          FROM effective_symbol_relationships edge
-          JOIN effective_files source_file ON source_file.id = edge.file_id
-          LEFT JOIN effective_symbols target ON target.id = edge.target_symbol_id
-         WHERE edge.target_symbol_id IS NOT NULL
-           AND target.id IS NULL${branchClause}
-      )`,
-  ).run(...params).changes;
+  const symbolRefsInvalidated = invalidateStaleTargets(
+    db, 'symbol_refs', 'effective_symbol_refs', 'callee_id', branchClause, params,
+  );
+  const typeRefsInvalidated = invalidateStaleTargets(
+    db, 'type_refs', 'effective_type_refs', 'type_id', branchClause, params,
+  );
+  const relationshipsInvalidated = invalidateStaleTargets(
+    db, 'symbol_relationships', 'effective_symbol_relationships', 'target_symbol_id', branchClause, params,
+  );
 
   const importRows = db.prepare(
     `SELECT edge.id,
@@ -138,6 +106,29 @@ export function reconcileEffectiveTargets(
     importsRemapped,
     importsInvalidated,
   };
+}
+
+function invalidateStaleTargets(
+  db: Database.Database,
+  table: string,
+  effectiveTable: string,
+  targetColumn: string,
+  branchClause: string,
+  params: readonly string[],
+): number {
+  return db.prepare(
+    `UPDATE ${table}
+        SET ${targetColumn} = NULL,
+            resolution_method = 'unresolved'
+      WHERE id IN (
+        SELECT edge.id
+          FROM ${effectiveTable} edge
+          JOIN effective_files source_file ON source_file.id = edge.file_id
+          LEFT JOIN effective_symbols target ON target.id = edge.${targetColumn}
+         WHERE edge.${targetColumn} IS NOT NULL
+           AND target.id IS NULL${branchClause}
+      )`,
+  ).run(...params).changes;
 }
 
 function requeueReturnedTarget(

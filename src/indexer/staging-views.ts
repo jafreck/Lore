@@ -1,15 +1,8 @@
-import type { Database } from '../db/schema.js';
-
-const STAGING_VIEWS = [
-  'effective_symbol_metrics',
-  'effective_file_imports',
-  'effective_annotations',
-  'effective_symbol_relationships',
-  'effective_type_refs',
-  'effective_symbol_refs',
-  'effective_symbols',
-  'effective_files',
-] as const;
+import {
+  buildDependentEffectiveViewsSql,
+  EFFECTIVE_VIEW_NAMES,
+  type Database,
+} from '../db/schema.js';
 
 /**
  * Shadow the persistent effective views on one connection with a hidden
@@ -34,39 +27,13 @@ export function installStagingEffectiveViews(
        AND f.layer = 'baseline'
        AND f.generation = ${generation};
 
-    CREATE TEMP VIEW effective_symbols AS
-    SELECT s.* FROM main.symbols s
-    JOIN effective_files f ON f.id = s.file_id;
-
-    CREATE TEMP VIEW effective_symbol_refs AS
-    SELECT edge.* FROM main.symbol_refs edge
-    JOIN effective_files f ON f.id = edge.file_id;
-
-    CREATE TEMP VIEW effective_type_refs AS
-    SELECT edge.* FROM main.type_refs edge
-    JOIN effective_files f ON f.id = edge.file_id;
-
-    CREATE TEMP VIEW effective_symbol_relationships AS
-    SELECT edge.* FROM main.symbol_relationships edge
-    JOIN effective_files f ON f.id = edge.file_id;
-
-    CREATE TEMP VIEW effective_annotations AS
-    SELECT annotation.* FROM main.annotations annotation
-    JOIN effective_files f ON f.id = annotation.file_id;
-
-    CREATE TEMP VIEW effective_file_imports AS
-    SELECT imported.* FROM main.file_imports imported
-    JOIN effective_files f ON f.id = imported.file_id;
-
-    CREATE TEMP VIEW effective_symbol_metrics AS
-    SELECT metric.* FROM main.symbol_metrics metric
-    JOIN effective_symbols symbol ON symbol.id = metric.symbol_id;
+    ${buildDependentEffectiveViewsSql(true)}
   `);
 }
 
 /** Remove connection-local staging views so persistent promotion is observed. */
 export function dropStagingEffectiveViews(db: Database.Database): void {
-  for (const view of STAGING_VIEWS) {
+  for (const view of EFFECTIVE_VIEW_NAMES) {
     db.exec(`DROP VIEW IF EXISTS temp.${view}`);
   }
 }

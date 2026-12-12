@@ -206,10 +206,10 @@ export function readDuplicatePaths(
   db: Database.Database,
   branch: string | undefined,
 ): Array<{ path: string; branch: string; count: number }> {
-  const sql = `SELECT path, branch, COUNT(*) AS count FROM effective_files
+  const params = branch !== undefined ? [branch] : [];
+  return db.prepare(`SELECT path, branch, COUNT(*) AS count FROM effective_files
     ${branch !== undefined ? 'WHERE branch = ?' : ''}
-    GROUP BY path, branch HAVING COUNT(*) > 1 ORDER BY count DESC, path`;
-  return (branch !== undefined ? db.prepare(sql).all(branch) : db.prepare(sql).all()) as Array<{
+    GROUP BY path, branch HAVING COUNT(*) > 1 ORDER BY count DESC, path`).all(...params) as Array<{
     path: string; branch: string; count: number;
   }>;
 }
@@ -218,7 +218,8 @@ export function readDuplicateSymbols(
   db: Database.Database,
   branch: string | undefined,
 ): DuplicateSymbolRow[] {
-  const sql = `
+  const params = branch !== undefined ? [branch] : [];
+  return db.prepare(`
     SELECT s.file_id, s.name, s.kind, s.start_line, s.start_character, COUNT(*) AS count
     FROM effective_symbols s JOIN effective_files f ON f.id = s.file_id
     ${branch !== undefined ? 'WHERE f.branch = ?' : ''}
@@ -227,52 +228,63 @@ export function readDuplicateSymbols(
              COALESCE(s.selection_line, -1), COALESCE(s.selection_character, -1),
              COALESCE(s.signature, ''), COALESCE(s.parent_symbol_id, -1)
     HAVING COUNT(*) > 1
-    ORDER BY count DESC, s.file_id, s.start_line`;
-  return (branch !== undefined ? db.prepare(sql).all(branch) : db.prepare(sql).all()) as DuplicateSymbolRow[];
+    ORDER BY count DESC, s.file_id, s.start_line`).all(...params) as DuplicateSymbolRow[];
 }
+
+const RESOLUTION_ENTITY_SPECS = [
+  {
+    entity: 'call',
+    table: 'effective_symbol_refs',
+    targetTable: 'effective_symbols',
+    targetCol: 'callee_id',
+    extraWhere: 'r.file_id IS NOT NULL',
+    resolvedExpr: 'target.id IS NOT NULL',
+    externalExpr: "r.resolution_method = 'external_definition'",
+  },
+  {
+    entity: 'type',
+    table: 'effective_type_refs',
+    targetTable: 'effective_symbols',
+    targetCol: 'type_id',
+    extraWhere: '1 = 1',
+    resolvedExpr: 'target.id IS NOT NULL',
+    externalExpr: "r.resolution_method = 'external_definition'",
+  },
+  {
+    entity: 'relationship',
+    table: 'effective_symbol_relationships',
+    targetTable: 'effective_symbols',
+    targetCol: 'target_symbol_id',
+    extraWhere: '1 = 1',
+    resolvedExpr: 'target.id IS NOT NULL',
+    externalExpr: "r.resolution_method = 'external_definition'",
+  },
+  {
+    entity: 'import',
+    table: 'effective_file_imports',
+    targetTable: 'effective_files',
+    targetCol: 'resolved_id',
+    extraWhere: '1 = 1',
+    resolvedExpr: "target.id IS NOT NULL OR r.resolution_method IN ('external_dependency', 'external_definition')",
+    externalExpr: "r.resolution_method IN ('external_dependency', 'external_definition')",
+  },
+] as const;
 
 export function readResolutionMethods(
   db: Database.Database,
   branch: string | undefined,
 ): ResolutionMethodRow[] {
   const branchAnd = branch !== undefined ? 'AND f.branch = ?' : '';
-  const params = branch !== undefined ? [branch, branch, branch, branch] : [];
-  return db.prepare(`
-    SELECT 'call' AS entity, r.file_id, r.resolution_method AS method, COUNT(*) AS count,
-          SUM(CASE WHEN target.id IS NOT NULL THEN 1 ELSE 0 END) AS resolved,
-           SUM(CASE WHEN r.resolution_method = 'external_definition' THEN 1 ELSE 0 END) AS external
-    FROM effective_symbol_refs r JOIN effective_files f ON f.id = r.file_id
-        LEFT JOIN effective_symbols target ON target.id = r.callee_id
-    WHERE r.file_id IS NOT NULL ${branchAnd}
-    GROUP BY r.file_id, r.resolution_method
-    UNION ALL
-    SELECT 'type', r.file_id, r.resolution_method, COUNT(*),
-          SUM(CASE WHEN target.id IS NOT NULL THEN 1 ELSE 0 END),
-           SUM(CASE WHEN r.resolution_method = 'external_definition' THEN 1 ELSE 0 END)
-    FROM effective_type_refs r JOIN effective_files f ON f.id = r.file_id
-        LEFT JOIN effective_symbols target ON target.id = r.type_id
-    WHERE 1 = 1 ${branchAnd}
-    GROUP BY r.file_id, r.resolution_method
-    UNION ALL
-    SELECT 'relationship', r.file_id, r.resolution_method, COUNT(*),
-          SUM(CASE WHEN target.id IS NOT NULL THEN 1 ELSE 0 END),
-           SUM(CASE WHEN r.resolution_method = 'external_definition' THEN 1 ELSE 0 END)
-    FROM effective_symbol_relationships r JOIN effective_files f ON f.id = r.file_id
-        LEFT JOIN effective_symbols target ON target.id = r.target_symbol_id
-    WHERE 1 = 1 ${branchAnd}
-    GROUP BY r.file_id, r.resolution_method
-    UNION ALL
-    SELECT 'import', r.file_id, r.resolution_method, COUNT(*),
-          SUM(CASE WHEN target.id IS NOT NULL
-                          OR r.resolution_method IN ('external_dependency', 'external_definition')
-                    THEN 1 ELSE 0 END),
-           SUM(CASE WHEN r.resolution_method IN ('external_dependency', 'external_definition')
-                    THEN 1 ELSE 0 END)
-    FROM effective_file_imports r JOIN effective_files f ON f.id = r.file_id
-    LEFT JOIN effective_files target ON target.id = r.resolved_id
-    WHERE 1 = 1 ${branchAnd}
-    GROUP BY r.file_id, r.resolution_method
-  `).all(...params) as ResolutionMethodRow[];
+  const params = branch !== undefined ? RESOLUTION_ENTITY_SPECS.map(() => branch) : [];
+  const unionSql = RESOLUTION_ENTITY_SPECS.map((spec) => `
+    SELECT '${spec.entity}' AS entity, r.file_id, r.resolution_method AS method, COUNT(*) AS count,
+           SUM(CASE WHEN ${spec.resolvedExpr} THEN 1 ELSE 0 END) AS resolved,
+           SUM(CASE WHEN ${spec.externalExpr} THEN 1 ELSE 0 END) AS external
+    FROM ${spec.table} r JOIN effective_files f ON f.id = r.file_id
+    LEFT JOIN ${spec.targetTable} target ON target.id = r.${spec.targetCol}
+    WHERE ${spec.extraWhere} ${branchAnd}
+    GROUP BY r.file_id, r.resolution_method`).join('\n    UNION ALL');
+  return db.prepare(unionSql).all(...params) as ResolutionMethodRow[];
 }
 
 const CASE_INSENSITIVE_LANGUAGES = new Set([
@@ -308,12 +320,61 @@ const TYPE_SYMBOL_KINDS_SQL = [
   'union',
 ].map((kind) => `'${kind}'`).join(', ');
 
+const INTERNAL_UNRESOLVED_SPECS = [
+  {
+    entity: 'call',
+    table: 'effective_symbol_refs',
+    targetIdCol: 'callee_id',
+    outputNameCol: 'callee_name',
+    matchNameCol: 'callee_name',
+    exactNamesCte: 'internal_symbol_names_exact',
+    lowerNamesCte: 'internal_symbol_names_lower',
+  },
+  {
+    entity: 'type',
+    table: 'effective_type_refs',
+    targetIdCol: 'type_id',
+    outputNameCol: 'type_name',
+    matchNameCol: 'type_name_bare',
+    exactNamesCte: 'internal_type_names_exact',
+    lowerNamesCte: 'internal_type_names_lower',
+  },
+  {
+    entity: 'relationship',
+    table: 'effective_symbol_relationships',
+    targetIdCol: 'target_symbol_id',
+    outputNameCol: 'target_symbol_name',
+    matchNameCol: 'target_symbol_name',
+    exactNamesCte: 'internal_symbol_names_exact',
+    lowerNamesCte: 'internal_symbol_names_lower',
+  },
+] as const;
+
 export function readInternalUnresolved(
   db: Database.Database,
   branch: string | undefined,
 ): InternalUnresolvedRow[] {
   const branchWhere = branch !== undefined ? 'WHERE branch = ?' : '';
   const params = branch !== undefined ? [branch] : [];
+  const defPathExists = `r.definition_path IS NOT NULL AND EXISTS (
+    SELECT 1 FROM scoped_files candidate_file WHERE candidate_file.path = r.definition_path
+  )`;
+  const unionSql = INTERNAL_UNRESOLVED_SPECS.map((spec) => `
+    SELECT '${spec.entity}' AS entity, r.id, r.file_id, r.${spec.outputNameCol} AS target,
+           CASE WHEN ${defPathExists} THEN 'indexed-definition-path' ELSE 'indexed-symbol-name' END AS reason
+    FROM ${spec.table} r JOIN scoped_files f ON f.id = r.file_id
+    LEFT JOIN effective_symbols target_symbol ON target_symbol.id = r.${spec.targetIdCol}
+    WHERE target_symbol.id IS NULL AND r.resolution_method != 'external_definition'
+      AND ((${defPathExists}) OR (
+             f.language IN (${CASE_INSENSITIVE_LANG_SQL}) AND EXISTS (
+               SELECT 1 FROM ${spec.lowerNamesCte} WHERE lower_name = lower(r.${spec.matchNameCol})
+             )
+           ) OR (
+             f.language NOT IN (${CASE_INSENSITIVE_LANG_SQL}) AND EXISTS (
+               SELECT 1 FROM ${spec.exactNamesCte} WHERE name = r.${spec.matchNameCol}
+             )
+           ))`).join('\n    UNION ALL');
+
   return db.prepare(`
     WITH scoped_files AS MATERIALIZED (
       SELECT id, path, lower(language) AS language FROM effective_files ${branchWhere}
@@ -329,74 +390,7 @@ export function readInternalUnresolved(
     ), internal_type_names_lower AS MATERIALIZED (
       SELECT DISTINCT lower_name FROM internal_symbols WHERE kind IN (${TYPE_SYMBOL_KINDS_SQL})
     )
-    SELECT 'call' AS entity, r.id, r.file_id, r.callee_name AS target,
-           CASE WHEN r.definition_path IS NOT NULL AND EXISTS (
-             SELECT 1 FROM scoped_files candidate_file
-             WHERE candidate_file.path = r.definition_path
-           ) THEN 'indexed-definition-path' ELSE 'indexed-symbol-name' END AS reason
-    FROM effective_symbol_refs r JOIN scoped_files f ON f.id = r.file_id
-    LEFT JOIN effective_symbols target_symbol ON target_symbol.id = r.callee_id
-    WHERE target_symbol.id IS NULL AND r.resolution_method != 'external_definition'
-      AND ((r.definition_path IS NOT NULL AND EXISTS (
-             SELECT 1 FROM scoped_files candidate_file
-             WHERE candidate_file.path = r.definition_path
-           )) OR (
-             f.language IN (${CASE_INSENSITIVE_LANG_SQL}) AND EXISTS (
-               SELECT 1 FROM internal_symbol_names_lower
-               WHERE lower_name = lower(r.callee_name)
-             )
-           ) OR (
-             f.language NOT IN (${CASE_INSENSITIVE_LANG_SQL}) AND EXISTS (
-               SELECT 1 FROM internal_symbol_names_exact
-               WHERE name = r.callee_name
-             )
-           ))
-    UNION ALL
-    SELECT 'type', r.id, r.file_id, r.type_name,
-           CASE WHEN r.definition_path IS NOT NULL AND EXISTS (
-             SELECT 1 FROM scoped_files candidate_file
-             WHERE candidate_file.path = r.definition_path
-           ) THEN 'indexed-definition-path' ELSE 'indexed-symbol-name' END
-    FROM effective_type_refs r JOIN scoped_files f ON f.id = r.file_id
-    LEFT JOIN effective_symbols target_symbol ON target_symbol.id = r.type_id
-    WHERE target_symbol.id IS NULL AND r.resolution_method != 'external_definition'
-      AND ((r.definition_path IS NOT NULL AND EXISTS (
-             SELECT 1 FROM scoped_files candidate_file
-             WHERE candidate_file.path = r.definition_path
-           )) OR (
-             f.language IN (${CASE_INSENSITIVE_LANG_SQL}) AND EXISTS (
-               SELECT 1 FROM internal_type_names_lower
-               WHERE lower_name = lower(r.type_name_bare)
-             )
-           ) OR (
-             f.language NOT IN (${CASE_INSENSITIVE_LANG_SQL}) AND EXISTS (
-               SELECT 1 FROM internal_type_names_exact
-               WHERE name = r.type_name_bare
-             )
-           ))
-    UNION ALL
-    SELECT 'relationship', r.id, r.file_id, r.target_symbol_name,
-           CASE WHEN r.definition_path IS NOT NULL AND EXISTS (
-             SELECT 1 FROM scoped_files candidate_file
-             WHERE candidate_file.path = r.definition_path
-           ) THEN 'indexed-definition-path' ELSE 'indexed-symbol-name' END
-    FROM effective_symbol_relationships r JOIN scoped_files f ON f.id = r.file_id
-    LEFT JOIN effective_symbols target_symbol ON target_symbol.id = r.target_symbol_id
-    WHERE target_symbol.id IS NULL AND r.resolution_method != 'external_definition'
-      AND ((r.definition_path IS NOT NULL AND EXISTS (
-             SELECT 1 FROM scoped_files candidate_file
-             WHERE candidate_file.path = r.definition_path
-           )) OR (
-             f.language IN (${CASE_INSENSITIVE_LANG_SQL}) AND EXISTS (
-               SELECT 1 FROM internal_symbol_names_lower
-               WHERE lower_name = lower(r.target_symbol_name)
-             )
-           ) OR (
-             f.language NOT IN (${CASE_INSENSITIVE_LANG_SQL}) AND EXISTS (
-               SELECT 1 FROM internal_symbol_names_exact
-               WHERE name = r.target_symbol_name
-             )
-           ))
+    ${unionSql}
     ORDER BY 1, 3, 2
   `).all(...params) as InternalUnresolvedRow[];
 }
@@ -458,16 +452,8 @@ export function readProvenance(
     },
   } satisfies IndexHealthReport['provenance'];
 
-  const branchClause = branch !== undefined ? 'WHERE branch = ?' : '';
-  const latestRaw = (branch !== undefined
-    ? db.prepare(`SELECT * FROM index_runs ${branchClause} ORDER BY started_at DESC, rowid DESC LIMIT 1`).get(branch)
-    : db.prepare('SELECT * FROM index_runs ORDER BY started_at DESC, rowid DESC LIMIT 1').get()) as IndexRunDbRow | undefined;
-  const baselineWhere = branch !== undefined
-    ? "WHERE branch = ? AND layer = 'baseline'"
-    : "WHERE layer = 'baseline'";
-  const baselineRaw = (branch !== undefined
-    ? db.prepare(`SELECT * FROM index_runs ${baselineWhere} ORDER BY started_at DESC, rowid DESC LIMIT 1`).get(branch)
-    : db.prepare(`SELECT * FROM index_runs ${baselineWhere} ORDER BY started_at DESC, rowid DESC LIMIT 1`).get()) as IndexRunDbRow | undefined;
+  const latestRaw = readLatestIndexRun(db, branch);
+  const baselineRaw = readLatestIndexRun(db, branch, 'baseline');
   const runIds = [...new Set([latestRaw?.id, baselineRaw?.id].filter((id): id is string => Boolean(id)))];
   if (runIds.length === 0) return empty;
   const placeholders = runIds.map(() => '?').join(', ');
@@ -770,6 +756,27 @@ function readPromotedGeneration(
     'SELECT generation FROM baseline_generations WHERE branch = ?',
   ).get(branch) as { generation: number } | undefined;
   return row?.generation ?? null;
+}
+
+function readLatestIndexRun(
+  db: Database.Database,
+  branch: string | undefined,
+  layer?: string,
+): IndexRunDbRow | undefined {
+  const conditions: string[] = [];
+  const params: string[] = [];
+  if (branch !== undefined) {
+    conditions.push('branch = ?');
+    params.push(branch);
+  }
+  if (layer !== undefined) {
+    conditions.push('layer = ?');
+    params.push(layer);
+  }
+  const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  return db
+    .prepare(`SELECT * FROM index_runs ${where} ORDER BY started_at DESC, rowid DESC LIMIT 1`)
+    .get(...params) as IndexRunDbRow | undefined;
 }
 
 interface IndexRunDbRow {

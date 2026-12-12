@@ -13,6 +13,7 @@
 
 import { z } from 'zod';
 import type { Database } from '../../db/read-only.js';
+import { clampInt } from '../../db/queries/helpers.js';
 import { storageLineToPresentation } from '../../source-coordinates.js';
 import { resolveUniqueSymbol } from '../path-resolution.js';
 
@@ -166,32 +167,23 @@ function getSymbolsWithSource(
 
 /** Get outbound call edges for a symbol, optionally scoped to a branch. */
 function getCallees(db: Database.Database, callerId: number, branch?: string): CalleeEdge[] {
-  if (branch !== undefined) {
-    return db
-      .prepare(
-        `SELECT edge.callee_id, edge.callee_name, edge.call_line, edge.resolution_method
-           FROM effective_symbol_refs edge
-           JOIN effective_symbols caller ON caller.id = edge.caller_id
-           JOIN effective_files f_caller ON f_caller.id = caller.file_id
-           JOIN effective_symbols target ON target.id = edge.callee_id
-           JOIN effective_files f_target ON f_target.id = target.file_id
-          WHERE edge.caller_id = ?
-            AND edge.callee_id IS NOT NULL
-            AND f_caller.branch = ?
-            AND f_target.branch = ?
-          ORDER BY edge.call_line ASC`,
-      )
-      .all(callerId, branch, branch) as CalleeEdge[];
-  }
+  const branchJoins = branch !== undefined
+    ? `JOIN effective_symbols caller ON caller.id = edge.caller_id
+       JOIN effective_files f_caller ON f_caller.id = caller.file_id
+       JOIN effective_files f_target ON f_target.id = target.file_id`
+    : '';
+  const branchCond = branch !== undefined ? 'AND f_caller.branch = ? AND f_target.branch = ?' : '';
+  const params: Array<string | number> = branch !== undefined ? [callerId, branch, branch] : [callerId];
   return db
     .prepare(
-      `SELECT callee_id, callee_name, call_line, resolution_method
+      `SELECT edge.callee_id, edge.callee_name, edge.call_line, edge.resolution_method
          FROM effective_symbol_refs edge
          JOIN effective_symbols target ON target.id = edge.callee_id
-        WHERE caller_id = ? AND callee_id IS NOT NULL
-        ORDER BY call_line ASC`,
+         ${branchJoins}
+        WHERE edge.caller_id = ? AND edge.callee_id IS NOT NULL ${branchCond}
+        ORDER BY edge.call_line ASC`,
     )
-    .all(callerId) as CalleeEdge[];
+    .all(...params) as CalleeEdge[];
 }
 
 /** Extract source lines for a symbol, applying truncation. */
@@ -388,8 +380,8 @@ const DEFAULT_MAX_NODES = 50;
 const MAX_ALLOWED_NODES = 200;
 
 export function handler(db: Database.Database, args: TraceArgs): TraceResult {
-  const maxDepth = Math.max(1, Math.min(args.depth ?? 5, 10));
-  const maxNodes = Math.max(1, Math.min(Math.floor(args.max_nodes ?? DEFAULT_MAX_NODES), MAX_ALLOWED_NODES));
+  const maxDepth = clampInt(args.depth, 5, 1, 10);
+  const maxNodes = clampInt(args.max_nodes, DEFAULT_MAX_NODES, 1, MAX_ALLOWED_NODES);
   const maxLines = args.max_source_lines ?? 50;
 
   // Resolve entry point

@@ -8,6 +8,7 @@ import { z } from 'zod';
 import type { Database } from '../../db/read-only.js';
 import { clampLimit } from '../../db/queries/helpers.js';
 import {
+  enrichCommitsWithContext,
   getCommitBySha,
   listRecentCommits,
   listCommitsByFile,
@@ -15,9 +16,7 @@ import {
   listCommitsByRef,
   hasCommitEmbeddings,
   listCommitsBySemanticQuery,
-  type CommitRow,
-  type CommitFileRow,
-  type CommitRefRow,
+  type CommitEnrichmentOptions,
   type CommitWithFiles,
 } from '../../db/queries/commits.js';
 import type { EmbeddingProvider } from '../../embeddings/embedder.js';
@@ -60,12 +59,7 @@ export const toolDef = {
 
 export type HistoryArgs = z.infer<z.ZodObject<typeof inputSchema>>;
 
-export type { CommitWithFiles };
-
-export interface CommitEnrichmentOptions {
-  includeFiles?: boolean;
-  includeRefs?: boolean;
-}
+export { enrichCommitsWithContext, type CommitEnrichmentOptions, type CommitWithFiles };
 
 export interface HistoryResult {
   mode: string;
@@ -76,72 +70,6 @@ export interface HistoryResult {
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 200;
-
-/** Batch-fetch files for multiple commits in a single query, grouped by SHA. */
-function batchListCommitFiles(
-  db: Database.Database,
-  shas: string[],
-): Map<string, CommitFileRow[]> {
-  if (shas.length === 0) return new Map();
-  const placeholders = shas.map(() => '?').join(', ');
-  const rows = db
-    .prepare(`SELECT * FROM commit_files WHERE commit_sha IN (${placeholders})`)
-    .all(...shas) as CommitFileRow[];
-  const grouped = new Map<string, CommitFileRow[]>();
-  for (const row of rows) {
-    let arr = grouped.get(row.commit_sha);
-    if (!arr) {
-      arr = [];
-      grouped.set(row.commit_sha, arr);
-    }
-    arr.push(row);
-  }
-  return grouped;
-}
-
-/** Batch-fetch refs for multiple commits in a single query, grouped by SHA. */
-function batchListCommitRefs(
-  db: Database.Database,
-  shas: string[],
-): Map<string, CommitRefRow[]> {
-  if (shas.length === 0) return new Map();
-  const placeholders = shas.map(() => '?').join(', ');
-  const rows = db
-    .prepare(
-      `SELECT * FROM commit_refs WHERE commit_sha IN (${placeholders}) ORDER BY ref_type ASC, ref_name ASC`,
-    )
-    .all(...shas) as CommitRefRow[];
-  const grouped = new Map<string, CommitRefRow[]>();
-  for (const row of rows) {
-    let arr = grouped.get(row.commit_sha);
-    if (!arr) {
-      arr = [];
-      grouped.set(row.commit_sha, arr);
-    }
-    arr.push(row);
-  }
-  return grouped;
-}
-
-/** Enrich commit rows with touched files and refs metadata. */
-export function enrichCommitsWithContext(
-  db: Database.Database,
-  commits: CommitRow[],
-  options: CommitEnrichmentOptions = {},
-): CommitWithFiles[] {
-  const includeFiles = options.includeFiles ?? true;
-  const includeRefs = options.includeRefs ?? true;
-
-  const shas = commits.map((c) => c.sha);
-  const filesMap = includeFiles ? batchListCommitFiles(db, shas) : undefined;
-  const refsMap = includeRefs ? batchListCommitRefs(db, shas) : undefined;
-
-  return commits.map((commit) => ({
-    ...commit,
-    ...(filesMap ? { files: filesMap.get(commit.sha) ?? [] } : {}),
-    ...(refsMap ? { refs: refsMap.get(commit.sha) ?? [] } : {}),
-  }));
-}
 
 /** Handle a lore_history tool invocation against the open read-only database. */
 export async function handler(

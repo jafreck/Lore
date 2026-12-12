@@ -111,6 +111,44 @@ function resolveSymbolBounds(
   return match;
 }
 
+function formatContainingSymbol(
+  sym: {
+    id: number;
+    name: string;
+    kind: string;
+    start_line: number;
+    end_line: number;
+    signature?: string | null;
+    doc_comment?: string | null;
+  },
+): SnippetContainingSymbol {
+  return {
+    id: sym.id,
+    name: sym.name,
+    kind: sym.kind,
+    start_line: sym.start_line,
+    end_line: sym.end_line,
+    ...(sym.signature != null ? { signature: sym.signature } : {}),
+    ...(sym.doc_comment != null ? { doc_comment: sym.doc_comment } : {}),
+  };
+}
+
+function sliceIndexedSource(
+  raw: string,
+  requestedStart: number,
+  requestedEnd: number,
+): { startLine: number; endLine: number; text: string } {
+  const lines = raw.split('\n');
+  const lineCount = lines.length;
+  const startLine = Math.min(lineCount, Math.max(1, Math.floor(requestedStart)));
+  const endLine = Math.min(lineCount, Math.max(startLine, Math.floor(requestedEnd)));
+  return {
+    startLine,
+    endLine,
+    text: lines.slice(presentationLineToStorage(startLine), endLine).join('\n'),
+  };
+}
+
 function findContainingSymbol(
   db: Database.Database,
   fileId: number,
@@ -133,15 +171,11 @@ function findContainingSymbol(
       presentationLineToStorage(endLine),
     ) as SnippetContainingSymbol | undefined;
   return symbol
-    ? {
-        id: symbol.id,
-        name: symbol.name,
-        kind: symbol.kind,
+    ? formatContainingSymbol({
+        ...symbol,
         start_line: storageLineToPresentation(symbol.start_line),
         end_line: storageLineToPresentation(symbol.end_line),
-        ...(symbol.signature !== null && symbol.signature !== undefined ? { signature: symbol.signature } : {}),
-        ...(symbol.doc_comment !== null && symbol.doc_comment !== undefined ? { doc_comment: symbol.doc_comment } : {}),
-      }
+      })
     : undefined;
 }
 
@@ -152,33 +186,17 @@ export function handler(db: Database.Database, args: SnippetArgs): SnippetResult
       throw new Error('Provide either `symbol_id`, `symbol`, or `start_line`/`end_line`, not a combination.');
     }
     const sym = getSymbolById(db, args.symbol_id);
-    if (!sym) {
-      throw new Error(`Symbol not found in index: id=${args.symbol_id}`);
-    }
+    if (!sym) throw new Error(`Symbol not found in index: id=${args.symbol_id}`);
     const fileRow = getFileById(db, sym.file_id, args.branch);
-    if (!fileRow) {
-      throw new Error(`File not found in index for symbol id=${args.symbol_id}`);
-    }
+    if (!fileRow) throw new Error(`File not found in index for symbol id=${args.symbol_id}`);
     const raw = getIndexedSource(db, fileRow.id, fileRow.path);
-    const lines = raw.split('\n');
-    const lineCount = lines.length;
-    const startLine = Math.min(lineCount, Math.max(1, Math.floor(sym.start_line)));
-    const endLine = Math.min(lineCount, Math.max(startLine, Math.floor(sym.end_line)));
-    const text = lines.slice(presentationLineToStorage(startLine), endLine).join('\n');
+    const { startLine, endLine, text } = sliceIndexedSource(raw, sym.start_line, sym.end_line);
     return {
       path: fileRow.path,
       start_line: startLine,
       end_line: endLine,
       text,
-      containing_symbol: {
-        id: sym.id,
-        name: sym.name,
-        kind: sym.kind,
-        start_line: startLine,
-        end_line: endLine,
-        ...(sym.signature !== null ? { signature: sym.signature } : {}),
-        ...(sym.doc_comment !== null ? { doc_comment: sym.doc_comment } : {}),
-      },
+      containing_symbol: formatContainingSymbol({ ...sym, start_line: startLine, end_line: endLine }),
     };
   }
 
@@ -197,43 +215,24 @@ export function handler(db: Database.Database, args: SnippetArgs): SnippetResult
   }
 
   const raw = getIndexedSource(db, fileRow.id, fileRow.path);
-  const lines = raw.split('\n');
-  const lineCount = lines.length;
-
-  let startLine: number;
-  let endLine: number;
+  let requestedStart = args.start_line ?? 1;
+  let requestedEnd = args.end_line ?? Number.MAX_SAFE_INTEGER;
 
   if (args.symbol !== undefined) {
     const symbolName = args.symbol.trim();
-    if (symbolName.length === 0) {
-      throw new Error('`symbol` must be a non-empty string.');
-    }
+    if (symbolName.length === 0) throw new Error('`symbol` must be a non-empty string.');
     const bounds = resolveSymbolBounds(db, fileRow.id, fileRow.path, symbolName);
-    startLine = Math.min(
-      lineCount,
-      Math.max(1, storageLineToPresentation(Math.floor(bounds.start_line))),
-    );
-    endLine = Math.min(
-      lineCount,
-      Math.max(startLine, storageLineToPresentation(Math.floor(bounds.end_line))),
-    );
-  } else {
-    startLine = Math.min(lineCount, Math.max(1, Math.floor(args.start_line ?? 1)));
-    endLine = Math.min(lineCount, Math.max(startLine, Math.floor(args.end_line ?? lineCount)));
+    requestedStart = storageLineToPresentation(Math.floor(bounds.start_line));
+    requestedEnd = storageLineToPresentation(Math.floor(bounds.end_line));
   }
 
-  const text = lines.slice(presentationLineToStorage(startLine), endLine).join('\n');
+  const { startLine, endLine, text } = sliceIndexedSource(raw, requestedStart, requestedEnd);
   const containingSymbol = findContainingSymbol(db, fileRow.id, startLine, endLine);
-
-  if (containingSymbol) {
-    return {
-      path: fileRow.path,
-      start_line: startLine,
-      end_line: endLine,
-      text,
-      containing_symbol: containingSymbol,
-    };
-  }
-
-  return { path: fileRow.path, start_line: startLine, end_line: endLine, text };
+  return {
+    path: fileRow.path,
+    start_line: startLine,
+    end_line: endLine,
+    text,
+    ...(containingSymbol ? { containing_symbol: containingSymbol } : {}),
+  };
 }

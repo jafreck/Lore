@@ -201,34 +201,21 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
       });
     }
 
-    if (baselineRun) {
-      writerLease?.assertCurrent(db);
-      dropStagingEffectiveViews(db);
-      stagingViewsInstalled = false;
-      db.transaction(() => {
-        applyBaselinePromotion(db, branch, {
-          newGeneration: generation!,
-          rebuildStartedAt,
-          headSha: baselineHeadSha,
-          stagedMetadata: context!.stagedMetadata,
-        }, writerLease?.generation);
-        if (baselineHeadSha) {
-          setLoreMeta(db, LORE_META_LAST_HEAD_SHA, baselineHeadSha);
-        }
-        finishIndexRun(db, runId!, {
-          status: finalStatus,
-          fallbackDegraded: degradation.fallbackDegraded,
-        });
-      }).immediate();
-    } else {
-      const headSha = readGitValue(walkerConfig.rootDir, ['rev-parse', 'HEAD']);
-      if (headSha) setLoreMeta(db, LORE_META_LAST_HEAD_SHA, headSha);
-      finishIndexRun(db, runId, {
-        status: finalStatus,
-        fallbackDegraded: degradation.fallbackDegraded,
-      });
-      db.exec('COMMIT');
-    }
+    stagingViewsInstalled = commitRunTransaction({
+      db,
+      branch,
+      rootDir: walkerConfig.rootDir,
+      baselineRun,
+      generation: generation!,
+      rebuildStartedAt,
+      baselineHeadSha,
+      stagedMetadata: context.stagedMetadata,
+      writerLease,
+      runId,
+      finalStatus,
+      fallbackDegraded: degradation.fallbackDegraded,
+      stagingViewsInstalled,
+    });
     committed = true;
 
     if (baselineRun) {
@@ -278,6 +265,59 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
 }
 
 // ─── Pipeline lifecycle helpers ──────────────────────────────────────────────
+
+function commitRunTransaction(params: {
+  db: Database.Database;
+  branch: string;
+  rootDir: string;
+  baselineRun: boolean;
+  generation: number;
+  rebuildStartedAt: number;
+  baselineHeadSha: string | undefined;
+  stagedMetadata: PipelineContext['stagedMetadata'];
+  writerLease: DbWriterLease | null;
+  runId: string;
+  finalStatus: 'succeeded' | 'degraded';
+  fallbackDegraded: boolean;
+  stagingViewsInstalled: boolean;
+}): boolean {
+  const {
+    db,
+    branch,
+    rootDir,
+    baselineRun,
+    generation,
+    rebuildStartedAt,
+    baselineHeadSha,
+    stagedMetadata,
+    writerLease,
+    runId,
+    finalStatus,
+    fallbackDegraded,
+  } = params;
+
+  if (baselineRun) {
+    writerLease?.assertCurrent(db);
+    dropStagingEffectiveViews(db);
+    db.transaction(() => {
+      applyBaselinePromotion(db, branch, {
+        newGeneration: generation,
+        rebuildStartedAt,
+        headSha: baselineHeadSha,
+        stagedMetadata,
+      }, writerLease?.generation);
+      if (baselineHeadSha) setLoreMeta(db, LORE_META_LAST_HEAD_SHA, baselineHeadSha);
+      finishIndexRun(db, runId, { status: finalStatus, fallbackDegraded });
+    }).immediate();
+    return false;
+  }
+
+  const headSha = readGitValue(rootDir, ['rev-parse', 'HEAD']);
+  if (headSha) setLoreMeta(db, LORE_META_LAST_HEAD_SHA, headSha);
+  finishIndexRun(db, runId, { status: finalStatus, fallbackDegraded });
+  db.exec('COMMIT');
+  return params.stagingViewsInstalled;
+}
 
 function buildRunConfigSnapshot(params: RunIndexPipelineParams): Record<string, unknown> {
   const { walkerConfig, scipScope, configuration, responseFileLimits, pipelineTimeoutMs } = params;

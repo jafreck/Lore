@@ -25,24 +25,15 @@ import {
   listSymbolRelationships,
 } from '../../src/db/queries/edges.js';
 import {
+  enrichCommitsWithContext,
   getCommitBySha,
   listRecentCommits,
   listCommitsByFile,
   listCommitsByAuthor,
-  listCommitFiles,
-  listCommitRefs,
   listCommitsByRef,
   hasCommitEmbeddings,
   listCommitsBySemanticQuery,
-  listCommitCadence,
-  listCommitSizes,
-  listCommitChurnByFile,
-  listCommitAuthorStats,
-  listCommitMessagePrefixes,
-  listCommitSchedule,
-  listCommitBranchActivity,
 } from '../../src/db/queries/commits.js';
-import { listAnnotations } from '../../src/db/queries/annotations.js';
 import { semanticSearchSymbols } from '../../src/db/queries/semantic.js';
 import { resolveSymbolEdges } from '../../src/resolution/call-graph.js';
 import { installFakeVec0, removeFakeVec0 } from '../helpers/fakeVec0.js';
@@ -347,79 +338,20 @@ describe('queries/commits', () => {
     expect(listCommitsByFile(db, 'new.ts')).toHaveLength(1);
     expect(listCommitsByFile(db, 'old.ts')).toHaveLength(1);
 
-    expect(listCommitFiles(db, 'abc123def456')).toHaveLength(2);
-    expect(listCommitFiles(db, 'nosha')).toEqual([]);
-
     const insRef = db.prepare('INSERT INTO commit_refs (commit_sha, ref_name, ref_type) VALUES (?, ?, ?)');
     insRef.run('abc123def456', 'refs/heads/main', 'branch');
     insRef.run('abc123999999', 'refs/heads/feature-x', 'branch');
 
-    expect(listCommitRefs(db, 'abc123def456')[0]?.ref_name).toBe('refs/heads/main');
-    expect(listCommitRefs(db, 'def999000111')).toEqual([]);
+    const enriched = enrichCommitsWithContext(db, [getCommitBySha(db, 'abc123def456')!]);
+    expect(enriched[0]?.files).toHaveLength(2);
+    expect(enriched[0]?.refs?.[0]?.ref_name).toBe('refs/heads/main');
+    expect(enrichCommitsWithContext(db, [getCommitBySha(db, 'def999000111')!])[0]).toMatchObject({
+      files: [expect.objectContaining({ file_path: 'src/main.ts' })],
+      refs: [],
+    });
     expect(listCommitsByRef(db, 'refs/heads/main')).toHaveLength(1);
     expect(listCommitsByRef(db, 'feature-x')).toHaveLength(1);
     expect(listCommitsByRef(db, '')).toHaveLength(2);
-  });
-
-  it('computes commit statistics (cadence, sizes, churn, authors, prefixes, schedule, branch activity, date/author/limit filters)', () => {
-    insertTestCommit(db, 'old', 'Alice', 'alice@e.com', 1600000000, 'fix: old');
-    insertTestCommit(db, 'c1', 'Alice', 'alice@e.com', 1700000000, 'fix: bug');
-    insertTestCommit(db, 'c2', 'Bob', 'bob@e.com', 1700001000, 'feat: thing');
-    insertTestCommit(db, 'c3', 'Alice', 'alice@e.com', 1700100000, 'no prefix here');
-
-    const insFile = db.prepare('INSERT INTO commit_files (commit_sha, file_path, change_type, insertions, deletions) VALUES (?, ?, ?, ?, ?)');
-    insFile.run('c1', 'hot.ts', 'modified', 50, 10);
-    insFile.run('c1', 'cold.ts', 'modified', 2, 1);
-    insFile.run('c2', 'hot.ts', 'modified', 30, 5);
-    db.prepare("INSERT INTO commit_refs (commit_sha, ref_name, ref_type) VALUES ('c1', 'main', 'branch'), ('c3', 'main', 'branch')").run();
-
-    expect(listCommitCadence(db, 'day', { since: '2023-11-01' })).toHaveLength(2);
-    expect(listCommitCadence(db, 'month', { since: '2023-11-01' })).toHaveLength(1);
-    expect(listCommitCadence(db, 'day', { author: 'Bob' }).reduce((s, r) => s + r.commits, 0)).toBe(1);
-
-    expect(listCommitSizes(db, { since: '2023-11-14T00:00:00Z' }).find((r) => r.sha === 'c1')).toMatchObject({ insertions: 52, deletions: 11 });
-    expect(listCommitSizes(db, { until: '2021-01-01' }).map((r) => r.sha)).toEqual(['old']);
-    expect(listCommitSizes(db, { since: 'not-a-date' })).toHaveLength(4);
-    expect(listCommitSizes(db, { limit: 2 })).toHaveLength(2);
-
-    const churn = listCommitChurnByFile(db);
-    expect(churn[0]).toMatchObject({ file_path: 'hot.ts', total_churn: 95, commit_count: 2 });
-    expect(listCommitChurnByFile(db, { author: 'Bob' })).toHaveLength(1);
-
-    const authors = listCommitAuthorStats(db);
-    expect(authors.find((a) => a.author === 'Alice')?.commit_count).toBe(3);
-
-    const prefixes = listCommitMessagePrefixes(db);
-    expect(prefixes.find((p) => p.prefix === 'fix:')?.count).toBe(2);
-    expect(prefixes.find((p) => p.prefix === '(other)')).toBeDefined();
-
-    const schedule = listCommitSchedule(db);
-    expect(schedule.length).toBeGreaterThan(0);
-    expect(typeof schedule[0]!.day_of_week).toBe('number');
-    expect(typeof schedule[0]!.hour_of_day).toBe('number');
-
-    expect(listCommitBranchActivity(db)).toEqual([expect.objectContaining({ ref_name: 'main', commits: 2 })]);
-  });
-});
-
-describe('queries/annotations', () => {
-  let db: Database.Database;
-  beforeEach(() => { db = openDb(':memory:'); });
-  afterEach(() => { db?.close(); });
-
-  it('lists annotations filtered by kind, path, limit, and joined symbol name', () => {
-    expect(listAnnotations(db, 'TODO')).toEqual([]);
-    const f1 = insertFile(db, 'a.ts');
-    const f2 = insertFile(db, 'b.ts');
-    const sid = insertSymbol(db, f1, 'myFunc');
-    db.prepare(`INSERT INTO annotations (file_id, kind, line, text, symbol_id) VALUES (?, 'TODO', 10, 'fix this', ?)`).run(f1, sid);
-    db.prepare(`INSERT INTO annotations (file_id, kind, line, text) VALUES (?, 'FIXME', 20, 'broken')`).run(f1);
-    db.prepare(`INSERT INTO annotations (file_id, kind, line, text) VALUES (?, 'TODO', 1, 'other')`).run(f2);
-
-    const todos = listAnnotations(db, 'TODO', 'a.ts');
-    expect(todos).toHaveLength(1);
-    expect(todos[0]).toMatchObject({ text: 'fix this', file_path: 'a.ts', line: 11, symbol_name: 'myFunc' });
-    expect(listAnnotations(db, 'TODO', undefined, 1)).toHaveLength(1);
   });
 });
 

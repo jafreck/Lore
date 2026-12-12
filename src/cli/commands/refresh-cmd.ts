@@ -5,12 +5,9 @@
  */
 
 import {
+  commonIndexOptionsFromArgs,
   parseCliArgs,
   usage,
-  explicitLspEnabled,
-  explicitScipEnabled,
-  executionOptionsFromArgs,
-  historyOptionFromArgs,
   walkerConfigFromArgs,
 } from '../args.js';
 import type { LoreLogger } from '../../logger.js';
@@ -28,27 +25,18 @@ export async function runRefreshCommand(args: string[], log: LoreLogger): Promis
 
   const watchMode = parsedArgs.has('--watch');
   const pollMode = parsedArgs.has('--poll');
-  const lspEnabled = explicitLspEnabled(parsedArgs);
-  const scipEnabled = explicitScipEnabled(parsedArgs);
-  const history = historyOptionFromArgs(parsedArgs);
-
-  const embeddingModel = parsedArgs.value('--embedding-model');
+  const commonOptions = commonIndexOptionsFromArgs(parsedArgs);
   const embeddingPreference = parsedArgs.has('--no-embeddings')
     ? false
-    : (parsedArgs.has('--embeddings') || embeddingModel !== undefined ? true : undefined);
+    : (parsedArgs.has('--embeddings') || commonOptions.embeddingModel !== undefined ? true : undefined);
   const walkerConfig = walkerConfigFromArgs(parsedArgs, rootDir);
-  const refreshOptions = {
-    ...(embeddingPreference !== undefined && { embeddings: embeddingPreference }),
-    execution: executionOptionsFromArgs(parsedArgs),
-    ...(embeddingModel && { embeddingModel }),
-    ...(lspEnabled !== undefined && { lsp: lspEnabled }),
-    ...(scipEnabled !== undefined && { scip: scipEnabled }),
-    ...(history && { history }),
-  };
 
   // Build an optional long-lived embedder for watch/poll modes.
   const { IndexBuilder } = await import('../../indexer/index.js');
-  const builder = new IndexBuilder(dbPath, walkerConfig, undefined, refreshOptions);
+  const builder = new IndexBuilder(dbPath, walkerConfig, undefined, {
+    ...commonOptions,
+    ...(embeddingPreference !== undefined && { embeddings: embeddingPreference }),
+  });
 
   if (watchMode || pollMode) {
     const configuration = await builder.resolveConfiguration();
@@ -59,10 +47,10 @@ export async function runRefreshCommand(args: string[], log: LoreLogger): Promis
       walkerConfig,
       lsp: configuration.lsp,
       scip: configuration.scip,
-      execution: refreshOptions.execution,
-      history: history ?? false,
+      execution: commonOptions.execution,
+      history: commonOptions.history ?? false,
       ...(embeddingPreference !== undefined && { embeddings: embeddingPreference }),
-      embeddingModel: embeddingModel ?? undefined,
+      embeddingModel: commonOptions.embeddingModel,
       refreshMode: watchMode ? 'watch' : 'poll',
     }, log);
 

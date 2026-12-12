@@ -183,37 +183,46 @@ interface SymbolMetaRow {
   is_exported: number;
 }
 
-function loadSymbolMetaMap(
+function batchLoadByIds<TRow extends { id: number }, TVal>(
   db: Database.Database,
   ids: number[],
-  rootDir?: string,
-): Map<number, ArchitectureSymbolRef> {
-  const map = new Map<number, ArchitectureSymbolRef>();
-  if (ids.length === 0) return map;
-
+  buildSql: (placeholders: string) => string,
+  mapRow: (row: TRow) => TVal,
+): Map<number, TVal> {
+  const map = new Map<number, TVal>();
   const uniqueIds = [...new Set(ids)];
   const BATCH = 400;
   for (let i = 0; i < uniqueIds.length; i += BATCH) {
     const batch = uniqueIds.slice(i, i + BATCH);
     const placeholders = batch.map(() => '?').join(', ');
-    const rows = db
-      .prepare(
-        `SELECT s.id, s.name, s.kind, f.path AS file_path, s.is_exported
-           FROM effective_symbols s
-           JOIN effective_files f ON f.id = s.file_id
-          WHERE s.id IN (${placeholders})`,
-      )
-      .all(...batch) as SymbolMetaRow[];
+    const rows = db.prepare(buildSql(placeholders)).all(...batch) as TRow[];
     for (const row of rows) {
-      map.set(row.id, {
-        id: row.id,
-        name: row.name,
-        kind: row.kind,
-        file: toRepoRelativePath(row.file_path, rootDir),
-      });
+      map.set(row.id, mapRow(row));
     }
   }
   return map;
+}
+
+function loadSymbolMetaMap(
+  db: Database.Database,
+  ids: number[],
+  rootDir?: string,
+): Map<number, ArchitectureSymbolRef> {
+  return batchLoadByIds<SymbolMetaRow, ArchitectureSymbolRef>(
+    db,
+    ids,
+    (ph) =>
+      `SELECT s.id, s.name, s.kind, f.path AS file_path, s.is_exported
+         FROM effective_symbols s
+         JOIN effective_files f ON f.id = s.file_id
+        WHERE s.id IN (${ph})`,
+    (row) => ({
+      id: row.id,
+      name: row.name,
+      kind: row.kind,
+      file: toRepoRelativePath(row.file_path, rootDir),
+    }),
+  );
 }
 
 function loadFileMetaMap(
@@ -221,22 +230,12 @@ function loadFileMetaMap(
   ids: number[],
   rootDir?: string,
 ): Map<number, { id: number; path: string }> {
-  const map = new Map<number, { id: number; path: string }>();
-  if (ids.length === 0) return map;
-
-  const uniqueIds = [...new Set(ids)];
-  const BATCH = 400;
-  for (let i = 0; i < uniqueIds.length; i += BATCH) {
-    const batch = uniqueIds.slice(i, i + BATCH);
-    const placeholders = batch.map(() => '?').join(', ');
-    const rows = db
-      .prepare(`SELECT id, path FROM effective_files WHERE id IN (${placeholders})`)
-      .all(...batch) as Array<{ id: number; path: string }>;
-    for (const row of rows) {
-      map.set(row.id, { id: row.id, path: toRepoRelativePath(row.path, rootDir) });
-    }
-  }
-  return map;
+  return batchLoadByIds<{ id: number; path: string }, { id: number; path: string }>(
+    db,
+    ids,
+    (ph) => `SELECT id, path FROM effective_files WHERE id IN (${ph})`,
+    (row) => ({ id: row.id, path: toRepoRelativePath(row.path, rootDir) }),
+  );
 }
 
 function computeHubsAndEntryPoints(
@@ -415,26 +414,16 @@ export function handler(db: Database.Database, args: ArchitectureArgs = {}): Arc
   });
 
   // Language breakdown & top-level directory breakdown
-  const fileStatsRows = (
-    branch !== undefined
-      ? db
-          .prepare(
-            `SELECT f.path, f.language, COUNT(s.id) AS sym_count
-               FROM effective_files f
-               LEFT JOIN effective_symbols s ON s.file_id = f.id
-              WHERE f.branch = ?
-              GROUP BY f.id, f.path, f.language`,
-          )
-          .all(branch)
-      : db
-          .prepare(
-            `SELECT f.path, f.language, COUNT(s.id) AS sym_count
-               FROM effective_files f
-               LEFT JOIN effective_symbols s ON s.file_id = f.id
-              GROUP BY f.id, f.path, f.language`,
-          )
-          .all()
-  ) as Array<{ path: string; language: string; sym_count: number }>;
+  const branchWhere = branch !== undefined ? 'WHERE f.branch = ?' : '';
+  const fileStatsRows = db
+    .prepare(
+      `SELECT f.path, f.language, COUNT(s.id) AS sym_count
+         FROM effective_files f
+         LEFT JOIN effective_symbols s ON s.file_id = f.id
+        ${branchWhere}
+        GROUP BY f.id, f.path, f.language`,
+    )
+    .all(...(branch !== undefined ? [branch] : [])) as Array<{ path: string; language: string; sym_count: number }>;
 
   const languages: Record<string, number> = {};
   const dirStats = new Map<string, { files: number; symbols: number }>();
