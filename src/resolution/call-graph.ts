@@ -11,6 +11,7 @@
  */
 
 import type { Database } from '../db/schema.js';
+import { getLanguageEcosystem } from '../languages/registry.js';
 import type { ResolutionMethod } from './resolution-method.js';
 import { reconcileEffectiveTargets } from './effective-targets.js';
 
@@ -88,9 +89,15 @@ export function extractBareName(raw: string): string {
  *      + `definition_line` are populated, map to the narrowest enclosing symbol.
  *   2. **Same-file name match** (`name_same_file`) — if the ref name matches
  *      exactly one symbol in the same file, resolve it.
- *   3. **Globally unique name** (`name_unique`) — if the ref name matches
- *      exactly one symbol across the entire index, resolve it.
- *   4. Leave as `unresolved` / `external_definition` otherwise.
+ *   3. **Same-unit unique name** (`name_unit_unique`) — if the caller has a
+ *      `unit_id` and the ref name matches a single compatible-ecosystem symbol
+ *      within the caller's own `project_unit`, resolve it.
+ *   4. **Ecosystem-scoped globally unique name** (`name_unique`) — if the ref
+ *      name matches exactly one compatible-ecosystem symbol across the index,
+ *      resolve it.
+ *   5. **Co-located single-file name match** (`name_single_file`) — if multiple
+ *      compatible-ecosystem matches all live in a single target file, resolve it.
+ *   6. Leave as `unresolved` / `external_definition` otherwise.
  */
 export function resolveSymbolEdges(db: Database.Database, options?: { overlayOnly?: boolean; branch?: string }): void {
   const runInTransaction = db.transaction(() => {
@@ -171,7 +178,8 @@ const NAME_FALLBACK_SPECS: readonly NameFallbackSpec[] = [
     tableName: 'symbol_refs',
     targetIdColumn: 'callee_id',
     buildSql: (b) =>
-      `SELECT sr.id, sr.callee_name AS target_name, s.file_id AS source_file_id
+      `SELECT sr.id, sr.callee_name AS target_name, s.file_id AS source_file_id,
+              f.language AS source_language, f.unit_id AS source_unit_id
        FROM effective_symbol_refs sr
        JOIN effective_symbols s ON s.id = sr.caller_id
        JOIN effective_files f ON f.id = s.file_id
@@ -181,7 +189,8 @@ const NAME_FALLBACK_SPECS: readonly NameFallbackSpec[] = [
     tableName: 'symbol_refs',
     targetIdColumn: 'callee_id',
     buildSql: (b) =>
-      `SELECT sr.id, sr.callee_name AS target_name, s.file_id AS source_file_id
+      `SELECT sr.id, sr.callee_name AS target_name, s.file_id AS source_file_id,
+              f.language AS source_language, f.unit_id AS source_unit_id
        FROM effective_symbol_refs sr
        JOIN effective_symbols s ON s.id = sr.caller_id
        JOIN effective_files f ON f.id = s.file_id
@@ -193,7 +202,8 @@ const NAME_FALLBACK_SPECS: readonly NameFallbackSpec[] = [
     tableName: 'type_refs',
     targetIdColumn: 'type_id',
     buildSql: (b) =>
-      `SELECT tr.id, tr.type_name AS target_name, COALESCE(s.file_id, tr.file_id) AS source_file_id
+      `SELECT tr.id, tr.type_name AS target_name, COALESCE(s.file_id, tr.file_id) AS source_file_id,
+              f.language AS source_language, f.unit_id AS source_unit_id
        FROM effective_type_refs tr
        JOIN effective_files f ON f.id = tr.file_id
        LEFT JOIN effective_symbols s ON s.id = tr.symbol_id
@@ -203,7 +213,8 @@ const NAME_FALLBACK_SPECS: readonly NameFallbackSpec[] = [
     tableName: 'type_refs',
     targetIdColumn: 'type_id',
     buildSql: (b) =>
-      `SELECT tr.id, tr.type_name_bare AS target_name, COALESCE(s.file_id, tr.file_id) AS source_file_id
+      `SELECT tr.id, tr.type_name_bare AS target_name, COALESCE(s.file_id, tr.file_id) AS source_file_id,
+              f.language AS source_language, f.unit_id AS source_unit_id
        FROM effective_type_refs tr
        JOIN effective_files f ON f.id = tr.file_id
        LEFT JOIN effective_symbols s ON s.id = tr.symbol_id
@@ -214,7 +225,8 @@ const NAME_FALLBACK_SPECS: readonly NameFallbackSpec[] = [
     tableName: 'symbol_relationships',
     targetIdColumn: 'target_symbol_id',
     buildSql: (b) =>
-      `SELECT sr.id, sr.target_symbol_name AS target_name, COALESCE(s.file_id, sr.file_id) AS source_file_id
+      `SELECT sr.id, sr.target_symbol_name AS target_name, COALESCE(s.file_id, sr.file_id) AS source_file_id,
+              f.language AS source_language, f.unit_id AS source_unit_id
        FROM effective_symbol_relationships sr
        JOIN effective_files f ON f.id = sr.file_id
        LEFT JOIN effective_symbols s ON s.id = sr.source_symbol_id
@@ -455,11 +467,13 @@ interface NameMapEntry {
   id: number;
   file_id: number;
   kind: string;
+  language: string;
+  unit_id: number | null;
 }
 
 /**
- * Builds a map from symbol name → array of { id, file_id, kind } for all symbols.
- * Used by the name-based fallback pass.
+ * Builds a map from symbol name → array of { id, file_id, kind, language, unit_id }
+ * for all symbols. Used by the name-based fallback pass.
  *
  * When `branch` is provided, only symbols belonging to files on that branch
  * are included — this prevents the `name_unique` fallback from creating
@@ -467,17 +481,30 @@ interface NameMapEntry {
  */
 function buildNameMap(db: Database.Database, branch?: string): Map<string, NameMapEntry[]> {
   const nameToSymbols = new Map<string, NameMapEntry[]>();
-  const query = branch
-    ? 'SELECT s.id, s.name, s.file_id, s.kind FROM effective_symbols s JOIN effective_files f ON f.id = s.file_id WHERE f.branch = ?'
-    : 'SELECT id, name, file_id, kind FROM effective_symbols';
-  const allSymbols = db.prepare(query).all(...(branch ? [branch] : [])) as Array<{ id: number; name: string; file_id: number; kind: string }>;
+  const query = branch !== undefined
+    ? 'SELECT s.id, s.name, s.file_id, s.kind, f.language, f.unit_id FROM effective_symbols s JOIN effective_files f ON f.id = s.file_id WHERE f.branch = ?'
+    : 'SELECT s.id, s.name, s.file_id, s.kind, f.language, f.unit_id FROM effective_symbols s JOIN effective_files f ON f.id = s.file_id';
+  const allSymbols = db.prepare(query).all(...(branch !== undefined ? [branch] : [])) as Array<{
+    id: number;
+    name: string;
+    file_id: number;
+    kind: string;
+    language: string;
+    unit_id: number | null;
+  }>;
   for (const row of allSymbols) {
     let list = nameToSymbols.get(row.name);
     if (!list) {
       list = [];
       nameToSymbols.set(row.name, list);
     }
-    list.push({ id: row.id, file_id: row.file_id, kind: row.kind });
+    list.push({
+      id: row.id,
+      file_id: row.file_id,
+      kind: row.kind,
+      language: row.language,
+      unit_id: row.unit_id,
+    });
   }
   return nameToSymbols;
 }
@@ -492,12 +519,15 @@ interface NameFallbackConfig {
 }
 
 /**
- * Resolves remaining unresolved refs by name matching with two confidence tiers:
+ * Resolves remaining unresolved refs by name matching with confidence tiers:
  *
  * - `name_same_file`: target name matches exactly one symbol in the same file
- * - `name_unique`: target name matches exactly one symbol in the entire index,
- *   **excluding** macro/constant/enum_member symbols that commonly produce
- *   false cross-file edges (e.g. `MIN`, `MAX`, `main`).
+ * - `name_unit_unique`: target name matches a single compatible-ecosystem
+ *   symbol inside the caller's own `project_unit`
+ * - `name_unique`: target name matches exactly one compatible-ecosystem symbol
+ *   in the entire index, **excluding** macro/constant/enum_member symbols that
+ *   commonly produce false cross-file edges (e.g. `MIN`, `MAX`, `main`)
+ * - `name_single_file`: all compatible-ecosystem candidates live in one file
  *
  * Non-unique cross-file matches are left as `unresolved`.
  */
@@ -510,6 +540,8 @@ function resolveByNameFallback(
     id: number;
     target_name: string;
     source_file_id: number;
+    source_language: string;
+    source_unit_id: number | null;
   }>;
 
   if (unresolved.length === 0) return;
@@ -533,28 +565,41 @@ function resolveByNameFallback(
     if (!candidates || candidates.length === 0) continue;
 
     // Tier 1: same-file unique match
-    const sameFile = candidates.filter(c => c.file_id === ref.source_file_id);
+    const sameFile = candidates.filter((c) => c.file_id === ref.source_file_id);
     if (sameFile.length === 1) {
       updateResolved.run(sameFile[0]!.id, 'name_same_file' satisfies ResolutionMethod, ref.id);
       continue;
     }
 
-    // Tier 2: globally unique match (exactly one symbol with this name).
-    // Filter out macro/constant/enum_member kinds — these cause false
-    // cross-file edges (e.g. MIN, MAX, main in C/C++).
+    // Filter cross-file candidates: exclude macro/constant/enum_member kinds
+    // and restrict to the caller's language ecosystem.
+    const sourceEcosystem = getLanguageEcosystem(ref.source_language);
     const crossFileEligible = candidates.filter(
-      c => !CROSS_FILE_EXCLUDED_KINDS.has(c.kind),
+      (c) =>
+        !CROSS_FILE_EXCLUDED_KINDS.has(c.kind) &&
+        getLanguageEcosystem(c.language) === sourceEcosystem,
     );
+
+    // Tier 2a: unique match within the caller's own project_unit
+    if (ref.source_unit_id !== null) {
+      const sameUnit = crossFileEligible.filter((c) => c.unit_id === ref.source_unit_id);
+      if (sameUnit.length === 1) {
+        updateResolved.run(sameUnit[0]!.id, 'name_unit_unique' satisfies ResolutionMethod, ref.id);
+        continue;
+      }
+    }
+
+    // Tier 2b: globally unique match within compatible language ecosystem
     if (crossFileEligible.length === 1) {
       updateResolved.run(crossFileEligible[0]!.id, 'name_unique' satisfies ResolutionMethod, ref.id);
       continue;
     }
 
-    // Tier 3: all candidates (after excluding macro/constant/enum_member) live
-    // in the same target file — e.g. Java method overloads in one class.
-    // Resolve to the first match (overloads are co-located; the file is correct).
+    // Tier 3: all eligible candidates live in the same target file — e.g.
+    // Java method overloads in one class. Resolve to the first match
+    // (overloads are co-located; the file is correct).
     if (crossFileEligible.length > 1) {
-      const targetFiles = new Set(crossFileEligible.map(c => c.file_id));
+      const targetFiles = new Set(crossFileEligible.map((c) => c.file_id));
       if (targetFiles.size === 1) {
         updateResolved.run(crossFileEligible[0]!.id, 'name_single_file' satisfies ResolutionMethod, ref.id);
         continue;

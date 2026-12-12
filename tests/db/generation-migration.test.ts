@@ -38,8 +38,8 @@ function legacyDatabase(): string {
   return dbPath;
 }
 
-describe('generation-aware schema migration', () => {
-  it('preserves legacy IDs and permits baseline generations to coexist', () => {
+describe('generation-aware schema enforcement', () => {
+  it('rejects a legacy unversioned database without mutating it on disk', () => {
     const dbPath = legacyDatabase();
     const legacy = new Database(dbPath);
     legacy.prepare(
@@ -47,40 +47,28 @@ describe('generation-aware schema migration', () => {
     ).run();
     legacy.prepare("INSERT INTO lore_meta (key, value) VALUES ('generation', '1')").run();
     legacy.close();
+    const before = fs.readFileSync(dbPath);
 
-    const db = openDb(dbPath);
-    try {
-      expect(db.prepare("SELECT id FROM files WHERE path = '/repo/a.ts'").get()).toEqual({ id: 7 });
-      expect(() => db.prepare(
-        "INSERT INTO files (path, branch, language, layer, generation) VALUES ('/repo/a.ts', 'main', 'typescript', 'baseline', 2)",
-      ).run()).not.toThrow();
-      expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
-    } finally {
-      db.close();
-    }
+    expect(() => openDb(dbPath)).toThrow(/outdated or incomplete/u);
+    expect(fs.readFileSync(dbPath)).toEqual(before);
   });
 
-  it('keeps the prior generation promoted when legacy metadata records an interrupted build', () => {
-    const dbPath = legacyDatabase();
-    const legacy = new Database(dbPath);
-    legacy.prepare(
-      "INSERT INTO files (path, branch, language, source, layer, generation) VALUES ('/repo/old.ts', 'main', 'typescript', 'old', 'baseline', 1)",
-    ).run();
-    legacy.prepare(
-      "INSERT INTO files (path, branch, language, source, layer, generation) VALUES ('/repo/partial.ts', 'main', 'typescript', 'partial', 'baseline', 2)",
-    ).run();
-    legacy.prepare("INSERT INTO lore_meta (key, value) VALUES ('generation', '2')").run();
-    legacy.prepare("INSERT INTO lore_meta (key, value) VALUES ('generation_pending', '2')").run();
-    legacy.close();
+  it('permits multiple baseline generations to coexist in a fresh v1 database', () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lore-generation-v1-'));
+    tempDirs.push(tempDir);
+    const dbPath = path.join(tempDir, 'v1.db');
 
     const db = openDb(dbPath);
     try {
-      expect(db.prepare(
-        "SELECT generation FROM baseline_generations WHERE branch = 'main'",
-      ).get()).toEqual({ generation: 1 });
-      expect(db.prepare(
-        'SELECT path FROM effective_files ORDER BY path',
-      ).all()).toEqual([{ path: '/repo/old.ts' }]);
+      db.prepare(
+        "INSERT INTO files (path, branch, language, source, layer, generation) VALUES ('/repo/a.ts', 'main', 'typescript', 'old', 'baseline', 1)",
+      ).run();
+      expect(() => db.prepare(
+        "INSERT INTO files (path, branch, language, source, layer, generation) VALUES ('/repo/a.ts', 'main', 'typescript', 'new', 'baseline', 2)",
+      ).run()).not.toThrow();
+      db.prepare("INSERT INTO baseline_generations (branch, generation) VALUES ('main', 1)").run();
+      expect(db.prepare('SELECT source FROM effective_files').all()).toEqual([{ source: 'old' }]);
+      expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
     } finally {
       db.close();
     }

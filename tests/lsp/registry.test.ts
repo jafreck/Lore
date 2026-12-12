@@ -14,6 +14,7 @@ describe('DEFAULT_LSP_SERVER_REGISTRY', () => {
     expect(DEFAULT_LSP_SERVER_REGISTRY).toHaveProperty('go');
     expect(DEFAULT_LSP_SERVER_REGISTRY).toHaveProperty('rust');
     expect(DEFAULT_LSP_SERVER_REGISTRY).toHaveProperty('java');
+    expect(DEFAULT_LSP_SERVER_REGISTRY).toHaveProperty('dart');
   });
 
   it('each entry has command and args', () => {

@@ -132,26 +132,25 @@ server via the active Node runtime—no separate `typescript-language-server`
 install is required. See [docs/architecture.md](docs/architecture.md) for the
 complete pipeline stage order and storage design.
 
-Discovery and the default LSP registry recognize 23 languages:
+Discovery and the default LSP registry recognize 24 languages:
 
-> Bash, C, C++, C#, Elixir, Elm, Go, Haskell, Java, JavaScript, Julia,
+> Bash, C, C++, C#, Dart, Elixir, Elm, Go, Haskell, Java, JavaScript, Julia,
 > Kotlin, Lua, Objective-C, OCaml, PHP, Python, Ruby, Rust, Scala, Swift,
 > TypeScript, and Zig.
 
-The default SCIP registry includes TypeScript, Python, Java, Scala, Kotlin,
-Rust, C, C++, C#, Ruby, PHP, Go, and Dart (Dart is not in the walker or default
-LSP registry). Actual structural coverage depends on executable availability,
-host grants, project configuration, and provider output. Run
-`lore install-scip --list` to see installable SCIP indexers; install language
-servers separately on `PATH`.
+The default SCIP registry includes TypeScript, JavaScript, Python, Java, Scala,
+Kotlin, Rust, C, C++, C#, Ruby, PHP, Go, and Dart. Actual structural coverage
+depends on executable availability, host grants, project configuration, and
+provider output. Run `lore install-scip --list` to see installable SCIP
+indexers; install language servers separately on `PATH`.
 
 ## Schema, migration, and validation
 
-Lore uses SQLite schema v4. `lore_meta.schema_version` and SQLite
-`user_version` must both be present and agree. Writable opens apply the ordered
-migration sequence `[1, 2, 3, 4]`, rejecting databases with missing/disagreeing v4
-markers or a newer schema version before mutation. Run in-place upgrades
-explicitly with:
+Lore uses SQLite schema v1 (`[1]`). `lore_meta.schema_version` and SQLite
+`user_version` must both be present and agree. Writable opens initialize fresh
+databases directly at v1 and reject non-empty incompatible databases with
+missing/disagreeing markers or mismatched schema versions before mutation. Run
+explicit schema verification/initialization with:
 
 ```bash
 npx @jafreck/lore migrate --db ./lore.db

@@ -107,6 +107,30 @@ export function cleanupSupersededBaselineRows(
       db.prepare(`DELETE FROM files WHERE id IN (${placeholders})`).run(...fileIds);
     }).immediate();
   }
+
+  const selectProjectUnits = db.prepare(
+    `SELECT id FROM project_units
+      WHERE branch = ?
+        AND (layer = 'overlay' OR (layer = 'baseline' AND generation < ?))
+      ORDER BY id
+      LIMIT ?`,
+  );
+
+  for (;;) {
+    const unitIds = (selectProjectUnits.all(
+      branch,
+      promotedGeneration,
+      CLEANUP_BATCH_SIZE,
+    ) as Array<{ id: number }>).map((row) => row.id);
+    if (unitIds.length === 0) break;
+    const placeholders = unitIds.map(() => '?').join(', ');
+
+    db.transaction(() => {
+      if (writerGeneration !== undefined) assertWriterGeneration(db, writerGeneration);
+      assertPromotedGeneration(db, branch, promotedGeneration);
+      db.prepare(`DELETE FROM project_units WHERE id IN (${placeholders})`).run(...unitIds);
+    }).immediate();
+  }
 }
 
 /** Remove all rows belonging to a failed hidden generation, retaining provenance. */
@@ -114,6 +138,7 @@ export function cleanupFailedBaselineGeneration(
   db: Database.Database,
   branch: string,
   generation: number,
+  writerGeneration?: number,
 ): void {
   const promoted = db.prepare(
     'SELECT generation FROM baseline_generations WHERE branch = ?',
@@ -131,9 +156,23 @@ export function cleanupFailedBaselineGeneration(
       `SELECT id FROM symbols WHERE file_id IN (${placeholders})`,
     ).all(...batch) as Array<{ id: number }>).map((row) => row.id);
     db.transaction(() => {
+      if (writerGeneration !== undefined) assertWriterGeneration(db, writerGeneration);
       assertGenerationNotPromoted(db, branch, generation);
       deleteDerivedSymbolRows(db, symbolIds);
       db.prepare(`DELETE FROM files WHERE id IN (${placeholders})`).run(...batch);
+    }).immediate();
+  }
+
+  const unitIds = (db.prepare(
+    "SELECT id FROM project_units WHERE branch = ? AND layer = 'baseline' AND generation = ?",
+  ).all(branch, generation) as Array<{ id: number }>).map((row) => row.id);
+  for (let offset = 0; offset < unitIds.length; offset += CLEANUP_BATCH_SIZE) {
+    const batch = unitIds.slice(offset, offset + CLEANUP_BATCH_SIZE);
+    const placeholders = batch.map(() => '?').join(', ');
+    db.transaction(() => {
+      if (writerGeneration !== undefined) assertWriterGeneration(db, writerGeneration);
+      assertGenerationNotPromoted(db, branch, generation);
+      db.prepare(`DELETE FROM project_units WHERE id IN (${placeholders})`).run(...batch);
     }).immediate();
   }
   clearPendingBaselineGeneration(db, generation);

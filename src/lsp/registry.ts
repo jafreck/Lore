@@ -1,17 +1,14 @@
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { resolveExecutableOnPath } from '../executable-resolution.js';
+import { SUPPORTED_CODE_LANGUAGES } from '../languages/registry.js';
 
 export { resolveExecutableOnPath };
 
 /**
  * The source languages recognized by Lore's walker and default LSP registry.
  */
-export const SUPPORTED_LANGUAGES: readonly string[] = [
-  'bash', 'c', 'cpp', 'csharp', 'elixir', 'elm', 'go', 'haskell',
-  'java', 'javascript', 'julia', 'kotlin', 'lua', 'objc', 'ocaml',
-  'php', 'python', 'ruby', 'rust', 'scala', 'swift', 'typescript', 'zig',
-] as const;
+export const SUPPORTED_LANGUAGES: readonly string[] = SUPPORTED_CODE_LANGUAGES;
 
 export interface LspServerCommand {
   command: string;
@@ -50,6 +47,7 @@ export const DEFAULT_LSP_SERVER_REGISTRY: LspServerRegistry = {
   ruby: { command: 'solargraph', args: ['stdio'] },
   php: { command: 'intelephense', args: ['--stdio'] },
   swift: { command: 'sourcekit-lsp', args: [] },
+  dart: { command: 'dart', args: ['language-server', '--protocol=lsp'] },
   kotlin: { command: 'kotlin-language-server', args: [] },
   scala: { command: 'metals', args: [] },
   lua: { command: 'lua-language-server', args: [] },

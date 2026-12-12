@@ -1,6 +1,5 @@
 import { describe, it, expect, afterEach } from 'vitest';
 import RawDatabase from 'better-sqlite3';
-import { createRequire } from 'node:module';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -11,7 +10,19 @@ import {
 import {
   CURRENT_LORE_SCHEMA_VERSION,
   inspectLoreSchema,
+  LoreSchemaCompatibilityError,
 } from '../../src/db/schema-info.js';
+import { beginIndexRun, recordIndexerRun } from '../../src/db/index-runs.js';
+import { claimWriterGeneration } from '../../src/db/meta.js';
+import {
+  applyBaselinePromotion,
+  cleanupFailedBaselineGeneration,
+  cleanupSupersededBaselineRows,
+} from '../../src/indexer/baseline-promotion.js';
+import {
+  dropStagingEffectiveViews,
+  installStagingEffectiveViews,
+} from '../../src/indexer/staging-views.js';
 import type { Database } from '../../src/db/schema.js';
 
 describe('openDb', () => {
@@ -34,6 +45,7 @@ describe('openDb', () => {
       .all() as Array<{ name: string }>;
     const names = tables.map((t) => t.name);
 
+    expect(names).toContain('project_units');
     expect(names).toContain('files');
     expect(names).toContain('symbols');
     expect(names).toContain('annotations');
@@ -69,10 +81,9 @@ describe('openDb', () => {
     });
   });
 
-  it('declares a contiguous ordered migration chain', () => {
-    expect(LORE_SCHEMA_MIGRATION_VERSIONS).toEqual(
-      Array.from({ length: CURRENT_LORE_SCHEMA_VERSION }, (_, index) => index + 1),
-    );
+  it('declares a single-version alpha schema', () => {
+    expect(CURRENT_LORE_SCHEMA_VERSION).toBe(1);
+    expect(LORE_SCHEMA_MIGRATION_VERSIONS).toEqual([1]);
   });
 
   it.each([
@@ -115,13 +126,14 @@ describe('openDb', () => {
     }
   });
 
-  it('reports and rejects disagreeing current schema markers', () => {
+  it('reports and rejects disagreeing current schema markers before changing journal mode', () => {
     const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'lore-mismatched-markers-'));
     tempDirs.push(directory);
     const dbPath = path.join(directory, 'current.db');
     openDb(dbPath).close();
 
     const raw = new RawDatabase(dbPath);
+    raw.pragma('journal_mode = DELETE');
     raw.prepare("UPDATE lore_meta SET value = ? WHERE key = 'schema_version'")
       .run(String(CURRENT_LORE_SCHEMA_VERSION - 1));
     const inspection = inspectLoreSchema(raw);
@@ -131,7 +143,16 @@ describe('openDb', () => {
     );
     raw.close();
 
-    expect(() => openDb(dbPath)).toThrow(/outdated or incomplete/u);
+    expect(() => openDb(dbPath)).toThrow(LoreSchemaCompatibilityError);
+
+    const unchanged = new RawDatabase(dbPath, { readonly: true });
+    try {
+      expect((unchanged.pragma('journal_mode') as Array<{ journal_mode: string }>)[0]?.journal_mode)
+        .toBe('delete');
+    } finally {
+      unchanged.close();
+    }
+    expect(fs.existsSync(`${dbPath}-wal`)).toBe(false);
   });
 
   it('rejects a newer database before changing its journal mode', () => {
@@ -166,6 +187,7 @@ describe('openDb', () => {
       .all() as Array<{ name: string }>;
     const names = views.map((v) => v.name);
 
+    expect(names).toContain('effective_project_units');
     expect(names).toContain('effective_files');
     expect(names).toContain('effective_symbols');
     expect(names).toContain('effective_symbol_refs');
@@ -300,6 +322,11 @@ describe('openDb', () => {
       .all() as Array<{ name: string }>;
     const names = indexes.map((i) => i.name);
 
+    expect(names).toContain('idx_project_units_branch_gen');
+    expect(names).toContain('idx_project_units_ecosystem');
+    expect(names).toContain('idx_files_unit_id');
+    expect(names).toContain('idx_files_branch_language');
+    expect(names).toContain('idx_indexer_runs_unit_key');
     expect(names).toContain('idx_symbols_file_id');
     expect(names).toContain('idx_symbols_name');
     expect(names).toContain('idx_files_layer');
@@ -322,89 +349,182 @@ describe('openDb', () => {
     expect(row.language).toBe('typescript');
   });
 
-  it.each([1, 2, 3])('migrates a v%i database with legacy tables to schema v4', (fromVersion) => {
-    const directory = fs.mkdtempSync(path.join(os.tmpdir(), `lore-v${fromVersion}-to-v4-`));
+  it('rejects an incomplete v1 database before changing its journal mode', () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'lore-incomplete-schema-'));
     tempDirs.push(directory);
-    const dbPath = path.join(directory, 'legacy.db');
-
-    // Seed a database matching an earlier version with the legacy tables present.
+    const dbPath = path.join(directory, 'incomplete.db');
     openDb(dbPath).close();
+
     const raw = new RawDatabase(dbPath);
+    raw.pragma('journal_mode = DELETE');
+    raw.exec('DROP VIEW effective_project_units; DROP TABLE project_units;');
+    raw.close();
+
+    expect(() => openDb(dbPath)).toThrow(/outdated or incomplete/u);
+
+    const unchanged = new RawDatabase(dbPath, { readonly: true });
     try {
-      raw.exec(`
-        CREATE TABLE modules (id INTEGER PRIMARY KEY, name TEXT UNIQUE, kind TEXT, manifest TEXT);
-        CREATE TABLE file_modules (file_id INTEGER, module_id INTEGER, PRIMARY KEY (file_id, module_id));
-        CREATE TABLE external_symbols (id INTEGER PRIMARY KEY, symbol_name TEXT);
-        CREATE TABLE symbol_summaries (symbol_id INTEGER PRIMARY KEY, summary TEXT, model TEXT);
-        CREATE TABLE symbol_semantic_embeddings (rowid INTEGER PRIMARY KEY, embedding TEXT);
-        INSERT INTO files (path, branch, language, source, layer, generation)
-          VALUES ('src/keep.ts', 'main', 'typescript', 'export const x = 1;', 'baseline', 1);
-        INSERT OR REPLACE INTO baseline_generations (branch, generation) VALUES ('main', 1);
-      `);
-      raw.prepare("INSERT OR REPLACE INTO lore_meta (key, value) VALUES ('schema_version', ?)").run(String(fromVersion));
-      raw.pragma(`user_version = ${fromVersion}`);
+      expect((unchanged.pragma('journal_mode') as Array<{ journal_mode: string }>)[0]?.journal_mode)
+        .toBe('delete');
+      const inspection = inspectLoreSchema(unchanged);
+      expect(inspection.status).toBe('outdated');
+      expect(inspection.missing).toContain('table:project_units');
+      expect(inspection.missing).toContain('table:effective_project_units');
     } finally {
-      raw.close();
+      unchanged.close();
     }
+    expect(fs.existsSync(`${dbPath}-wal`)).toBe(false);
+  });
+
+  it('reopens an existing compatible v1 database without mutating existing rows', () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'lore-reopen-v1-'));
+    tempDirs.push(directory);
+    const dbPath = path.join(directory, 'v1.db');
+
+    const first = openDb(dbPath);
+    first.prepare(
+      `INSERT INTO files (path, branch, language, source, layer, generation)
+       VALUES ('src/keep.ts', 'main', 'typescript', 'export const x = 1;', 'baseline', 1)`,
+    ).run();
+    first.prepare("INSERT INTO baseline_generations (branch, generation) VALUES ('main', 1)").run();
+    first.close();
 
     db = openDb(dbPath);
     expect(inspectLoreSchema(db)).toMatchObject({
       status: 'current',
-      version: 4,
-      requiredVersion: 4,
+      version: 1,
+      requiredVersion: 1,
       missing: [],
     });
-    const tableNames = (db
-      .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-      .all() as Array<{ name: string }>)
-      .map((row) => row.name);
-    expect(tableNames).not.toContain('file_modules');
-    expect(tableNames).not.toContain('modules');
-    expect(tableNames).not.toContain('external_symbols');
-    expect(tableNames).not.toContain('symbol_summaries');
-    expect(tableNames).not.toContain('symbol_semantic_embeddings');
     expect(db.prepare("SELECT path FROM effective_files WHERE branch = 'main'").all())
       .toEqual([{ path: 'src/keep.ts' }]);
   });
 
-  it('migrates a v3 database containing a real vec0 symbol_semantic_embeddings virtual table to schema v4', () => {
-    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'lore-v3-vec0-to-v4-'));
-    tempDirs.push(directory);
-    const dbPath = path.join(directory, 'legacy-vec0.db');
+  it('creates project_units and enforces generation visibility in effective_project_units and staging views', () => {
+    db = openDb(':memory:');
+    const insertUnit = db.prepare(
+      `INSERT INTO project_units
+         (unit_key, branch, root_path, ecosystem, manifest_path, workspace_unit_key, source, tier, layer, generation)
+       VALUES (?, 'main', ?, ?, ?, ?, 'auto', 'required', 'baseline', ?)`,
+    );
+    const unit1Id = Number(insertUnit.run('ts:web', 'packages/web', 'node', 'packages/web/package.json', 'ts:root', 1).lastInsertRowid);
+    insertUnit.run('ts:web', 'packages/web', 'node', 'packages/web/package.json', 'ts:root', 2);
+    insertUnit.run('py:api', 'services/api', 'python', 'services/api/pyproject.toml', null, 2);
 
-    openDb(dbPath).close();
-    const raw = new RawDatabase(dbPath);
-    try {
-      const esmRequire = createRequire(import.meta.url);
-      const sqliteVec = esmRequire('sqlite-vec') as { load(database: RawDatabase.Database): void };
-      sqliteVec.load(raw);
-      raw.exec(`
-        CREATE VIRTUAL TABLE symbol_semantic_embeddings USING vec0(embedding FLOAT[4]);
-        INSERT INTO symbol_semantic_embeddings(rowid, embedding) VALUES (1, '[0.1, 0.2, 0.3, 0.4]');
-        INSERT INTO files (path, branch, language, source, layer, generation)
-          VALUES ('src/vec.ts', 'main', 'typescript', 'export const v = 1;', 'baseline', 1);
-        INSERT OR REPLACE INTO baseline_generations (branch, generation) VALUES ('main', 1);
-      `);
-      raw.prepare("INSERT OR REPLACE INTO lore_meta (key, value) VALUES ('schema_version', '3')").run();
-      raw.pragma('user_version = 3');
-    } finally {
-      raw.close();
-    }
+    // Hidden before promotion
+    expect(db.prepare("SELECT unit_key FROM effective_project_units WHERE branch = 'main'").all()).toEqual([]);
 
-    // Open through openDb() without pre-loading sqlite-vec on the caller side.
-    db = openDb(dbPath);
-    expect(inspectLoreSchema(db)).toMatchObject({
-      status: 'current',
-      version: 4,
-      requiredVersion: 4,
-      missing: [],
+    // Staging views expose candidate generation 2 without mutating promotion
+    installStagingEffectiveViews(db, 'main', 2);
+    expect(
+      db.prepare('SELECT unit_key, ecosystem FROM effective_project_units ORDER BY unit_key').all(),
+    ).toEqual([
+      { unit_key: 'py:api', ecosystem: 'python' },
+      { unit_key: 'ts:web', ecosystem: 'node' },
+    ]);
+    dropStagingEffectiveViews(db);
+
+    // Promote generation 1
+    db.prepare("INSERT INTO baseline_generations (branch, generation) VALUES ('main', 1)").run();
+    expect(
+      db.prepare("SELECT id, unit_key, generation FROM effective_project_units WHERE branch = 'main'").all(),
+    ).toEqual([{ id: unit1Id, unit_key: 'ts:web', generation: 1 }]);
+
+    // Promote generation 2
+    db.prepare("UPDATE baseline_generations SET generation = 2 WHERE branch = 'main'").run();
+    expect(
+      db.prepare("SELECT unit_key, generation FROM effective_project_units WHERE branch = 'main' ORDER BY unit_key").all(),
+    ).toEqual([
+      { unit_key: 'py:api', generation: 2 },
+      { unit_key: 'ts:web', generation: 2 },
+    ]);
+  });
+
+  it('links files.unit_id to project_units with ON DELETE SET NULL and records indexer_runs unit provenance', () => {
+    db = openDb(':memory:');
+    const unitId = Number(
+      db.prepare(
+        `INSERT INTO project_units (unit_key, branch, root_path, ecosystem, layer, generation)
+         VALUES ('go:svc', 'main', 'services/go', 'go', 'baseline', 1)`,
+      ).run().lastInsertRowid,
+    );
+    const fileId = Number(
+      db.prepare(
+        `INSERT INTO files (path, branch, language, unit_id, layer, generation)
+         VALUES ('services/go/main.go', 'main', 'go', ?, 'baseline', 1)`,
+      ).run(unitId).lastInsertRowid,
+    );
+    db.prepare("INSERT INTO baseline_generations (branch, generation) VALUES ('main', 1)").run();
+
+    expect(
+      db.prepare('SELECT id, unit_id FROM effective_files WHERE id = ?').get(fileId),
+    ).toEqual({ id: fileId, unit_id: unitId });
+
+    db.prepare('DELETE FROM project_units WHERE id = ?').run(unitId);
+    expect(
+      db.prepare('SELECT unit_id FROM files WHERE id = ?').get(fileId),
+    ).toEqual({ unit_id: null });
+
+    const runId = beginIndexRun(db, {
+      mode: 'build',
+      rootDir: '/repo',
+      branch: 'main',
+      layer: 'baseline',
+      generation: 1,
     });
-    const remaining = (db
-      .prepare("SELECT name FROM sqlite_master WHERE name LIKE 'symbol_semantic_embeddings%'")
-      .all() as Array<{ name: string }>)
-      .map((row) => row.name);
-    expect(remaining).toEqual([]);
-    expect(db.prepare("SELECT path FROM effective_files WHERE branch = 'main'").all())
-      .toEqual([{ path: 'src/vec.ts' }]);
+    recordIndexerRun(db, {
+      runId,
+      provider: 'scip',
+      indexer: 'scip-go',
+      languages: ['go'],
+      unitKey: 'go:svc',
+      unitRoot: 'services/go',
+      status: 'succeeded',
+      attempted: true,
+      files: 1,
+      symbols: 3,
+    });
+
+    expect(
+      db.prepare('SELECT unit_key, unit_root FROM indexer_runs WHERE run_id = ?').get(runId),
+    ).toEqual({ unit_key: 'go:svc', unit_root: 'services/go' });
+  });
+
+  it('reclaims superseded and failed project_units rows during baseline cleanup', () => {
+    db = openDb(':memory:');
+    const insertUnit = db.prepare(
+      `INSERT INTO project_units (unit_key, branch, root_path, ecosystem, layer, generation)
+       VALUES (?, 'main', ?, 'node', ?, ?)`,
+    );
+    insertUnit.run('ts:old', 'old', 'baseline', 1);
+    insertUnit.run('ts:overlay', 'overlay', 'overlay', 0);
+    insertUnit.run('ts:current', 'current', 'baseline', 2);
+    insertUnit.run('ts:failed', 'failed', 'baseline', 3);
+
+    const writerGen = claimWriterGeneration(db);
+    db.transaction(() => applyBaselinePromotion(
+      db,
+      'main',
+      { newGeneration: 2, rebuildStartedAt: Math.floor(Date.now() / 1000) },
+      writerGen,
+    )).immediate();
+
+    cleanupSupersededBaselineRows(db, 'main', 2, writerGen);
+    expect(
+      db.prepare("SELECT unit_key, generation FROM project_units WHERE branch = 'main' ORDER BY generation").all(),
+    ).toEqual([
+      { unit_key: 'ts:current', generation: 2 },
+      { unit_key: 'ts:failed', generation: 3 },
+    ]);
+
+    expect(() => cleanupFailedBaselineGeneration(db, 'main', 2, writerGen))
+      .toThrow(/Refusing to clean promoted baseline generation 2/u);
+
+    cleanupFailedBaselineGeneration(db, 'main', 3, writerGen);
+    expect(
+      db.prepare("SELECT unit_key, generation FROM project_units WHERE branch = 'main' ORDER BY generation").all(),
+    ).toEqual([
+      { unit_key: 'ts:current', generation: 2 },
+    ]);
   });
 });

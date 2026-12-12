@@ -18,7 +18,7 @@ describe('SCIP_SUPPORTED_LANGUAGES', () => {
   });
 
   it('contains expected languages', () => {
-    const expected = ['typescript', 'python', 'java', 'rust', 'go', 'c', 'cpp', 'csharp', 'ruby', 'php'];
+    const expected = ['typescript', 'javascript', 'python', 'java', 'rust', 'go', 'c', 'cpp', 'csharp', 'ruby', 'php', 'dart'];
     for (const lang of expected) {
       expect(SCIP_SUPPORTED_LANGUAGES.has(lang)).toBe(true);
     }
@@ -38,6 +38,11 @@ describe('DEFAULT_SCIP_INDEXER_REGISTRY', () => {
     expect(DEFAULT_SCIP_INDEXER_REGISTRY.java?.command).toBe('scip-java');
     expect(DEFAULT_SCIP_INDEXER_REGISTRY.scala?.command).toBe('scip-java');
     expect(DEFAULT_SCIP_INDEXER_REGISTRY.kotlin?.command).toBe('scip-java');
+  });
+
+  it('typescript and javascript share scip-typescript command', () => {
+    expect(DEFAULT_SCIP_INDEXER_REGISTRY.typescript?.command).toBe('scip-typescript');
+    expect(DEFAULT_SCIP_INDEXER_REGISTRY.javascript?.command).toBe('scip-typescript');
   });
 
   it('c and cpp share scip-clang command', () => {

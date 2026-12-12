@@ -9,6 +9,10 @@ import fg from 'fast-glob';
 import { realpathSync } from 'node:fs';
 import { sep } from 'node:path';
 import {
+  CODE_EXT_TO_LANG,
+  SUPPORTED_CODE_LANGUAGES,
+} from '../languages/registry.js';
+import {
   buildCFamilyLanguageEvidence,
   sourceExtension,
   type CFamilyHeaderClassification,
@@ -71,56 +75,10 @@ export interface FileEntry {
 
 // ─── Extension → Language mapping ────────────────────────────────────────────
 
-export const EXT_TO_LANG: Record<string, string> = {
-  '.c':    'c',
-  '.C':    'cpp',
-  '.h':    'c',
-  '.rs':   'rust',
-  '.py':   'python',
-  '.cpp':  'cpp',
-  '.cc':   'cpp',
-  '.cxx':  'cpp',
-  '.c++':  'cpp',
-  '.hpp':  'cpp',
-  '.hh':   'cpp',
-  '.hxx':  'cpp',
-  '.h++':  'cpp',
-  '.ts':   'typescript',
-  '.tsx':  'typescript',
-  '.js':   'javascript',
-  '.jsx':  'javascript',
-  '.mjs':  'javascript',
-  '.cjs':  'javascript',
-  '.go':   'go',
-  '.java': 'java',
-  '.cs':   'csharp',
-  '.rb':   'ruby',
-  '.php':  'php',
-  '.swift': 'swift',
-  '.kt':   'kotlin',
-  '.kts':  'kotlin',
-  '.scala': 'scala',
-  '.sc':   'scala',
-  '.lua':  'lua',
-  '.sh':   'bash',
-  '.bash': 'bash',
-  '.zsh':  'bash',
-  '.ex':   'elixir',
-  '.exs':  'elixir',
-  '.zig':  'zig',
-  '.ml':   'ocaml',
-  '.mli':  'ocaml',
-  '.hs':   'haskell',
-  '.jl':   'julia',
-  '.elm':  'elm',
-  '.m':    'objc',
-  '.mm':   'objc',
-};
+export const EXT_TO_LANG: Record<string, string> = CODE_EXT_TO_LANG;
 
 /** Sorted list of all distinct extractor languages supported by the walker. */
-export const SUPPORTED_WALKER_LANGUAGES: readonly string[] = Object.freeze(
-  [...new Set(Object.values(EXT_TO_LANG))].sort(),
-);
+export const SUPPORTED_WALKER_LANGUAGES: readonly string[] = SUPPORTED_CODE_LANGUAGES;
 
 // Paths always excluded unless the caller overrides them.
 export const DEFAULT_EXCLUDES = [

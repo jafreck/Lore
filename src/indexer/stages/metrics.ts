@@ -11,6 +11,7 @@
  */
 
 import type { Database } from '../../db/schema.js';
+import { getLanguageDescriptor } from '../../languages/registry.js';
 import type { PipelineContext, PipelineStage } from '../pipeline.js';
 import {
   deleteRowsByIds,
@@ -19,9 +20,7 @@ import {
 } from './stage-helpers.js';
 
 const CALLABLE_KINDS = new Set(['function', 'method', 'constructor']);
-const HASH_COMMENT_LANGUAGES = new Set(['python', 'ruby', 'elixir', 'bash', 'julia']);
-const INDENT_NESTING_LANGUAGES = new Set(['python']);
-const KEYWORD_LOGIC_LANGUAGES = new Set(['python', 'ruby', 'elixir', 'lua']);
+const CHAR_LITERAL_ONLY_LANGUAGES = new Set(['ocaml', 'haskell', 'elm']);
 
 export interface ComputedSymbolMetrics {
   lineCount: number;
@@ -36,11 +35,30 @@ export interface ComputedSymbolMetrics {
  * inflate complexity or nesting metrics.
  */
 export function maskCommentsAndStrings(source: string, language: string): string {
-  const supportsHashComments = HASH_COMMENT_LANGUAGES.has(language);
-  const supportsSlashComments = !supportsHashComments || language === 'bash';
+  const commentStyle = getLanguageDescriptor(language)?.commentStyle ?? 'slash';
+  const supportsHashComments = commentStyle === 'hash';
+  const supportsSlashComments = commentStyle === 'slash' || language === 'bash';
+  const supportsDashComments = commentStyle === 'dash';
+  const supportsLuaBlockComments = supportsDashComments && language === 'lua';
+  const supportsBraceDashBlockComments = supportsDashComments && language !== 'lua';
+  const supportsOcamlBlockComments = commentStyle === 'ocaml';
+  const charLiteralOnly = CHAR_LITERAL_ONLY_LANGUAGES.has(language);
+
   let out = '';
-  let state: 'code' | 'line-comment' | 'block-comment' | 'single' | 'double' | 'backtick' | 'triple-single' | 'triple-double' = 'code';
+  let state:
+    | 'code'
+    | 'line-comment'
+    | 'block-comment'
+    | 'lua-block-comment'
+    | 'brace-dash-comment'
+    | 'ocaml-block-comment'
+    | 'single'
+    | 'double'
+    | 'backtick'
+    | 'triple-single'
+    | 'triple-double' = 'code';
   let escaped = false;
+  let commentDepth = 0;
 
   for (let i = 0; i < source.length; i++) {
     const ch = source[i]!;
@@ -62,6 +80,49 @@ export function maskCommentsAndStrings(source: string, language: string): string
         out += '  ';
         i++;
         state = 'code';
+      } else {
+        out += ch === '\n' || ch === '\r' ? ch : ' ';
+      }
+      continue;
+    }
+
+    if (state === 'lua-block-comment') {
+      if (ch === ']' && next === ']') {
+        out += '  ';
+        i++;
+        state = 'code';
+      } else {
+        out += ch === '\n' || ch === '\r' ? ch : ' ';
+      }
+      continue;
+    }
+
+    if (state === 'brace-dash-comment') {
+      if (ch === '{' && next === '-') {
+        out += '  ';
+        i++;
+        commentDepth++;
+      } else if (ch === '-' && next === '}') {
+        out += '  ';
+        i++;
+        commentDepth--;
+        if (commentDepth === 0) state = 'code';
+      } else {
+        out += ch === '\n' || ch === '\r' ? ch : ' ';
+      }
+      continue;
+    }
+
+    if (state === 'ocaml-block-comment') {
+      if (ch === '(' && next === '*') {
+        out += '  ';
+        i++;
+        commentDepth++;
+      } else if (ch === '*' && next === ')') {
+        out += '  ';
+        i++;
+        commentDepth--;
+        if (commentDepth === 0) state = 'code';
       } else {
         out += ch === '\n' || ch === '\r' ? ch : ' ';
       }
@@ -126,6 +187,30 @@ export function maskCommentsAndStrings(source: string, language: string): string
     } else if (supportsHashComments && ch === '#') {
       out += ' ';
       state = 'line-comment';
+    } else if (
+      supportsLuaBlockComments
+      && ch === '-'
+      && next === '-'
+      && next2 === '['
+      && source[i + 3] === '['
+    ) {
+      out += '    ';
+      i += 3;
+      state = 'lua-block-comment';
+    } else if (supportsBraceDashBlockComments && ch === '{' && next === '-') {
+      out += '  ';
+      i++;
+      commentDepth = 1;
+      state = 'brace-dash-comment';
+    } else if (supportsDashComments && ch === '-' && next === '-') {
+      out += '  ';
+      i++;
+      state = 'line-comment';
+    } else if (supportsOcamlBlockComments && ch === '(' && next === '*') {
+      out += '  ';
+      i++;
+      commentDepth = 1;
+      state = 'ocaml-block-comment';
     } else if (language === 'python' && ch === '"' && next === '"' && next2 === '"') {
       out += '   ';
       i += 2;
@@ -138,8 +223,18 @@ export function maskCommentsAndStrings(source: string, language: string): string
       out += ' ';
       state = 'double';
     } else if (ch === "'") {
-      out += ' ';
-      state = 'single';
+      if (charLiteralOnly) {
+        const charLiteralEnd = matchCharLiteralEnd(source, i);
+        if (charLiteralEnd !== -1) {
+          out += ' '.repeat(charLiteralEnd - i + 1);
+          i = charLiteralEnd;
+        } else {
+          out += ch;
+        }
+      } else {
+        out += ' ';
+        state = 'single';
+      }
     } else if (ch === '`') {
       out += ' ';
       state = 'backtick';
@@ -149,6 +244,30 @@ export function maskCommentsAndStrings(source: string, language: string): string
   }
 
   return out;
+}
+
+/**
+ * Matches a single-quoted character literal (e.g. `'a'`, `'\n'`, `'\''`, `'\x41'`)
+ * for languages where `'` is also used for prime identifiers or type variables.
+ */
+function matchCharLiteralEnd(source: string, start: number): number {
+  const next = source[start + 1];
+  if (next === undefined || next === '\n' || next === '\r') return -1;
+  if (next === '\\') {
+    const escaped = source[start + 2];
+    if (escaped === undefined || escaped === '\n' || escaped === '\r') return -1;
+    const limit = Math.min(source.length, start + 13);
+    for (let j = start + 3; j < limit; j++) {
+      const c = source[j]!;
+      if (c === '\n' || c === '\r') return -1;
+      if (c === "'") return j;
+    }
+    return -1;
+  }
+  if (next !== "'" && source[start + 2] === "'") {
+    return start + 2;
+  }
+  return -1;
 }
 
 /**
@@ -224,6 +343,7 @@ export function computeSymbolMetrics(
   startLine: number,
   endLine: number,
 ): ComputedSymbolMetrics {
+  const descriptor = getLanguageDescriptor(language);
   const lineCount = Math.max(1, endLine - startLine + 1);
   const masked = maskCommentsAndStrings(symbolSource, language);
   const firstHeaderLine = masked.split('\n').slice(0, 3).join(' ');
@@ -250,14 +370,14 @@ export function computeSymbolMetrics(
   if (ternaryMatches) {
     cyclomatic += ternaryMatches.length;
   }
-  if (KEYWORD_LOGIC_LANGUAGES.has(language)) {
+  if (descriptor?.keywordLogic) {
     const kwLogic = masked.match(/\b(?:and|or)\b/gu);
     if (kwLogic) cyclomatic += kwLogic.length;
   }
 
   // Nesting depth
   let maxNesting = 0;
-  if (INDENT_NESTING_LANGUAGES.has(language)) {
+  if (descriptor?.indentNesting) {
     const lines = masked.split('\n');
     const indents: number[] = [];
     for (let i = 1; i < lines.length; i++) {

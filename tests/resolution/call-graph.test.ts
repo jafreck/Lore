@@ -9,7 +9,13 @@ import {
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
-function insertFile(db: Database.Database, opts: { path: string; language?: string; branch?: string; layer?: string }): number {
+function insertProjectUnit(db: Database.Database, opts: {
+  unitKey: string;
+  rootPath: string;
+  ecosystem: string;
+  branch?: string;
+  layer?: string;
+}): number {
   const branch = opts.branch ?? '';
   if ((opts.layer ?? 'baseline') === 'baseline') {
     db.prepare(
@@ -17,8 +23,26 @@ function insertFile(db: Database.Database, opts: { path: string; language?: stri
     ).run(branch);
   }
   return db.prepare(
-    `INSERT INTO files (path, language, branch, layer) VALUES (?, ?, ?, ?)`,
-  ).run(opts.path, opts.language ?? 'typescript', branch, opts.layer ?? 'baseline').lastInsertRowid as number;
+    `INSERT INTO project_units (unit_key, branch, root_path, ecosystem, layer) VALUES (?, ?, ?, ?, ?)`,
+  ).run(opts.unitKey, branch, opts.rootPath, opts.ecosystem, opts.layer ?? 'baseline').lastInsertRowid as number;
+}
+
+function insertFile(db: Database.Database, opts: {
+  path: string;
+  language?: string;
+  branch?: string;
+  layer?: string;
+  unitId?: number | null;
+}): number {
+  const branch = opts.branch ?? '';
+  if ((opts.layer ?? 'baseline') === 'baseline') {
+    db.prepare(
+      'INSERT OR IGNORE INTO baseline_generations (branch, generation) VALUES (?, 0)',
+    ).run(branch);
+  }
+  return db.prepare(
+    `INSERT INTO files (path, language, branch, layer, unit_id) VALUES (?, ?, ?, ?, ?)`,
+  ).run(opts.path, opts.language ?? 'typescript', branch, opts.layer ?? 'baseline', opts.unitId ?? null).lastInsertRowid as number;
 }
 
 function insertSymbol(db: Database.Database, opts: {
@@ -512,5 +536,135 @@ describe('resolveSymbolEdges', () => {
     const rel = db.prepare('SELECT target_symbol_id, resolution_method FROM symbol_relationships WHERE source_symbol_id = ?').get(childSym) as any;
     expect(rel.target_symbol_id).toBe(parentSym);
     expect(rel.resolution_method).toBe('lsp_definition');
+  });
+
+  it('does not resolve an unresolved Python call to a uniquely named TypeScript function', () => {
+    const pyFile = insertFile(db, { path: 'services/worker/main.py', language: 'python' });
+    const tsFile = insertFile(db, { path: 'web/src/utils.ts', language: 'typescript' });
+    const caller = insertSymbol(db, { fileId: pyFile, name: 'run_worker' });
+    insertSymbol(db, { fileId: tsFile, name: 'formatPayload' });
+
+    insertSymbolRef(db, {
+      callerId: caller,
+      fileId: pyFile,
+      calleeName: 'formatPayload',
+    });
+
+    resolveSymbolEdges(db);
+
+    const ref = db.prepare(
+      'SELECT callee_id, resolution_method FROM symbol_refs WHERE caller_id = ?',
+    ).get(caller) as { callee_id: number | null; resolution_method: string };
+    expect(ref.callee_id).toBeNull();
+    expect(ref.resolution_method).toBe('unresolved');
+  });
+
+  it('resolves across files within compatible language ecosystems (js-ts, c-family, jvm)', () => {
+    // TypeScript -> JavaScript (js-ts)
+    const tsFile = insertFile(db, { path: 'web/app.ts', language: 'typescript' });
+    const jsFile = insertFile(db, { path: 'web/legacy.js', language: 'javascript' });
+    const tsCaller = insertSymbol(db, { fileId: tsFile, name: 'bootApp' });
+    const jsTarget = insertSymbol(db, { fileId: jsFile, name: 'legacyInit' });
+    insertSymbolRef(db, { callerId: tsCaller, fileId: tsFile, calleeName: 'legacyInit' });
+
+    // C++ -> C (c-family)
+    const cppFile = insertFile(db, { path: 'native/engine.cpp', language: 'cpp' });
+    const cFile = insertFile(db, { path: 'native/codec.c', language: 'c' });
+    const cppCaller = insertSymbol(db, { fileId: cppFile, name: 'runEngine' });
+    const cTarget = insertSymbol(db, { fileId: cFile, name: 'decode_frame' });
+    insertSymbolRef(db, { callerId: cppCaller, fileId: cppFile, calleeName: 'decode_frame' });
+
+    // Kotlin -> Java (jvm)
+    const ktFile = insertFile(db, { path: 'jvm/Handler.kt', language: 'kotlin' });
+    const javaFile = insertFile(db, { path: 'jvm/Client.java', language: 'java' });
+    const ktCaller = insertSymbol(db, { fileId: ktFile, name: 'handleRequest' });
+    const javaTarget = insertSymbol(db, { fileId: javaFile, name: 'sendRpc' });
+    insertSymbolRef(db, { callerId: ktCaller, fileId: ktFile, calleeName: 'sendRpc' });
+
+    resolveSymbolEdges(db);
+
+    expect(
+      db.prepare('SELECT callee_id, resolution_method FROM symbol_refs WHERE caller_id = ?').get(tsCaller),
+    ).toEqual({ callee_id: jsTarget, resolution_method: 'name_unique' });
+    expect(
+      db.prepare('SELECT callee_id, resolution_method FROM symbol_refs WHERE caller_id = ?').get(cppCaller),
+    ).toEqual({ callee_id: cTarget, resolution_method: 'name_unique' });
+    expect(
+      db.prepare('SELECT callee_id, resolution_method FROM symbol_refs WHERE caller_id = ?').get(ktCaller),
+    ).toEqual({ callee_id: javaTarget, resolution_method: 'name_unique' });
+  });
+
+  it('disambiguates same-ecosystem symbols across project units using name_unit_unique', () => {
+    const unitA = insertProjectUnit(db, { unitKey: 'go:services/auth', rootPath: 'services/auth', ecosystem: 'go' });
+    const unitB = insertProjectUnit(db, { unitKey: 'go:services/billing', rootPath: 'services/billing', ecosystem: 'go' });
+
+    const authCallerFile = insertFile(db, { path: 'services/auth/main.go', language: 'go', unitId: unitA });
+    const authServerFile = insertFile(db, { path: 'services/auth/server.go', language: 'go', unitId: unitA });
+    const billingServerFile = insertFile(db, { path: 'services/billing/server.go', language: 'go', unitId: unitB });
+
+    const caller = insertSymbol(db, { fileId: authCallerFile, name: 'main' });
+    const authServer = insertSymbol(db, { fileId: authServerFile, name: 'NewServer' });
+    insertSymbol(db, { fileId: billingServerFile, name: 'NewServer' });
+
+    insertSymbolRef(db, {
+      callerId: caller,
+      fileId: authCallerFile,
+      calleeName: 'NewServer',
+    });
+
+    resolveSymbolEdges(db);
+
+    expect(
+      db.prepare('SELECT callee_id, resolution_method FROM symbol_refs WHERE caller_id = ?').get(caller),
+    ).toEqual({ callee_id: authServer, resolution_method: 'name_unit_unique' });
+  });
+
+  it('leaves ambiguous cross-unit symbols unresolved when caller has no unit_id or targets are in other units', () => {
+    const unitA = insertProjectUnit(db, { unitKey: 'go:services/auth', rootPath: 'services/auth', ecosystem: 'go' });
+    const unitB = insertProjectUnit(db, { unitKey: 'go:services/billing', rootPath: 'services/billing', ecosystem: 'go' });
+    const unitC = insertProjectUnit(db, { unitKey: 'go:services/gateway', rootPath: 'services/gateway', ecosystem: 'go' });
+
+    const noUnitCallerFile = insertFile(db, { path: 'scripts/probe.go', language: 'go', unitId: null });
+    const otherUnitCallerFile = insertFile(db, { path: 'services/gateway/main.go', language: 'go', unitId: unitC });
+    const authServerFile = insertFile(db, { path: 'services/auth/server.go', language: 'go', unitId: unitA });
+    const billingServerFile = insertFile(db, { path: 'services/billing/server.go', language: 'go', unitId: unitB });
+
+    const noUnitCaller = insertSymbol(db, { fileId: noUnitCallerFile, name: 'probe' });
+    const otherUnitCaller = insertSymbol(db, { fileId: otherUnitCallerFile, name: 'gatewayMain' });
+    insertSymbol(db, { fileId: authServerFile, name: 'NewServer' });
+    insertSymbol(db, { fileId: billingServerFile, name: 'NewServer' });
+
+    insertSymbolRef(db, { callerId: noUnitCaller, fileId: noUnitCallerFile, calleeName: 'NewServer' });
+    insertSymbolRef(db, { callerId: otherUnitCaller, fileId: otherUnitCallerFile, calleeName: 'NewServer' });
+
+    resolveSymbolEdges(db);
+
+    expect(
+      db.prepare('SELECT callee_id, resolution_method FROM symbol_refs WHERE caller_id = ?').get(noUnitCaller),
+    ).toEqual({ callee_id: null, resolution_method: 'unresolved' });
+    expect(
+      db.prepare('SELECT callee_id, resolution_method FROM symbol_refs WHERE caller_id = ?').get(otherUnitCaller),
+    ).toEqual({ callee_id: null, resolution_method: 'unresolved' });
+  });
+
+  it('preserves explicit cross-language lsp_definition containment matches', () => {
+    const goFile = insertFile(db, { path: 'native/bridge.go', language: 'go' });
+    const headerFile = insertFile(db, { path: 'native/bridge.h', language: 'c' });
+    const caller = insertSymbol(db, { fileId: goFile, name: 'callNative' });
+    const cFunc = insertSymbol(db, { fileId: headerFile, name: 'c_bridge_init', startLine: 10, endLine: 12 });
+
+    insertSymbolRef(db, {
+      callerId: caller,
+      fileId: goFile,
+      calleeName: 'c_bridge_init',
+      definitionPath: 'native/bridge.h',
+      definitionLine: 11,
+    });
+
+    resolveSymbolEdges(db);
+
+    expect(
+      db.prepare('SELECT callee_id, resolution_method FROM symbol_refs WHERE caller_id = ?').get(caller),
+    ).toEqual({ callee_id: cFunc, resolution_method: 'lsp_definition' });
   });
 });

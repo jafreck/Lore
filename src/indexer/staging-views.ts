@@ -21,6 +21,12 @@ export function installStagingEffectiveViews(
     throw new Error(`Invalid staging generation: ${generation}`);
   }
   db.exec(`
+    CREATE TEMP VIEW effective_project_units AS
+    SELECT u.* FROM main.project_units u
+     WHERE u.branch = ${quotedBranch.value}
+       AND u.layer = 'baseline'
+       AND u.generation = ${generation};
+
     CREATE TEMP VIEW effective_files AS
     SELECT f.* FROM main.files f
      WHERE f.branch = ${quotedBranch.value}

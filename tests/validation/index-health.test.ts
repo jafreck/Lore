@@ -780,9 +780,9 @@ describe('validateIndex', () => {
     expect(JSON.parse(output).errors[0].guidance).toContain('lore migrate');
     expect(fs.readFileSync(dbPath)).toEqual(before);
 
-    const migrated = await runMigrateCommand(['migrate', '--db', dbPath, '--json'], getLogger());
-    expect(migrated.status).toBe('current');
-    expect(validateIndex(dbPath, { rootDir: '/repo' }).databaseSchema.status).toBe('current');
+    await expect(runMigrateCommand(['migrate', '--db', dbPath, '--json'], getLogger()))
+      .rejects.toThrow(/outdated or incomplete/u);
+    expect(fs.readFileSync(dbPath)).toEqual(before);
   });
 
   it('rejects a newer schema read-only without suggesting a downgrade migration', () => {

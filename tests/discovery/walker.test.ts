@@ -47,6 +47,7 @@ describe('EXT_TO_LANG', () => {
     expect(EXT_TO_LANG['.js']).toBe('javascript');
     expect(EXT_TO_LANG['.jsx']).toBe('javascript');
     expect(EXT_TO_LANG['.tsx']).toBe('typescript');
+    expect(EXT_TO_LANG['.dart']).toBe('dart');
   });
 
   it('has no undefined values', () => {

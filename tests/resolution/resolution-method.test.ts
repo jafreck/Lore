@@ -11,7 +11,10 @@ describe('resolution-method constants', () => {
     const expected = [
       'scip_definition',
       'lsp_definition',
+      'idl_contract',
+      'ffi_binding',
       'name_same_file',
+      'name_unit_unique',
       'name_single_file',
       'name_unique',
       'external_definition',
@@ -25,10 +28,13 @@ describe('resolution-method constants', () => {
   it('RESOLVED_METHODS contains only high-confidence methods', () => {
     expect(RESOLVED_METHODS.has('scip_definition')).toBe(true);
     expect(RESOLVED_METHODS.has('lsp_definition')).toBe(true);
+    expect(RESOLVED_METHODS.has('idl_contract')).toBe(true);
+    expect(RESOLVED_METHODS.has('ffi_binding')).toBe(true);
     expect(RESOLVED_METHODS.has('name_same_file')).toBe(true);
+    expect(RESOLVED_METHODS.has('name_unit_unique')).toBe(true);
     expect(RESOLVED_METHODS.has('name_single_file')).toBe(true);
     expect(RESOLVED_METHODS.has('name_unique')).toBe(true);
-    expect(RESOLVED_METHODS.size).toBe(5);
+    expect(RESOLVED_METHODS.size).toBe(8);
   });
 
   it('UNRESOLVED_METHODS contains only unresolved-class methods', () => {

@@ -136,6 +136,76 @@ describe('MetricsStage and complexity computation', () => {
     expect(metrics.maxNesting).toBe(2);
   });
 
+  it('masks dash and ocaml comments and applies registry-driven nesting and keyword logic', () => {
+    const luaCode = [
+      'function check(a, b)',
+      '  -- if fake and or while',
+      '  --[[',
+      '    if blockFake or while',
+      '  ]]',
+      '  local negs = {-1, -2}',
+      '  if a and b or #negs > 0 then',
+      '    return true',
+      '  end',
+      'end',
+    ].join('\n');
+    const luaMasked = maskCommentsAndStrings(luaCode, 'lua');
+    expect(luaMasked).not.toContain('fake');
+    expect(luaMasked).not.toContain('blockFake');
+    expect(luaMasked).toContain('{-1, -2}');
+    const luaMetrics = computeSymbolMetrics(luaCode, 'lua', '(a, b)', 0, 9);
+    // 1 base + if + and + or = 4
+    expect(luaMetrics.cyclomatic).toBe(4);
+
+    const haskellCode = [
+      'eval x\' y =',
+      '  -- if fake',
+      '  {- outer {- if nestedFake -} still comment -}',
+      '  let ch = \'"\'',
+      '  in if x\' > 0 && y > 0',
+      '    then case y of',
+      '      1 -> 1',
+      '      _ -> 0',
+      '    else 0',
+    ].join('\n');
+    const hsMasked = maskCommentsAndStrings(haskellCode, 'haskell');
+    expect(hsMasked).not.toContain('fake');
+    expect(hsMasked).not.toContain('nestedFake');
+    expect(hsMasked).not.toContain('still comment');
+    const hsMetrics = computeSymbolMetrics(haskellCode, 'haskell', null, 0, 8);
+    // 1 base + if + && + case = 4
+    expect(hsMetrics.cyclomatic).toBe(4);
+    // indent levels: 2 (base), 4, 6 -> 2 nested levels beyond base
+    expect(hsMetrics.maxNesting).toBe(2);
+
+    const elmCode = [
+      'choose a =',
+      '  -- if fake',
+      '  {- if blockFake -}',
+      '  if a > 0 then',
+      '    1',
+      '  else',
+      '    0',
+    ].join('\n');
+    const elmMetrics = computeSymbolMetrics(elmCode, 'elm', null, 0, 6);
+    // 1 base + if = 2
+    expect(elmMetrics.cyclomatic).toBe(2);
+    expect(elmMetrics.maxNesting).toBe(1);
+
+    const ocamlCode = [
+      'let check (x : \'a) =',
+      '  (* outer (* if nestedFake *) if stillFake *)',
+      '  let q = \'"\' in',
+      '  if x > 0 && q <> \'a\' then 1 else 0',
+    ].join('\n');
+    const ocamlMasked = maskCommentsAndStrings(ocamlCode, 'ocaml');
+    expect(ocamlMasked).not.toContain('nestedFake');
+    expect(ocamlMasked).not.toContain('stillFake');
+    const ocamlMetrics = computeSymbolMetrics(ocamlCode, 'ocaml', null, 0, 3);
+    // 1 base + if + && = 3
+    expect(ocamlMetrics.cyclomatic).toBe(3);
+  });
+
   it('populates symbol_metrics in baseline and overlay modes', async () => {
     const src = [
       'export function simple(): void {',

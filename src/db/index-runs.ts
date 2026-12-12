@@ -40,6 +40,8 @@ export interface RecordIndexerRunOptions {
   provider: 'scip' | 'lsp' | 'compdb' | 'discovery' | string;
   indexer: string;
   languages?: readonly string[];
+  unitKey?: string;
+  unitRoot?: string;
   status: IndexerRunStatus;
   attempted: boolean;
   fallback?: boolean;
@@ -98,15 +100,17 @@ export function recordIndexerRun(
 ): void {
   db.prepare(
     `INSERT INTO indexer_runs
-       (run_id, provider, indexer, languages_json, status, attempted, fallback,
-        files, symbols, call_refs, type_refs, imports, started_at, completed_at,
-        message, details_json)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       (run_id, provider, indexer, languages_json, unit_key, unit_root,
+        status, attempted, fallback, files, symbols, call_refs, type_refs,
+        imports, started_at, completed_at, message, details_json)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     options.runId,
     options.provider,
     options.indexer,
     JSON.stringify([...new Set(options.languages ?? [])].sort()),
+    options.unitKey ?? null,
+    options.unitRoot ?? null,
     options.status,
     options.attempted ? 1 : 0,
     options.fallback ? 1 : 0,

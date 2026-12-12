@@ -40,14 +40,13 @@ indexing, and serving internals.
 The source index stores recognized file snapshots alongside SCIP- and
 LSP-derived structural facts.
 
-## SQLite schema v4
+## SQLite schema v1
 
-The on-disk version is `4`. It is recorded independently in
-`lore_meta.schema_version` and SQLite `user_version`; both markers must be
-present and agree. A database claiming v4 with either marker missing or
-disagreeing is incompatible rather than a repair candidate. A marker newer
-than this build is rejected before WAL mode or another mutating pragma is
-applied.
+The on-disk version is `1` (single alpha schema `[1]`). It is recorded
+independently in `lore_meta.schema_version` and SQLite `user_version`; both
+markers must be present and agree. Any non-empty database with missing or
+disagreeing markers, incomplete tables/columns, or a different schema version
+is rejected before WAL mode or another mutating pragma is applied.
 
 Scoped file manifests, filtered-compdb identities, compiler diagnostics, and
 required semantic facts are stored in run-provenance JSON columns. Schema
@@ -55,28 +54,22 @@ compatibility does not certify those facts: strict and migration-grade
 validation independently require complete persisted diagnostic evidence for
 executed native C/C++ baselines.
 
-Writable `openDb()` calls apply the ordered migration sequence `[1, 2, 3, 4]` and
-then run capability inspection. The sequence is contiguous:
+Writable `openDb()` calls initialize fresh databases directly at schema v1
+(`[1]`) in one transaction—creating relational tables (including
+`project_units`), indexes, triggers, and `effective_*` views—and then run
+capability inspection.
 
-1. create or complete the relational schema;
-2. add generation-aware incremental storage;
-3. install the current effective-view and target-reconciliation semantics
-     without guessing that an unpromoted generation is valid; and
-4. drop unpopulated legacy tables (`file_modules`, `modules`, `external_symbols`,
-     `symbol_summaries`, and `symbol_semantic_embeddings`).
-
-`lore migrate` is the dedicated in-place migration command and runs under the
-same writer lock as indexing. `lore doctor` and its `lore validate` alias open
-the database read-only. They return a structured `SCHEMA_MISSING`,
-`SCHEMA_OUTDATED`, or `SCHEMA_NEWER` issue rather than changing it. The MCP
-server also uses the read-only compatibility gate and does not migrate at
-startup.
+`lore migrate` verifies or initializes the schema under the same writer lock as
+indexing. `lore doctor` and its `lore validate` alias open the database
+read-only. They return a structured `SCHEMA_MISSING`, `SCHEMA_OUTDATED`, or
+`SCHEMA_NEWER` issue rather than changing it. The MCP server also uses the
+read-only compatibility gate and does not mutate at startup.
 
 ### Table groups
 
 | Group | Tables | Role |
 |---|---|---|
-| Source | `files`, `symbols` | Absolute source paths, branches, snapshots, hashes, spans, signatures, and enrichment metadata |
+| Source | `project_units`, `files`, `symbols` | Discovered/configured indexing units, absolute source paths, branches, snapshots, hashes, spans, signatures, and enrichment metadata |
 | Edges | `symbol_refs`, `type_refs`, `symbol_relationships` | Calls, type use, inheritance/implementation, target IDs, coordinates, and resolution provenance |
 | Imports | `file_imports`, `external_deps` | Raw imports/includes, internal file targets, and external package classification |
 | Visibility | `baseline_generations`, `dirty_files` | Branch promotion pointers and path-level overlay selectors |
@@ -98,6 +91,7 @@ keyed by `(path, branch)`.
 
 Persistent views provide current state:
 
+- `effective_project_units`
 - `effective_files`
 - `effective_symbols`
 - `effective_symbol_refs`
@@ -206,16 +200,15 @@ path, rejects links that leave the indexed root, and de-duplicates physical
 files. Discovery guarantees a snapshot for recognized in-scope files; it does
 not guarantee structural symbols.
 
-The walker and default LSP registry share 23 language names: Bash, C, C++, C#,
-Elixir, Elm, Go, Haskell, Java, JavaScript, Julia, Kotlin, Lua, Objective-C,
-OCaml, PHP, Python, Ruby, Rust, Scala, Swift, TypeScript, and Zig.
+The walker and default LSP registry share 24 language names (driven from
+`src/languages/registry.ts`): Bash, C, C++, C#, Dart, Elixir, Elm, Go, Haskell,
+Java, JavaScript, Julia, Kotlin, Lua, Objective-C, OCaml, PHP, Python, Ruby,
+Rust, Scala, Swift, TypeScript, and Zig.
 
 ### SCIP baseline
 
-The default SCIP registry has entries for TypeScript, Python, Java, Scala,
-Kotlin, Rust, C, C++, C#, Ruby, PHP, Go, and Dart. Dart is not in the walker or
-default LSP registry, so the registry entry alone does not make `.dart` files
-part of a normal discovery pass.
+The default SCIP registry has entries for TypeScript, JavaScript, Python, Java,
+Scala, Kotlin, Rust, C, C++, C#, Ruby, PHP, Go, and Dart.
 
 SCIP is baseline-only and compiler/indexer output is authoritative when
 present. Lore converts each document's SCIP position encoding to zero-based
@@ -275,7 +268,7 @@ and nearest-directory evidence.
 
 ### Scope provenance
 
-Scope records live in schema v4 run-provenance JSON columns.
+Scope records live in schema v1 run-provenance JSON columns.
 `index_runs.config_json.scipScope` contains schema version 1,
 the canonical root, normalized requested languages/include/exclude globs,
 normalized walker selection, sorted canonical root-relative `effectiveFiles`
@@ -380,7 +373,7 @@ Changing a path creates or replaces a generation-0 overlay row and inserts its
 selector without an overlay file row, hiding the baseline path.
 
 Replacing a file changes both file and symbol row IDs. Current-state edges in
-unchanged files may still point at the hidden IDs, so schema v4 repairs targets
+unchanged files may still point at the hidden IDs, so schema v1 repairs targets
 at three points: the dirty-file insertion trigger, file discovery after all
 changes, and symbol resolution before it counts unresolved work.
 
@@ -405,14 +398,17 @@ use these passes:
 1. map an LSP definition path and UTF-16 position to an exact selection/start
      or the uniquely narrowest containing symbol (`lsp_definition`);
 2. accept a unique same-file name (`name_same_file`);
-3. accept a globally unique name (`name_unique`), excluding macro, constant,
-     and enum-member kinds from cross-file matching; and
-4. when all eligible overloads reside in one target file, select the first
-    candidate (`name_single_file`).
+3. within compatible language ecosystems, accept a unique name inside the
+     caller's own project unit (`name_unit_unique`), excluding macro, constant,
+     and enum-member kinds;
+4. accept a unique compatible-ecosystem name (`name_unique`); and
+5. when all eligible compatible-ecosystem overloads reside in one target file,
+    select the first candidate (`name_single_file`).
 
-`RESOLVED_METHODS` contains those five methods. Null-target states are
-`external_definition`, `ambiguous_definition`, `overlay_stale`, and
-`unresolved`. Every edge retains its method so consumers can distinguish
+`RESOLVED_METHODS` contains those methods plus cross-language `idl_contract`
+and `ffi_binding`. Null-target states are `external_definition`,
+`ambiguous_definition`, `overlay_stale`, and `unresolved`. Every edge retains
+its method so consumers can distinguish
 compiler/LSP evidence from name matching.
 
 Imports have a separate taxonomy: `filesystem_exact`,
