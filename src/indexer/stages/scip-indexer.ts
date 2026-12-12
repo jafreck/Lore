@@ -71,6 +71,14 @@ import {
   type CFamilyLanguageEvidence,
   walkFiles,
 } from '../../discovery/walker.js';
+import {
+  discoverProjectUnits,
+  persistProjectUnits,
+} from '../../discovery/units.js';
+import type {
+  CompdbDiscoveryResult,
+  CompilationCommandEntry,
+} from '../../scip/compdb.js';
 
 import {
   buildContainmentIndex,
@@ -151,6 +159,27 @@ function positionEncodingName(encoding: PositionEncoding): string {
   }
 }
 
+function portableCompdbPath(rootDir: string, compdbPath: string): string {
+  const relativePath = relative(rootDir, compdbPath);
+  return relativePath && !isAbsolute(relativePath)
+    && relativePath !== '..' && !relativePath.startsWith(`..${sep}`)
+    ? relativePath.split(sep).join('/')
+    : basename(compdbPath);
+}
+
+function collectCombinedCompdbEntries(
+  byUnit: ReadonlyMap<string, CompdbDiscoveryResult> | undefined,
+): CompilationCommandEntry[] {
+  if (!byUnit || byUnit.size === 0) return [];
+  const entries: CompilationCommandEntry[] = [];
+  for (const discovery of byUnit.values()) {
+    if (discovery.database?.entries.length) {
+      entries.push(...discovery.database.entries);
+    }
+  }
+  return entries;
+}
+
 function recordCppReproducibilityMetadata(
   context: PipelineContext,
   diagnostics: ScipIndexLoadDiagnostics,
@@ -160,21 +189,16 @@ function recordCppReproducibilityMetadata(
   cFamilyEvidence?: CFamilyLanguageEvidence,
   positionConversion?: PositionConversionDiagnostics,
 ): void {
-  const cCpp = diagnostics.cCpp;
-  if (!cCpp) return;
-  const database = cCpp.compilationDatabase.database;
-  if (!database) {
+  const cCppEntries = Object.entries(diagnostics.cCppByUnit ?? {});
+  if (cCppEntries.length === 0) return;
+
+  const loadedEntries = cCppEntries.filter(([, entry]) => Boolean(entry.compilationDatabase.database));
+  if (loadedEntries.length === 0) {
     deletePipelineLoreMeta(context, LORE_META_SCIP_C_CPP_REPRODUCIBILITY);
     return;
   }
 
   const rootDir = resolve(context.walkerConfig.rootDir);
-  const relativePath = relative(rootDir, database.path);
-  const portableCompdbPath = relativePath && !isAbsolute(relativePath)
-    && relativePath !== '..' && !relativePath.startsWith(`..${sep}`)
-    ? relativePath.split(sep).join('/')
-    : basename(database.path);
-
   const cCppIndexes = parsedIndexes.filter(index => index.documents.some(document => {
     const language = inferLoreLanguage(document.language, document.relativePath, cFamilyEvidence);
     return language === 'c' || language === 'cpp';
@@ -186,21 +210,61 @@ function recordCppReproducibilityMetadata(
   const toolInfo = cCppIndexes
     .map(index => index.metadata?.toolInfo)
     .find(info => info && (info.name.length > 0 || info.version.length > 0));
-  const portableCommand = cCpp.indexerCommand.split(/[\\/]/u).pop() || cCpp.indexerCommand;
+
+  const [, primary] = loadedEntries[0]!;
+  const primaryDb = primary.compilationDatabase.database!;
+  const portableCommand = primary.indexerCommand.split(/[\\/]/u).pop() || primary.indexerCommand;
   const portableToolName = (toolInfo?.name || portableCommand).split(/[\\/]/u).pop()
     || portableCommand;
-  const validation = database.validation;
+
+  let compilationEntries = 0;
+  let usableCompilationEntries = 0;
+  let viableCompilationEntries = 0;
+  let malformedCompilationEntries = 0;
+  let sourceFilesPresent = 0;
+  let sourceFilesMissing = 0;
+  let workingDirectoriesPresent = 0;
+  let workingDirectoriesMissing = 0;
+
+  const unitsMetadata: Record<string, unknown> = {};
+  for (const [unitKey, entry] of loadedEntries) {
+    const db = entry.compilationDatabase.database!;
+    const v = db.validation;
+    compilationEntries += v.totalEntries;
+    usableCompilationEntries += v.wellFormedEntries;
+    viableCompilationEntries += v.viableEntries;
+    malformedCompilationEntries += v.malformedEntries;
+    sourceFilesPresent += v.existingFiles;
+    sourceFilesMissing += v.missingFiles;
+    workingDirectoriesPresent += v.existingDirectories;
+    workingDirectoriesMissing += v.missingDirectories;
+    unitsMetadata[unitKey] = {
+      unitRoot: entry.unitRoot,
+      compilationDatabase: {
+        path: portableCompdbPath(rootDir, db.path),
+        sha256: db.sha256,
+        filtered: entry.compilationDatabase.filtered ?? null,
+        buildSystem: entry.compilationDatabase.buildSystem ?? 'unknown',
+        preExisting: entry.compilationDatabase.preExisting ?? null,
+        status: v.status,
+        warningCount: v.warnings.length,
+      },
+      indexer: {
+        command: entry.indexerCommand.split(/[\\/]/u).pop() || entry.indexerCommand,
+      },
+    };
+  }
 
   const metadata = {
     schemaVersion: 1,
     compilationDatabase: {
-      path: portableCompdbPath,
-      sha256: database.sha256,
-      filtered: cCpp.compilationDatabase.filtered ?? null,
-      buildSystem: cCpp.compilationDatabase.buildSystem ?? 'unknown',
-      preExisting: cCpp.compilationDatabase.preExisting ?? null,
-      status: validation.status,
-      warningCount: validation.warnings.length,
+      path: portableCompdbPath(rootDir, primaryDb.path),
+      sha256: primaryDb.sha256,
+      filtered: primary.compilationDatabase.filtered ?? null,
+      buildSystem: primary.compilationDatabase.buildSystem ?? 'unknown',
+      preExisting: primary.compilationDatabase.preExisting ?? null,
+      status: primaryDb.validation.status,
+      warningCount: primaryDb.validation.warnings.length,
     },
     indexer: {
       name: portableToolName,
@@ -208,17 +272,18 @@ function recordCppReproducibilityMetadata(
       command: portableCommand,
     },
     coverage: {
-      compilationEntries: validation.totalEntries,
-      usableCompilationEntries: validation.wellFormedEntries,
-      viableCompilationEntries: validation.viableEntries,
-      malformedCompilationEntries: validation.malformedEntries,
-      sourceFilesPresent: validation.existingFiles,
-      sourceFilesMissing: validation.missingFiles,
-      workingDirectoriesPresent: validation.existingDirectories,
-      workingDirectoriesMissing: validation.missingDirectories,
+      compilationEntries,
+      usableCompilationEntries,
+      viableCompilationEntries,
+      malformedCompilationEntries,
+      sourceFilesPresent,
+      sourceFilesMissing,
+      workingDirectoriesPresent,
+      workingDirectoriesMissing,
       indexedDocuments: cCppDocuments.length,
       indexedFiles: new Set(cCppDocuments.map(document => document.relativePath)).size,
     },
+    units: unitsMetadata,
     documentMerge: {
       semantics: mergeStats?.semantics ?? 'none',
       duplicateDocuments: mergeStats?.duplicateDocuments ?? 0,
@@ -235,6 +300,9 @@ function recordScipRunProvenance(
   context: PipelineContext,
   diagnostics: ScipIndexLoadDiagnostics,
   parsedIndexes: readonly ScipIndex[],
+  coveredFilesByIndex: readonly (readonly string[])[] = [],
+  selectedByRelPath: ReadonlyMap<string, string> = new Map(),
+  cFamilyEvidence?: CFamilyLanguageEvidence,
   positionConversion: PositionConversionDiagnostics = emptyPositionConversionDiagnostics(),
   declarationRecovery: DeclarationRecoveryDiagnostics = { files: 0, declarations: 0 },
 ): void {
@@ -244,9 +312,16 @@ function recordScipRunProvenance(
     const index = diagnostic.bufferIndex === undefined
       ? undefined
       : parsedIndexes[diagnostic.bufferIndex];
-    const inferredLanguages = index
-      ? [...new Set(index.documents.map((document) =>
-          inferLoreLanguage(document.language, document.relativePath)).filter((language): language is string => Boolean(language)))]
+    const coveredFiles = diagnostic.bufferIndex === undefined
+      ? []
+      : [...(coveredFilesByIndex[diagnostic.bufferIndex] ?? [])];
+    const inferredLanguages = coveredFiles.length > 0
+      ? [...new Set(
+          coveredFiles
+            .map((relPath) =>
+              inferLoreLanguage('', relPath, cFamilyEvidence) ?? selectedByRelPath.get(relPath))
+            .filter((language): language is string => Boolean(language)),
+        )]
       : [];
     const toolInfo = index?.metadata?.toolInfo;
     recordIndexerRun(context.db, {
@@ -255,20 +330,22 @@ function recordScipRunProvenance(
       indexer: toolInfo?.name || diagnostic.indexer,
       languages: inferredLanguages.length > 0 ? inferredLanguages : diagnostic.languages,
       status: diagnostic.status === 'succeeded'
-        && (index?.documents.length === 0 || positionConversion.skippedMissingSource > 0)
+        && (coveredFiles.length === 0 || positionConversion.skippedMissingSource > 0)
         ? 'degraded'
         : diagnostic.status,
       attempted: diagnostic.attempted,
-      files: index?.documents.length,
+      files: diagnostic.bufferIndex !== undefined ? coveredFiles.length : undefined,
       symbols: index?.documents.reduce((total, document) => total + document.symbols.length, 0),
       startedAt: diagnostic.startedAt,
       completedAt: diagnostic.completedAt,
       message: diagnostic.message,
+      unitKey: diagnostic.unitKey,
+      unitRoot: diagnostic.unitRoot,
       details: {
         source: diagnostic.source,
         command: diagnostic.indexer,
         compilerDiagnostics: diagnostic.compilerDiagnostics ?? null,
-        coveredFiles: [...new Set(index?.documents.map((document) => document.relativePath) ?? [])].sort(),
+        coveredFiles,
         outputPath: diagnostic.outputPath,
         outputBytes: diagnostic.outputBytes,
         outputSha256: diagnostic.outputSha256,
@@ -281,8 +358,7 @@ function recordScipRunProvenance(
     });
   }
 
-  const cCpp = diagnostics.cCpp;
-  if (cCpp) {
+  for (const [unitKey, cCpp] of Object.entries(diagnostics.cCppByUnit ?? {})) {
     const result = cCpp.compilationDatabase;
     const validation = result.database?.validation;
     recordIndexerRun(context.db, {
@@ -297,6 +373,8 @@ function recordScipRunProvenance(
       message: result.path
         ? undefined
         : result.failure ?? validation?.reason ?? 'no usable compilation database was available',
+      unitKey,
+      unitRoot: cCpp.unitRoot,
       details: {
         path: result.filtered ? `sha256:${result.filtered.sha256}` : result.path,
         filtered: result.filtered ?? null,
@@ -350,8 +428,17 @@ export class ScipIndexerStage implements PipelineStage {
     const log = context.log;
     const rootDir = context.walkerConfig.rootDir;
     const selectedFiles = context.walkedFiles ?? await walkFiles(context.walkerConfig);
+    context.projectUnits ??= discoverProjectUnits(rootDir, selectedFiles, {
+      config: context.unitsConfig,
+    });
+    context.unitRowIds ??= persistProjectUnits(
+      context.db,
+      context.branch,
+      context.generation,
+      context.projectUnits.units,
+    );
 
-    // Load SCIP indexes (one per indexer that succeeds)
+    // Load SCIP indexes (one per unit/indexer invocation that succeeds)
     const loadDiagnostics: ScipIndexLoadDiagnostics = {};
     const indexBuffers = await loadScipIndexes(
       context.scip,
@@ -360,14 +447,23 @@ export class ScipIndexerStage implements PipelineStage {
       loadDiagnostics,
       context.signal,
       context.responseFileLimits,
-      { files: selectedFiles, scope: context.scipScope },
+      {
+        files: selectedFiles,
+        scope: context.scipScope,
+        units: context.projectUnits.units,
+      },
     );
-    const compilationDatabase = loadDiagnostics.cCpp?.compilationDatabase;
-    if (compilationDatabase?.database !== undefined) {
-      context.compilationDatabase = {
-        database: compilationDatabase.database ?? null,
-        candidates: compilationDatabase.candidateDiagnostics ?? [],
-      };
+    if (loadDiagnostics.cCppByUnit) {
+      const byUnit = (context.compilationDatabasesByUnit ??= new Map());
+      for (const [unitKey, entry] of Object.entries(loadDiagnostics.cCppByUnit)) {
+        const compdb = entry.compilationDatabase;
+        if (compdb.database !== undefined) {
+          byUnit.set(unitKey, {
+            database: compdb.database ?? null,
+            candidates: compdb.candidateDiagnostics ?? [],
+          });
+        }
+      }
     }
     if (indexBuffers.length === 0) {
       recordScipRunProvenance(context, loadDiagnostics, []);
@@ -552,42 +648,54 @@ async function prepareScopedNormalizedDocuments(
 }> {
   const rootDir = context.walkerConfig.rootDir;
   const canonicalRoot = fs.realpathSync(rootDir);
-  const selectedPaths = new Map(selectedFiles.map((file) => [file.path, file.language]));
+  const selectedByRelPath = new Map<string, string>();
+  for (const file of selectedFiles) {
+    let canonicalFile: string;
+    try {
+      canonicalFile = fs.realpathSync(file.path);
+    } catch {
+      canonicalFile = resolve(file.path);
+    }
+    const rel = relative(canonicalRoot, canonicalFile).split(sep).join('/');
+    if (rel && !rel.startsWith('../') && !isAbsolute(rel)) {
+      selectedByRelPath.set(rel, file.language);
+    }
+  }
 
-  for (const index of parsedIndexes) {
-    index.documents = index.documents.filter((document) => {
-      try {
-        const canonicalPath = fs.realpathSync(resolve(rootDir, document.relativePath));
-        const language = selectedPaths.get(canonicalPath);
-        if (!language) return false;
-        document.relativePath = relative(canonicalRoot, canonicalPath).split(sep).join('/');
-        if (context.scipScope) document.language = language;
-        return true;
-      } catch {
-        return false;
-      }
-    });
+  const fallbackProjectRoots: Array<string | undefined> = new Array(parsedIndexes.length);
+  for (const diagnostic of loadDiagnostics.indexers ?? []) {
+    if (
+      diagnostic.bufferIndex !== undefined
+      && diagnostic.bufferIndex >= 0
+      && diagnostic.bufferIndex < parsedIndexes.length
+    ) {
+      fallbackProjectRoots[diagnostic.bufferIndex] = diagnostic.unitRoot;
+    }
   }
 
   const totalDocuments = parsedIndexes.reduce((n, idx) => n + idx.documents.length, 0);
   const totalExternalSymbols = parsedIndexes.reduce((n, idx) => n + idx.externalSymbols.length, 0);
-  const mergeResult = mergeScipDocumentsDetailed(parsedIndexes, rootDir);
+  const mergeResult = mergeScipDocumentsDetailed(parsedIndexes, rootDir, fallbackProjectRoots);
+  const combinedCompdbEntries = collectCombinedCompdbEntries(context.compilationDatabasesByUnit);
   const cFamilyOptions = {
     rootDir,
-    compilationDatabase: context.compilationDatabase?.database,
+    compilationDatabase: combinedCompdbEntries.length > 0 ? { entries: combinedCompdbEntries } : null,
     sourceCache: context.sourceCache,
   };
-  const scopedPaths = new Set(
-    (context.walkedFiles ?? await walkFiles(context.walkerConfig, cFamilyOptions)).map((file) => file.path),
-  );
-  const scopedDocuments = mergeResult.documents.filter((document) => {
-    const absolutePath = resolve(rootDir, document.relativePath);
-    try {
-      return scopedPaths.has(fs.realpathSync(absolutePath));
-    } catch {
-      return false;
+
+  const scopedDocuments: ScipDocument[] = [];
+  for (const document of mergeResult.documents) {
+    const language = selectedByRelPath.get(document.relativePath);
+    if (!language) continue;
+    if (context.scipScope && document.language !== language) {
+      scopedDocuments.push({ ...document, language });
+    } else {
+      scopedDocuments.push(document);
     }
-  });
+  }
+  const coveredFilesByIndex = mergeResult.coveredFilesByIndex.map((files) =>
+    files.filter((relPath) => selectedByRelPath.has(relPath)),
+  );
   const cFamilyEvidence = buildCFamilyLanguageEvidence(
     scopedDocuments.map(document => document.relativePath),
     cFamilyOptions,
@@ -632,7 +740,16 @@ async function prepareScopedNormalizedDocuments(
       )
     : { files: 0, declarations: 0 };
 
-  recordScipRunProvenance(context, loadDiagnostics, parsedIndexes, positionConversion, declarationRecovery);
+  recordScipRunProvenance(
+    context,
+    loadDiagnostics,
+    parsedIndexes,
+    coveredFilesByIndex,
+    selectedByRelPath,
+    cFamilyEvidence,
+    positionConversion,
+    declarationRecovery,
+  );
   recordCppReproducibilityMetadata(
     context,
     loadDiagnostics,
@@ -774,8 +891,8 @@ function ingestFilesSymbolsAndImports(
   const rootDir = context.walkerConfig.rootDir;
 
   const insertFile = db.prepare(
-    `INSERT INTO files (path, branch, language, size_bytes, last_hash, source, layer, generation)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO files (path, branch, language, size_bytes, last_hash, source, layer, generation, unit_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   );
   const insertSymbol = db.prepare(
     `INSERT INTO symbols (file_id, name, kind, start_line, start_character, end_line, end_character, selection_line, selection_character, signature, doc_comment, resolved_type_signature, resolved_return_type, definition_uri, definition_path, is_exported, parent_symbol_id, layer, generation)
@@ -831,7 +948,16 @@ function ingestFilesSymbolsAndImports(
         deleteExistingFile(existing.id);
       }
 
-      const fileInfo = insertFile.run(absPath, branch, loreLang, sizeBytes, hash, source, layer, generation) as { lastInsertRowid: number | bigint };
+      const fileUnit = context.projectUnits?.fileToUnit.get(absPath)
+        ?? (() => {
+          try {
+            return context.projectUnits?.fileToUnit.get(fs.realpathSync(absPath));
+          } catch {
+            return undefined;
+          }
+        })();
+      const unitId = fileUnit ? (context.unitRowIds?.get(fileUnit.id) ?? null) : null;
+      const fileInfo = insertFile.run(absPath, branch, loreLang, sizeBytes, hash, source, layer, generation, unitId) as { lastInsertRowid: number | bigint };
       const fileId = Number(fileInfo.lastInsertRowid);
       state.fileIdMap.set(absPath, fileId);
       state.coveredFiles.add(absPath);

@@ -1,19 +1,24 @@
 import { describe, it, expect } from 'vitest';
 import {
   DEFAULT_LSP_SERVER_REGISTRY,
+  SUPPORTED_LANGUAGES,
   getDefaultLspServerRegistry,
   mergeLspServerRegistry,
   resolveLspServerRegistry,
   resolveExecutableOnPath,
 } from '../../src/lsp/registry.js';
+import { SUPPORTED_CODE_LANGUAGES } from '../../src/languages/registry.js';
 
 describe('DEFAULT_LSP_SERVER_REGISTRY', () => {
-  it('has entries for common languages', () => {
-    expect(DEFAULT_LSP_SERVER_REGISTRY).toHaveProperty('typescript');
-    expect(DEFAULT_LSP_SERVER_REGISTRY).toHaveProperty('python');
-    expect(DEFAULT_LSP_SERVER_REGISTRY).toHaveProperty('go');
-    expect(DEFAULT_LSP_SERVER_REGISTRY).toHaveProperty('rust');
-    expect(DEFAULT_LSP_SERVER_REGISTRY).toHaveProperty('java');
+  it('has entries for all canonical code languages including dart', () => {
+    expect([...SUPPORTED_LANGUAGES]).toEqual([...SUPPORTED_CODE_LANGUAGES]);
+    for (const language of SUPPORTED_CODE_LANGUAGES) {
+      expect(DEFAULT_LSP_SERVER_REGISTRY).toHaveProperty(language);
+    }
+    expect(DEFAULT_LSP_SERVER_REGISTRY.dart).toEqual({
+      command: 'dart',
+      args: ['language-server', '--protocol=lsp'],
+    });
   });
 
   it('each entry has command and args', () => {

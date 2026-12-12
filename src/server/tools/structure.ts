@@ -11,6 +11,7 @@
 
 import { z } from 'zod';
 import type { Database } from '../../db/read-only.js';
+import { normalizeUnitFilter, unitFileExistsClause } from '../../db/queries/helpers.js';
 import { findStronglyConnectedComponents } from '../../resolution/graph-analysis.js';
 import {
   resolveEffectiveRootDir,
@@ -44,6 +45,8 @@ const inputSchema = {
         'to src/server). Default: 2.',
     ),
   branch: z.string().optional().describe('Optional branch name to filter file_imports by source file branch.'),
+  language: z.string().optional().describe('Optional source language filter (e.g. "typescript", "python").'),
+  unit: z.string().optional().describe('Optional project unit filter (unit_key or repo-relative root_path).'),
   limit: z.number().min(1).max(500).optional().describe('Maximum number of results per analysis (default 20).'),
 };
 
@@ -117,13 +120,28 @@ interface DirGraph {
  * Each file is mapped to its repo-relative directory prefix at the given depth,
  * and edges between distinct directories are deduplicated with counts.
  */
-function buildDirGraph(db: Database.Database, depth: number, branch?: string): DirGraph {
+function buildDirGraph(
+  db: Database.Database,
+  depth: number,
+  branch?: string,
+  language?: string,
+  unit?: string,
+): DirGraph {
   const conditions: string[] = ['fi.resolved_id IS NOT NULL'];
   const params: Array<string | number> = [];
 
   if (branch !== undefined) {
     conditions.push('f_src.branch = ?');
     params.push(branch);
+  }
+  if (language !== undefined) {
+    conditions.push('f_src.language = ? AND f_dst.language = ?');
+    params.push(language, language);
+  }
+  if (unit !== undefined) {
+    const normalizedUnit = normalizeUnitFilter(unit);
+    conditions.push(`${unitFileExistsClause('f_src')} AND ${unitFileExistsClause('f_dst')}`);
+    params.push(normalizedUnit, normalizedUnit, normalizedUnit, normalizedUnit);
   }
 
   const whereClause = conditions.join(' AND ');
@@ -354,7 +372,7 @@ export function handler(db: Database.Database, args: StructureArgs): StructureRe
   const depth = Math.max(1, Math.min(args.depth ?? 2, 10));
   const limit = Math.max(1, Math.min(args.limit ?? 20, 500));
 
-  const graph = buildDirGraph(db, depth, args.branch);
+  const graph = buildDirGraph(db, depth, args.branch, args.language, args.unit);
   const result: StructureResult = {};
 
   if (graph.truncated) {

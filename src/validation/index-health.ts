@@ -29,6 +29,7 @@ import { validateScipScope } from './scip-scope.js';
 import {
   aggregateCoverage,
   aggregateCoverageBy,
+  aggregateCoverageByUnit,
   aggregateRelationshipCoverage,
   aggregateResolutionMethods,
   applyCandidateProvenance,
@@ -78,6 +79,7 @@ import {
   type ResolutionMethodMetric,
   type SpanHealthSample,
   type SpanRow,
+  type UnitCoverageMetrics,
   type UnresolvedInternalSample,
   type ValidateIndexOptions,
 } from './types.js';
@@ -98,6 +100,7 @@ export {
   type ReferenceCoverage,
   type ResolutionMethodMetric,
   type SpanHealthSample,
+  type UnitCoverageMetrics,
   type UnresolvedInternalSample,
   type ValidateIndexOptions,
 };
@@ -176,6 +179,10 @@ function validateOpenDatabase(
     ...row,
     extension: extname(row.path).toLowerCase() || '(none)',
     relativePath: relativeIndexPath(rootDir, row.path),
+    unitKey: row.unit_key ?? null,
+    unitRoot: row.unit_root ?? null,
+    unitEcosystem: row.unit_ecosystem ?? null,
+    unitTier: row.unit_tier === 'best-effort' ? 'best-effort' : 'required',
   }));
   const issues: IndexHealthIssue[] = [];
   const scipScope = validateScipScope({
@@ -199,6 +206,7 @@ function validateOpenDatabase(
   const overall = aggregateCoverage(selected);
   const byLanguage = aggregateCoverageBy(selected, (row) => row.language);
   const byExtension = aggregateCoverageBy(selected, (row) => row.extension);
+  const byUnit = aggregateCoverageByUnit(selected);
   const symbolLessRows = selected.filter((row) => row.symbols === 0);
   const symbolLessSamples = symbolLessRows.slice(0, maxSamples).map(toFileSample);
 
@@ -292,10 +300,26 @@ function validateOpenDatabase(
       message: `Cannot validate recorded semantic requirements: ${error instanceof Error ? error.message : String(error)}`,
     });
   }
-  evaluateThresholds('overall', overall, policy.thresholds, {
-    invalidSpans: invalidSpanRows.length,
-    duplicateSymbols: excessCount(symbolDuplicates),
-    unresolvedInternal: internalUnresolved.length,
+  const requiredSelected = selected.filter((row) => row.unitTier !== 'best-effort');
+  const thresholdOverall = requiredSelected.length > 0
+    ? aggregateCoverage(requiredSelected)
+    : overall;
+  const thresholdIds = requiredSelected.length > 0
+    ? new Set(requiredSelected.map((row) => row.id))
+    : selectedIds;
+  const thresholdInvalidSpans = requiredSelected.length > 0
+    ? invalidSpanRows.filter((row) => thresholdIds.has(row.file_id)).length
+    : invalidSpanRows.length;
+  const thresholdDuplicateSymbols = requiredSelected.length > 0
+    ? excessCount(symbolDuplicates.filter((row) => thresholdIds.has(row.file_id)))
+    : excessCount(symbolDuplicates);
+  const thresholdUnresolvedInternal = requiredSelected.length > 0
+    ? internalUnresolved.filter((row) => thresholdIds.has(row.file_id)).length
+    : internalUnresolved.length;
+  evaluateThresholds('overall', thresholdOverall, policy.thresholds, {
+    invalidSpans: thresholdInvalidSpans,
+    duplicateSymbols: thresholdDuplicateSymbols,
+    unresolvedInternal: thresholdUnresolvedInternal,
   }, issues);
   for (const [language, thresholds] of Object.entries(policy.languages)) {
     evaluateThresholds(`language:${language}`, byLanguage[language] ?? emptyCoverage(), thresholds, {
@@ -341,7 +365,7 @@ function validateOpenDatabase(
       indexedFiles: rows.length,
       selectedFiles: selected.length,
     },
-    coverage: { overall, byLanguage, byExtension },
+    coverage: { overall, byLanguage, byExtension, byUnit },
     symbolLessFiles: {
       total: symbolLessRows.length,
       files: symbolLessSamples,
@@ -419,7 +443,7 @@ function incompatibleSchemaReport(
   const guidance = newer
     ? `Use Lore version ${databaseSchema.version} or newer; this build supports schema ${databaseSchema.requiredVersion} and will not downgrade the database.`
     : outdated
-    ? 'Validation is read-only and did not modify the database. Run an explicit `lore migrate --db <path>` with this Lore version, or rebuild into a new database with `lore index`.'
+    ? 'Rebuild the index into a new database with `lore index --root <dir> --db <path>`.'
     : 'Create a Lore index with `lore index --root <dir> --db <path>` before running validation.';
   const error: IndexHealthIssue = {
     severity: 'error',
@@ -448,7 +472,7 @@ function incompatibleSchemaReport(
       indexedFiles: 0,
       selectedFiles: 0,
     },
-    coverage: { overall: emptyCoverage(), byLanguage: {}, byExtension: {} },
+    coverage: { overall: emptyCoverage(), byLanguage: {}, byExtension: {}, byUnit: {} },
     symbolLessFiles: { total: 0, files: [], truncated: false },
     spans: { total: 0, invalid: 0, validRate: null, byEntity: {}, samples: [], truncated: false },
     duplicates: {
@@ -462,7 +486,7 @@ function incompatibleSchemaReport(
     unresolvedInternal: { total: 0, byEntity: {}, samples: [], truncated: false },
     provenance: {
       latestRun: null, latestBaselineRun: null, indexers: [], compilationDatabases: [],
-      legacyScipMetadata: null, promotedGeneration: null,
+      promotedGeneration: null,
       diagnostics: { compiler: [], positionConversions: [], supplementation: [] },
     },
     freshness: {
@@ -509,6 +533,15 @@ export function formatIndexHealthReport(report: IndexHealthReport): string {
     lines.push(
       `  ${language}: ${coverage.files} files, ${coverage.symbols} symbols, ${formatPercent(coverage.symbolCoverage)} symbol coverage`,
     );
+  }
+  const unitEntries = Object.entries(report.coverage.byUnit);
+  if (unitEntries.length > 0) {
+    lines.push('Units:');
+    for (const [unitKey, unit] of unitEntries) {
+      lines.push(
+        `  ${unitKey} [${unit.tier}] (${unit.languages.join(', ')}): ${unit.files} files, ${unit.symbols} symbols, ${formatPercent(unit.symbolCoverage)} symbol coverage`,
+      );
+    }
   }
   for (const diagnostic of report.provenance.diagnostics.positionConversions) {
     const details = detailObject(diagnostic.details, 'positionConversion');

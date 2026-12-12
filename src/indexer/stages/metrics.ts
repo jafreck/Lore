@@ -11,6 +11,7 @@
  */
 
 import type { Database } from '../../db/schema.js';
+import { getLanguageDescriptor } from '../../languages/registry.js';
 import type { PipelineContext, PipelineStage } from '../pipeline.js';
 import {
   deleteRowsByIds,
@@ -19,9 +20,10 @@ import {
 } from './stage-helpers.js';
 
 const CALLABLE_KINDS = new Set(['function', 'method', 'constructor']);
-const HASH_COMMENT_LANGUAGES = new Set(['python', 'ruby', 'elixir', 'bash', 'julia']);
-const INDENT_NESTING_LANGUAGES = new Set(['python']);
-const KEYWORD_LOGIC_LANGUAGES = new Set(['python', 'ruby', 'elixir', 'lua']);
+const CHAR_LITERAL_LANGUAGES = new Set([
+  'c', 'cpp', 'csharp', 'elm', 'go', 'haskell', 'java', 'julia',
+  'kotlin', 'objc', 'ocaml', 'rust', 'scala', 'swift', 'zig',
+]);
 
 export interface ComputedSymbolMetrics {
   lineCount: number;
@@ -30,17 +32,63 @@ export interface ComputedSymbolMetrics {
   maxNesting: number;
 }
 
+function matchLuaLongBracketOpen(source: string, index: number): number | null {
+  if (source[index] !== '[') return null;
+  let j = index + 1;
+  while (j < source.length && source[j] === '=') j++;
+  return source[j] === '[' ? j - index - 1 : null;
+}
+
+function matchCharLiteralEnd(source: string, start: number): number | null {
+  if (start + 1 >= source.length) return null;
+  const c1 = source[start + 1]!;
+  if (c1 === '\n' || c1 === '\r' || c1 === "'") return null;
+  if (c1 !== '\\') {
+    const step = (source.codePointAt(start + 1) ?? 0) > 0xffff ? 2 : 1;
+    return source[start + 1 + step] === "'" ? start + 1 + step : null;
+  }
+  if (start + 2 >= source.length) return null;
+  const c2 = source[start + 2]!;
+  if (c2 === '\n' || c2 === '\r') return null;
+  if (source[start + 3] === "'") return start + 3;
+  const limit = Math.min(source.length - 1, start + 14);
+  for (let j = start + 3; j <= limit; j++) {
+    const ch = source[j]!;
+    if (ch === "'") return j;
+    if (!/[0-9A-Za-z_{}^&]/u.test(ch)) return null;
+  }
+  return null;
+}
+
 /**
  * Replace comments and string literals with whitespace while preserving
  * newlines so control-flow keywords and braces inside comments/strings never
  * inflate complexity or nesting metrics.
  */
 export function maskCommentsAndStrings(source: string, language: string): string {
-  const supportsHashComments = HASH_COMMENT_LANGUAGES.has(language);
-  const supportsSlashComments = !supportsHashComments || language === 'bash';
+  const commentStyle = getLanguageDescriptor(language)?.commentStyle ?? 'slash';
+  const supportsSlashComments = commentStyle === 'slash';
+  const supportsHashComments = commentStyle === 'hash';
+  const supportsDashComments = commentStyle === 'dash';
+  const supportsOcamlComments = commentStyle === 'ocaml';
+  const usesCharLiterals = CHAR_LITERAL_LANGUAGES.has(language);
+
   let out = '';
-  let state: 'code' | 'line-comment' | 'block-comment' | 'single' | 'double' | 'backtick' | 'triple-single' | 'triple-double' = 'code';
+  let state:
+    | 'code'
+    | 'line-comment'
+    | 'block-comment'
+    | 'lua-block-comment'
+    | 'nested-brace-comment'
+    | 'nested-paren-comment'
+    | 'single'
+    | 'double'
+    | 'backtick'
+    | 'triple-single'
+    | 'triple-double' = 'code';
   let escaped = false;
+  let blockCommentDepth = 0;
+  let luaBlockEqCount = 0;
 
   for (let i = 0; i < source.length; i++) {
     const ch = source[i]!;
@@ -62,6 +110,53 @@ export function maskCommentsAndStrings(source: string, language: string): string
         out += '  ';
         i++;
         state = 'code';
+      } else {
+        out += ch === '\n' || ch === '\r' ? ch : ' ';
+      }
+      continue;
+    }
+
+    if (state === 'lua-block-comment') {
+      if (
+        ch === ']'
+        && source.slice(i + 1, i + 1 + luaBlockEqCount) === '='.repeat(luaBlockEqCount)
+        && source[i + 1 + luaBlockEqCount] === ']'
+      ) {
+        out += ' '.repeat(2 + luaBlockEqCount);
+        i += 1 + luaBlockEqCount;
+        state = 'code';
+      } else {
+        out += ch === '\n' || ch === '\r' ? ch : ' ';
+      }
+      continue;
+    }
+
+    if (state === 'nested-brace-comment') {
+      if (ch === '{' && next === '-') {
+        out += '  ';
+        i++;
+        blockCommentDepth++;
+      } else if (ch === '-' && next === '}') {
+        out += '  ';
+        i++;
+        blockCommentDepth--;
+        if (blockCommentDepth === 0) state = 'code';
+      } else {
+        out += ch === '\n' || ch === '\r' ? ch : ' ';
+      }
+      continue;
+    }
+
+    if (state === 'nested-paren-comment') {
+      if (ch === '(' && next === '*') {
+        out += '  ';
+        i++;
+        blockCommentDepth++;
+      } else if (ch === '*' && next === ')') {
+        out += '  ';
+        i++;
+        blockCommentDepth--;
+        if (blockCommentDepth === 0) state = 'code';
       } else {
         out += ch === '\n' || ch === '\r' ? ch : ' ';
       }
@@ -126,6 +221,32 @@ export function maskCommentsAndStrings(source: string, language: string): string
     } else if (supportsHashComments && ch === '#') {
       out += ' ';
       state = 'line-comment';
+    } else if (supportsDashComments && language === 'lua' && ch === '-' && next === '-') {
+      const eqCount = matchLuaLongBracketOpen(source, i + 2);
+      if (eqCount !== null) {
+        luaBlockEqCount = eqCount;
+        out += ' '.repeat(4 + eqCount);
+        i += 3 + eqCount;
+        state = 'lua-block-comment';
+      } else {
+        out += '  ';
+        i++;
+        state = 'line-comment';
+      }
+    } else if (supportsDashComments && ch === '-' && next === '-') {
+      out += '  ';
+      i++;
+      state = 'line-comment';
+    } else if (supportsDashComments && language !== 'lua' && ch === '{' && next === '-') {
+      out += '  ';
+      i++;
+      blockCommentDepth = 1;
+      state = 'nested-brace-comment';
+    } else if (supportsOcamlComments && ch === '(' && next === '*') {
+      out += '  ';
+      i++;
+      blockCommentDepth = 1;
+      state = 'nested-paren-comment';
     } else if (language === 'python' && ch === '"' && next === '"' && next2 === '"') {
       out += '   ';
       i += 2;
@@ -138,8 +259,22 @@ export function maskCommentsAndStrings(source: string, language: string): string
       out += ' ';
       state = 'double';
     } else if (ch === "'") {
-      out += ' ';
-      state = 'single';
+      if (usesCharLiterals) {
+        if (i > 0 && /[A-Za-z0-9_']/u.test(source[i - 1]!)) {
+          out += ch;
+          continue;
+        }
+        const charEnd = matchCharLiteralEnd(source, i);
+        if (charEnd !== null) {
+          out += ' '.repeat(charEnd - i + 1);
+          i = charEnd;
+        } else {
+          out += ch;
+        }
+      } else {
+        out += ' ';
+        state = 'single';
+      }
     } else if (ch === '`') {
       out += ' ';
       state = 'backtick';
@@ -224,6 +359,7 @@ export function computeSymbolMetrics(
   startLine: number,
   endLine: number,
 ): ComputedSymbolMetrics {
+  const descriptor = getLanguageDescriptor(language);
   const lineCount = Math.max(1, endLine - startLine + 1);
   const masked = maskCommentsAndStrings(symbolSource, language);
   const firstHeaderLine = masked.split('\n').slice(0, 3).join(' ');
@@ -250,14 +386,14 @@ export function computeSymbolMetrics(
   if (ternaryMatches) {
     cyclomatic += ternaryMatches.length;
   }
-  if (KEYWORD_LOGIC_LANGUAGES.has(language)) {
+  if (descriptor?.keywordLogic) {
     const kwLogic = masked.match(/\b(?:and|or)\b/gu);
     if (kwLogic) cyclomatic += kwLogic.length;
   }
 
   // Nesting depth
   let maxNesting = 0;
-  if (INDENT_NESTING_LANGUAGES.has(language)) {
+  if (descriptor?.indentNesting) {
     const lines = masked.split('\n');
     const indents: number[] = [];
     for (let i = 1; i < lines.length; i++) {

@@ -12,6 +12,7 @@ import {
   DEFAULT_EXCLUDES,
   SUPPORTED_WALKER_LANGUAGES,
 } from '../../src/discovery/walker.js';
+import { SUPPORTED_CODE_LANGUAGES } from '../../src/languages/registry.js';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -47,6 +48,7 @@ describe('EXT_TO_LANG', () => {
     expect(EXT_TO_LANG['.js']).toBe('javascript');
     expect(EXT_TO_LANG['.jsx']).toBe('javascript');
     expect(EXT_TO_LANG['.tsx']).toBe('typescript');
+    expect(EXT_TO_LANG['.dart']).toBe('dart');
   });
 
   it('has no undefined values', () => {
@@ -67,9 +69,10 @@ describe('SUPPORTED_WALKER_LANGUAGES', () => {
     expect([...SUPPORTED_WALKER_LANGUAGES]).toEqual(sorted);
   });
 
-  it('contains all distinct languages from EXT_TO_LANG', () => {
+  it('contains all distinct languages from EXT_TO_LANG and matches SUPPORTED_CODE_LANGUAGES', () => {
     const unique = [...new Set(Object.values(EXT_TO_LANG))].sort();
     expect([...SUPPORTED_WALKER_LANGUAGES]).toEqual(unique);
+    expect([...SUPPORTED_WALKER_LANGUAGES]).toEqual([...SUPPORTED_CODE_LANGUAGES]);
   });
 });
 

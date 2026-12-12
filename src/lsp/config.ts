@@ -20,6 +20,7 @@ import {
 
 export const DEFAULT_LSP_ENABLED = true;
 export const DEFAULT_LSP_REQUEST_TIMEOUT_MS = 5000;
+export const DEFAULT_LSP_MAX_CONCURRENT_SERVERS = 2;
 export const DEFAULT_LSP_SUPPLEMENTATION_MAX_FILES = 500;
 export const DEFAULT_LSP_SUPPLEMENTATION_FILE_CONCURRENCY = 4;
 
@@ -33,18 +34,19 @@ export interface LspSupplementationSettings {
 export interface EffectiveLspSettings {
   enabled: boolean;
   requestTimeoutMs: number;
+  maxConcurrentServers: number;
   /** Host-authorized permission to start configured language servers. */
   allowServerExecution: boolean;
   /** Additional host-approved roots for custom command working directories. */
   allowedCwdRoots: readonly string[];
   servers: LspServerRegistry;
-  /** Optional for compatibility with programmatic callers that construct settings directly. */
-  supplementation?: LspSupplementationSettings;
+  supplementation: LspSupplementationSettings;
 }
 
 export interface LspSettingsOverrides {
   enabled?: boolean;
   requestTimeoutMs?: number;
+  maxConcurrentServers?: number;
   servers?: LspServerRegistryOverrides;
   supplementation?: Partial<LspSupplementationSettings>;
 }
@@ -53,6 +55,7 @@ const LspSchema = z
   .object({
     enabled: z.boolean().optional(),
     timeoutMs: z.number().int().positive().optional(),
+    maxConcurrentServers: z.number().int().min(1).max(16).optional(),
     servers: z.record(z.string(), CommandOverrideSchema).optional(),
     supplementation: z.object({
       maxFiles: z.number().int().positive().optional(),
@@ -80,6 +83,7 @@ export function loadLspSettingsFromLoreConfig(
   return {
     ...(lsp.enabled !== undefined && { enabled: lsp.enabled }),
     ...(lsp.timeoutMs !== undefined && { requestTimeoutMs: lsp.timeoutMs }),
+    ...(lsp.maxConcurrentServers !== undefined && { maxConcurrentServers: lsp.maxConcurrentServers }),
     ...(lsp.servers && { servers: lsp.servers }),
     ...(lsp.supplementation && { supplementation: lsp.supplementation }),
   };
@@ -120,6 +124,10 @@ export function resolveEffectiveLspSettings(
       explicitOverrides.requestTimeoutMs
       ?? configSettings.requestTimeoutMs
       ?? DEFAULT_LSP_REQUEST_TIMEOUT_MS,
+    maxConcurrentServers:
+      explicitOverrides.maxConcurrentServers
+      ?? configSettings.maxConcurrentServers
+      ?? DEFAULT_LSP_MAX_CONCURRENT_SERVERS,
     allowServerExecution: execution.allowLspExecution,
     allowedCwdRoots: execution.allowedCwdRoots,
     servers: mergedServers,

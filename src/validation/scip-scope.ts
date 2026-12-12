@@ -24,6 +24,7 @@ const ScopeSchema = z.object({
   rootDir: z.string(),
   requested: z.object({
     languages: z.array(z.string()),
+    units: z.array(z.string()),
     includeGlobs: z.array(z.string()),
     excludeGlobs: z.array(z.string()),
   }).strict(),
@@ -34,6 +35,7 @@ const ScopeSchema = z.object({
   }).strict(),
   effectiveFiles: z.array(z.object({ path: z.string(), language: z.string() }).strict()),
   languageCounts: z.record(z.string(), z.number().int().nonnegative()),
+  unitCounts: z.record(z.string(), z.number().int().nonnegative()),
   scopeHash: HashSchema,
 }).strict();
 

@@ -111,9 +111,11 @@ const smokeCases: SmokeCase[] = [
     settings: {
       enabled: true,
       requestTimeoutMs: 3000,
+      maxConcurrentServers: 2,
       allowServerExecution: true,
       allowedCwdRoots: [],
       servers: getDefaultLspServerRegistry(),
+      supplementation: { maxFiles: 500, fileConcurrency: 4, strict: false },
     },
     createFixture: () => createTypeScriptFixture(language),
     assertMetadata: (metadata, fixture) => {
@@ -129,11 +131,13 @@ const smokeCases: SmokeCase[] = [
     settings: {
       enabled: true,
       requestTimeoutMs: 3000,
+      maxConcurrentServers: 2,
       allowServerExecution: true,
       allowedCwdRoots: [],
       servers: {
         python: { command: 'pyright-langserver', args: ['--stdio'] },
       },
+      supplementation: { maxFiles: 500, fileConcurrency: 4, strict: false },
     },
     createFixture: createPythonFixture,
     assertMetadata: (metadata, fixture) => {

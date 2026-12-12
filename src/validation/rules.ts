@@ -13,7 +13,6 @@ import type {
   ResolvedIndexValidationPolicy,
 } from './config.js';
 import {
-  aggregateCoverageBy,
   excessCount,
   numericDetail,
 } from './queries.js';
@@ -50,11 +49,16 @@ export function evaluateGeneralHealth(input: GeneralHealthInput): void {
   evaluateCoreIntegrityIssues(input, strict);
 
   const relevantLanguages = new Set(selected.map((row) => row.language));
+  const requiredLanguages = new Set(
+    selected.filter((row) => row.unitTier !== 'best-effort').map((row) => row.language),
+  );
   const structuralRows = provenance.indexers.filter((row) =>
     row.provider === 'scip' || row.provider === 'lsp' || row.provider === 'compdb');
 
   evaluateNativeCompilerDiagnostics(policy, relevantLanguages, structuralRows, provenance, issues);
-  evaluateProviderAndProvenanceIssues(policy, relevantLanguages, structuralRows, provenance, issues);
+  evaluateProviderAndProvenanceIssues(
+    policy, relevantLanguages, requiredLanguages, structuralRows, provenance, issues,
+  );
 
   if (policy.profile === 'migration-grade') {
     evaluateMigrationGradeProvenance({ selected, provenance, rootDir, branch, issues });
@@ -84,28 +88,60 @@ function evaluateCoreIntegrityIssues(input: GeneralHealthInput, strict: boolean)
   }
 
   if (policy.requireStructuralIndex && selected.length > 0) {
-    const missingLanguages = Object.entries(aggregateCoverageBy(selected, (row) => row.language))
-      .filter(([, metrics]) => metrics.symbols === 0)
-      .map(([language]) => language)
-      .sort();
-    if (missingLanguages.length > 0) {
+    const byLanguage = new Map<string, InternalFileCoverageRow[]>();
+    for (const row of selected) {
+      const list = byLanguage.get(row.language) ?? [];
+      list.push(row);
+      byLanguage.set(row.language, list);
+    }
+    const missingRequired: string[] = [];
+    const missingBestEffort: string[] = [];
+    for (const [language, langRows] of [...byLanguage.entries()].sort(([left], [right]) => left.localeCompare(right))) {
+      const totalSymbols = langRows.reduce((acc, row) => acc + row.symbols, 0);
+      if (totalSymbols > 0) continue;
+      if (langRows.some((row) => row.unitTier !== 'best-effort')) {
+        missingRequired.push(language);
+      } else {
+        missingBestEffort.push(language);
+      }
+    }
+    if (missingRequired.length > 0) {
       issues.push({
         severity: 'error',
         code: 'STRUCTURAL_INDEX_MISSING',
-        scope: missingLanguages.join(','),
-        message: `No structural symbols were indexed for: ${missingLanguages.join(', ')}.`,
+        scope: missingRequired.join(','),
+        message: `No structural symbols were indexed for: ${missingRequired.join(', ')}.`,
+      });
+    }
+    if (missingBestEffort.length > 0) {
+      issues.push({
+        severity: 'warning',
+        code: 'BEST_EFFORT_STRUCTURAL_MISSING',
+        scope: missingBestEffort.join(','),
+        message: `No structural symbols were indexed for best-effort language(s): ${missingBestEffort.join(', ')}.`,
       });
     }
   }
 
   if (symbolLessRows.length > 0 && policy.thresholds.maxSymbolLessFiles === undefined) {
-    issues.push({
-      severity: severity(strict),
-      code: 'SYMBOL_LESS_FILES',
-      message: `${symbolLessRows.length} selected source file(s) contain no symbols.`,
-      actual: symbolLessRows.length,
-      paths: symbolLessRows.slice(0, 10).map((row) => row.relativePath),
-    });
+    const requiredSymbolLess = symbolLessRows.filter((row) => row.unitTier !== 'best-effort');
+    if (requiredSymbolLess.length > 0) {
+      issues.push({
+        severity: severity(strict),
+        code: 'SYMBOL_LESS_FILES',
+        message: `${requiredSymbolLess.length} selected source file(s) contain no symbols.`,
+        actual: requiredSymbolLess.length,
+        paths: requiredSymbolLess.slice(0, 10).map((row) => row.relativePath),
+      });
+    } else {
+      issues.push({
+        severity: 'warning',
+        code: 'SYMBOL_LESS_FILES',
+        message: `${symbolLessRows.length} best-effort source file(s) contain no symbols.`,
+        actual: symbolLessRows.length,
+        paths: symbolLessRows.slice(0, 10).map((row) => row.relativePath),
+      });
+    }
   }
   if (invalidSpanRows.length > 0
     && (policy.requireValidSpans || policy.thresholds.maxInvalidSpans === undefined)) {
@@ -249,6 +285,7 @@ function evaluateNativeCompilerDiagnostics(
 function evaluateProviderAndProvenanceIssues(
   policy: ResolvedIndexValidationPolicy,
   relevantLanguages: ReadonlySet<string>,
+  requiredLanguages: ReadonlySet<string>,
   structuralRows: IndexHealthReport['provenance']['indexers'],
   provenance: IndexHealthReport['provenance'],
   issues: IndexHealthIssue[],
@@ -257,12 +294,23 @@ function evaluateProviderAndProvenanceIssues(
     ['failed', 'unavailable', 'degraded'].includes(row.status)
       && (row.languages.length === 0 || row.languages.some((language) => relevantLanguages.has(language))));
   if (failed.length > 0) {
-    issues.push({
-      severity: severity(policy.requireIndexerSuccess),
-      code: 'INDEXER_DEGRADED',
-      message: `${failed.length} relevant indexer/compilation-database attempt(s) failed or degraded.`,
-      scope: failed.map((row) => `${row.provider}:${row.indexer}`).join(','),
-    });
+    const failedRequired = failed.filter((row) =>
+      row.languages.length === 0 || row.languages.some((language) => requiredLanguages.has(language)));
+    if (failedRequired.length > 0) {
+      issues.push({
+        severity: severity(policy.requireIndexerSuccess),
+        code: 'INDEXER_DEGRADED',
+        message: `${failedRequired.length} relevant indexer/compilation-database attempt(s) failed or degraded.`,
+        scope: failedRequired.map((row) => `${row.provider}:${row.indexer}`).join(','),
+      });
+    } else {
+      issues.push({
+        severity: 'warning',
+        code: 'INDEXER_DEGRADED',
+        message: `${failed.length} best-effort indexer/compilation-database attempt(s) failed or degraded.`,
+        scope: failed.map((row) => `${row.provider}:${row.indexer}`).join(','),
+      });
+    }
   }
 
   const skippedPositionConversions = provenance.diagnostics.positionConversions.reduce(
@@ -418,7 +466,10 @@ function evaluateMigrationGradeProvenance(input: {
     row.runId === baseline.id
     && (row.provider === 'scip' || row.provider === 'lsp')
     && row.status === 'succeeded');
-  const requiredLanguages = [...new Set(selected.map((row) => row.language))].sort();
+  const requiredRows = selected.filter((row) => row.unitTier !== 'best-effort');
+  const requiredLanguages = [...new Set(
+    (requiredRows.length > 0 ? requiredRows : selected).map((row) => row.language),
+  )].sort();
   const missingLanguages = requiredLanguages.filter((language) =>
     !baselineStructuralRows.some((row) => row.languages.includes(language)));
   if (missingLanguages.length > 0) {

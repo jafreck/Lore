@@ -128,7 +128,7 @@ export function createDefaultIO(): InstallerIO {
 
 export function buildInstallSpecs(io: Pick<InstallerIO, 'getPlatformArch'> = { getPlatformArch: () => ({ os: platform(), cpu: arch() }) }): ScipInstallSpec[] {
   return [
-    { command: 'scip-typescript', languages: ['typescript'], method: 'npm-bundled', manualInstructions: 'npm install -g @sourcegraph/scip-typescript' },
+    { command: 'scip-typescript', languages: ['typescript', 'javascript'], method: 'npm-bundled', manualInstructions: 'npm install -g @sourcegraph/scip-typescript' },
     {
       command: 'scip-clang', languages: ['c', 'cpp'], method: 'github-binary', repo: 'sourcegraph/scip-clang',
       assetName: () => {

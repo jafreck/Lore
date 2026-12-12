@@ -6,7 +6,11 @@
 
 import { z } from 'zod';
 import type { Database } from '../../db/read-only.js';
-import { clampLimit } from '../../db/queries/helpers.js';
+import {
+  clampLimit,
+  normalizeUnitFilter,
+  unitFileExistsClause,
+} from '../../db/queries/helpers.js';
 import { storageLineToPresentation } from '../../source-coordinates.js';
 import { toIndexedPathPrefix } from '../path-resolution.js';
 
@@ -23,6 +27,8 @@ const inputSchema = {
     .optional()
     .describe('Limit results to files whose path starts with this prefix (repo-relative or absolute).'),
   kind: z.string().optional().describe('Limit results to symbols of this kind (e.g. "function", "class").'),
+  language: z.string().optional().describe('Optional source language filter (e.g. "typescript", "python").'),
+  unit: z.string().optional().describe('Optional project unit filter (unit_key or repo-relative root_path).'),
   exported_only: z
     .boolean()
     .optional()
@@ -119,7 +125,21 @@ export function handler(db: Database.Database, args: DiffArgs): DiffResult {
   const changedFilters = changedFilterClauses.join(' ');
 
   const exportedOnly = args.exported_only ?? true;
-  const exportedClause = exportedOnly ? 'WHERE s.is_exported = 1' : '';
+  const cteWhereClauses: string[] = [];
+  const cteParams: Array<string | number> = [];
+  if (exportedOnly) {
+    cteWhereClauses.push('s.is_exported = 1');
+  }
+  if (args.language !== undefined) {
+    cteWhereClauses.push('f.language = ?');
+    cteParams.push(args.language);
+  }
+  if (args.unit !== undefined) {
+    const normalizedUnit = normalizeUnitFilter(args.unit);
+    cteWhereClauses.push(unitFileExistsClause('f'));
+    cteParams.push(normalizedUnit, normalizedUnit);
+  }
+  const cteWhere = cteWhereClauses.length > 0 ? `WHERE ${cteWhereClauses.join(' AND ')}` : '';
 
   // CTE that ranks overloaded symbols by ordinal position within each
   // (name, kind, file) group so that line-shift noise is eliminated.
@@ -129,7 +149,7 @@ export function handler(db: Database.Database, args: DiffArgs): DiffResult {
            ROW_NUMBER() OVER (PARTITION BY s.name, s.kind, s.file_id ORDER BY s.start_line) AS ordinal
     FROM effective_symbols s
     JOIN effective_files f ON f.id = s.file_id
-    ${exportedClause}
+    ${cteWhere}
   )`;
 
   // ── True total counts (before truncation) ─────────────────────────────────
@@ -149,7 +169,7 @@ export function handler(db: Database.Database, args: DiffArgs): DiffResult {
              AND r2.path = r.path
              AND r2.ordinal = r.ordinal
         )`,
-  ).get(newBranch, ...filterParams, oldBranch) as { cnt: number }).cnt;
+  ).get(...cteParams, newBranch, ...filterParams, oldBranch) as { cnt: number }).cnt;
 
   const totalRemoved = (db.prepare(
     `${rankedCte}
@@ -166,7 +186,7 @@ export function handler(db: Database.Database, args: DiffArgs): DiffResult {
              AND r2.path = r.path
              AND r2.ordinal = r.ordinal
         )`,
-  ).get(oldBranch, ...filterParams, newBranch) as { cnt: number }).cnt;
+  ).get(...cteParams, oldBranch, ...filterParams, newBranch) as { cnt: number }).cnt;
 
   const totalChanged = (db.prepare(
     `${rankedCte}
@@ -180,7 +200,7 @@ export function handler(db: Database.Database, args: DiffArgs): DiffResult {
       WHERE r_new.branch = ?
         ${changedFilters}
         AND COALESCE(r_new.signature, '') != COALESCE(r_old.signature, '')`,
-  ).get(oldBranch, newBranch, ...changedFilterParams) as { cnt: number }).cnt;
+  ).get(...cteParams, oldBranch, newBranch, ...changedFilterParams) as { cnt: number }).cnt;
 
   // ── Truncated result arrays ───────────────────────────────────────────────
 
@@ -202,7 +222,7 @@ export function handler(db: Database.Database, args: DiffArgs): DiffResult {
         )
       ORDER BY r.path, r.name
       LIMIT ?`,
-  ).all(newBranch, ...filterParams, oldBranch, limit) as DiffEntry[];
+  ).all(...cteParams, newBranch, ...filterParams, oldBranch, limit) as DiffEntry[];
 
   // Removed: exported symbols in old_branch not present in new_branch
   const removed = db.prepare(
@@ -222,7 +242,7 @@ export function handler(db: Database.Database, args: DiffArgs): DiffResult {
         )
       ORDER BY r.path, r.name
       LIMIT ?`,
-  ).all(oldBranch, ...filterParams, newBranch, limit) as DiffEntry[];
+  ).all(...cteParams, oldBranch, ...filterParams, newBranch, limit) as DiffEntry[];
 
   // Changed: same name/kind/path/ordinal but different signature across branches
   const changed = db.prepare(
@@ -244,7 +264,7 @@ export function handler(db: Database.Database, args: DiffArgs): DiffResult {
         AND COALESCE(r_new.signature, '') != COALESCE(r_old.signature, '')
       ORDER BY r_new.path, r_new.name
       LIMIT ?`,
-  ).all(oldBranch, newBranch, ...changedFilterParams, limit) as ChangedEntry[];
+  ).all(...cteParams, oldBranch, newBranch, ...changedFilterParams, limit) as ChangedEntry[];
 
   const presentedAdded = added.map(presentDiffEntry);
   const presentedRemoved = removed.map(presentDiffEntry);

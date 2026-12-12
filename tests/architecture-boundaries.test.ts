@@ -62,22 +62,23 @@ function extractRelativeImports(filePath: string): string[] {
  */
 const ALLOWED_CROSS_LAYER_DEPS: Readonly<Record<string, ReadonlySet<string>>> = {
   // Foundational layers
-  config: new Set(['root']),
-  db: new Set(['root']),
-  embeddings: new Set(['root']),
-  git: new Set(['root', 'db']),
-  resolution: new Set(['root', 'db']),
+  languages: new Set([]),
+  config: new Set(['root', 'languages']),
+  db: new Set(['root', 'languages']),
+  embeddings: new Set(['root', 'languages']),
+  git: new Set(['root', 'db', 'languages']),
+  resolution: new Set(['root', 'db', 'languages']),
   // Extraction & validation layers
-  lsp: new Set(['root', 'config']),
-  scip: new Set(['root', 'config', 'discovery']),
-  validation: new Set(['root', 'config', 'db', 'discovery', 'resolution', 'scip']),
-  discovery: new Set(['root', 'db', 'embeddings', 'indexer', 'lsp', 'scip']),
-  indexer: new Set(['root', 'config', 'db', 'discovery', 'embeddings', 'git', 'lsp', 'resolution', 'scip', 'validation']),
+  lsp: new Set(['root', 'config', 'languages']),
+  scip: new Set(['root', 'config', 'discovery', 'languages']),
+  validation: new Set(['root', 'config', 'db', 'discovery', 'languages', 'resolution', 'scip']),
+  discovery: new Set(['root', 'db', 'embeddings', 'indexer', 'languages', 'lsp', 'scip']),
+  indexer: new Set(['root', 'config', 'db', 'discovery', 'embeddings', 'git', 'languages', 'lsp', 'resolution', 'scip', 'validation']),
   // Read-only serving layer (must NEVER depend on writers, indexers, LSP, SCIP, discovery, CLI)
-  server: new Set(['root', 'db', 'embeddings', 'git', 'resolution', 'validation']),
+  server: new Set(['root', 'db', 'embeddings', 'git', 'languages', 'resolution', 'validation']),
   // Outer composition layers
-  cli: new Set(['root', 'config', 'db', 'discovery', 'embeddings', 'git', 'indexer', 'lsp', 'resolution', 'scip', 'server', 'validation']),
-  root: new Set(['cli', 'config', 'db', 'discovery', 'embeddings', 'git', 'indexer', 'lsp', 'resolution', 'scip', 'server', 'validation']),
+  cli: new Set(['root', 'config', 'db', 'discovery', 'embeddings', 'git', 'indexer', 'languages', 'lsp', 'resolution', 'scip', 'server', 'validation']),
+  root: new Set(['cli', 'config', 'db', 'discovery', 'embeddings', 'git', 'indexer', 'languages', 'lsp', 'resolution', 'scip', 'server', 'validation']),
 };
 
 describe('architectural boundaries', () => {

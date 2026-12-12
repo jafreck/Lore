@@ -14,9 +14,11 @@ function fakeLspSettings(): EffectiveLspSettings {
   return {
     enabled: true,
     requestTimeoutMs: 1000,
+    maxConcurrentServers: 2,
     allowServerExecution: true,
     allowedCwdRoots: [],
     servers: { typescript: { command: 'fake-ts', args: [] } },
+    supplementation: { maxFiles: 500, fileConcurrency: 4, strict: false },
   };
 }
 

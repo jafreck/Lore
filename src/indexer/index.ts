@@ -43,6 +43,11 @@ import {
 } from '../scip/config.js';
 import { readRawLoreConfig, type RawLoreConfig } from '../config/lore-config.js';
 import {
+  loadUnitsSettingsFromLoreConfig,
+  mergeUnitsSettings,
+  type UnitsSettingsOverrides,
+} from '../config/units-config.js';
+import {
   resolveIndexExecutionPolicy,
   type IndexExecutionOptions,
 } from '../execution-policy.js';
@@ -81,6 +86,8 @@ export interface IndexBuilderOptions {
   scip?: boolean | ScipSettingsOverrides | EffectiveScipSettings;
   /** Host-owned file/language scope, intersected with WalkerConfig; grants no execution. */
   scipScope?: ScipScope;
+  /** Optional unit discovery overrides (exclusions and validation tiers). */
+  units?: UnitsSettingsOverrides;
   /** Host-trusted execution capabilities. Never loaded from `.lore.config`. */
   execution?: IndexExecutionOptions;
   /** Cooperatively cancel indexing between bounded batches and subprocesses. */
@@ -198,6 +205,10 @@ export class IndexBuilder {
           this.options.execution,
         );
     const scipScope = this.options.scipScope ? canonicalScopeRequest(this.options.scipScope) : null;
+    const units = mergeUnitsSettings(
+      loadUnitsSettingsFromLoreConfig(this.walkerConfig.rootDir, getRawConfig()),
+      this.options.units,
+    ) ?? null;
     const configuredValidation = this.options.validation === false || scipScope !== null
       ? undefined
       : loadValidationPolicyFromLoreConfig(this.walkerConfig.rootDir, getRawConfig());
@@ -212,7 +223,7 @@ export class IndexBuilder {
         ? resolveIndexValidationPolicy(configuredValidation, explicitValidation)
         : null;
 
-    this._resolvedConfiguration = { lsp, scip, scipScope, execution, validation };
+    this._resolvedConfiguration = { lsp, scip, scipScope, units, execution, validation };
     return this._resolvedConfiguration;
   }
 
@@ -387,6 +398,7 @@ function toLspOverrides(
   return {
     ...(value.enabled !== undefined && { enabled: value.enabled }),
     ...(value.requestTimeoutMs !== undefined && { requestTimeoutMs: value.requestTimeoutMs }),
+    ...(value.maxConcurrentServers !== undefined && { maxConcurrentServers: value.maxConcurrentServers }),
     ...(value.servers !== undefined && { servers: value.servers }),
     ...(value.supplementation !== undefined && { supplementation: value.supplementation }),
   };

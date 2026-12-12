@@ -107,6 +107,14 @@ export function cleanupSupersededBaselineRows(
       db.prepare(`DELETE FROM files WHERE id IN (${placeholders})`).run(...fileIds);
     }).immediate();
   }
+
+  db.transaction(() => {
+    if (writerGeneration !== undefined) assertWriterGeneration(db, writerGeneration);
+    assertPromotedGeneration(db, branch, promotedGeneration);
+    db.prepare(
+      'DELETE FROM project_units WHERE branch = ? AND generation < ?',
+    ).run(branch, promotedGeneration);
+  }).immediate();
 }
 
 /** Remove all rows belonging to a failed hidden generation, retaining provenance. */
@@ -114,6 +122,7 @@ export function cleanupFailedBaselineGeneration(
   db: Database.Database,
   branch: string,
   generation: number,
+  writerGeneration?: number,
 ): void {
   const promoted = db.prepare(
     'SELECT generation FROM baseline_generations WHERE branch = ?',
@@ -131,12 +140,20 @@ export function cleanupFailedBaselineGeneration(
       `SELECT id FROM symbols WHERE file_id IN (${placeholders})`,
     ).all(...batch) as Array<{ id: number }>).map((row) => row.id);
     db.transaction(() => {
+      if (writerGeneration !== undefined) assertWriterGeneration(db, writerGeneration);
       assertGenerationNotPromoted(db, branch, generation);
       deleteDerivedSymbolRows(db, symbolIds);
       db.prepare(`DELETE FROM files WHERE id IN (${placeholders})`).run(...batch);
     }).immediate();
   }
-  clearPendingBaselineGeneration(db, generation);
+  db.transaction(() => {
+    if (writerGeneration !== undefined) assertWriterGeneration(db, writerGeneration);
+    assertGenerationNotPromoted(db, branch, generation);
+    db.prepare(
+      'DELETE FROM project_units WHERE branch = ? AND generation = ?',
+    ).run(branch, generation);
+    clearPendingBaselineGeneration(db, generation);
+  }).immediate();
 }
 
 function assertGenerationNotPromoted(

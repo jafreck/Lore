@@ -199,22 +199,25 @@ describe('ScipIndexerStage', () => {
     };
     loadScipIndexesMock.mockImplementation(async (...args: any[]) => {
       const diagnostics = args[3];
-      diagnostics.cCpp = {
-        compilationDatabase: {
-          path: path.join(tmpDir, 'build', 'compile_commands.json'),
-          buildSystem: 'cmake',
-          preExisting: true,
-          generationAttempted: false,
-          candidateDiagnostics: [],
-          database: {
+      diagnostics.cCppByUnit = {
+        'c-family:.': {
+          compilationDatabase: {
             path: path.join(tmpDir, 'build', 'compile_commands.json'),
-            sha256: 'a'.repeat(64),
-            entries: [],
-            includePaths: { byFile: new Map(), entries: [] },
-            validation,
+            buildSystem: 'cmake',
+            preExisting: true,
+            generationAttempted: false,
+            candidateDiagnostics: [],
+            database: {
+              path: path.join(tmpDir, 'build', 'compile_commands.json'),
+              sha256: 'a'.repeat(64),
+              entries: [],
+              includePaths: { byFile: new Map(), entries: [] },
+              validation,
+            },
           },
+          indexerCommand: '/opt/tools/scip-clang',
+          unitRoot: '.',
         },
-        indexerCommand: '/opt/tools/scip-clang',
       };
       return [buffer];
     });
@@ -240,7 +243,7 @@ describe('ScipIndexerStage', () => {
       },
     });
     expect(row.value).not.toContain(tmpDir);
-    expect(ctx.compilationDatabase?.database?.path)
+    expect(ctx.compilationDatabasesByUnit?.get('c-family:.')?.database?.path)
       .toBe(path.join(tmpDir, 'build', 'compile_commands.json'));
     ctx.db.close();
   });
@@ -939,13 +942,14 @@ describe('ScipIndexerStage - inline ref insertion', () => {
 
 describe('createLoreScipTsconfig', () => {
   it('returns null for missing or malformed tsconfig and strips emit options when valid', () => {
-    expect(createLoreScipTsconfig(path.join(os.tmpdir(), 'nonexistent-' + Date.now()))).toBeNull();
+    const outDir = fs.mkdtempSync(path.join(tmpDir, 'out-'));
+    expect(createLoreScipTsconfig(path.join(os.tmpdir(), 'nonexistent-' + Date.now()), tmpDir, outDir, false)).toBeNull();
 
     fs.writeFileSync(path.join(tmpDir, 'tsconfig.json'), 'not json!!!');
-    expect(createLoreScipTsconfig(tmpDir)).toBeNull();
+    expect(createLoreScipTsconfig(tmpDir, tmpDir, outDir, false)).toBeNull();
 
     fs.writeFileSync(path.join(tmpDir, 'tsconfig.json'), JSON.stringify({}));
-    const minimal = createLoreScipTsconfig(tmpDir);
+    const minimal = createLoreScipTsconfig(tmpDir, tmpDir, outDir, false);
     expect(minimal).not.toBeNull();
     expect(JSON.parse(fs.readFileSync(minimal!, 'utf8')).compilerOptions).toBeDefined();
     fs.unlinkSync(minimal!);
@@ -954,7 +958,7 @@ describe('createLoreScipTsconfig', () => {
       compilerOptions: { strict: true, outDir: './dist', rootDir: './src', declaration: true, target: 'es2020' },
       exclude: ['node_modules', 'dist'],
     }));
-    const generatedPath = createLoreScipTsconfig(tmpDir)!;
+    const generatedPath = createLoreScipTsconfig(tmpDir, tmpDir, outDir, false)!;
     const generated = JSON.parse(fs.readFileSync(generatedPath, 'utf8'));
     expect(generated.compilerOptions).toMatchObject({ strict: true, target: 'es2020' });
     expect(generated.compilerOptions.outDir).toBeUndefined();

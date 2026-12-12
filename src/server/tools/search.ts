@@ -14,7 +14,11 @@
 
 import { z } from 'zod';
 import type { Database } from '../../db/read-only.js';
-import { escapeLikeWildcards } from '../../db/queries/helpers.js';
+import {
+  escapeLikeWildcards,
+  normalizeUnitFilter,
+  unitFileExistsClause,
+} from '../../db/queries/helpers.js';
 import { semanticSearchSymbols, type SemanticSymbolRow } from '../../db/queries/semantic.js';
 import type { EmbeddingProvider } from '../../embeddings/embedder.js';
 import { presentSymbolSpan } from '../../source-coordinates.js';
@@ -59,6 +63,7 @@ const inputSchema = {
   limit: z.number().optional().describe('Maximum number of results to return (default 20).'),
   path_prefix: z.string().optional().describe('Optional source file path prefix filter for symbol results.'),
   language: z.string().optional().describe('Optional source language filter for symbol results.'),
+  unit: z.string().optional().describe('Optional project unit filter (unit_key or repo-relative root_path).'),
   kind: z.string().optional().describe('Optional symbol kind filter for symbol results.'),
   branch: z
     .string()
@@ -154,6 +159,7 @@ const SYMBOL_ENRICHMENT_COLUMNS =
 interface SymbolSearchFilters {
   path_prefix?: string;
   language?: string;
+  unit?: string;
   kind?: string;
 }
 
@@ -185,6 +191,11 @@ function structuralSearch(
   if (branch !== undefined) { extraClauses.push('f.branch = ?'); extraParams.push(branch); }
   if (filters?.path_prefix) { extraClauses.push(`f.path LIKE ? ESCAPE '\\'`); extraParams.push(`${escapeLikeWildcards(filters.path_prefix)}%`); }
   if (filters?.language) { extraClauses.push('f.language = ?'); extraParams.push(filters.language); }
+  if (filters?.unit) {
+    const normalizedUnit = normalizeUnitFilter(filters.unit);
+    extraClauses.push(unitFileExistsClause('f'));
+    extraParams.push(normalizedUnit, normalizedUnit);
+  }
   if (filters?.kind) { extraClauses.push('s.kind = ?'); extraParams.push(filters.kind); }
   const extraSql = extraClauses.length > 0 ? ` AND ${extraClauses.join(' AND ')}` : '';
   const ftsSql = `SELECT 'symbol' AS result_type,
@@ -292,6 +303,7 @@ async function semanticSearch(
       kind: filters?.kind,
       pathPrefix: filters?.path_prefix,
       language: filters?.language,
+      unit: filters?.unit,
       limit,
     }).map(toSearchSymbolResult);
 
@@ -353,6 +365,7 @@ export async function handler(
   const filters: SymbolSearchFilters = {
     path_prefix: toIndexedPathPrefix(db, args.path_prefix, args.branch),
     language: args.language,
+    unit: args.unit,
     kind: args.kind,
   };
 

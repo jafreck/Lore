@@ -22,8 +22,6 @@ export function usage(): never {
                          Index a codebase into a knowledge-base SQLite file
   lore doctor --db <path> [--root <dir>] [--validation-profile <profile>] [--json]
                          Validate index completeness, integrity, provenance, and freshness
-  lore migrate --db <path> [--json]
-                         Explicitly upgrade an existing Lore database schema in place
   lore mcp --root <dir> [--watch|--poll] [walker flags] [execution flags]  Start the Lore MCP server, auto-indexing if no DB exists yet
   lore mcp --db <path> [--root <dir> --watch|--poll] [execution flags]  Start the Lore MCP server with a pre-indexed DB
   lore refresh --db <path> --root <dir> [walker flags] [--embeddings|--no-embeddings] [--embedding-model <id>] [--history] [provider flags] [execution flags]  Run an incremental index update and exit
@@ -55,6 +53,7 @@ Options:
   --lsp / --no-lsp         Force-enable/disable index-time LSP support (enabled by default)
   --scip / --no-scip       Force-enable/disable index-time SCIP indexing (enabled by default)
   --scip-scope-language <lang>  Host SCIP scope language (repeatable; index/doctor/validate)
+  --scip-scope-unit <unit>  Host SCIP scope project unit (repeatable; index/doctor/validate)
   --scip-scope-include <glob>  Host SCIP scope include (repeatable; intersects walker selection)
   --scip-scope-exclude <glob>  Host SCIP scope exclusion (repeatable; no execution grant)
   --allow-subprocess-execution  Allow built-in SCIP indexers and LSP servers (default: off)
@@ -88,8 +87,7 @@ export type CliSubcommand =
   | 'analyze'
   | 'install-scip'
   | 'doctor'
-  | 'validate'
-  | 'migrate';
+  | 'validate';
 
 interface CliOptionSchema {
   kind: 'boolean' | 'value';
@@ -170,6 +168,7 @@ const PROVIDER_OPTIONS = {
 
 const SCIP_SCOPE_OPTIONS = {
   '--scip-scope-language': repeatableValueOption,
+  '--scip-scope-unit': repeatableValueOption,
   '--scip-scope-include': repeatableValueOption,
   '--scip-scope-exclude': repeatableValueOption,
 } satisfies Record<string, CliOptionSchema>;
@@ -327,13 +326,6 @@ const COMMAND_SCHEMAS: Readonly<Record<CliSubcommand, CliCommandSchema>> = {
   },
   doctor: DOCTOR_VALIDATE_SCHEMA,
   validate: DOCTOR_VALIDATE_SCHEMA,
-  migrate: {
-    options: {
-      ...COMMON_OPTIONS,
-      '--db': valueOption,
-      '--json': booleanOption,
-    },
-  },
 };
 
 /** Parse and validate a complete CLI argv vector, including its subcommand. */
@@ -512,13 +504,20 @@ export function commonIndexOptionsFromArgs(args: ParsedCliArgs): {
 
 export function scipScopeFromArgs(args: CliArgSource): ScipScope | undefined {
   const languages = optionValues(args, '--scip-scope-language');
+  const units = optionValues(args, '--scip-scope-unit');
   const includeGlobs = optionValues(args, '--scip-scope-include');
   const excludeGlobs = optionValues(args, '--scip-scope-exclude');
-  if (languages.length === 0 && includeGlobs.length === 0 && excludeGlobs.length === 0) return undefined;
+  if (
+    languages.length === 0
+    && units.length === 0
+    && includeGlobs.length === 0
+    && excludeGlobs.length === 0
+  ) return undefined;
   if (hasOption(args, '--no-scip')) throw new CliArgumentError('--no-scip cannot be used together with SCIP scope flags');
   try {
     return canonicalScopeRequest({
-      languages,
+      ...(languages.length > 0 && { languages }),
+      ...(units.length > 0 && { units }),
       ...(includeGlobs.length > 0 && { includeGlobs }),
       ...(excludeGlobs.length > 0 && { excludeGlobs }),
     });

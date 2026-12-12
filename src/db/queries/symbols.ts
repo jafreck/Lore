@@ -5,7 +5,11 @@
  */
 
 import type Database from 'better-sqlite3';
-import { escapeLikeWildcards } from './helpers.js';
+import {
+  escapeLikeWildcards,
+  normalizeUnitFilter,
+  unitFileExistsClause,
+} from './helpers.js';
 import { presentSymbolSpan } from '../../source-coordinates.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -87,6 +91,7 @@ export interface SymbolLookupOptions {
   kind?: string;
   pathPrefix?: string;
   language?: string;
+  unit?: string;
 }
 
 export interface ListSymbolsOptions {
@@ -94,6 +99,7 @@ export interface ListSymbolsOptions {
   kind?: string;
   pathPrefix?: string;
   language?: string;
+  unit?: string;
   /** Maximum rows to return. Defaults to `100`; pass `null` to return all matching symbols. */
   limit?: number | null;
   offset?: number;
@@ -127,6 +133,11 @@ function applySymbolFilters(where: string[], params: Array<string | number>, opt
   if (options.language !== undefined) {
     where.push('f.language = ?');
     params.push(options.language);
+  }
+  if (options.unit !== undefined) {
+    const normalizedUnit = normalizeUnitFilter(options.unit);
+    where.push(unitFileExistsClause('f'));
+    params.push(normalizedUnit, normalizedUnit);
   }
 }
 

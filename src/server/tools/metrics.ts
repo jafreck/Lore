@@ -7,7 +7,12 @@
 
 import { z } from 'zod';
 import type { Database } from '../../db/read-only.js';
-import { clampLimit, escapeLikeWildcards } from '../../db/queries/helpers.js';
+import {
+  clampLimit,
+  escapeLikeWildcards,
+  normalizeUnitFilter,
+  unitFileExistsClause,
+} from '../../db/queries/helpers.js';
 import { presentSymbolSpan } from '../../source-coordinates.js';
 import { toIndexedPathPrefix } from '../path-resolution.js';
 
@@ -22,6 +27,8 @@ const inputSchema = {
     .describe('Metric to rank by descending (default "cyclomatic").'),
   branch: z.string().optional().describe('Optional branch filter.'),
   path_prefix: z.string().optional().describe('Optional file-path prefix filter (repo-relative or absolute).'),
+  language: z.string().optional().describe('Optional source language filter (e.g. "typescript", "python").'),
+  unit: z.string().optional().describe('Optional project unit filter (unit_key or repo-relative root_path).'),
 };
 
 export const toolDef = {
@@ -86,6 +93,15 @@ export function handler(db: Database.Database, args: MetricsArgs = {}): MetricsR
   if (resolvedPrefix !== undefined) {
     where.push(`f.path LIKE ? ESCAPE '\\'`);
     params.push(`${escapeLikeWildcards(resolvedPrefix)}%`);
+  }
+  if (args.language !== undefined) {
+    where.push('f.language = ?');
+    params.push(args.language);
+  }
+  if (args.unit !== undefined) {
+    const normalizedUnit = normalizeUnitFilter(args.unit);
+    where.push(unitFileExistsClause('f'));
+    params.push(normalizedUnit, normalizedUnit);
   }
 
   const storedSymbols = db

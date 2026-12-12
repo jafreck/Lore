@@ -1,3 +1,5 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
   LspClient,
@@ -31,11 +33,18 @@ export interface LspEnrichmentTarget {
   character: number;
 }
 
+export interface LspUnitOptions {
+  unitRoot?: string;
+  unitKey?: string;
+}
+
 export interface LspEnrichmentRequest {
   filePath: string;
   language: string;
   source: string;
   targets: readonly LspEnrichmentTarget[];
+  unitRoot?: string;
+  unitKey?: string;
 }
 
 export interface LspClientLike {
@@ -62,6 +71,8 @@ export interface LspServerRunDiagnostic {
   status: 'succeeded' | 'failed' | 'unavailable';
   attempted: boolean;
   message?: string;
+  unitKey: string | null;
+  unitRoot: string | null;
 }
 
 const defaultClientFactory: LspClientFactory = (server, options) => new LspClient(server, options);
@@ -83,8 +94,8 @@ interface OpenDocumentState {
 }
 
 export class LspEnrichmentCoordinator {
-  private readonly rootUri: string;
   private readonly rootDir: string;
+  private readonly canonicalRootDir: string;
   private readonly resolvedServers: Record<string, ResolvedLspServerCommand>;
   private readonly clientFactory: LspClientFactory;
   private readonly processEnv: NodeJS.ProcessEnv;
@@ -100,17 +111,46 @@ export class LspEnrichmentCoordinator {
     processEnv: NodeJS.ProcessEnv = process.env,
   ) {
     this.rootDir = rootDir;
-    this.rootUri = pathToFileURL(rootDir).toString();
+    this.canonicalRootDir = safeRealpath(rootDir);
     this.clientFactory = clientFactory;
     this.processEnv = processEnv;
     this.resolvedServers = resolveLspServerRegistry(settings.servers, processEnv);
   }
 
-  async start(languages: Iterable<string>): Promise<void> {
+  /**
+   * Deterministic server pool key combining the resolved server command and
+   * canonical unit root so co-served languages (e.g. TS+JS, C+C++ObjC) share
+   * one server per unit while separate units receive unit-rooted servers.
+   */
+  getServerGroupKey(language: string, unitRoot?: string): string {
+    const canonicalUnitRoot = this.resolveUnitRoot(unitRoot);
+    return `${this.getServerCommandKey(language)}\0${canonicalUnitRoot}`;
+  }
+
+  async start(languages: Iterable<string>, options?: LspUnitOptions): Promise<void> {
     if (!this.settings.enabled) return;
     const uniqueLanguages = new Set(languages);
     for (const language of uniqueLanguages) {
-      await this.getClient(language);
+      await this.getClient(language, options);
+    }
+  }
+
+  /**
+   * Close and evict the active client for a single `(serverCommand, unitRoot)`
+   * group while retaining its diagnostic snapshot for provenance reporting.
+   */
+  async disposeUnitServer(language: string, unitRoot?: string): Promise<void> {
+    const groupKey = this.getServerGroupKey(language, unitRoot);
+    const clientPromise = this.clients.get(groupKey);
+    if (!clientPromise) return;
+    this.clients.delete(groupKey);
+    const client = await clientPromise;
+    if (!client) return;
+    this.startedClients.delete(client);
+    try {
+      await client.close();
+    } catch {
+      // Best-effort server shutdown; diagnostic snapshot is preserved.
     }
   }
 
@@ -125,7 +165,11 @@ export class LspEnrichmentCoordinator {
   getDiagnostics(): LspServerRunDiagnostic[] {
     return [...this.diagnostics.values()]
       .map((diagnostic) => ({ ...diagnostic }))
-      .sort((left, right) => left.language.localeCompare(right.language));
+      .sort((left, right) =>
+        left.language.localeCompare(right.language)
+        || (left.unitRoot ?? '').localeCompare(right.unitRoot ?? '')
+        || (left.unitKey ?? '').localeCompare(right.unitKey ?? ''),
+      );
   }
 
   async enrich(request: LspEnrichmentRequest): Promise<Array<ResolvedTypeMetadata | null>> {
@@ -134,7 +178,10 @@ export class LspEnrichmentCoordinator {
       return empty;
     }
 
-    const client = await this.getClient(request.language);
+    const client = await this.getClient(request.language, {
+      unitRoot: request.unitRoot,
+      unitKey: request.unitKey,
+    });
     if (!client) {
       return empty;
     }
@@ -183,57 +230,73 @@ export class LspEnrichmentCoordinator {
     }
   }
 
-  private async getClient(language: string): Promise<LspClientLike | null> {
-    const existing = this.clients.get(language);
+  private async getClient(language: string, options?: LspUnitOptions): Promise<LspClientLike | null> {
+    const canonicalUnitRoot = this.resolveUnitRoot(options?.unitRoot);
+    const groupKey = `${this.getServerCommandKey(language)}\0${canonicalUnitRoot}`;
+    const existing = this.clients.get(groupKey);
     if (existing) {
+      if (options?.unitKey) {
+        const diag = this.diagnostics.get(groupKey);
+        if (diag && diag.unitKey === null) diag.unitKey = options.unitKey;
+      }
       return existing;
     }
 
+    const unitKey = options?.unitKey ?? null;
+    const unitRoot = this.toRepoRelativeUnitRoot(canonicalUnitRoot);
     const server = this.resolvedServers[language];
     if (this.settings.allowServerExecution !== true) {
-      this.diagnostics.set(language, {
+      this.diagnostics.set(groupKey, {
         language,
         command: server?.command ?? '(not configured)',
         status: 'unavailable',
         attempted: false,
         message: 'language-server execution is disabled by host policy',
+        unitKey,
+        unitRoot,
       });
-      this.clients.set(language, Promise.resolve(null));
+      this.clients.set(groupKey, Promise.resolve(null));
       return null;
     }
     if (!server || !server.available) {
-      this.diagnostics.set(language, {
+      this.diagnostics.set(groupKey, {
         language,
         command: server?.command ?? '(not configured)',
         status: 'unavailable',
         attempted: false,
         message: 'language-server executable is unavailable',
+        unitKey,
+        unitRoot,
       });
-      this.clients.set(language, Promise.resolve(null));
+      this.clients.set(groupKey, Promise.resolve(null));
       return null;
     }
 
-    const clientPromise = this.createAndStartClient(server)
+    const clientPromise = this.createAndStartClient(server, canonicalUnitRoot)
       .then((client) => {
-        this.diagnostics.set(language, {
+        this.diagnostics.set(groupKey, {
           language,
           command: server.command,
           status: 'succeeded',
           attempted: true,
+          unitKey,
+          unitRoot,
         });
         return client;
       })
       .catch((error: unknown) => {
-        this.diagnostics.set(language, {
+        this.diagnostics.set(groupKey, {
           language,
           command: server.command,
           status: 'failed',
           attempted: true,
           message: error instanceof Error ? error.message : String(error),
+          unitKey,
+          unitRoot,
         });
         return null;
       });
-    this.clients.set(language, clientPromise);
+    this.clients.set(groupKey, clientPromise);
     return clientPromise;
   }
 
@@ -245,9 +308,10 @@ export class LspEnrichmentCoordinator {
     filePath: string,
     language: string,
     source: string,
+    options?: LspUnitOptions,
   ): Promise<DocumentSymbol[]> {
     if (!this.settings.enabled) return [];
-    const client = await this.getClient(language);
+    const client = await this.getClient(language, options);
     if (!client?.documentSymbol) return [];
 
     const uri = pathToFileURL(filePath).toString();
@@ -271,9 +335,10 @@ export class LspEnrichmentCoordinator {
     language: string,
     source: string,
     position: LspPosition,
+    options?: LspUnitOptions,
   ): Promise<CallHierarchyOutgoingCall[]> {
     if (!this.settings.enabled) return [];
-    const client = await this.getClient(language);
+    const client = await this.getClient(language, options);
     if (!client?.prepareCallHierarchy || !client?.callHierarchyOutgoing) return [];
 
     const uri = pathToFileURL(filePath).toString();
@@ -300,9 +365,10 @@ export class LspEnrichmentCoordinator {
     filePath: string,
     language: string,
     source: string,
+    options?: LspUnitOptions,
   ): Promise<SemanticTokensResult | null> {
     if (!this.settings.enabled) return null;
-    const client = await this.getClient(language);
+    const client = await this.getClient(language, options);
     if (!client?.semanticTokensFull) return null;
 
     const uri = pathToFileURL(filePath).toString();
@@ -321,24 +387,49 @@ export class LspEnrichmentCoordinator {
    * Get the server capabilities for a language.
    * Returns null if no client is available for the language.
    */
-  async getServerCapabilities(language: string): Promise<ServerCapabilities | null> {
-    const client = await this.getClient(language);
+  async getServerCapabilities(
+    language: string,
+    options?: LspUnitOptions,
+  ): Promise<ServerCapabilities | null> {
+    const client = await this.getClient(language, options);
     return client?.serverCapabilities ?? null;
   }
 
-  private async createAndStartClient(server: ResolvedLspServerCommand): Promise<LspClientLike> {
-    const processCwd = resolveApprovedCommandCwd(
-      this.rootDir,
-      server.cwd,
-      this.settings.allowedCwdRoots,
-    );
+  private getServerCommandKey(language: string): string {
+    const server = this.resolvedServers[language];
+    if (!server) return `unconfigured:${language}`;
+    return JSON.stringify([server.resolvedPath ?? server.command, server.args, server.cwd ?? '']);
+  }
+
+  private resolveUnitRoot(unitRoot?: string): string {
+    if (!unitRoot || unitRoot.trim() === '') return this.canonicalRootDir;
+    const candidate = path.isAbsolute(unitRoot)
+      ? path.resolve(unitRoot)
+      : path.resolve(this.canonicalRootDir, unitRoot);
+    return safeRealpath(candidate);
+  }
+
+  private toRepoRelativeUnitRoot(canonicalUnitRoot: string): string | null {
+    const rel = path.relative(this.canonicalRootDir, canonicalUnitRoot).split(path.sep).join('/');
+    if (rel === '') return '.';
+    if (rel === '..' || rel.startsWith('../') || path.isAbsolute(rel)) return null;
+    return rel;
+  }
+
+  private async createAndStartClient(
+    server: ResolvedLspServerCommand,
+    canonicalUnitRoot: string,
+  ): Promise<LspClientLike> {
+    const processCwd = server.cwd
+      ? resolveApprovedCommandCwd(this.rootDir, server.cwd, this.settings.allowedCwdRoots)
+      : resolveApprovedCommandCwd(this.rootDir, canonicalUnitRoot, this.settings.allowedCwdRoots);
     const client = this.clientFactory(
       {
         command: server.resolvedPath ?? server.command,
         args: [...server.args],
       },
       {
-        rootUri: this.rootUri,
+        rootUri: pathToFileURL(canonicalUnitRoot).toString(),
         processCwd,
         requestTimeoutMs: this.settings.requestTimeoutMs,
         processEnv: this.processEnv,
@@ -530,6 +621,15 @@ function definitionUriToPath(uri: string | null): string | null {
     return fileURLToPath(uri);
   } catch {
     return null;
+  }
+}
+
+function safeRealpath(targetPath: string): string {
+  const abs = path.resolve(targetPath);
+  try {
+    return fs.realpathSync(abs);
+  } catch {
+    return abs;
   }
 }
 

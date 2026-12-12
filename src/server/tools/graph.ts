@@ -9,7 +9,12 @@
 
 import { z } from 'zod';
 import type { Database } from '../../db/read-only.js';
-import { clampInt, hasTable } from '../../db/queries/helpers.js';
+import {
+  clampInt,
+  hasTable,
+  normalizeUnitFilter,
+  unitFileExistsClause,
+} from '../../db/queries/helpers.js';
 import { semanticSearchSymbols } from '../../db/queries/semantic.js';
 import type { EmbeddingProvider } from '../../embeddings/embedder.js';
 import type { ResolutionMethod } from '../../resolution/resolution-method.js';
@@ -84,6 +89,8 @@ const inputSchema = {
         'from edge records. IDs, names, hop, and call_kind/ref_kind are preserved. Default false.',
     ),
   branch: z.string().optional().describe('Optional branch name to filter edges by source branch.'),
+  language: z.string().optional().describe('Optional source language filter (e.g. "typescript", "python").'),
+  unit: z.string().optional().describe('Optional project unit filter (unit_key or repo-relative root_path).'),
   mode: z
     .enum(['structural', 'semantic'])
     .optional()
@@ -134,9 +141,13 @@ export interface GraphEdge {
   source_parent_name?: string | null;
   source_file_path?: string | null;
   source_branch: string;
+  source_language?: string;
+  source_unit?: string;
   target_id: number | null;
   target_name: string;
   target_file_path?: string | null;
+  target_language?: string | null;
+  target_unit?: string;
   call_kind?: string;
   ref_kind?: string;
   hop?: number;
@@ -150,7 +161,16 @@ export interface GraphEdge {
 
 export type CompactGraphEdge = Omit<
   GraphEdge,
-  'line' | 'character' | 'resolution_method' | 'definition_path' | 'definition_line' | 'definition_character'
+  | 'line'
+  | 'character'
+  | 'resolution_method'
+  | 'definition_path'
+  | 'definition_line'
+  | 'definition_character'
+  | 'source_language'
+  | 'target_language'
+  | 'source_unit'
+  | 'target_unit'
 >;
 
 export interface GraphResult {
@@ -176,6 +196,8 @@ interface EdgeQuerySpec {
   sourceCol: string;
   targetCol: string;
   branchCol: string;
+  sourceFileAlias: string;
+  targetFileAlias: string;
   baseConditions: readonly string[];
   present: boolean;
 }
@@ -188,9 +210,13 @@ const STRUCTURAL_EDGE_QUERIES: Record<GraphArgs['kind'], EdgeQuerySpec> = {
               sp_caller.name AS source_parent_name,
               f_caller.path AS source_file_path,
               f_caller.branch AS source_branch,
+              f_caller.language AS source_language,
+              u_src.unit_key AS source_unit,
               sr.callee_id  AS target_id,
               sr.callee_name AS target_name,
               COALESCE(f_callee.path, sr.definition_path) AS target_file_path,
+              f_callee.language AS target_language,
+              u_dst.unit_key AS target_unit,
               sr.call_kind  AS call_kind,
               sr.call_line AS line,
               sr.call_character AS character,
@@ -201,12 +227,16 @@ const STRUCTURAL_EDGE_QUERIES: Record<GraphArgs['kind'], EdgeQuerySpec> = {
          FROM effective_symbol_refs sr
          JOIN effective_symbols s_caller ON s_caller.id = sr.caller_id
          JOIN effective_files f_caller ON f_caller.id = s_caller.file_id
+         LEFT JOIN effective_project_units u_src ON u_src.id = f_caller.unit_id
          LEFT JOIN effective_symbols sp_caller ON sp_caller.id = s_caller.parent_symbol_id
          LEFT JOIN effective_symbols s_callee ON s_callee.id = sr.callee_id
-         LEFT JOIN effective_files f_callee ON f_callee.id = s_callee.file_id`,
+         LEFT JOIN effective_files f_callee ON f_callee.id = s_callee.file_id
+         LEFT JOIN effective_project_units u_dst ON u_dst.id = f_callee.unit_id`,
     sourceCol: 'sr.caller_id',
     targetCol: 'sr.callee_id',
     branchCol: 'f_caller.branch',
+    sourceFileAlias: 'f_caller',
+    targetFileAlias: 'f_callee',
     baseConditions: ['(sr.callee_id IS NULL OR s_callee.id IS NOT NULL)'],
     present: true,
   },
@@ -214,14 +244,22 @@ const STRUCTURAL_EDGE_QUERIES: Record<GraphArgs['kind'], EdgeQuerySpec> = {
     selectFrom: `SELECT fi.file_id   AS source_id,
               f_src.path   AS source_name,
               f_src.branch AS source_branch,
+              f_src.language AS source_language,
+              u_src.unit_key AS source_unit,
               fi.resolved_id AS target_id,
-              COALESCE(f_dst.path, fi.raw_import) AS target_name
+              COALESCE(f_dst.path, fi.raw_import) AS target_name,
+              f_dst.language AS target_language,
+              u_dst.unit_key AS target_unit
          FROM effective_file_imports fi
          JOIN effective_files f_src ON f_src.id = fi.file_id
-         LEFT JOIN effective_files f_dst ON f_dst.id = fi.resolved_id`,
+         LEFT JOIN effective_project_units u_src ON u_src.id = f_src.unit_id
+         LEFT JOIN effective_files f_dst ON f_dst.id = fi.resolved_id
+         LEFT JOIN effective_project_units u_dst ON u_dst.id = f_dst.unit_id`,
     sourceCol: 'fi.file_id',
     targetCol: 'fi.resolved_id',
     branchCol: 'f_src.branch',
+    sourceFileAlias: 'f_src',
+    targetFileAlias: 'f_dst',
     baseConditions: ['(fi.resolved_id IS NULL OR f_dst.id IS NOT NULL)'],
     present: false,
   },
@@ -230,9 +268,13 @@ const STRUCTURAL_EDGE_QUERIES: Record<GraphArgs['kind'], EdgeQuerySpec> = {
               s_src.name AS source_name,
               f_src.path AS source_file_path,
               f_src.branch AS source_branch,
+              f_src.language AS source_language,
+              u_src.unit_key AS source_unit,
               rel.target_symbol_id AS target_id,
               COALESCE(s_dst.name, rel.target_symbol_name) AS target_name,
               COALESCE(f_dst.path, rel.definition_path) AS target_file_path,
+              f_dst.language AS target_language,
+              u_dst.unit_key AS target_unit,
               rel.relationship_type AS ref_kind,
               rel.line AS line,
               rel.character AS character,
@@ -243,11 +285,15 @@ const STRUCTURAL_EDGE_QUERIES: Record<GraphArgs['kind'], EdgeQuerySpec> = {
          FROM effective_symbol_relationships rel
          JOIN effective_symbols s_src ON s_src.id = rel.source_symbol_id
          JOIN effective_files f_src ON f_src.id = s_src.file_id
+         LEFT JOIN effective_project_units u_src ON u_src.id = f_src.unit_id
          LEFT JOIN effective_symbols s_dst ON s_dst.id = rel.target_symbol_id
-         LEFT JOIN effective_files f_dst ON f_dst.id = s_dst.file_id`,
+         LEFT JOIN effective_files f_dst ON f_dst.id = s_dst.file_id
+         LEFT JOIN effective_project_units u_dst ON u_dst.id = f_dst.unit_id`,
     sourceCol: 'rel.source_symbol_id',
     targetCol: 'rel.target_symbol_id',
     branchCol: 'f_src.branch',
+    sourceFileAlias: 'f_src',
+    targetFileAlias: 'f_dst',
     baseConditions: [
       "rel.relationship_type IN ('extends', 'implements')",
       '(rel.target_symbol_id IS NULL OR s_dst.id IS NOT NULL)',
@@ -259,9 +305,13 @@ const STRUCTURAL_EDGE_QUERIES: Record<GraphArgs['kind'], EdgeQuerySpec> = {
               COALESCE(s_src.name, '') AS source_name,
               f_src.path AS source_file_path,
               f_src.branch AS source_branch,
+              f_src.language AS source_language,
+              u_src.unit_key AS source_unit,
               tr.type_id AS target_id,
               COALESCE(s_dst.name, tr.type_name) AS target_name,
               COALESCE(f_dst.path, tr.definition_path) AS target_file_path,
+              f_dst.language AS target_language,
+              u_dst.unit_key AS target_unit,
               tr.ref_kind AS ref_kind,
               tr.ref_line AS line,
               tr.ref_character AS character,
@@ -271,12 +321,16 @@ const STRUCTURAL_EDGE_QUERIES: Record<GraphArgs['kind'], EdgeQuerySpec> = {
               tr.definition_character AS definition_character
          FROM effective_type_refs tr
          JOIN effective_files f_src ON f_src.id = tr.file_id
+         LEFT JOIN effective_project_units u_src ON u_src.id = f_src.unit_id
          LEFT JOIN effective_symbols s_src ON s_src.id = tr.symbol_id
          LEFT JOIN effective_symbols s_dst ON s_dst.id = tr.type_id
-         LEFT JOIN effective_files f_dst ON f_dst.id = s_dst.file_id`,
+         LEFT JOIN effective_files f_dst ON f_dst.id = s_dst.file_id
+         LEFT JOIN effective_project_units u_dst ON u_dst.id = f_dst.unit_id`,
     sourceCol: 'tr.symbol_id',
     targetCol: 'tr.type_id',
     branchCol: 'f_src.branch',
+    sourceFileAlias: 'f_src',
+    targetFileAlias: 'f_dst',
     baseConditions: ['(tr.type_id IS NULL OR s_dst.id IS NOT NULL)'],
     present: true,
   },
@@ -303,10 +357,26 @@ function getStructuralEdges(
     conditions.push(`${spec.branchCol} = ?`);
     params.push(args.branch);
   }
+  if (args.language !== undefined) {
+    conditions.push(`${spec.sourceFileAlias}.language = ? AND (${spec.targetFileAlias}.id IS NULL OR ${spec.targetFileAlias}.language = ?)`);
+    params.push(args.language, args.language);
+  }
+  if (args.unit !== undefined) {
+    const normalizedUnit = normalizeUnitFilter(args.unit);
+    conditions.push(unitFileExistsClause(spec.sourceFileAlias));
+    params.push(normalizedUnit, normalizedUnit);
+  }
 
   const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
   const edges = db.prepare(`${spec.selectFrom}\n        ${whereClause}\n        LIMIT ?`).all(...params, limit) as GraphEdge[];
-  return spec.present ? edges.map(presentGraphEdge) : edges;
+  return edges.map((edge) => normalizeGraphEdge(edge, spec.present));
+}
+
+function normalizeGraphEdge(edge: GraphEdge, presentCoords: boolean): GraphEdge {
+  const normalized: GraphEdge = presentCoords ? presentGraphEdge(edge) : { ...edge };
+  if (normalized.source_unit == null) delete normalized.source_unit;
+  if (normalized.target_unit == null) delete normalized.target_unit;
+  return normalized;
 }
 
 function presentGraphEdge(edge: GraphEdge): GraphEdge {
@@ -451,6 +521,8 @@ export async function handler(
     const hopArgs: GraphArgs = {
       kind: effectiveArgs.kind,
       branch: effectiveArgs.branch,
+      language: effectiveArgs.language,
+      unit: effectiveArgs.unit,
     };
     // Query each frontier ID
     const hopEdges: GraphEdge[] = [];
@@ -519,6 +591,8 @@ function finishResult(
   const symbolRows = semanticSearchSymbols(db, {
     queryVector,
     branch: args.branch,
+    language: args.language,
+    unit: args.unit,
     limit: semanticLimit,
   });
   const filteredSymbols = maxDistance === undefined

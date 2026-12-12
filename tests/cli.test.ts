@@ -20,19 +20,46 @@ describe('CLI args', () => {
         '--scip-scope-exclude', '**/generated/**',
       ]);
       expect(scipScopeFromArgs(parsed)).toEqual({
-        languages: ['c', 'cpp'], includeGlobs: ['lib/**/*.{c,h}', 'programs/**/*.{c,h}'],
+        languages: ['c', 'cpp'],
+        units: [],
+        includeGlobs: ['lib/**/*.{c,h}', 'programs/**/*.{c,h}'],
         excludeGlobs: ['**/generated/**'],
       });
       expect(executionOptionsFromArgs(parsed)).toEqual({});
     });
 
-    it('requires explicit languages and rejects traversal, unknown languages, and disabled SCIP', () => {
+    it.each(['index', 'doctor', 'validate'])('supports repeatable --scip-scope-unit with or without languages for %s', (command) => {
+      const unitOnly = parseCliArgs([
+        command, '--scip-scope-unit', './services/api/', '--scip-scope-unit', 'javascript:packages/web',
+      ]);
+      expect(scipScopeFromArgs(unitOnly)).toEqual({
+        languages: [],
+        units: ['javascript:packages/web', 'services/api'],
+        includeGlobs: ['**/*'],
+        excludeGlobs: [],
+      });
+
+      const combined = parseCliArgs([
+        command, '--scip-scope-language', 'python', '--scip-scope-unit', 'services/api',
+        '--scip-scope-include', 'services/api/**/*.py',
+      ]);
+      expect(scipScopeFromArgs(combined)).toEqual({
+        languages: ['python'],
+        units: ['services/api'],
+        includeGlobs: ['services/api/**/*.py'],
+        excludeGlobs: [],
+      });
+    });
+
+    it('requires explicit languages or units and rejects traversal, unknown languages, and disabled SCIP', () => {
       expect(scipScopeFromArgs(['index'])).toBeUndefined();
-      expect(() => scipScopeFromArgs(['--scip-scope-include', 'lib/**'])).toThrow('at least one language');
+      expect(() => scipScopeFromArgs(['--scip-scope-include', 'lib/**'])).toThrow('at least one language or unit');
+      expect(() => scipScopeFromArgs(['--scip-scope-unit', '../escape'])).toThrow('root-relative');
       expect(() => scipScopeFromArgs(['--scip-scope-language', 'c', '--scip-scope-include', '../**']))
         .toThrow('root-relative');
       expect(() => scipScopeFromArgs(['--scip-scope-language', 'unknown'])).toThrow('Unknown');
       expect(() => scipScopeFromArgs(['--scip-scope-language', 'c', '--no-scip'])).toThrow('cannot be used together');
+      expect(() => parseCliArgs(['migrate', '--db', 'lore.db'])).toThrow('unknown subcommand: migrate');
     });
   });
 
@@ -159,7 +186,7 @@ describe('CLI args', () => {
         rootDir: '/repo',
         includeGlobs: ['src/**'],
         excludeGlobs: ['**/*.gen.ts'],
-        extensions: ['.ts', '.tsx', '.C', '.c++', '.cc', '.cpp', '.cxx', '.h++', '.hh', '.hpp', '.hxx'],
+        extensions: ['.cts', '.mts', '.ts', '.tsx', '.C', '.c++', '.cc', '.cpp', '.cxx', '.h++', '.hh', '.hpp', '.hxx'],
       });
     });
   });

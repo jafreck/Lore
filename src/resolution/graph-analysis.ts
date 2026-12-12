@@ -16,9 +16,12 @@
  */
 
 import type { Database } from '../db/schema.js';
+import { normalizeUnitFilter, unitFileExistsClause } from '../db/queries/helpers.js';
 import type { ResolutionMethod } from './resolution-method.js';
 import { RESOLVED_METHODS } from './resolution-method.js';
 import { storageLineToPresentation } from '../source-coordinates.js';
+
+export { normalizeUnitFilter };
 
 // ─── Shared types ─────────────────────────────────────────────────────────────
 
@@ -31,6 +34,32 @@ export interface GraphAnalysisOptions {
   methods?: ResolutionMethod[];
   /** Branch filter. */
   branch?: string;
+  /** Optional language filter (e.g. `'typescript'`, `'python'`). */
+  language?: string;
+  /** Optional project unit filter (`unit_key` or `root_path`). */
+  unit?: string;
+}
+
+function appendFileScopeFilters(
+  where: string[],
+  params: Array<string | number>,
+  fileAlias: string,
+  options: GraphAnalysisOptions,
+  includeBranch = true,
+): void {
+  if (includeBranch && options.branch !== undefined) {
+    where.push(`${fileAlias}.branch = ?`);
+    params.push(options.branch);
+  }
+  if (options.language !== undefined) {
+    where.push(`${fileAlias}.language = ?`);
+    params.push(options.language);
+  }
+  if (options.unit !== undefined) {
+    const normalized = normalizeUnitFilter(options.unit);
+    where.push(unitFileExistsClause(fileAlias));
+    params.push(normalized, normalized);
+  }
 }
 
 export interface LineSpan {
@@ -181,20 +210,20 @@ function loadSymbolEdges(
 ): SymbolEdge[] {
   const edgeKinds = options.edgeKinds ?? 'both';
   const methods = options.methods ?? [...RESOLVED_METHODS];
-  const branch = options.branch;
 
   if (methods.length === 0) return [];
 
   const placeholders = methods.map(() => '?').join(', ');
   const edges: SymbolEdge[] = [];
+  const scopeTarget = options.language !== undefined || options.unit !== undefined;
 
   if (edgeKinds === 'call' || edgeKinds === 'both') {
     const where = [`sr.callee_id IS NOT NULL`, `sr.resolution_method IN (${placeholders})`];
     const params: Array<string | number> = [...methods];
 
-    if (branch !== undefined) {
-      where.push('f.branch = ?');
-      params.push(branch);
+    appendFileScopeFilters(where, params, 'f', options, true);
+    if (scopeTarget) {
+      appendFileScopeFilters(where, params, 'tf', options, false);
     }
 
     const rows = db.prepare(
@@ -203,6 +232,7 @@ function loadSymbolEdges(
          JOIN effective_symbols s ON s.id = sr.caller_id
          JOIN effective_symbols target ON target.id = sr.callee_id
          JOIN effective_files f ON f.id = s.file_id
+         ${scopeTarget ? 'JOIN effective_files tf ON tf.id = target.file_id' : ''}
         WHERE ${where.join(' AND ')}`,
     ).all(...params) as SymbolEdge[];
     edges.push(...rows);
@@ -212,9 +242,9 @@ function loadSymbolEdges(
     const where = [`tr.type_id IS NOT NULL`, `tr.resolution_method IN (${placeholders})`];
     const params: Array<string | number> = [...methods];
 
-    if (branch !== undefined) {
-      where.push('f.branch = ?');
-      params.push(branch);
+    appendFileScopeFilters(where, params, 'f', options, true);
+    if (scopeTarget) {
+      appendFileScopeFilters(where, params, 'tf', options, false);
     }
 
     const rows = db.prepare(
@@ -223,6 +253,7 @@ function loadSymbolEdges(
          JOIN effective_symbols source ON source.id = tr.symbol_id
          JOIN effective_symbols target ON target.id = tr.type_id
          JOIN effective_files f ON f.id = tr.file_id
+         ${scopeTarget ? 'JOIN effective_files tf ON tf.id = target.file_id' : ''}
         WHERE tr.symbol_id IS NOT NULL AND ${where.join(' AND ')}`,
     ).all(...params) as SymbolEdge[];
     edges.push(...rows);
@@ -293,30 +324,29 @@ function findFileComponents(
   db: Database.Database,
   options: GraphAnalysisOptions,
 ): number[][] {
-  const branch = options.branch;
+  const fileWhere: string[] = [];
+  const fileParams: Array<string | number> = [];
+  appendFileScopeFilters(fileWhere, fileParams, 'f', options, true);
+  const fileWhereSql = fileWhere.length > 0 ? ` WHERE ${fileWhere.join(' AND ')}` : '';
+  const allFiles = db
+    .prepare(`SELECT f.id FROM effective_files f${fileWhereSql}`)
+    .all(...fileParams) as Array<{ id: number }>;
 
-  const allFiles = (
-    branch !== undefined
-      ? db.prepare('SELECT id FROM effective_files WHERE branch = ?').all(branch)
-      : db.prepare('SELECT id FROM effective_files').all()
-  ) as Array<{ id: number }>;
-
-  const edges = (
-    branch !== undefined
-      ? db.prepare(
-          `SELECT fi.file_id AS source, fi.resolved_id AS target
-             FROM effective_file_imports fi
-             JOIN effective_files f ON f.id = fi.file_id
-             JOIN effective_files target ON target.id = fi.resolved_id
-            WHERE fi.resolved_id IS NOT NULL AND f.branch = ?`,
-        ).all(branch)
-      : db.prepare(
-          `SELECT fi.file_id AS source, fi.resolved_id AS target
-             FROM effective_file_imports fi
-             JOIN effective_files target ON target.id = fi.resolved_id
-            WHERE fi.resolved_id IS NOT NULL`,
-        ).all()
-  ) as SymbolEdge[];
+  const edgeWhere: string[] = ['fi.resolved_id IS NOT NULL'];
+  const edgeParams: Array<string | number> = [];
+  appendFileScopeFilters(edgeWhere, edgeParams, 'f', options, true);
+  if (options.language !== undefined || options.unit !== undefined) {
+    appendFileScopeFilters(edgeWhere, edgeParams, 'target', options, false);
+  }
+  const edges = db
+    .prepare(
+      `SELECT fi.file_id AS source, fi.resolved_id AS target
+         FROM effective_file_imports fi
+         JOIN effective_files f ON f.id = fi.file_id
+         JOIN effective_files target ON target.id = fi.resolved_id
+        WHERE ${edgeWhere.join(' AND ')}`,
+    )
+    .all(...edgeParams) as SymbolEdge[];
 
   const uf = new UnionFind<number>();
   for (const f of allFiles) uf.makeSet(f.id);
@@ -489,20 +519,16 @@ export function clusterSymbols(
   const maxLines = options.maxLinesPerCluster ?? 500;
   const minClusterLines = options.minClusterLines ?? 30;
   const preserveAcyclicity = options.preserveAcyclicity ?? true;
-  const branch = options.branch;
 
-  // Load all symbols with exact line spans
-  const symbolRows = (
-    branch !== undefined
-      ? db.prepare(
-          `SELECT s.id, s.file_id AS fileId, s.name, s.start_line AS startLine, s.end_line AS endLine
-             FROM effective_symbols s JOIN effective_files f ON f.id = s.file_id
-            WHERE f.branch = ?`,
-        ).all(branch)
-      : db.prepare(
-          'SELECT id, file_id AS fileId, name, start_line AS startLine, end_line AS endLine FROM effective_symbols',
-        ).all()
-  ) as SymbolRowInfo[];
+  // Load scoped symbols with exact line spans
+  const symWhere: string[] = [];
+  const symParams: Array<string | number> = [];
+  appendFileScopeFilters(symWhere, symParams, 'f', options, true);
+  const symWhereSql = symWhere.length > 0 ? ` WHERE ${symWhere.join(' AND ')}` : '';
+  const symbolRows = db.prepare(
+    `SELECT s.id, s.file_id AS fileId, s.name, s.start_line AS startLine, s.end_line AS endLine
+       FROM effective_symbols s JOIN effective_files f ON f.id = s.file_id${symWhereSql}`,
+  ).all(...symParams) as SymbolRowInfo[];
 
   if (symbolRows.length === 0) return [];
 
@@ -822,25 +848,21 @@ export function buildCodebaseSummary(
   db: Database.Database,
   options: CodebaseSummaryOptions = {},
 ): CodebaseSummary {
-  const branch = options.branch;
+  const scopeWhere: string[] = [];
+  const scopeParams: Array<string | number> = [];
+  appendFileScopeFilters(scopeWhere, scopeParams, 'f', options, true);
+  const scopeWhereSql = scopeWhere.length > 0 ? ` WHERE ${scopeWhere.join(' AND ')}` : '';
 
-  const fileRows = (
-    branch !== undefined
-      ? db.prepare('SELECT id, path FROM effective_files WHERE branch = ?').all(branch)
-      : db.prepare('SELECT id, path FROM effective_files').all()
-  ) as Array<{ id: number; path: string }>;
+  const fileRows = db
+    .prepare(`SELECT f.id, f.path FROM effective_files f${scopeWhereSql}`)
+    .all(...scopeParams) as Array<{ id: number; path: string }>;
 
-  const symbolRows = (
-    branch !== undefined
-      ? db.prepare(
-          `SELECT s.id, s.file_id AS fileId, s.name, s.end_line AS endLine
-             FROM effective_symbols s JOIN effective_files f ON f.id = s.file_id
-            WHERE f.branch = ?`,
-        ).all(branch)
-      : db.prepare(
-          'SELECT id, file_id AS fileId, name, end_line AS endLine FROM effective_symbols',
-        ).all()
-  ) as Array<{ id: number; fileId: number; name: string; endLine: number }>;
+  const symbolRows = db
+    .prepare(
+      `SELECT s.id, s.file_id AS fileId, s.name, s.end_line AS endLine
+         FROM effective_symbols s JOIN effective_files f ON f.id = s.file_id${scopeWhereSql}`,
+    )
+    .all(...scopeParams) as Array<{ id: number; fileId: number; name: string; endLine: number }>;
 
   const loadedEdges = loadSymbolEdges(db, options);
   const symbolDegree = new Map<number, number>();

@@ -9,6 +9,8 @@ import { presentSymbolRow, type SymbolRow } from './symbols.js';
 import {
   escapeLikeWildcards,
   hasSymbolEmbeddingsTable,
+  normalizeUnitFilter,
+  unitFileExistsClause,
 } from './helpers.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -19,6 +21,7 @@ export interface SemanticSearchSymbolsArgs {
   kind?: string;
   pathPrefix?: string;
   language?: string;
+  unit?: string;
   limit?: number;
 }
 
@@ -36,7 +39,8 @@ function hasSemanticFilters(args: SemanticSearchSymbolsArgs): boolean {
   return args.branch !== undefined
     || args.kind !== undefined
     || args.pathPrefix !== undefined
-    || args.language !== undefined;
+    || args.language !== undefined
+    || args.unit !== undefined;
 }
 
 function matchesSemanticFilters(
@@ -79,6 +83,11 @@ export function semanticSearchSymbols(
   if (args.language !== undefined) {
     where.push('f.language = ?');
     filterParams.push(args.language);
+  }
+  if (args.unit !== undefined) {
+    const normalizedUnit = normalizeUnitFilter(args.unit);
+    where.push(unitFileExistsClause('f'));
+    filterParams.push(normalizedUnit, normalizedUnit);
   }
 
   const statement = db.prepare(

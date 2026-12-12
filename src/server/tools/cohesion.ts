@@ -8,7 +8,12 @@
 
 import { z } from 'zod';
 import type { Database } from '../../db/read-only.js';
-import { clampLimit, escapeLikeWildcards } from '../../db/queries/helpers.js';
+import {
+  clampLimit,
+  escapeLikeWildcards,
+  normalizeUnitFilter,
+  unitFileExistsClause,
+} from '../../db/queries/helpers.js';
 import {
   resolveEffectiveRootDir,
   resolveDirectorySegment,
@@ -30,6 +35,8 @@ const inputSchema = {
     .string()
     .optional()
     .describe('Optional file-path prefix (repo-relative or absolute) to scope analysis.'),
+  language: z.string().optional().describe('Optional source language filter (e.g. "typescript", "python").'),
+  unit: z.string().optional().describe('Optional project unit filter (unit_key or repo-relative root_path).'),
 };
 
 export const toolDef = {
@@ -81,6 +88,15 @@ export function handler(db: Database.Database, args: CohesionArgs): CohesionResu
     const pattern = `${escapeLikeWildcards(resolvedPrefix)}%`;
     conditions.push(`(f_caller.path LIKE ? ESCAPE '\\' OR f_callee.path LIKE ? ESCAPE '\\')`);
     params.push(pattern, pattern);
+  }
+  if (args.language !== undefined) {
+    conditions.push('f_caller.language = ? AND f_callee.language = ?');
+    params.push(args.language, args.language);
+  }
+  if (args.unit !== undefined) {
+    const normalizedUnit = normalizeUnitFilter(args.unit);
+    conditions.push(`${unitFileExistsClause('f_caller')} AND ${unitFileExistsClause('f_callee')}`);
+    params.push(normalizedUnit, normalizedUnit, normalizedUnit, normalizedUnit);
   }
 
   // Fetch resolved edges with their caller/callee file paths, capped to MAX_EDGES.
