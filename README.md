@@ -447,6 +447,10 @@ npm test
 npm run coverage
 ```
 
+The repository overrides Transformers.js's pinned ONNX Runtime Web development
+build with stable `onnxruntime-web` 1.31.1 (and its stable common runtime).
+Lore's Node embedding provider continues to use the upstream native runtime.
+
 Run the compiled CLI via `node dist/cli.js <command>`. Keep changes focused,
 add behavior-level tests, and update `README.md`,
 [docs/architecture.md](docs/architecture.md), and
