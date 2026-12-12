@@ -58,6 +58,7 @@ import type { ResponseFileLimits } from '../scip/compdb.js';
 import type { ResolvedScipScope, ScipScope } from '../scip/scope.js';
 import type { EffectiveLspSettings } from '../lsp/config.js';
 import type { EffectiveScipSettings } from '../scip/config.js';
+import type { UnitsSettingsOverrides } from '../config/units-config.js';
 import type { ResolvedIndexExecutionPolicy } from '../execution-policy.js';
 import type { ResolvedIndexValidationPolicy } from '../validation/config.js';
 
@@ -66,6 +67,7 @@ export interface ResolvedIndexBuilderConfiguration {
   lsp: EffectiveLspSettings | null;
   scip: EffectiveScipSettings | null;
   scipScope: ScipScope | null;
+  units: UnitsSettingsOverrides | null;
   execution: ResolvedIndexExecutionPolicy;
   validation: ResolvedIndexValidationPolicy | null;
 }
@@ -246,6 +248,7 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
       branch,
       baselineRun,
       generation,
+      writerGeneration: writerLease?.generation,
       runId,
       stagingViewsInstalled,
       failedStage: context?.failedStage,
@@ -338,9 +341,11 @@ function buildRunConfigSnapshot(params: RunIndexPipelineParams): Record<string, 
     lsp: lspSettings ? {
       enabled: lspSettings.enabled,
       requestTimeoutMs: lspSettings.requestTimeoutMs,
+      maxConcurrentServers: lspSettings.maxConcurrentServers,
       allowServerExecution: lspSettings.allowServerExecution,
-      supplementation: lspSettings.supplementation ?? null,
+      supplementation: lspSettings.supplementation,
     } : null,
+    units: configuration.units,
     validation: validationPolicy,
     execution: configuration.execution,
     responseFileLimits: responseFileLimits ?? null,
@@ -398,6 +403,7 @@ function createPipelineContext(input: {
     lsp: configuration.lsp,
     scip: configuration.scip,
     scipScope,
+    ...(configuration.units && { unitsConfig: configuration.units }),
     walkedFiles: scipScope?.effectiveFiles.map((file) => ({
       path: resolve(scipScope.rootDir, file.path), language: file.language,
     })),
@@ -495,13 +501,14 @@ function rollbackFailedRun(input: {
   branch: string;
   baselineRun: boolean;
   generation: number | undefined;
+  writerGeneration: number | undefined;
   runId: string | undefined;
   stagingViewsInstalled: boolean;
   failedStage: string | undefined;
   runDegradation: { degraded: boolean; fallbackDegraded: boolean } | undefined;
   error: unknown;
 }): boolean {
-  const { db, branch, baselineRun, generation, runId, failedStage, runDegradation, error } = input;
+  const { db, branch, baselineRun, generation, writerGeneration, runId, failedStage, runDegradation, error } = input;
   let stagingViewsInstalled = input.stagingViewsInstalled;
   if (db.inTransaction) {
     try { db.exec('ROLLBACK'); } catch { /* preserve original failure */ }
@@ -515,7 +522,7 @@ function rollbackFailedRun(input: {
           dropStagingEffectiveViews(db);
           stagingViewsInstalled = false;
         }
-        cleanupFailedBaselineGeneration(db, branch, generation);
+        cleanupFailedBaselineGeneration(db, branch, generation, writerGeneration);
       } catch {
         try { clearPendingBaselineGeneration(db, generation); } catch { /* preserve original failure */ }
       }

@@ -119,7 +119,7 @@ describe('ImportResolutionStage compilation database integration', () => {
     }
 
     const context = makeContext(db, rootDir);
-    context.compilationDatabase = cached;
+    context.compilationDatabasesByUnit = new Map([['c-family:.', cached]]);
     await new ImportResolutionStage().execute(context, 'build');
 
     const resolved = db.prepare(

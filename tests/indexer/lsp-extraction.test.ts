@@ -21,6 +21,8 @@ const mockDocumentSymbol = vi.fn().mockResolvedValue([]);
 const mockOutgoingCalls = vi.fn().mockResolvedValue([]);
 const mockStart = vi.fn().mockResolvedValue(undefined);
 const mockDispose = vi.fn().mockResolvedValue(undefined);
+const mockDisposeUnitServer = vi.fn().mockResolvedValue(undefined);
+const mockGetDiagnostics = vi.fn().mockReturnValue([]);
 
 vi.mock('../../src/lsp/enrichment.js', () => ({
   LspEnrichmentCoordinator: class MockCoordinator {
@@ -28,6 +30,11 @@ vi.mock('../../src/lsp/enrichment.js', () => ({
     documentSymbol = mockDocumentSymbol;
     outgoingCalls = mockOutgoingCalls;
     dispose = mockDispose;
+    disposeUnitServer = mockDisposeUnitServer;
+    getDiagnostics = mockGetDiagnostics;
+    getServerGroupKey(language: string, unitRoot?: string): string {
+      return `${language}\0${unitRoot ?? ''}`;
+    }
   },
 }));
 

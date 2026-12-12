@@ -52,6 +52,8 @@ export interface RecordIndexerRunOptions {
   completedAt?: number;
   message?: string;
   details?: unknown;
+  unitKey?: string;
+  unitRoot?: string;
 }
 
 export function beginIndexRun(
@@ -100,8 +102,8 @@ export function recordIndexerRun(
     `INSERT INTO indexer_runs
        (run_id, provider, indexer, languages_json, status, attempted, fallback,
         files, symbols, call_refs, type_refs, imports, started_at, completed_at,
-        message, details_json)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        message, details_json, unit_key, unit_root)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
   ).run(
     options.runId,
     options.provider,
@@ -119,6 +121,8 @@ export function recordIndexerRun(
     options.completedAt ?? Math.floor(Date.now() / 1000),
     options.message ?? null,
     stringifyJson(options.details),
+    options.unitKey ?? null,
+    options.unitRoot ?? null,
   );
 }
 

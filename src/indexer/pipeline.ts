@@ -26,7 +26,9 @@
  */
 
 import type { Database } from '../db/schema.js';
+import type { ResolvedProjectUnits } from '../discovery/units.js';
 import type { WalkerConfig } from '../discovery/walker.js';
+import type { UnitsSettingsOverrides } from '../config/units-config.js';
 import type { EmbeddingProvider } from '../embeddings/embedder.js';
 import type { EffectiveLspSettings } from '../lsp/config.js';
 import type { EffectiveScipSettings } from '../scip/config.js';
@@ -70,12 +72,22 @@ export interface PipelineContext {
   log: LoreLogger;
 
   /**
-   * Run-scoped, parsed compilation-database snapshot. `undefined` means it
-   * has not been requested yet; a result with `database: null` is a cached
-   * negative lookup. SCIP setup populates this when it already loaded the
-   * database so later include resolution does not parse it again.
+   * Discovered manifest-bounded project units for this run.
+   * Populated by `ScipIndexerStage` or `FileDiscoveryStage`.
    */
-  compilationDatabase?: CompdbDiscoveryResult;
+  projectUnits?: ResolvedProjectUnits;
+
+  /** Mapping from `ProjectUnit.id` (`unit_key`) to persisted `project_units.id`. */
+  unitRowIds?: Map<string, number>;
+
+  /**
+   * Run-scoped, parsed compilation-database snapshots keyed by unit key
+   * (e.g. `'c-family:.'` or `'c-family:libs/core'`).
+   */
+  compilationDatabasesByUnit?: Map<string, CompdbDiscoveryResult>;
+
+  /** Merged repository + programmatic unit discovery overrides. */
+  unitsConfig?: UnitsSettingsOverrides;
 
   /** Optional cooperative cancellation signal for long-running stages. */
   signal?: AbortSignal;

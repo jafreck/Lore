@@ -13,7 +13,11 @@ import {
 } from '../../db/queries/symbols.js';
 import { semanticSearchSymbols, type SemanticSymbolRow } from '../../db/queries/semantic.js';
 import type { FileRow } from '../../db/queries/files.js';
-import { escapeLikeWildcards } from '../../db/queries/helpers.js';
+import {
+  escapeLikeWildcards,
+  normalizeUnitFilter,
+  unitFileExistsClause,
+} from '../../db/queries/helpers.js';
 import type { EmbeddingProvider } from '../../embeddings/embedder.js';
 import { resolveIndexedFile, toIndexedPathPrefix } from '../path-resolution.js';
 import { clearQueryEmbeddingCache, embedQuery } from '../query-embedding-cache.js';
@@ -47,6 +51,7 @@ const inputSchema = {
     .optional()
     .describe('Optional indexed file-path prefix filter (repo-relative or absolute).'),
   language: z.string().optional().describe('Optional indexed file language filter.'),
+  unit: z.string().optional().describe('Optional project unit filter (unit_key or repo-relative root_path).'),
   limit: z
     .number()
     .int()
@@ -106,7 +111,7 @@ async function semanticLookup(
   db: Database.Database,
   query: string,
   branch: string | undefined,
-  filters: Pick<LookupArgs, 'symbol_kind' | 'path_prefix' | 'language'>,
+  filters: Pick<LookupArgs, 'symbol_kind' | 'path_prefix' | 'language' | 'unit'>,
   embedder: EmbeddingProvider,
 ): Promise<SemanticSymbolRow[] | null> {
   try {
@@ -118,6 +123,7 @@ async function semanticLookup(
       kind: filters.symbol_kind,
       pathPrefix: filters.path_prefix,
       language: filters.language,
+      unit: filters.unit,
       limit: SYMBOL_LIMIT,
     });
   } catch {
@@ -143,6 +149,7 @@ function listFilteredFiles(
     branch?: string;
     pathPrefix?: string;
     language?: string;
+    unit?: string;
     limit: number;
     offset: number;
   },
@@ -151,25 +158,30 @@ function listFilteredFiles(
   const params: Array<string | number> = [];
 
   if (options.branch !== undefined) {
-    where.push('branch = ?');
+    where.push('f.branch = ?');
     params.push(options.branch);
   }
   if (options.pathPrefix !== undefined) {
-    where.push(`path LIKE ? ESCAPE '\\'`);
+    where.push(`f.path LIKE ? ESCAPE '\\'`);
     params.push(`${escapeLikeWildcards(options.pathPrefix)}%`);
   }
   if (options.language !== undefined) {
-    where.push('language = ?');
+    where.push('f.language = ?');
     params.push(options.language);
+  }
+  if (options.unit !== undefined) {
+    const normalizedUnit = normalizeUnitFilter(options.unit);
+    where.push(unitFileExistsClause('f'));
+    params.push(normalizedUnit, normalizedUnit);
   }
 
   const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
   return db
     .prepare(
-      `SELECT id, path, branch, language, size_bytes, last_hash, indexed_at
-         FROM effective_files
+      `SELECT f.id, f.path, f.branch, f.language, f.size_bytes, f.last_hash, f.indexed_at
+         FROM effective_files f
          ${whereSql}
-        ORDER BY path ASC, branch ASC
+        ORDER BY f.path ASC, f.branch ASC
         LIMIT ? OFFSET ?`,
     )
     .all(...params, options.limit, options.offset) as FileRow[];
@@ -200,6 +212,7 @@ export async function handler(
       kind: args.symbol_kind,
       pathPrefix: resolvedPathPrefix,
       language: args.language,
+      unit: args.unit,
     };
 
     const exactInternalRows: SymbolRow[] = query
@@ -232,6 +245,7 @@ export async function handler(
       symbol_kind: args.symbol_kind,
       path_prefix: resolvedPathPrefix,
       language: args.language,
+      unit: args.unit,
     };
     const semanticRows = await semanticLookup(db, query, args.branch, semanticFilters, embedder);
     if (!semanticRows) {
@@ -259,13 +273,23 @@ export async function handler(
 
   if (args.query.trim()) {
     const row = resolveIndexedFile(db, args.query, args.branch);
-    return { results: row ? [row] : [] };
+    if (!row) return { results: [] };
+    if (args.language !== undefined && row.language !== args.language) return { results: [] };
+    if (args.unit !== undefined) {
+      const normalizedUnit = normalizeUnitFilter(args.unit);
+      const inUnit = db
+        .prepare(`SELECT 1 AS ok FROM effective_files f WHERE f.id = ? AND ${unitFileExistsClause('f')} LIMIT 1`)
+        .get(row.id, normalizedUnit, normalizedUnit) as { ok: number } | undefined;
+      if (!inUnit) return { results: [] };
+    }
+    return { results: [row] };
   }
   return {
     results: listFilteredFiles(db, {
       branch: args.branch,
       pathPrefix: resolvedPathPrefix,
       language: args.language,
+      unit: args.unit,
       limit: args.limit ?? SYMBOL_LIMIT,
       offset: args.offset ?? 0,
     }),

@@ -7,6 +7,7 @@ import {
   resolveScipIndexerRegistry,
   type ScipIndexerRegistryOverrides,
 } from '../../src/scip/registry.js';
+import { getSpecsForLanguage } from '../../src/scip/installer.js';
 
 describe('SCIP_SUPPORTED_LANGUAGES', () => {
   it('is a Set of all default registry keys', () => {
@@ -17,8 +18,8 @@ describe('SCIP_SUPPORTED_LANGUAGES', () => {
     }
   });
 
-  it('contains expected languages', () => {
-    const expected = ['typescript', 'python', 'java', 'rust', 'go', 'c', 'cpp', 'csharp', 'ruby', 'php'];
+  it('contains expected languages including javascript and dart', () => {
+    const expected = ['typescript', 'javascript', 'python', 'java', 'rust', 'go', 'c', 'cpp', 'csharp', 'ruby', 'php', 'dart'];
     for (const lang of expected) {
       expect(SCIP_SUPPORTED_LANGUAGES.has(lang)).toBe(true);
     }
@@ -32,6 +33,12 @@ describe('DEFAULT_SCIP_INDEXER_REGISTRY', () => {
       expect(cmd.command.length).toBeGreaterThan(0);
       expect(Array.isArray(cmd.args)).toBe(true);
     }
+  });
+
+  it('typescript and javascript share scip-typescript command and installer spec', () => {
+    expect(DEFAULT_SCIP_INDEXER_REGISTRY.typescript?.command).toBe('scip-typescript');
+    expect(DEFAULT_SCIP_INDEXER_REGISTRY.javascript?.command).toBe('scip-typescript');
+    expect(getSpecsForLanguage('javascript').map((s) => s.command)).toContain('scip-typescript');
   });
 
   it('java, scala, kotlin share scip-java command', () => {

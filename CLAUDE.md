@@ -22,9 +22,9 @@ documentation corpus or dependency crawler).
   supplementation for non-SCIP-sourced files plus SCIP-sourced C/C++ files with
   zero symbols or repairable spans (`supplementation.maxFiles` and
   `fileConcurrency`; `strict: true` fails instead of truncating).
-- Schema v4 uses branch-scoped promoted generations, dirty-file selectors,
-  persistent `effective_*` views, and connection-local staging views. Keep
-  candidate generations hidden until validation succeeds.
+- Schema v1 uses branch-scoped promoted generations, dirty-file selectors,
+  `project_units`, persistent `effective_*` views, and connection-local staging
+  views. Keep candidate generations hidden until validation succeeds.
 - Public query paths read effective state. When overlays replace targets,
   reconcile stored file IDs and requeue symbol targets before resolution.
 - `IndexBuilder` and `FileDiscoveryStage` canonicalize symlinked roots; MCP
@@ -41,11 +41,11 @@ documentation corpus or dependency crawler).
 Lore may make clean breaking changes before 1.0. Remove dead implementations
 instead of maintaining parallel APIs, and prefer the smallest complete design.
 
-Writable opens must apply the declared ordered schema migrations `[1, 2, 3, 4]`,
-both schema markers (`lore_meta.schema_version` and `user_version`) must be
-present and agree, and read-only consumers must reject incompatible databases.
-Any schema change must update the version, migration sequence, capability
-inspection, and tests together.
+Lore uses a single alpha SQLite schema (`CURRENT_LORE_SCHEMA_VERSION = 1`).
+Both schema markers (`lore_meta.schema_version` and `user_version`) must be
+present and agree, and both writable and read-only opens reject incompatible
+non-empty databases rather than maintaining legacy migration paths. Any schema
+change must update DDL, capability inspection, and tests together.
 
 Keep documentation as a current-state snapshot without development history.
 Update `README.md`, `docs/architecture.md`, `docs/execution-trust.md`, and

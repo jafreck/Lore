@@ -136,6 +136,63 @@ describe('MetricsStage and complexity computation', () => {
     expect(metrics.maxNesting).toBe(2);
   });
 
+  it('handles bash, dash (lua/haskell/elm), and ocaml comments without misparsing slash or primed identifiers', () => {
+    // Bash: '//' and '/*' are NOT comments; '#' IS a comment.
+    const bashCode = [
+      'run() {',
+      '  url=http://example.com/path; if [ -n "$url" ]; then echo dir/*; fi',
+      '  # if fake_comment_branch',
+      '}',
+    ].join('\n');
+    const bashMasked = maskCommentsAndStrings(bashCode, 'bash');
+    expect(bashMasked).toContain('if [ -n');
+    expect(bashMasked).not.toContain('fake_comment_branch');
+    expect(computeSymbolMetrics(bashCode, 'bash', '()', 0, 3).cyclomatic).toBe(2);
+
+    // Lua: '--' line comment and '--[[ ... ]]' block comment, plus keyword logic ('and'/'or').
+    const luaCode = [
+      'function check(a, b)',
+      '  -- if fake_line then end',
+      '  --[[',
+      '    if fake_block and fake_or then end',
+      '  ]]',
+      '  if a and b then return true end',
+      'end',
+    ].join('\n');
+    expect(computeSymbolMetrics(luaCode, 'lua', '(a, b)', 0, 6).cyclomatic).toBe(3);
+
+    // Haskell: '--' line comment and nested '{- ... {- ... -} ... -}' block comments.
+    const haskellCode = [
+      'eval x =',
+      '  {- outer {- nested if inner -} still commented if outer -}',
+      '  -- if line_comment',
+      '  if x > 0 then 1 else 0',
+    ].join('\n');
+    expect(computeSymbolMetrics(haskellCode, 'haskell', null, 0, 3).cyclomatic).toBe(2);
+
+    // Elm: nested '{- ... -}' block comments.
+    const elmCode = '{- {- if fake -} if still_fake -}\ncheck x = if x then 1 else 0';
+    expect(computeSymbolMetrics(elmCode, 'elm', null, 0, 1).cyclomatic).toBe(2);
+
+    // OCaml: nested '(* ... (* ... *) ... *)' block comments and type variable "'a".
+    const ocamlCode = [
+      "let check (x : 'a) =",
+      '  (* outer (* nested if inner *) still commented if outer *)',
+      '  if true then x else x',
+    ].join('\n');
+    expect(computeSymbolMetrics(ocamlCode, 'ocaml', null, 0, 2).cyclomatic).toBe(2);
+
+    // NB1 regression: primed identifiers immediately before char literals or lambdas.
+    const primedChar = "eq x' 'a'";
+    const primedCharMasked = maskCommentsAndStrings(primedChar, 'haskell');
+    expect(primedCharMasked).toBe("eq x'    ");
+
+    const primedLambda = "f x'\\y -> if y'";
+    const primedLambdaMasked = maskCommentsAndStrings(primedLambda, 'haskell');
+    expect(primedLambdaMasked).toBe("f x'\\y -> if y'");
+    expect(computeSymbolMetrics(primedLambda, 'haskell', null, 0, 0).cyclomatic).toBe(2);
+  });
+
   it('populates symbol_metrics in baseline and overlay modes', async () => {
     const src = [
       'export function simple(): void {',

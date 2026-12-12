@@ -49,6 +49,14 @@ export interface CoverageMetrics {
   imports: ImportCoverage;
 }
 
+export interface UnitCoverageMetrics extends CoverageMetrics {
+  unitKey: string;
+  rootPath: string;
+  ecosystem: string;
+  tier: 'required' | 'best-effort';
+  languages: string[];
+}
+
 export interface FileHealthSample {
   path: string;
   relativePath: string;
@@ -122,6 +130,8 @@ export interface IndexerRunInfo {
   message: string | null;
   details: unknown;
   runId: string;
+  unitKey: string | null;
+  unitRoot: string | null;
 }
 
 export interface IndexerDiagnosticInfo {
@@ -163,6 +173,7 @@ export interface IndexHealthReport {
     overall: CoverageMetrics;
     byLanguage: Record<string, CoverageMetrics>;
     byExtension: Record<string, CoverageMetrics>;
+    byUnit: Record<string, UnitCoverageMetrics>;
   };
   symbolLessFiles: {
     total: number;
@@ -198,7 +209,6 @@ export interface IndexHealthReport {
     latestBaselineRun: IndexRunInfo | null;
     indexers: IndexerRunInfo[];
     compilationDatabases: IndexerRunInfo[];
-    legacyScipMetadata: unknown | null;
     promotedGeneration: number | null;
     scipScope?: ResolvedScipScope | null;
     diagnostics: {
@@ -277,11 +287,19 @@ export interface FileCoverageRow {
   imports_internal_resolved: number;
   imports_external_resolved: number;
   imports_heuristic: number;
+  unit_key: string | null;
+  unit_root: string | null;
+  unit_ecosystem: string | null;
+  unit_tier: string | null;
 }
 
 export interface InternalFileCoverageRow extends FileCoverageRow {
   extension: string;
   relativePath: string;
+  unitKey: string | null;
+  unitRoot: string | null;
+  unitEcosystem: string | null;
+  unitTier: 'required' | 'best-effort';
 }
 
 export interface SpanRow {

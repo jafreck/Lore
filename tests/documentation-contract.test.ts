@@ -7,7 +7,6 @@ import {
   type CliSubcommand,
 } from '../src/cli/args.js';
 import { buildToolModules } from '../src/server/tool-registry.js';
-import { LORE_SCHEMA_MIGRATION_VERSIONS } from '../src/db/schema.js';
 import { CURRENT_LORE_SCHEMA_VERSION } from '../src/db/schema-info.js';
 
 const rootDir = fileURLToPath(new URL('../', import.meta.url));
@@ -31,7 +30,6 @@ const CLI_COMMANDS: ReadonlyArray<{
   { command: 'mcp', requiredArgs: ['--db', '/tmp/lore.db'] },
   { command: 'doctor', requiredArgs: ['--db', '/tmp/lore.db'] },
   { command: 'validate', requiredArgs: ['--db', '/tmp/lore.db'] },
-  { command: 'migrate', requiredArgs: ['--db', '/tmp/lore.db'] },
   { command: 'hooks', requiredArgs: ['--root', '/repo', '--db', '/tmp/lore.db'] },
   { command: 'analyze', requiredArgs: ['--db', '/tmp/lore.db'] },
   { command: 'install-scip', requiredArgs: [] },
@@ -55,6 +53,7 @@ const IMPORTANT_OPTIONS: ReadonlyArray<{
   { command: 'index', option: '--no-lsp' },
   { command: 'index', option: '--scip' },
   { command: 'index', option: '--scip-scope-language', value: 'c' },
+  { command: 'index', option: '--scip-scope-unit', value: 'services/api' },
   { command: 'index', option: '--scip-scope-include', value: 'lib/**/*.{c,h}' },
   { command: 'index', option: '--scip-scope-exclude', value: '**/generated/**' },
   { command: 'index', option: '--no-scip' },
@@ -84,7 +83,6 @@ const IMPORTANT_OPTIONS: ReadonlyArray<{
   { command: 'analyze', option: '--mode', value: 'summary' },
   { command: 'analyze', option: '--edge-kinds', value: 'both' },
   { command: 'install-scip', option: '--list' },
-  { command: 'migrate', option: '--json' },
   { command: 'mcp', option: '--http' },
   { command: 'mcp', option: '--port', value: '4321' },
   { command: 'index', option: '--log-level', value: 'info' },
@@ -176,14 +174,12 @@ describe('documentation contracts', () => {
     }
   });
 
-  it('documents the current schema markers and complete migration chain', () => {
-    expect(CURRENT_LORE_SCHEMA_VERSION).toBe(4);
-    expect(LORE_SCHEMA_MIGRATION_VERSIONS).toEqual([1, 2, 3, 4]);
+  it('documents the current schema markers', () => {
+    expect(CURRENT_LORE_SCHEMA_VERSION).toBe(1);
     for (const content of [readme, architecture]) {
-      expect(content).toContain('schema v4');
+      expect(content).toContain('schema v1');
       expect(content).toContain('`lore_meta.schema_version`');
       expect(content).toContain('`user_version`');
-      expect(content).toContain('[1, 2, 3, 4]');
       expect(content).toMatch(/both[\s\S]{0,60}present[\s\S]{0,30}agree/iu);
     }
   });
@@ -195,11 +191,15 @@ describe('documentation contracts', () => {
     const lookup = definitions.get('lore_lookup')!;
     const dependents = definitions.get('lore_dependents')!;
     const diff = definitions.get('lore_diff')!;
+    const architectureTool = definitions.get('lore_architecture')!;
 
     expect(snippet.inputSchema).toHaveProperty('path');
     expect(snippet.inputSchema).toHaveProperty('symbol_id');
     expect(Object.keys(lookup.inputSchema)).toEqual(expect.arrayContaining([
-      'mode', 'symbol_kind', 'path_prefix', 'language',
+      'mode', 'symbol_kind', 'path_prefix', 'language', 'unit',
+    ]));
+    expect(Object.keys(architectureTool.inputSchema)).toEqual(expect.arrayContaining([
+      'language', 'unit',
     ]));
     expect(dependents.description).toMatch(/type references are direct/iu);
     expect(diff.description).toContain('is_exported = 1');

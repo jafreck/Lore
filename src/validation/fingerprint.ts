@@ -15,13 +15,14 @@ import { promisify } from 'node:util';
 import fg from 'fast-glob';
 import type Database from 'better-sqlite3';
 import { getLoreMeta } from '../db/meta.js';
-import { walkFiles, type WalkerConfig } from '../discovery/walker.js';
+import { discoverProjectUnits } from '../discovery/units.js';
+import { walkFiles, walkFilesSync, type WalkerConfig } from '../discovery/walker.js';
 import { getExecutableCandidates, getLoreBinDir } from '../executable-resolution.js';
 import type { IndexExecutionOptions } from '../execution-policy.js';
 import { discoverCompilationDatabase } from '../scip/compdb.js';
 import { loadScipSettingsFromLoreConfig, resolveEffectiveScipSettings } from '../scip/config.js';
 import { collectHoistedBinDirs } from '../scip/registry.js';
-import type { ScipScope } from '../scip/scope.js';
+import { canonicalScopeRequest, type ScipScope } from '../scip/scope.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -234,8 +235,15 @@ async function resolveExecutableIdentity(
 function fingerprintScope(indexConfiguration: unknown): ScipScope | undefined {
   if (!isRecord(indexConfiguration) || !isRecord(indexConfiguration.scipScope)) return undefined;
   const scope = indexConfiguration.scipScope;
-  if (!Array.isArray(scope.languages) ||
-      !scope.languages.every(language => typeof language === 'string')) return undefined;
+  const languages = Array.isArray(scope.languages)
+    && scope.languages.every((language) => typeof language === 'string')
+    ? scope.languages as string[]
+    : undefined;
+  const units = Array.isArray(scope.units)
+    && scope.units.every((unit) => typeof unit === 'string')
+    ? scope.units as string[]
+    : undefined;
+  if ((!languages || languages.length === 0) && (!units || units.length === 0)) return undefined;
   const includeGlobs = Array.isArray(scope.includeGlobs) &&
     scope.includeGlobs.every(glob => typeof glob === 'string')
     ? scope.includeGlobs as string[] : undefined;
@@ -243,7 +251,8 @@ function fingerprintScope(indexConfiguration: unknown): ScipScope | undefined {
     scope.excludeGlobs.every(glob => typeof glob === 'string')
     ? scope.excludeGlobs as string[] : undefined;
   return {
-    languages: scope.languages as string[],
+    ...(languages && languages.length > 0 ? { languages } : {}),
+    ...(units && units.length > 0 ? { units } : {}),
     ...(includeGlobs ? { includeGlobs } : {}),
     ...(excludeGlobs ? { excludeGlobs } : {}),
   };
@@ -274,13 +283,22 @@ async function collectIndexerIdentities(
 ): Promise<IndexerIdentity[]> {
   const scope = fingerprintScope(indexConfiguration);
   if (!scope) return [];
+  let languages = [...new Set(scope.languages ?? [])].sort();
+  if (languages.length === 0 && scope.units && scope.units.length > 0) {
+    const requestedUnits = canonicalScopeRequest(scope).units;
+    const discovered = discoverProjectUnits(rootDir, walkFilesSync({ rootDir }));
+    const matchedUnits = discovered.units.filter(
+      (unit) => requestedUnits.includes(unit.id) || requestedUnits.includes(unit.rootPath),
+    );
+    languages = [...new Set(matchedUnits.flatMap((unit) => unit.languages))].sort();
+  }
   const settings = resolveEffectiveScipSettings(
     loadScipSettingsFromLoreConfig(rootDir),
     { enabled: true },
     fingerprintExecution(indexConfiguration),
   );
   const identities: IndexerIdentity[] = [];
-  for (const language of [...new Set(scope.languages)].sort()) {
+  for (const language of languages) {
     const indexer = settings.indexers[language];
     if (!indexer) continue;
     const cwd = indexer.cwd ? resolve(rootDir, indexer.cwd) : rootDir;

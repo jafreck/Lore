@@ -1,5 +1,9 @@
 import type { Database } from '../../db/schema.js';
+import type { ProjectUnit, ProjectUnitTier } from '../../discovery/units.js';
 import type { DocumentSymbol } from '../../lsp/client.js';
+import { lookupFileUnit } from './lsp-helpers.js';
+
+const TIER_ORDER: readonly ProjectUnitTier[] = ['required', 'best-effort'];
 
 const SCIP_SPAN_LANGUAGES = new Set(['c', 'cpp']);
 const MULTILINE_SYMBOL_KINDS = new Set([
@@ -68,6 +72,7 @@ export function planBaselineLspSupplementation(
   files: ReadonlyArray<{ path: string; language: string }>,
   scipSourcedFiles: ReadonlySet<string> | undefined,
   options: BaselineSupplementationOptions,
+  fileToUnit?: ReadonlyMap<string, ProjectUnit>,
 ): BaselineSupplementationPlan {
   const normalizedOptions: BaselineSupplementationOptions = {
     maxFiles: Math.max(1, Math.floor(options.maxFiles)),
@@ -138,18 +143,15 @@ export function planBaselineLspSupplementation(
     });
   }
 
-  eligible.sort((a, b) => {
-    const priority = reasonPriority(a.reasons[0]!) - reasonPriority(b.reasons[0]!);
-    return priority || a.path.localeCompare(b.path);
-  });
+  const ordered = orderEligibleForBudget(eligible, fileToUnit);
 
-  const selected = eligible.slice(0, normalizedOptions.maxFiles);
-  const skippedFiles = eligible.slice(normalizedOptions.maxFiles);
-  const skippedByCap = eligible.length - selected.length;
+  const selected = ordered.slice(0, normalizedOptions.maxFiles);
+  const skippedFiles = ordered.slice(normalizedOptions.maxFiles);
+  const skippedByCap = ordered.length - selected.length;
   return {
     files: selected,
     skippedFiles,
-    eligibleFiles: eligible.length,
+    eligibleFiles: ordered.length,
     skippedByCap,
     skippedScipFiles,
     unsourcedFiles,
@@ -158,6 +160,60 @@ export function planBaselineLspSupplementation(
     complete: skippedByCap === 0,
     options: normalizedOptions,
   };
+}
+
+function orderEligibleForBudget(
+  eligible: readonly BaselineSupplementationFile[],
+  fileToUnit?: ReadonlyMap<string, ProjectUnit>,
+): BaselineSupplementationFile[] {
+  const bucketsByTier = new Map<ProjectUnitTier, Map<string, BaselineSupplementationFile[]>>([
+    ['required', new Map()],
+    ['best-effort', new Map()],
+  ]);
+
+  for (const file of eligible) {
+    const unit = lookupFileUnit(fileToUnit, file.path);
+    const tier: ProjectUnitTier = unit?.tier ?? 'required';
+    const bucketKey = `${unit?.id ?? ''}\0${file.language}`;
+    const tierBuckets = bucketsByTier.get(tier)!;
+    let bucket = tierBuckets.get(bucketKey);
+    if (!bucket) {
+      bucket = [];
+      tierBuckets.set(bucketKey, bucket);
+    }
+    bucket.push(file);
+  }
+
+  const ordered: BaselineSupplementationFile[] = [];
+  for (const tier of TIER_ORDER) {
+    const entries = [...bucketsByTier.get(tier)!.entries()];
+    for (const [, bucketFiles] of entries) {
+      bucketFiles.sort((a, b) => {
+        const priority = reasonPriority(a.reasons[0]!) - reasonPriority(b.reasons[0]!);
+        return priority || a.path.localeCompare(b.path);
+      });
+    }
+    entries.sort(([keyA, filesA], [keyB, filesB]) => {
+      const priority = reasonPriority(filesA[0]!.reasons[0]!) - reasonPriority(filesB[0]!.reasons[0]!);
+      return priority || keyA.localeCompare(keyB);
+    });
+
+    const cursors = entries.map(() => 0);
+    let remaining = true;
+    while (remaining) {
+      remaining = false;
+      for (let i = 0; i < entries.length; i++) {
+        const bucket = entries[i]![1];
+        const idx = cursors[i]!;
+        if (idx < bucket.length) {
+          ordered.push(bucket[idx]!);
+          cursors[i] = idx + 1;
+          if (idx + 1 < bucket.length) remaining = true;
+        }
+      }
+    }
+  }
+  return ordered;
 }
 
 function reasonPriority(reason: BaselineSupplementationReason): number {

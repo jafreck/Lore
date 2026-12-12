@@ -931,3 +931,94 @@ describe('graph-analysis v0.5.0 primitives and invariants', () => {
     ).toEqual([['gen']]);
   });
 });
+
+// ─── Polyglot language and unit scoping ───────────────────────────────────────
+
+describe('graph-analysis language and unit scoping', () => {
+  let db: Database.Database;
+
+  beforeEach(() => { db = openDb(':memory:'); });
+  afterEach(() => { db?.close(); });
+
+  it('scopes cycles, components, clusters, and summary by language and unit', () => {
+    db.prepare("INSERT OR IGNORE INTO baseline_generations (branch, generation) VALUES ('main', 1)").run();
+    const webUnit = db.prepare(
+      `INSERT INTO project_units (unit_key, branch, root_path, ecosystem, tier, generation)
+       VALUES ('js-ts:apps/web', 'main', 'apps/web', 'js-ts', 'required', 1)`,
+    ).run().lastInsertRowid as number;
+    const pyUnit = db.prepare(
+      `INSERT INTO project_units (unit_key, branch, root_path, ecosystem, tier, generation)
+       VALUES ('python:services/ml', 'main', 'services/ml', 'python', 'required', 1)`,
+    ).run().lastInsertRowid as number;
+
+    const webA = db.prepare(
+      `INSERT INTO files (path, language, branch, layer, generation, unit_id)
+       VALUES ('apps/web/a.ts', 'typescript', 'main', 'baseline', 1, ?)`,
+    ).run(webUnit).lastInsertRowid as number;
+    const webB = db.prepare(
+      `INSERT INTO files (path, language, branch, layer, generation, unit_id)
+       VALUES ('apps/web/b.ts', 'typescript', 'main', 'baseline', 1, ?)`,
+    ).run(webUnit).lastInsertRowid as number;
+    const pyA = db.prepare(
+      `INSERT INTO files (path, language, branch, layer, generation, unit_id)
+       VALUES ('services/ml/a.py', 'python', 'main', 'baseline', 1, ?)`,
+    ).run(pyUnit).lastInsertRowid as number;
+    const pyB = db.prepare(
+      `INSERT INTO files (path, language, branch, layer, generation, unit_id)
+       VALUES ('services/ml/b.py', 'python', 'main', 'baseline', 1, ?)`,
+    ).run(pyUnit).lastInsertRowid as number;
+
+    const sWebA = db.prepare(
+      `INSERT INTO symbols (file_id, name, kind, start_line, end_line, layer, generation)
+       VALUES (?, 'webA', 'function', 0, 39, 'baseline', 1)`,
+    ).run(webA).lastInsertRowid as number;
+    const sWebB = db.prepare(
+      `INSERT INTO symbols (file_id, name, kind, start_line, end_line, layer, generation)
+       VALUES (?, 'webB', 'function', 0, 39, 'baseline', 1)`,
+    ).run(webB).lastInsertRowid as number;
+    const sPyA = db.prepare(
+      `INSERT INTO symbols (file_id, name, kind, start_line, end_line, layer, generation)
+       VALUES (?, 'pyA', 'function', 0, 39, 'baseline', 1)`,
+    ).run(pyA).lastInsertRowid as number;
+    const sPyB = db.prepare(
+      `INSERT INTO symbols (file_id, name, kind, start_line, end_line, layer, generation)
+       VALUES (?, 'pyB', 'function', 0, 39, 'baseline', 1)`,
+    ).run(pyB).lastInsertRowid as number;
+
+    // Cycle in TypeScript unit + cycle in Python unit
+    db.prepare(
+      `INSERT INTO symbol_refs (caller_id, file_id, callee_id, callee_name, call_line, resolution_method, layer, generation)
+       VALUES (?, ?, ?, 'webB', 1, 'name_unit_unique', 'baseline', 1),
+              (?, ?, ?, 'webA', 1, 'name_unit_unique', 'baseline', 1),
+              (?, ?, ?, 'pyB', 1, 'name_unit_unique', 'baseline', 1),
+              (?, ?, ?, 'pyA', 1, 'name_unit_unique', 'baseline', 1)`,
+    ).run(sWebA, webA, sWebB, sWebB, webB, sWebA, sPyA, pyA, sPyB, sPyB, pyB, sPyA);
+
+    // File imports within each unit
+    db.prepare(
+      `INSERT INTO file_imports (file_id, raw_import, resolved_id, layer, generation)
+       VALUES (?, './b', ?, 'baseline', 1),
+              (?, '.b', ?, 'baseline', 1)`,
+    ).run(webA, webB, pyA, pyB);
+
+    // Language filter: python only
+    const pyCycles = detectSymbolCycles(db, { branch: 'main', language: 'python' });
+    expect(pyCycles).toHaveLength(1);
+    expect(new Set(pyCycles[0])).toEqual(new Set([sPyA, sPyB]));
+
+    const pyFileComps = findConnectedComponents(db, { branch: 'main', scope: 'file', language: 'python' });
+    expect(pyFileComps).toHaveLength(1);
+    expect(new Set(pyFileComps[0])).toEqual(new Set([pyA, pyB]));
+
+    // Unit filter by root_path (with trailing slash normalization) and by unit_key
+    const webClusters = clusterSymbols(db, { branch: 'main', unit: './apps/web/' });
+    expect(webClusters).toHaveLength(1);
+    expect(new Set(webClusters[0]!.symbolIds)).toEqual(new Set([sWebA, sWebB]));
+
+    const webSummary = buildCodebaseSummary(db, { branch: 'main', unit: 'js-ts:apps/web' });
+    expect(webSummary.totalFiles).toBe(2);
+    expect(webSummary.totalSymbols).toBe(2);
+    expect(webSummary.totalEdges).toBe(2);
+    expect(Object.keys(webSummary.fileMetrics).sort()).toEqual(['apps/web/a.ts', 'apps/web/b.ts']);
+  });
+});

@@ -22,6 +22,7 @@ import type {
   ResolutionMethodMetric,
   ResolutionMethodRow,
   SpanRow,
+  UnitCoverageMetrics,
   ValidateIndexOptions,
 } from './types.js';
 
@@ -74,8 +75,13 @@ export function readFileCoverage(
            COALESCE(ic.total, 0) AS imports,
            COALESCE(ic.internal_resolved, 0) AS imports_internal_resolved,
            COALESCE(ic.external_resolved, 0) AS imports_external_resolved,
-           COALESCE(ic.heuristic, 0) AS imports_heuristic
+           COALESCE(ic.heuristic, 0) AS imports_heuristic,
+           u.unit_key AS unit_key,
+           u.root_path AS unit_root,
+           u.ecosystem AS unit_ecosystem,
+           u.tier AS unit_tier
     FROM effective_files f
+    LEFT JOIN effective_project_units u ON u.id = f.unit_id
     LEFT JOIN symbol_counts sc ON sc.file_id = f.id
     LEFT JOIN call_counts cc ON cc.file_id = f.id
     LEFT JOIN type_counts tc ON tc.file_id = f.id
@@ -443,7 +449,6 @@ export function readProvenance(
     latestBaselineRun: null,
     indexers: [],
     compilationDatabases: [],
-    legacyScipMetadata: parseJson(getLoreMeta(db, 'scip_c_cpp_reproducibility')),
     promotedGeneration,
     diagnostics: {
       compiler: [],
@@ -472,7 +477,6 @@ export function readProvenance(
     latestBaselineRun: baselineRaw ? mapIndexRun(baselineRaw) : null,
     indexers,
     compilationDatabases: indexers.filter((row) => row.provider === 'compdb'),
-    legacyScipMetadata: empty.legacyScipMetadata,
     promotedGeneration,
     diagnostics: {
       compiler: indexers
@@ -634,6 +638,31 @@ export function aggregateCoverageBy(
   return Object.fromEntries([...grouped.entries()]
     .sort(([left], [right]) => left.localeCompare(right))
     .map(([name, values]) => [name, aggregateCoverage(values)]));
+}
+
+export function aggregateCoverageByUnit(
+  rows: InternalFileCoverageRow[],
+): Record<string, UnitCoverageMetrics> {
+  const grouped = new Map<string, InternalFileCoverageRow[]>();
+  for (const row of rows) {
+    if (!row.unitKey) continue;
+    const values = grouped.get(row.unitKey) ?? [];
+    values.push(row);
+    grouped.set(row.unitKey, values);
+  }
+  return Object.fromEntries([...grouped.entries()]
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([unitKey, values]) => {
+      const first = values[0]!;
+      return [unitKey, {
+        ...aggregateCoverage(values),
+        unitKey,
+        rootPath: first.unitRoot ?? '.',
+        ecosystem: first.unitEcosystem ?? 'unknown',
+        tier: first.unitTier,
+        languages: [...new Set(values.map((row) => row.language))].sort(),
+      }];
+    }));
 }
 
 export function referenceCoverage(total: number, resolved: number, external: number): ReferenceCoverage {
@@ -809,6 +838,8 @@ interface IndexerRunDbRow {
   imports: number | null;
   message: string | null;
   details_json: string | null;
+  unit_key: string | null;
+  unit_root: string | null;
 }
 
 function mapIndexRun(row: IndexRunDbRow): IndexRunInfo {
@@ -847,5 +878,7 @@ function mapIndexerRun(row: IndexerRunDbRow): IndexerRunInfo {
     message: row.message,
     details: parseJson(row.details_json),
     runId: row.run_id,
+    unitKey: row.unit_key ?? null,
+    unitRoot: row.unit_root ?? null,
   };
 }

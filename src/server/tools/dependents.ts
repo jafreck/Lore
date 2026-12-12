@@ -12,6 +12,7 @@
 import { z } from 'zod';
 import type { Database } from '../../db/read-only.js';
 import { getFileById } from '../../db/queries/files.js';
+import { normalizeUnitFilter, unitFileExistsClause } from '../../db/queries/helpers.js';
 import { getSymbolById } from '../../db/queries/symbols.js';
 import {
   nullableStorageCharacterToPresentation,
@@ -49,6 +50,8 @@ const inputSchema = {
     .optional()
     .describe('Maximum transitive hop depth for callers, importers, and subclasses (1 = direct only, default 5, max 5).'),
   branch: z.string().optional().describe('Optional branch name to filter results.'),
+  language: z.string().optional().describe('Optional source language filter for returned dependents.'),
+  unit: z.string().optional().describe('Optional project unit filter (unit_key or repo-relative root_path) for returned dependents.'),
   compact: z
     .boolean()
     .optional()
@@ -91,6 +94,7 @@ interface CallerEntry {
   caller_parent_name?: string | null;
   caller_kind: string;
   caller_file: string;
+  language: string;
   hop: number;
   line?: number;
   character?: number | null;
@@ -102,6 +106,7 @@ type CompactCallerEntry = Omit<CallerEntry, 'line' | 'character' | 'resolution_m
 interface ImporterEntry {
   file_id: number;
   file_path: string;
+  language: string;
   raw_import: string;
   hop: number;
 }
@@ -113,6 +118,7 @@ interface SubclassEntry {
   symbol_name: string;
   symbol_kind: string;
   file: string;
+  language: string;
   relationship_type: string;
   hop: number;
   line?: number;
@@ -127,6 +133,7 @@ interface TypeRefEntry {
   symbol_name: string;
   symbol_kind: string;
   file: string;
+  language: string;
   ref_kind: string;
   line?: number;
   character?: number | null;
@@ -157,6 +164,7 @@ interface RawCallerRow {
   caller_name: string;
   caller_kind: string;
   caller_file: string;
+  language: string;
   caller_parent_symbol_id: number | null;
   enclosing_name: string | null;
   hop: number;
@@ -168,6 +176,7 @@ interface RawCallerRow {
 interface RawImporterRow {
   file_id: number;
   file_path: string;
+  language: string;
   raw_import: string;
   hop: number;
 }
@@ -177,6 +186,7 @@ interface RawSubclassRow {
   symbol_name: string;
   symbol_kind: string;
   file: string;
+  language: string;
   relationship_type: string;
   hop: number;
   line: number | null;
@@ -189,10 +199,17 @@ interface RawTypeRefRow {
   symbol_name: string;
   symbol_kind: string;
   file: string;
+  language: string;
   ref_kind: string;
   line: number;
   character: number | null;
   resolution_method: string;
+}
+
+interface DependentScopeFilters {
+  branch?: string;
+  language?: string;
+  unit?: string;
 }
 
 // ─── Query helpers ────────────────────────────────────────────────────────────
@@ -200,16 +217,25 @@ interface RawTypeRefRow {
 function queryTypeReferences(
   db: Database.Database,
   symbolIds: number[],
-  branch: string | undefined,
+  scope: DependentScopeFilters,
   limit: number,
 ): RawTypeRefRow[] {
   if (symbolIds.length === 0) return [];
   const placeholders = symbolIds.map(() => '?').join(', ');
   const conditions = [`tr.type_id IN (${placeholders})`];
   const params: Array<string | number> = [...symbolIds];
-  if (branch !== undefined) {
+  if (scope.branch !== undefined) {
     conditions.push('f.branch = ?');
-    params.push(branch);
+    params.push(scope.branch);
+  }
+  if (scope.language !== undefined) {
+    conditions.push('f.language = ?');
+    params.push(scope.language);
+  }
+  if (scope.unit !== undefined) {
+    const normalizedUnit = normalizeUnitFilter(scope.unit);
+    conditions.push(unitFileExistsClause('f'));
+    params.push(normalizedUnit, normalizedUnit);
   }
   params.push(limit);
 
@@ -219,6 +245,7 @@ function queryTypeReferences(
               COALESCE(s.name, '') AS symbol_name,
               COALESCE(s.kind, '') AS symbol_kind,
               f.path AS file,
+              f.language AS language,
               tr.ref_kind,
               tr.ref_line AS line,
               tr.ref_character AS character,
@@ -268,6 +295,7 @@ function formatCaller(row: RawCallerRow, compact: boolean): CallerEntry | Compac
     caller_name: row.caller_name,
     caller_kind: row.caller_kind,
     caller_file: row.caller_file,
+    language: row.language,
     hop: row.hop,
     ...(row.caller_parent_symbol_id != null && { caller_parent_symbol_id: row.caller_parent_symbol_id }),
     ...(row.enclosing_name != null && { caller_parent_name: row.enclosing_name }),
@@ -288,6 +316,7 @@ function formatSubclass(row: RawSubclassRow, compact: boolean): SubclassEntry | 
     symbol_name: row.symbol_name,
     symbol_kind: row.symbol_kind,
     file: row.file,
+    language: row.language,
     relationship_type: row.relationship_type,
     hop: row.hop,
   };
@@ -307,6 +336,7 @@ function formatTypeRef(row: RawTypeRefRow, compact: boolean): TypeRefEntry | Com
     symbol_name: row.symbol_name,
     symbol_kind: row.symbol_kind,
     file: row.file,
+    language: row.language,
     ref_kind: row.ref_kind,
   };
   return compact
@@ -347,6 +377,7 @@ const CALLERS_SPEC: ReverseGraphSpec = {
     s.name AS caller_name,
     s.kind AS caller_kind,
     f.path AS caller_file,
+    f.language AS language,
     s.parent_symbol_id AS caller_parent_symbol_id,
     sp.name AS enclosing_name,
     MIN(sr.call_line) AS line,
@@ -358,7 +389,7 @@ const CALLERS_SPEC: ReverseGraphSpec = {
     LEFT JOIN effective_symbols sp ON sp.id = s.parent_symbol_id
     JOIN effective_symbol_refs sr ON sr.caller_id = e.symbol_id
     JOIN min_depths tgt ON tgt.symbol_id = sr.callee_id AND tgt.hop < e.hop`,
-  groupBy: 'e.symbol_id, e.hop, s.name, s.kind, f.path, s.parent_symbol_id, sp.name',
+  groupBy: 'e.symbol_id, e.hop, s.name, s.kind, f.path, f.language, s.parent_symbol_id, sp.name',
   orderBy: 'e.hop ASC, f.path ASC, s.name ASC',
 };
 
@@ -372,12 +403,13 @@ const IMPORTERS_SPEC: ReverseGraphSpec = {
     e.file_id,
     e.hop,
     f.path AS file_path,
+    f.language AS language,
     MIN(fi.raw_import) AS raw_import`,
   outerJoins: `
     JOIN effective_files f ON f.id = e.file_id
     JOIN effective_file_imports fi ON fi.file_id = e.file_id
     JOIN min_depths tgt ON tgt.file_id = fi.resolved_id AND tgt.hop < e.hop`,
-  groupBy: 'e.file_id, e.hop, f.path',
+  groupBy: 'e.file_id, e.hop, f.path, f.language',
   orderBy: 'e.hop ASC, f.path ASC',
 };
 
@@ -395,6 +427,7 @@ const SUBCLASSES_SPEC: ReverseGraphSpec = {
     s.name AS symbol_name,
     s.kind AS symbol_kind,
     f.path AS file,
+    f.language AS language,
     MIN(rel.relationship_type) AS relationship_type,
     MIN(rel.line) AS line,
     MIN(rel.character) AS character,
@@ -405,7 +438,7 @@ const SUBCLASSES_SPEC: ReverseGraphSpec = {
     JOIN effective_symbol_relationships rel ON rel.source_symbol_id = e.symbol_id
     JOIN min_depths tgt ON tgt.symbol_id = rel.target_symbol_id AND tgt.hop < e.hop`,
   outerExtraWhere: "AND rel.relationship_type IN ('extends', 'implements')",
-  groupBy: 'e.symbol_id, e.hop, s.name, s.kind, f.path',
+  groupBy: 'e.symbol_id, e.hop, s.name, s.kind, f.path, f.language',
   orderBy: 'e.hop ASC, f.path ASC, s.name ASC',
 };
 
@@ -413,7 +446,7 @@ function expandReverseGraph<TRow>(
   db: Database.Database,
   spec: ReverseGraphSpec,
   seedIds: number[],
-  branch: string | undefined,
+  scope: DependentScopeFilters,
   depth: number,
   limit: number,
 ): TRow[] {
@@ -421,11 +454,24 @@ function expandReverseGraph<TRow>(
 
   const seedPlaceholders = seedIds.map(() => '(?)').join(', ');
   const params: Array<string | number> = [...seedIds, depth];
-  const recursiveBranchJoin = branch !== undefined ? (spec.recursiveBranchJoin ?? '') : '';
-  const recursiveBranchCond = branch !== undefined ? 'AND f_r.branch = ?' : '';
-  const outerBranchCond = branch !== undefined ? 'AND f.branch = ?' : '';
-  if (branch !== undefined) {
-    params.push(branch, branch);
+  const recursiveBranchJoin = scope.branch !== undefined ? (spec.recursiveBranchJoin ?? '') : '';
+  const recursiveBranchCond = scope.branch !== undefined ? 'AND f_r.branch = ?' : '';
+  if (scope.branch !== undefined) {
+    params.push(scope.branch);
+  }
+  const outerConds: string[] = [];
+  if (scope.branch !== undefined) {
+    outerConds.push('AND f.branch = ?');
+    params.push(scope.branch);
+  }
+  if (scope.language !== undefined) {
+    outerConds.push('AND f.language = ?');
+    params.push(scope.language);
+  }
+  if (scope.unit !== undefined) {
+    const normalizedUnit = normalizeUnitFilter(scope.unit);
+    outerConds.push(`AND ${unitFileExistsClause('f')}`);
+    params.push(normalizedUnit, normalizedUnit);
   }
   params.push(limit);
 
@@ -450,7 +496,7 @@ function expandReverseGraph<TRow>(
        SELECT ${spec.outerSelect}
        FROM min_depths e
        ${spec.outerJoins}
-       WHERE e.hop > 0 ${spec.outerExtraWhere ?? ''} ${outerBranchCond}
+       WHERE e.hop > 0 ${spec.outerExtraWhere ?? ''} ${outerConds.join(' ')}
        GROUP BY ${spec.groupBy}
        ORDER BY ${spec.orderBy}
        LIMIT ?`,
@@ -496,18 +542,24 @@ function handleFileDependents(
     file: file.path,
   };
 
+  const scope: DependentScopeFilters = {
+    branch: args.branch,
+    language: args.language,
+    unit: args.unit,
+  };
+
   // Get importers of this file
-  const importerRows = expandReverseGraph<RawImporterRow>(db, IMPORTERS_SPEC, [file.id], args.branch, depth, limit);
+  const importerRows = expandReverseGraph<RawImporterRow>(db, IMPORTERS_SPEC, [file.id], scope, depth, limit);
 
   // Get symbols defined in this file, then find callers from other files
   const symbolIds = getSymbolIdsInFiles(db, [file.id], args.branch);
-  const callerRows = expandReverseGraph<RawCallerRow>(db, CALLERS_SPEC, symbolIds, args.branch, depth, limit)
+  const callerRows = expandReverseGraph<RawCallerRow>(db, CALLERS_SPEC, symbolIds, scope, depth, limit)
     // Exclude callers that are within the same file
     .filter((row) => row.caller_file !== file.path);
 
   // For files, subclasses and type_references target symbols within the file
-  const subclassRows = expandReverseGraph<RawSubclassRow>(db, SUBCLASSES_SPEC, symbolIds, args.branch, depth, limit);
-  const typeRefRows = queryTypeReferences(db, symbolIds, args.branch, limit);
+  const subclassRows = expandReverseGraph<RawSubclassRow>(db, SUBCLASSES_SPEC, symbolIds, scope, depth, limit);
+  const typeRefRows = queryTypeReferences(db, symbolIds, scope, limit);
 
   return buildResult(target, callerRows, importerRows, subclassRows, typeRefRows, compact, depth, limit);
 }
@@ -548,12 +600,18 @@ function handleSymbolDependents(
     file: primaryFile?.path,
   };
 
-  const callerRows = expandReverseGraph<RawCallerRow>(db, CALLERS_SPEC, [primarySymbol.id], args.branch, depth, limit);
-  const subclassRows = expandReverseGraph<RawSubclassRow>(db, SUBCLASSES_SPEC, [primarySymbol.id], args.branch, depth, limit);
-  const typeRefRows = queryTypeReferences(db, [primarySymbol.id], args.branch, limit);
+  const scope: DependentScopeFilters = {
+    branch: args.branch,
+    language: args.language,
+    unit: args.unit,
+  };
+
+  const callerRows = expandReverseGraph<RawCallerRow>(db, CALLERS_SPEC, [primarySymbol.id], scope, depth, limit);
+  const subclassRows = expandReverseGraph<RawSubclassRow>(db, SUBCLASSES_SPEC, [primarySymbol.id], scope, depth, limit);
+  const typeRefRows = queryTypeReferences(db, [primarySymbol.id], scope, limit);
 
   // For symbols, importers are files that import the file containing this symbol
-  const importerRows = expandReverseGraph<RawImporterRow>(db, IMPORTERS_SPEC, [primarySymbol.file_id], args.branch, depth, limit);
+  const importerRows = expandReverseGraph<RawImporterRow>(db, IMPORTERS_SPEC, [primarySymbol.file_id], scope, depth, limit);
 
   return buildResult(target, callerRows, importerRows, subclassRows, typeRefRows, compact, depth, limit);
 }
@@ -570,7 +628,7 @@ function buildResult(
 ): DependentsResult {
   const callers = callerRows.map((row) => formatCaller(row, compact));
   const importers = compact
-    ? importerRows.map(({ file_id, file_path, hop }): CompactImporterEntry => ({ file_id, file_path, hop }))
+    ? importerRows.map(({ file_id, file_path, language, hop }): CompactImporterEntry => ({ file_id, file_path, language, hop }))
     : importerRows;
   const subclasses = subclassRows.map((row) => formatSubclass(row, compact));
   const typeRefs = typeRefRows.map((row) => formatTypeRef(row, compact));

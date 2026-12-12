@@ -3,7 +3,6 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import {
-  detectProjectLanguages,
   createLoreScipTsconfig,
   loadScipIndexes,
   createDefaultScipProcessIO,
@@ -11,7 +10,10 @@ import {
   type ScipIndexLoadDiagnostics,
   type ScipProcessIO,
 } from '../../src/indexer/stages/scip-helpers/process.js';
-import type { EffectiveScipSettings } from '../../src/scip/config.js';
+import {
+  DEFAULT_SCIP_CONCURRENCY,
+  type EffectiveScipSettings,
+} from '../../src/scip/config.js';
 import { walkFiles } from '../../src/discovery/walker.js';
 import { resolveScipScope } from '../../src/scip/scope.js';
 import { loadCompilationDatabase } from '../../src/scip/compdb.js';
@@ -29,225 +31,26 @@ afterEach(() => {
   dirs.length = 0;
 });
 
-describe('detectProjectLanguages', () => {
-  it('detects typescript from package.json', () => {
-    const dir = makeTempDir();
-    dirs.push(dir);
-    fs.writeFileSync(path.join(dir, 'package.json'), '{}');
-    const langs = detectProjectLanguages(dir);
-    expect(langs.has('typescript')).toBe(true);
-  });
-
-  it('uses the supplied effective registry language set', () => {
-    const dir = makeTempDir();
-    dirs.push(dir);
-    fs.writeFileSync(path.join(dir, 'package.json'), '{}');
-    fs.writeFileSync(path.join(dir, 'module.hs'), 'main = pure ()');
-    const langs = detectProjectLanguages(dir, new Set(['haskell']));
-    expect(langs).toEqual(new Set(['haskell']));
-  });
-
-  it('detects typescript from tsconfig.json', () => {
-    const dir = makeTempDir();
-    dirs.push(dir);
-    fs.writeFileSync(path.join(dir, 'tsconfig.json'), '{}');
-    const langs = detectProjectLanguages(dir);
-    expect(langs.has('typescript')).toBe(true);
-  });
-
-  it('detects python from pyproject.toml', () => {
-    const dir = makeTempDir();
-    dirs.push(dir);
-    fs.writeFileSync(path.join(dir, 'pyproject.toml'), '');
-    const langs = detectProjectLanguages(dir);
-    expect(langs.has('python')).toBe(true);
-  });
-
-  it('detects python from requirements.txt', () => {
-    const dir = makeTempDir();
-    dirs.push(dir);
-    fs.writeFileSync(path.join(dir, 'requirements.txt'), '');
-    const langs = detectProjectLanguages(dir);
-    expect(langs.has('python')).toBe(true);
-  });
-
-  it('detects python from setup.py', () => {
-    const dir = makeTempDir();
-    dirs.push(dir);
-    fs.writeFileSync(path.join(dir, 'setup.py'), '');
-    const langs = detectProjectLanguages(dir);
-    expect(langs.has('python')).toBe(true);
-  });
-
-  it('detects java from pom.xml', () => {
-    const dir = makeTempDir();
-    dirs.push(dir);
-    fs.writeFileSync(path.join(dir, 'pom.xml'), '');
-    const langs = detectProjectLanguages(dir);
-    expect(langs.has('java')).toBe(true);
-  });
-
-  it('detects java from build.gradle', () => {
-    const dir = makeTempDir();
-    dirs.push(dir);
-    fs.writeFileSync(path.join(dir, 'build.gradle'), '');
-    const langs = detectProjectLanguages(dir);
-    expect(langs.has('java')).toBe(true);
-  });
-
-  it('detects java from build.gradle.kts', () => {
-    const dir = makeTempDir();
-    dirs.push(dir);
-    fs.writeFileSync(path.join(dir, 'build.gradle.kts'), '');
-    const langs = detectProjectLanguages(dir);
-    expect(langs.has('java')).toBe(true);
-  });
-
-  it('detects rust from Cargo.toml', () => {
-    const dir = makeTempDir();
-    dirs.push(dir);
-    fs.writeFileSync(path.join(dir, 'Cargo.toml'), '');
-    const langs = detectProjectLanguages(dir);
-    expect(langs.has('rust')).toBe(true);
-  });
-
-  it('detects go from go.mod', () => {
-    const dir = makeTempDir();
-    dirs.push(dir);
-    fs.writeFileSync(path.join(dir, 'go.mod'), '');
-    const langs = detectProjectLanguages(dir);
-    expect(langs.has('go')).toBe(true);
-  });
-
-  it('detects c from Makefile', () => {
-    const dir = makeTempDir();
-    dirs.push(dir);
-    fs.writeFileSync(path.join(dir, 'Makefile'), '');
-    const langs = detectProjectLanguages(dir);
-    expect(langs.has('c')).toBe(true);
-  });
-
-  it('detects c from CMakeLists.txt', () => {
-    const dir = makeTempDir();
-    dirs.push(dir);
-    fs.writeFileSync(path.join(dir, 'CMakeLists.txt'), '');
-    const langs = detectProjectLanguages(dir);
-    expect(langs.has('c')).toBe(true);
-  });
-
-  it('detects cpp from CMakeLists.txt', () => {
-    const dir = makeTempDir();
-    dirs.push(dir);
-    fs.writeFileSync(path.join(dir, 'CMakeLists.txt'), '');
-    const langs = detectProjectLanguages(dir);
-    expect(langs.has('cpp')).toBe(true);
-  });
-
-  it('detects ruby from Gemfile', () => {
-    const dir = makeTempDir();
-    dirs.push(dir);
-    fs.writeFileSync(path.join(dir, 'Gemfile'), '');
-    const langs = detectProjectLanguages(dir);
-    expect(langs.has('ruby')).toBe(true);
-  });
-
-  it('detects php from composer.json', () => {
-    const dir = makeTempDir();
-    dirs.push(dir);
-    fs.writeFileSync(path.join(dir, 'composer.json'), '{}');
-    const langs = detectProjectLanguages(dir);
-    expect(langs.has('php')).toBe(true);
-  });
-
-  it('detects dart from pubspec.yaml', () => {
-    const dir = makeTempDir();
-    dirs.push(dir);
-    fs.writeFileSync(path.join(dir, 'pubspec.yaml'), '');
-    const langs = detectProjectLanguages(dir);
-    expect(langs.has('dart')).toBe(true);
-  });
-
-  it('detects language from file extensions in root dir', () => {
-    const dir = makeTempDir();
-    dirs.push(dir);
-    fs.writeFileSync(path.join(dir, 'main.py'), '');
-    const langs = detectProjectLanguages(dir);
-    expect(langs.has('python')).toBe(true);
-  });
-
-  it('classifies uppercase .C source files as C++', () => {
-    const dir = makeTempDir();
-    dirs.push(dir);
-    fs.writeFileSync(path.join(dir, 'legacy.C'), 'int main() { return 0; }');
-    const languages = detectProjectLanguages(dir);
-    expect(languages.has('cpp')).toBe(true);
-    expect(languages.has('c')).toBe(false);
-  });
-
-  it('detects language from extensions in subdirectory (one level deep)', () => {
-    const dir = makeTempDir();
-    dirs.push(dir);
-    const subDir = path.join(dir, 'src');
-    fs.mkdirSync(subDir);
-    fs.writeFileSync(path.join(subDir, 'main.rs'), '');
-    const langs = detectProjectLanguages(dir);
-    expect(langs.has('rust')).toBe(true);
-  });
-
-  it('detects multiple languages', () => {
-    const dir = makeTempDir();
-    dirs.push(dir);
-    fs.writeFileSync(path.join(dir, 'package.json'), '{}');
-    fs.writeFileSync(path.join(dir, 'Cargo.toml'), '');
-    const langs = detectProjectLanguages(dir);
-    expect(langs.has('typescript')).toBe(true);
-    expect(langs.has('rust')).toBe(true);
-  });
-
-  it('returns empty set for empty directory', () => {
-    const dir = makeTempDir();
-    dirs.push(dir);
-    const langs = detectProjectLanguages(dir);
-    expect(langs.size).toBe(0);
-  });
-
-  it('skips node_modules and dot-directories', () => {
-    const dir = makeTempDir();
-    dirs.push(dir);
-    const nmDir = path.join(dir, 'node_modules');
-    fs.mkdirSync(nmDir);
-    fs.writeFileSync(path.join(nmDir, 'something.py'), '');
-    const dotDir = path.join(dir, '.hidden');
-    fs.mkdirSync(dotDir);
-    fs.writeFileSync(path.join(dotDir, 'file.rs'), '');
-    const langs = detectProjectLanguages(dir);
-    expect(langs.has('python')).toBe(false);
-    expect(langs.has('rust')).toBe(false);
-  });
-
-  it('handles non-existent directory gracefully', () => {
-    const langs = detectProjectLanguages('/tmp/non-existent-dir-12345');
-    expect(langs.size).toBe(0);
-  });
-});
-
 describe('createLoreScipTsconfig', () => {
   it('returns null if no tsconfig.json exists', () => {
     const dir = makeTempDir();
-    dirs.push(dir);
-    expect(createLoreScipTsconfig(dir)).toBeNull();
+    const outDir = makeTempDir();
+    dirs.push(dir, outDir);
+    expect(createLoreScipTsconfig(dir, dir, outDir, false)).toBeNull();
   });
 
-  it('creates a temp tsconfig from existing tsconfig.json', () => {
+  it('creates a temp tsconfig inside outputDirectory from existing tsconfig.json', () => {
     const dir = makeTempDir();
-    dirs.push(dir);
+    const outDir = makeTempDir();
+    dirs.push(dir, outDir);
     fs.writeFileSync(path.join(dir, 'tsconfig.json'), JSON.stringify({
       compilerOptions: { strict: true, outDir: './dist', rootDir: './src' },
       exclude: ['node_modules', 'dist'],
     }));
 
-    const result = createLoreScipTsconfig(dir);
+    const result = createLoreScipTsconfig(dir, dir, outDir, false);
     expect(result).not.toBeNull();
+    expect(path.dirname(result!)).toBe(outDir);
     expect(fs.existsSync(result!)).toBe(true);
 
     const content = JSON.parse(fs.readFileSync(result!, 'utf8'));
@@ -259,32 +62,31 @@ describe('createLoreScipTsconfig', () => {
     // Should have include globs
     expect(content.include).toBeDefined();
     expect(content.include.length).toBe(2);
-
-    // Cleanup
-    try { fs.unlinkSync(result!); } catch { /* ok */ }
   });
 
   it('handles invalid JSON in tsconfig gracefully', () => {
     const dir = makeTempDir();
-    dirs.push(dir);
+    const outDir = makeTempDir();
+    dirs.push(dir, outDir);
     fs.writeFileSync(path.join(dir, 'tsconfig.json'), 'not valid json');
-    expect(createLoreScipTsconfig(dir)).toBeNull();
+    expect(createLoreScipTsconfig(dir, dir, outDir, false)).toBeNull();
   });
 
   it('handles tsconfig with no compilerOptions', () => {
     const dir = makeTempDir();
-    dirs.push(dir);
+    const outDir = makeTempDir();
+    dirs.push(dir, outDir);
     fs.writeFileSync(path.join(dir, 'tsconfig.json'), JSON.stringify({ exclude: ['dist'] }));
-    const result = createLoreScipTsconfig(dir);
+    const result = createLoreScipTsconfig(dir, dir, outDir, false);
     expect(result).not.toBeNull();
     const content = JSON.parse(fs.readFileSync(result!, 'utf8'));
     expect(content.compilerOptions).toBeDefined();
-    try { fs.unlinkSync(result!); } catch { /* ok */ }
   });
 
   it('strips all build-only fields', () => {
     const dir = makeTempDir();
-    dirs.push(dir);
+    const outDir = makeTempDir();
+    dirs.push(dir, outDir);
     fs.writeFileSync(path.join(dir, 'tsconfig.json'), JSON.stringify({
       compilerOptions: {
         strict: true,
@@ -302,7 +104,7 @@ describe('createLoreScipTsconfig', () => {
       },
     }));
 
-    const result = createLoreScipTsconfig(dir);
+    const result = createLoreScipTsconfig(dir, dir, outDir, false);
     expect(result).not.toBeNull();
     const content = JSON.parse(fs.readFileSync(result!, 'utf8'));
     expect(content.compilerOptions.outDir).toBeUndefined();
@@ -315,50 +117,49 @@ describe('createLoreScipTsconfig', () => {
     expect(content.compilerOptions.emitDeclarationOnly).toBeUndefined();
     // Should keep strict
     expect(content.compilerOptions.strict).toBe(true);
-    try { fs.unlinkSync(result!); } catch { /* ok */ }
   });
 
-  it('preserves paths and baseUrl options', () => {
-    const dir = makeTempDir();
-    dirs.push(dir);
+  it('rebases paths and baseUrl options to absolute paths', () => {
+    const dir = fs.realpathSync(makeTempDir());
+    const outDir = makeTempDir();
+    dirs.push(dir, outDir);
     fs.writeFileSync(path.join(dir, 'tsconfig.json'), JSON.stringify({
       compilerOptions: { strict: true, paths: { "@/*": ["src/*"] }, baseUrl: "." },
     }));
-    const result = createLoreScipTsconfig(dir);
+    const result = createLoreScipTsconfig(dir, dir, outDir, false);
     expect(result).not.toBeNull();
     const content = JSON.parse(fs.readFileSync(result!, 'utf8'));
     expect(content.compilerOptions.strict).toBe(true);
-    expect(content.compilerOptions.paths).toEqual({ "@/*": ["src/*"] });
-    expect(content.compilerOptions.baseUrl).toBe(".");
-    try { fs.unlinkSync(result!); } catch { /* ok */ }
+    expect(content.compilerOptions.baseUrl).toBe(dir);
+    expect(content.compilerOptions.paths).toEqual({ "@/*": [path.join(dir, 'src/*')] });
   });
 
   it('uses absolute paths in include globs', () => {
     const dir = makeTempDir();
-    dirs.push(dir);
+    const outDir = makeTempDir();
+    dirs.push(dir, outDir);
     fs.writeFileSync(path.join(dir, 'tsconfig.json'), '{}');
-    const result = createLoreScipTsconfig(dir);
+    const result = createLoreScipTsconfig(dir, dir, outDir, false);
     expect(result).not.toBeNull();
     const content = JSON.parse(fs.readFileSync(result!, 'utf8'));
     for (const inc of content.include) {
       expect(path.isAbsolute(inc)).toBe(true);
     }
-    try { fs.unlinkSync(result!); } catch { /* ok */ }
   });
 
   it('uses absolute paths in exclude globs', () => {
     const dir = makeTempDir();
-    dirs.push(dir);
+    const outDir = makeTempDir();
+    dirs.push(dir, outDir);
     fs.writeFileSync(path.join(dir, 'tsconfig.json'), JSON.stringify({
       exclude: ['node_modules', 'dist'],
     }));
-    const result = createLoreScipTsconfig(dir);
+    const result = createLoreScipTsconfig(dir, dir, outDir, false);
     expect(result).not.toBeNull();
     const content = JSON.parse(fs.readFileSync(result!, 'utf8'));
     for (const exc of content.exclude) {
       expect(path.isAbsolute(exc)).toBe(true);
     }
-    try { fs.unlinkSync(result!); } catch { /* ok */ }
   });
 });
 
@@ -383,6 +184,7 @@ function baseSettings(overrides: Partial<EffectiveScipSettings> = {}): Effective
   return {
     enabled: true,
     timeoutMs: 30_000,
+    concurrency: DEFAULT_SCIP_CONCURRENCY,
     allowIndexerExecution: true,
     allowBuildExecution: false,
     allowAutoInstall: false,
@@ -393,10 +195,11 @@ function baseSettings(overrides: Partial<EffectiveScipSettings> = {}): Effective
   };
 }
 
-function selectionFor(...languages: string[]) {
+function selectionFor(rootDir: string, ...languages: string[]) {
+  const base = fs.existsSync(rootDir) ? fs.realpathSync(rootDir) : rootDir;
   return {
     files: languages.map((language, index) => ({
-      path: `/fake/root/file${index}.${language}`,
+      path: path.join(base, `file${index}.${language}`),
       language,
     })),
   };
@@ -409,7 +212,7 @@ describe('loadScipIndexes', () => {
       command: process.execPath,
       args: ['--eval', `process.stdout.write("x".repeat(${MAX_SCIP_PROCESS_OUTPUT_BYTES + 1}));`, '--', '{output}'],
     } } });
-    const buffers = await loadScipIndexes(settings, os.tmpdir(), undefined, diagnostics, undefined, undefined, selectionFor('c'));
+    const buffers = await loadScipIndexes(settings, os.tmpdir(), undefined, diagnostics, undefined, undefined, selectionFor(os.tmpdir(), 'c'));
     expect(buffers).toEqual([]);
     expect(diagnostics.indexers).toMatchObject([{
       status: 'failed', attempted: true,
@@ -428,7 +231,7 @@ describe('loadScipIndexes', () => {
         fs.writeFileSync(args[0]!, new Uint8Array([1, 2, 3]));
         return { stdout: '', stderr: '', [stream]: "main.c:1:1: fatal error: 'string.h' file not found\n" };
       },
-    }), diagnostics, undefined, undefined, selectionFor('c'));
+    }), diagnostics, undefined, undefined, selectionFor(rootDir, 'c'));
     expect(buffers).toEqual([]);
     expect(diagnostics.indexers).toMatchObject([{
       status: 'failed', attempted: true,
@@ -449,7 +252,7 @@ describe('loadScipIndexes', () => {
         fs.writeFileSync(args[0]!, new Uint8Array([1, 2, 3]));
         return { stdout: '', stderr: 'main.c:1:1: warning: unused variable\n' };
       },
-    }), diagnostics, undefined, undefined, selectionFor('c'));
+    }), diagnostics, undefined, undefined, selectionFor(rootDir, 'c'));
     expect(buffers).toHaveLength(1);
     expect(diagnostics.indexers).toMatchObject([{
       status: 'succeeded',
@@ -464,7 +267,7 @@ describe('loadScipIndexes', () => {
       execFile: async () => {
         throw Object.assign(new Error('process failed'), { stdout: '', stderr: 'clang: error: invalid argument\n' });
       },
-    }), diagnostics, undefined, undefined, selectionFor('c'));
+    }), diagnostics, undefined, undefined, selectionFor(os.tmpdir(), 'c'));
     expect(diagnostics.indexers).toMatchObject([{
       status: 'failed', compilerDiagnostics: { complete: false, summary: { errors: 1 } },
     }]);
@@ -516,8 +319,8 @@ describe('loadScipIndexes', () => {
     });
     expect(launches).toHaveLength(1);
     expect(launches[0]![0]).toBe('scip-clang');
-    expect(diagnostics.indexers).toMatchObject([{ languages: ['c'], status: 'succeeded' }]);
-    expect(diagnostics.cCpp?.compilationDatabase.filtered).toMatchObject({
+    expect(diagnostics.indexers).toMatchObject([{ languages: ['c'], status: 'succeeded', unitKey: 'c-family:.', unitRoot: '.' }]);
+    expect(diagnostics.cCppByUnit?.['c-family:.']?.compilationDatabase.filtered).toMatchObject({
       scopeHash: scope.scopeHash, entries: 1, translationUnits: ['lib/main.c'],
     });
     expect(fs.existsSync(filteredPath!)).toBe(false);
@@ -572,7 +375,7 @@ describe('loadScipIndexes', () => {
       readFileSync: () => tsData,
     });
     const settings = baseSettings({ indexDir: '.scip' });
-    const result = await loadScipIndexes(settings, '/fake/root', io, undefined, undefined, undefined, selectionFor('typescript'));
+    const result = await loadScipIndexes(settings, '/fake/root', io, undefined, undefined, undefined, selectionFor('/fake/root', 'typescript'));
     expect(result).toEqual([tsData]);
   });
 
@@ -613,7 +416,7 @@ describe('loadScipIndexes', () => {
   it('returns empty when no indexDir and no indexers configured', async () => {
     const io = mockIO();
     const settings = baseSettings({ indexDir: null, indexers: {} });
-    const result = await loadScipIndexes(settings, '/fake/root', io, undefined, undefined, undefined, selectionFor('python'));
+    const result = await loadScipIndexes(settings, '/fake/root', io, undefined, undefined, undefined, selectionFor('/fake/root', 'python'));
     expect(result).toEqual([]);
   });
 
@@ -647,7 +450,7 @@ describe('loadScipIndexes', () => {
       },
     });
 
-    await loadScipIndexes(settings, os.tmpdir(), io, undefined, undefined, undefined, selectionFor('c'));
+    await loadScipIndexes(settings, os.tmpdir(), io, undefined, undefined, undefined, selectionFor(os.tmpdir(), 'c'));
     expect(receivedPermission).toBe(allowBuildExecution);
   });
 
@@ -669,7 +472,7 @@ describe('loadScipIndexes', () => {
         return { path: '/tmp/compile_commands.json' };
       },
       execFile: async (_command, _args, options) => { indexerTimeout = options.timeout; },
-    }), undefined, undefined, undefined, selectionFor('cpp'));
+    }), undefined, undefined, undefined, selectionFor(os.tmpdir(), 'cpp'));
     expect(compdbTimeout).toBe(1_234);
     expect(indexerTimeout).toBe(1_234);
   });
@@ -689,7 +492,7 @@ describe('loadScipIndexes', () => {
     await loadScipIndexes(settings, os.tmpdir(), mockIO({
       ensureCompilationDatabase: async () => ({ path: '/tmp/compile_commands.json' }),
       execFile: async (_command, _args, options) => { indexerTimeout = options.timeout; },
-    }), undefined, undefined, undefined, selectionFor('c'));
+    }), undefined, undefined, undefined, selectionFor(os.tmpdir(), 'c'));
     expect(indexerTimeout).toBe(600_000);
   });
 
@@ -718,7 +521,7 @@ describe('loadScipIndexes', () => {
       undefined,
       controller.signal,
       undefined,
-      selectionFor('c'),
+      selectionFor(os.tmpdir(), 'c'),
     );
     expect(receivedSignal).toBe(controller.signal);
   });
@@ -728,7 +531,7 @@ describe('loadScipIndexes', () => {
     const settings = baseSettings({
       indexers: { python: { command: '/definitely/missing/scip-python', args: [] } },
     });
-    await loadScipIndexes(settings, '/fake/root', mockIO(), diagnostics, undefined, undefined, selectionFor('python'));
+    await loadScipIndexes(settings, '/fake/root', mockIO(), diagnostics, undefined, undefined, selectionFor('/fake/root', 'python'));
     expect(diagnostics.detectedLanguages).toEqual(['python']);
     expect(diagnostics.indexers).toContainEqual(expect.objectContaining({
       indexer: '/definitely/missing/scip-python',
@@ -750,7 +553,7 @@ describe('loadScipIndexes', () => {
       diagnostics,
       undefined,
       undefined,
-      selectionFor('typescript'),
+      selectionFor(os.tmpdir(), 'typescript'),
     );
     expect(diagnostics.indexers).toContainEqual(expect.objectContaining({
       indexer: process.execPath,
@@ -786,7 +589,7 @@ describe('loadScipIndexes', () => {
       diagnostics,
       undefined,
       undefined,
-      selectionFor('typescript'),
+      selectionFor(root, 'typescript'),
     );
     expect(result).toEqual([artifact]);
     expect(diagnostics.indexers).toContainEqual(expect.objectContaining({
@@ -824,7 +627,7 @@ describe('loadScipIndexes', () => {
       diagnostics,
       undefined,
       undefined,
-      selectionFor('typescript'),
+      selectionFor(root, 'typescript'),
     );
 
     expect(result).toEqual([]);
@@ -852,7 +655,7 @@ describe('loadScipIndexes', () => {
       undefined,
       undefined,
       undefined,
-      selectionFor('typescript'),
+      selectionFor(root, 'typescript'),
     );
 
     expect(result).toEqual([]);
@@ -883,7 +686,7 @@ describe('loadScipIndexes', () => {
       diagnostics,
       undefined,
       undefined,
-      selectionFor('typescript'),
+      selectionFor(os.tmpdir(), 'typescript'),
     );
     expect(installs).toBe(0);
     expect(executions).toBe(0);
@@ -894,13 +697,14 @@ describe('loadScipIndexes', () => {
     }));
   });
 
-  it('groups only identical command, args, and cwd invocations', async () => {
+  it('groups only identical command, args, and cwd invocations within each unit', async () => {
     const root = makeTempDir();
     dirs.push(root);
     fs.mkdirSync(path.join(root, 'one'));
     fs.mkdirSync(path.join(root, 'two'));
     const invocations: Array<{ args: string[]; cwd: string }> = [];
     const settings = baseSettings({
+      concurrency: 1,
       indexers: {
         typescript: { command: process.execPath, args: ['one', '--output={output}'], cwd: 'one' },
         javascript: { command: process.execPath, args: ['one', '--output={output}'], cwd: 'one' },
@@ -919,22 +723,23 @@ describe('loadScipIndexes', () => {
       undefined,
       undefined,
       undefined,
-      selectionFor('typescript', 'javascript', 'python', 'go'),
+      selectionFor(root, 'typescript', 'javascript', 'python', 'go'),
     );
     expect(invocations).toHaveLength(3);
-    expect(invocations.map((entry) => entry.args[0])).toEqual(['one', 'two', 'one']);
+    expect(invocations.map((entry) => entry.args[0])).toEqual(['one', 'one', 'two']);
     expect(invocations.every((entry) => entry.args[1]?.startsWith('--output='))).toBe(true);
     expect(invocations.map((entry) => entry.cwd)).toEqual([
-      fs.realpathSync(path.join(root, 'one')),
-      fs.realpathSync(path.join(root, 'one')),
       fs.realpathSync(path.join(root, 'two')),
+      fs.realpathSync(path.join(root, 'one')),
+      fs.realpathSync(path.join(root, 'one')),
     ]);
   });
 
-  it('detects and runs a language present only in the effective custom registry', async () => {
+  it('runs a language present only in the effective custom registry when selected', async () => {
     const root = makeTempDir();
     dirs.push(root);
-    fs.writeFileSync(path.join(root, 'module.hs'), 'main = pure ()');
+    const hsFile = path.join(root, 'module.hs');
+    fs.writeFileSync(hsFile, 'main = pure ()');
     let executions = 0;
     const diagnostics: ScipIndexLoadDiagnostics = {};
     await loadScipIndexes(
@@ -946,6 +751,9 @@ describe('loadScipIndexes', () => {
       root,
       mockIO({ execFile: async () => { executions++; } }),
       diagnostics,
+      undefined,
+      undefined,
+      { files: [{ path: hsFile, language: 'haskell' }] },
     );
     expect(diagnostics.detectedLanguages).toEqual(['haskell']);
     expect(executions).toBe(1);
@@ -967,7 +775,7 @@ describe('loadScipIndexes', () => {
       diagnostics,
       undefined,
       undefined,
-      selectionFor('typescript'),
+      selectionFor(root, 'typescript'),
     );
     expect(executions).toBe(0);
     expect(diagnostics.indexers).toContainEqual(expect.objectContaining({

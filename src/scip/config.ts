@@ -28,11 +28,14 @@ import { mergeScipIndexerRegistry } from './registry.js';
 export const DEFAULT_SCIP_ENABLED = true;
 export const DEFAULT_SCIP_TIMEOUT_MS = 120_000; // 2 minutes per indexer run
 export const DEFAULT_SCIP_C_FAMILY_TIMEOUT_MS = 600_000; // 10 minutes
+export const DEFAULT_SCIP_CONCURRENCY = 2;
 
 export interface EffectiveScipSettings {
   enabled: boolean;
   /** Per-indexer execution timeout in milliseconds. */
   timeoutMs: number;
+  /** Maximum number of SCIP indexer tasks to run concurrently across units. */
+  concurrency: number;
   /** False only when timeoutMs came from Lore's default rather than configuration. */
   timeoutMsExplicit?: boolean;
   /** Host-authorized permission to start configured SCIP indexers. */
@@ -56,6 +59,7 @@ export interface EffectiveScipSettings {
 export interface ScipSettingsOverrides {
   enabled?: boolean;
   timeoutMs?: number;
+  concurrency?: number;
   /** Internal provenance retained when adapting EffectiveScipSettings. */
   timeoutMsExplicit?: boolean;
   /** Repository request only; cannot grant build execution without host permission. */
@@ -72,6 +76,7 @@ const ScipSchema = z
   .object({
     enabled: z.boolean().optional(),
     timeoutMs: z.number().int().positive().optional(),
+    concurrency: z.number().int().min(1).max(16).optional(),
     allowBuildExecution: z.boolean().optional(),
     autoInstall: z.boolean().optional(),
     indexDir: z.string().optional(),
@@ -91,6 +96,7 @@ export function loadScipSettingsFromLoreConfig(
   return {
     ...(scip.enabled !== undefined && { enabled: scip.enabled }),
     ...(scip.timeoutMs !== undefined && { timeoutMs: scip.timeoutMs }),
+    ...(scip.concurrency !== undefined && { concurrency: scip.concurrency }),
     ...(scip.allowBuildExecution !== undefined && { allowBuildExecution: scip.allowBuildExecution }),
     ...(scip.autoInstall !== undefined && { autoInstall: scip.autoInstall }),
     ...(scip.indexDir !== undefined && { indexDir: scip.indexDir }),
@@ -115,6 +121,7 @@ export function resolveEffectiveScipSettings(
   return {
     enabled: explicitOverrides.enabled ?? configSettings.enabled ?? DEFAULT_SCIP_ENABLED,
     timeoutMs: explicitOverrides.timeoutMs ?? configSettings.timeoutMs ?? DEFAULT_SCIP_TIMEOUT_MS,
+    concurrency: explicitOverrides.concurrency ?? configSettings.concurrency ?? DEFAULT_SCIP_CONCURRENCY,
     timeoutMsExplicit: explicitOverrides.timeoutMsExplicit
       ?? (explicitOverrides.timeoutMs !== undefined || configSettings.timeoutMs !== undefined),
     allowIndexerExecution: execution.allowIndexerExecution,

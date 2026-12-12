@@ -18,7 +18,6 @@ import {
   validateIndex,
 } from '../../src/validation/index-health.js';
 import { runDoctorCommand } from '../../src/cli/commands/doctor-cmd.js';
-import { runMigrateCommand } from '../../src/cli/commands/migrate-cmd.js';
 import { runIndexCommand } from '../../src/cli/commands/index-cmd.js';
 import { getLogger } from '../../src/logger.js';
 import { parseCompilerDiagnostics, type CompilerDiagnosticEvidence } from '../../src/scip/diagnostics.js';
@@ -767,8 +766,9 @@ describe('validateIndex', () => {
     expect(direct.databaseSchema.status).toBe('outdated');
     expect(direct.errors).toContainEqual(expect.objectContaining({
       code: 'SCHEMA_OUTDATED',
-      guidance: expect.stringContaining('lore migrate'),
+      guidance: 'Rebuild the index into a new database with `lore index --root <dir> --db <path>`.',
     }));
+    expect(direct.errors[0]?.guidance).not.toContain('lore migrate');
 
     let output = '';
     vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: string | Uint8Array) => {
@@ -777,12 +777,9 @@ describe('validateIndex', () => {
     }) as typeof process.stdout.write);
     const cli = await runDoctorCommand(['doctor', '--db', dbPath, '--json'], getLogger());
     expect(cli.errors[0]?.code).toBe('SCHEMA_OUTDATED');
-    expect(JSON.parse(output).errors[0].guidance).toContain('lore migrate');
+    expect(JSON.parse(output).errors[0].guidance).toContain('lore index --root <dir> --db <path>');
+    expect(JSON.parse(output).errors[0].guidance).not.toContain('lore migrate');
     expect(fs.readFileSync(dbPath)).toEqual(before);
-
-    const migrated = await runMigrateCommand(['migrate', '--db', dbPath, '--json'], getLogger());
-    expect(migrated.status).toBe('current');
-    expect(validateIndex(dbPath, { rootDir: '/repo' }).databaseSchema.status).toBe('current');
   });
 
   it('rejects a newer schema read-only without suggesting a downgrade migration', () => {

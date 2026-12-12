@@ -25,10 +25,7 @@ export type {
   IndexExecutionOptions,
   ResolvedIndexExecutionPolicy,
 } from './execution-policy.js';
-export {
-  openDb,
-  LORE_SCHEMA_MIGRATION_VERSIONS,
-} from './db/schema.js';
+export { openDb } from './db/schema.js';
 export type { Database } from './db/schema.js';
 export { setLoreMeta, getLoreMeta } from './db/meta.js';
 export { createVec0Tables } from './db/vec.js';
@@ -67,6 +64,16 @@ export type {
 } from './resolution/graph-analysis.js';
 export { walkFiles, detectLanguageForPath } from './discovery/walker.js';
 export type { WalkerConfig, FileEntry } from './discovery/walker.js';
+export { discoverProjectUnits, persistProjectUnits } from './discovery/units.js';
+export type { ProjectUnit, ResolvedProjectUnits } from './discovery/units.js';
+export {
+  loadUnitsSettingsFromLoreConfig,
+  mergeUnitsSettings,
+} from './config/units-config.js';
+export type {
+  UnitsSettingsOverrides,
+  ProjectUnitTier,
+} from './config/units-config.js';
 export { ImportResolver } from './resolution/resolver.js';
 
 export { installGitHooks } from './git/hooks.js';

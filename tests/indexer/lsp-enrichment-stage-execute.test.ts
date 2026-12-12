@@ -21,12 +21,15 @@ const mockEnrich = vi.fn<
 >().mockResolvedValue([]);
 const mockStart = vi.fn<(languages: Iterable<string>) => Promise<void>>().mockResolvedValue(undefined);
 const mockDispose = vi.fn().mockResolvedValue(undefined);
+const mockDisposeUnitServer = vi.fn().mockResolvedValue(undefined);
 
 vi.mock('../../src/lsp/enrichment.js', () => ({
   LspEnrichmentCoordinator: vi.fn().mockImplementation(function (this: any) {
     this.start = mockStart;
     this.dispose = mockDispose;
+    this.disposeUnitServer = mockDisposeUnitServer;
     this.enrich = mockEnrich;
+    this.getServerGroupKey = (language: string, unitRoot?: string) => `${language}\0${unitRoot ?? ''}`;
   }),
 }));
 
@@ -40,7 +43,13 @@ function makeContext(overrides: Record<string, unknown> = {}): any {
   return {
     db: null as any,
     branch: 'main',
-    lsp: { enabled: true, requestTimeoutMs: 1000, servers: {} },
+    lsp: {
+      enabled: true,
+      requestTimeoutMs: 1000,
+      maxConcurrentServers: 2,
+      servers: {},
+      supplementation: { maxFiles: 500, fileConcurrency: 4, strict: false },
+    },
     files: [],
     walkerConfig: { rootDir: '/tmp' },
     sourceCache: new Map<string, string>(),

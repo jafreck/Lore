@@ -11,7 +11,12 @@
 
 import { z } from 'zod';
 import type { Database } from '../../db/read-only.js';
-import { clampInt, clampLimit } from '../../db/queries/helpers.js';
+import {
+  clampInt,
+  clampLimit,
+  normalizeUnitFilter,
+  unitFileExistsClause,
+} from '../../db/queries/helpers.js';
 import {
   buildCodebaseSummary,
   clusterSymbols,
@@ -51,6 +56,8 @@ const inputSchema = {
     .optional()
     .describe('Maximum non-overlapping lines per module/cluster (default 500).'),
   branch: z.string().optional().describe('Optional branch name to scope the analysis.'),
+  language: z.string().optional().describe('Optional source language filter (e.g. "typescript", "python").'),
+  unit: z.string().optional().describe('Optional project unit filter (unit_key or repo-relative root_path).'),
   limit: z
     .number()
     .int()
@@ -101,6 +108,16 @@ export interface ArchitectureDirectorySummary {
   symbols: number;
 }
 
+export interface ArchitectureUnitSummary {
+  id: string;
+  root_path: string;
+  ecosystem: string;
+  languages: string[];
+  files: number;
+  symbols: number;
+  tier: 'required' | 'best-effort';
+}
+
 export interface ArchitectureModule {
   id: number;
   files: string[];
@@ -120,6 +137,7 @@ export interface ArchitectureOverviewResult {
     lines: number;
     languages: Record<string, number>;
   };
+  units: ArchitectureUnitSummary[];
   directories: ArchitectureDirectorySummary[];
   modules: ArchitectureModule[];
   total_modules: number;
@@ -238,15 +256,117 @@ function loadFileMetaMap(
   );
 }
 
+function appendFileScope(
+  where: string[],
+  params: Array<string | number>,
+  fileAlias: string,
+  scope: { branch?: string; language?: string; unit?: string },
+): void {
+  if (scope.branch !== undefined) {
+    where.push(`${fileAlias}.branch = ?`);
+    params.push(scope.branch);
+  }
+  if (scope.language !== undefined) {
+    where.push(`${fileAlias}.language = ?`);
+    params.push(scope.language);
+  }
+  if (scope.unit !== undefined) {
+    const normalized = normalizeUnitFilter(scope.unit);
+    where.push(unitFileExistsClause(fileAlias));
+    params.push(normalized, normalized);
+  }
+}
+
+function loadUnitsSummary(
+  db: Database.Database,
+  scope: { branch?: string; language?: string; unit?: string },
+): ArchitectureUnitSummary[] {
+  const where: string[] = [];
+  const params: Array<string | number> = [];
+  if (scope.branch !== undefined) {
+    where.push('f.branch = ?');
+    params.push(scope.branch);
+  }
+  if (scope.language !== undefined) {
+    where.push('f.language = ?');
+    params.push(scope.language);
+  }
+  if (scope.unit !== undefined) {
+    const normalized = normalizeUnitFilter(scope.unit);
+    where.push('(u.unit_key = ? OR u.root_path = ?)');
+    params.push(normalized, normalized);
+  }
+  const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+  const rows = db
+    .prepare(
+      `SELECT u.unit_key AS id,
+              u.root_path,
+              u.ecosystem,
+              u.tier,
+              f.language,
+              COUNT(DISTINCT f.id) AS file_count,
+              COUNT(s.id) AS symbol_count
+         FROM effective_project_units u
+         JOIN effective_files f ON f.unit_id = u.id
+         LEFT JOIN effective_symbols s ON s.file_id = f.id
+         ${whereSql}
+        GROUP BY u.unit_key, u.root_path, u.ecosystem, u.tier, f.language
+        ORDER BY u.root_path ASC, u.ecosystem ASC, f.language ASC`,
+    )
+    .all(...params) as Array<{
+      id: string;
+      root_path: string;
+      ecosystem: string;
+      tier: string;
+      language: string;
+      file_count: number;
+      symbol_count: number;
+    }>;
+
+  const byId = new Map<string, ArchitectureUnitSummary>();
+  for (const row of rows) {
+    let entry = byId.get(row.id);
+    if (!entry) {
+      entry = {
+        id: row.id,
+        root_path: row.root_path,
+        ecosystem: row.ecosystem,
+        languages: [],
+        files: 0,
+        symbols: 0,
+        tier: row.tier === 'best-effort' ? 'best-effort' : 'required',
+      };
+      byId.set(row.id, entry);
+    }
+    if (!entry.languages.includes(row.language)) entry.languages.push(row.language);
+    entry.files += row.file_count;
+    entry.symbols += row.symbol_count;
+  }
+  return [...byId.values()];
+}
+
 function computeHubsAndEntryPoints(
   db: Database.Database,
-  branch: string | undefined,
+  scope: { branch?: string; language?: string; unit?: string },
   rootDir: string | undefined,
   hubLimit: number,
   entryLimit: number,
 ): { hubs: ArchitectureHub[]; entryPoints: ArchitectureEntryPoint[] } {
-  const branchJoin = branch !== undefined ? 'AND f.branch = ?' : '';
-  const branchParam = branch !== undefined ? [branch] : [];
+  const scopeEdges = scope.language !== undefined || scope.unit !== undefined;
+  const inWhere = ['sr.callee_id IS NOT NULL', 'sr.caller_id != sr.callee_id'];
+  const inParams: Array<string | number> = [];
+  if (scopeEdges) appendFileScope(inWhere, inParams, 'fc', { language: scope.language, unit: scope.unit });
+
+  const outWhere = ['sr.callee_id IS NOT NULL', 'sr.caller_id != sr.callee_id'];
+  const outParams: Array<string | number> = [];
+  if (scopeEdges) appendFileScope(outWhere, outParams, 'ft', { language: scope.language, unit: scope.unit });
+
+  const outerWhere = ['(COALESCE(in_deg.cnt, 0) > 0 OR COALESCE(out_deg.cnt, 0) > 0)'];
+  const outerParams: Array<string | number> = [];
+  appendFileScope(outerWhere, outerParams, 'f', scope);
+
+  const inJoin = scopeEdges ? 'JOIN effective_files fc ON fc.id = sc.file_id' : '';
+  const outJoin = scopeEdges ? 'JOIN effective_files ft ON ft.id = st.file_id' : '';
 
   const rows = db
     .prepare(
@@ -259,19 +379,21 @@ function computeHubsAndEntryPoints(
            SELECT sr.callee_id AS sid, COUNT(DISTINCT sr.caller_id) AS cnt
              FROM effective_symbol_refs sr
              JOIN effective_symbols sc ON sc.id = sr.caller_id
-            WHERE sr.callee_id IS NOT NULL AND sr.caller_id != sr.callee_id
+             ${inJoin}
+            WHERE ${inWhere.join(' AND ')}
             GROUP BY sr.callee_id
          ) in_deg ON in_deg.sid = s.id
          LEFT JOIN (
            SELECT sr.caller_id AS sid, COUNT(DISTINCT sr.callee_id) AS cnt
              FROM effective_symbol_refs sr
              JOIN effective_symbols st ON st.id = sr.callee_id
-            WHERE sr.callee_id IS NOT NULL AND sr.caller_id != sr.callee_id
+             ${outJoin}
+            WHERE ${outWhere.join(' AND ')}
             GROUP BY sr.caller_id
          ) out_deg ON out_deg.sid = s.id
-        WHERE (COALESCE(in_deg.cnt, 0) > 0 OR COALESCE(out_deg.cnt, 0) > 0) ${branchJoin}`,
+        WHERE ${outerWhere.join(' AND ')}`,
     )
-    .all(...branchParam) as Array<{
+    .all(...inParams, ...outParams, ...outerParams) as Array<{
       id: number;
       name: string;
       kind: string;
@@ -320,10 +442,13 @@ export function handler(db: Database.Database, args: ArchitectureArgs = {}): Arc
   const limit = clampLimit(args.limit, 30, 200);
   const maxLines = clampInt(args.max_lines_per_module, 500, 10, 10_000);
   const branch = args.branch;
+  const language = args.language;
+  const unit = args.unit;
+  const fileScope = { branch, language, unit };
   const rootDir = resolveEffectiveRootDir(db, branch);
 
   if (mode === 'cycles') {
-    const rawCycles = detectSymbolCycles(db, { edgeKinds, branch });
+    const rawCycles = detectSymbolCycles(db, { edgeKinds, branch, language, unit });
     const sorted = [...rawCycles].sort((a, b) => b.length - a.length || (a[0] ?? 0) - (b[0] ?? 0));
     const shown = sorted.slice(0, limit);
     const meta = loadSymbolMetaMap(db, shown.flat(), rootDir);
@@ -341,7 +466,7 @@ export function handler(db: Database.Database, args: ArchitectureArgs = {}): Arc
 
   if (mode === 'components') {
     const scope = args.scope ?? 'symbol';
-    const rawComponents = findConnectedComponents(db, { scope, edgeKinds, branch });
+    const rawComponents = findConnectedComponents(db, { scope, edgeKinds, branch, language, unit });
     const sorted = [...rawComponents].sort((a, b) => b.length - a.length || (a[0] ?? 0) - (b[0] ?? 0));
     const shown = sorted.slice(0, limit);
     if (scope === 'file') {
@@ -377,6 +502,8 @@ export function handler(db: Database.Database, args: ArchitectureArgs = {}): Arc
     const rawClusters = clusterSymbols(db, {
       edgeKinds,
       branch,
+      language,
+      unit,
       maxLinesPerCluster: maxLines,
     });
     const shown = rawClusters.slice(0, limit);
@@ -410,20 +537,25 @@ export function handler(db: Database.Database, args: ArchitectureArgs = {}): Arc
   const summary = buildCodebaseSummary(db, {
     edgeKinds,
     branch,
+    language,
+    unit,
     maxLinesPerModule: maxLines,
   });
 
   // Language breakdown & top-level directory breakdown
-  const branchWhere = branch !== undefined ? 'WHERE f.branch = ?' : '';
+  const statsWhere: string[] = [];
+  const statsParams: Array<string | number> = [];
+  appendFileScope(statsWhere, statsParams, 'f', fileScope);
+  const whereClause = statsWhere.length > 0 ? `WHERE ${statsWhere.join(' AND ')}` : '';
   const fileStatsRows = db
     .prepare(
       `SELECT f.path, f.language, COUNT(s.id) AS sym_count
          FROM effective_files f
          LEFT JOIN effective_symbols s ON s.file_id = f.id
-        ${branchWhere}
+        ${whereClause}
         GROUP BY f.id, f.path, f.language`,
     )
-    .all(...(branch !== undefined ? [branch] : [])) as Array<{ path: string; language: string; sym_count: number }>;
+    .all(...statsParams) as Array<{ path: string; language: string; sym_count: number }>;
 
   const languages: Record<string, number> = {};
   const dirStats = new Map<string, { files: number; symbols: number }>();
@@ -435,6 +567,8 @@ export function handler(db: Database.Database, args: ArchitectureArgs = {}): Arc
     entry.symbols += row.sym_count;
     dirStats.set(dir, entry);
   }
+
+  const units = loadUnitsSummary(db, fileScope);
 
   const directories: ArchitectureDirectorySummary[] = [...dirStats.entries()]
     .map(([directory, stats]) => ({ directory, files: stats.files, symbols: stats.symbols }))
@@ -453,7 +587,7 @@ export function handler(db: Database.Database, args: ArchitectureArgs = {}): Arc
 
   const { hubs, entryPoints } = computeHubsAndEntryPoints(
     db,
-    branch,
+    fileScope,
     rootDir,
     Math.min(limit, 15),
     Math.min(limit, 15),
@@ -468,6 +602,7 @@ export function handler(db: Database.Database, args: ArchitectureArgs = {}): Arc
       lines: summary.totalLines,
       languages,
     },
+    units,
     directories,
     modules,
     total_modules: summary.modules.length,

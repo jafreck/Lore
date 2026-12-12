@@ -26,7 +26,13 @@
 import * as fs from 'node:fs';
 import type { PipelineContext, PipelineStage } from '../pipeline.js';
 import type { Database } from '../../db/schema.js';
+import type { ProjectUnit } from '../../discovery/units.js';
 import { LspEnrichmentCoordinator } from '../../lsp/enrichment.js';
+import {
+  groupFilesByLspServer,
+  lookupFileUnit,
+  mapWithConcurrency,
+} from './lsp-helpers.js';
 
 /** Number of files enriched concurrently per LSP request batch. */
 const FILE_CONCURRENCY = 3;
@@ -63,14 +69,37 @@ export class LspEnrichmentStage implements PipelineStage {
       return;
     }
 
-    const languages = new Set(nonScipFiles.map(f => f.language));
-
-    this.coordinator = new LspEnrichmentCoordinator(context.lsp, context.walkerConfig.rootDir);
-    await this.coordinator.start(languages);
-
+    const coordinator = new LspEnrichmentCoordinator(context.lsp, context.walkerConfig.rootDir);
+    this.coordinator = coordinator;
     await preCacheFiles(nonScipFiles, context.sourceCache);
 
-    await enrichProjectRefs(context.db, context.branch, nonScipFiles, this.coordinator, context.sourceCache);
+    const fileToUnit = context.projectUnits?.fileToUnit;
+    const groups = groupFilesByLspServer(nonScipFiles, coordinator, fileToUnit);
+    await mapWithConcurrency(
+      groups,
+      context.lsp.maxConcurrentServers,
+      async (group) => {
+        const unitOptions = group.unit
+          ? { unitRoot: group.unit.absRootPath, unitKey: group.unit.id }
+          : undefined;
+        try {
+          await coordinator.start(
+            new Set(group.files.map((file) => file.language)),
+            unitOptions,
+          );
+          await enrichProjectRefs(
+            context.db,
+            context.branch,
+            group.files,
+            coordinator,
+            context.sourceCache,
+            fileToUnit,
+          );
+        } finally {
+          await coordinator.disposeUnitServer(group.language, group.unit?.absRootPath);
+        }
+      },
+    );
     // sourceCache is no longer needed — release memory.
     context.sourceCache.clear();
   }
@@ -125,6 +154,7 @@ export async function enrichProjectRefs(
   files: Array<{ path: string; language: string }>,
   coordinator: LspEnrichmentCoordinator,
   sourceCache?: Map<string, string>,
+  fileToUnit?: ReadonlyMap<string, ProjectUnit>,
 ): Promise<void> {
 
   const selectSymbols = db.prepare(
@@ -255,11 +285,13 @@ export async function enrichProjectRefs(
 
     if (tagged.length === 0) return [];
 
+    const unit = lookupFileUnit(fileToUnit, file.path);
     const metadata = await coordinator.enrich({
       filePath: file.path,
       language: file.language,
       source,
       targets: tagged.map(t => ({ line: t.line, character: t.character })),
+      ...(unit && { unitRoot: unit.absRootPath, unitKey: unit.id }),
     });
 
     const updates: Array<() => void> = [];

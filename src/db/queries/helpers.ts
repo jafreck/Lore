@@ -54,3 +54,14 @@ export function hasSymbolEmbeddingsTable(db: Database.Database): boolean {
 export function hasCommitEmbeddingsTable(db: Database.Database): boolean {
   return hasTable(db, 'commit_embeddings');
 }
+
+export function normalizeUnitFilter(unit: string): string {
+  let normalized = unit.trim().replace(/\\/gu, '/');
+  while (normalized.startsWith('./')) normalized = normalized.slice(2);
+  while (normalized.length > 1 && normalized.endsWith('/')) normalized = normalized.slice(0, -1);
+  return normalized === '' ? '.' : normalized;
+}
+
+export function unitFileExistsClause(fileAlias: string): string {
+  return `EXISTS (SELECT 1 FROM effective_project_units u WHERE u.id = ${fileAlias}.unit_id AND (u.unit_key = ? OR u.root_path = ?))`;
+}

@@ -68,7 +68,6 @@ project build configuration.
 | `lore mcp` | `--root <dir>` or `--db <path>` | Serve MCP over stdio (default) or Streamable HTTP (`--http`, `--port <n>`). A root without a DB auto-indexes to `<root>/.lore/lore.db`; `--watch`/`--poll` require `--root`. |
 | `lore doctor` | `--db <path>` | Read-only health, coverage, provenance, schema, and freshness report; `--json` emits machine-readable output. |
 | `lore validate` | `--db <path>` | Alias for `lore doctor`. |
-| `lore migrate` | `--db <path>` | Apply ordered schema migrations in place; `--json` reports the resulting schema. |
 | `lore hooks` | `--root <dir> --db <path>` | Install Git hooks that refresh the index on commit, merge, checkout, and rewrite events. |
 | `lore analyze` | `--db <path>` | Emit graph analysis JSON (`--mode`: `summary`, `cycles`, `components`, `clusters`; `--edge-kinds`: `both`, `call`, `type`; optional `--branch`, `--max-lines`). |
 | `lore install-scip` | none | List (`--list`) or install SCIP indexers, optionally filtered by repeatable `--language`. |
@@ -78,9 +77,9 @@ Option groups:
 - **Walker**: repeatable `--include`, `--exclude`, and `--language` on
   `index`, `refresh`, `mcp`, `doctor`, and `validate`.
 - **Host SCIP scope**: repeatable `--scip-scope-language`,
-  `--scip-scope-include`, and `--scip-scope-exclude` on `index`, `doctor`, and
-  `validate`. At least one language is required; scope intersects walker
-  selection and grants no execution permissions.
+  `--scip-scope-unit`, `--scip-scope-include`, and `--scip-scope-exclude` on
+  `index`, `doctor`, and `validate`. At least one language or unit is required;
+  scope intersects walker selection and grants no execution permissions.
 - **Providers**: `--lsp`/`--no-lsp` and `--scip`/`--no-scip` on `index`,
   `refresh`, and `hooks`.
 - **MCP transport**: `--http` (Streamable HTTP on `127.0.0.1`) and `--port <n>`
@@ -132,34 +131,36 @@ server via the active Node runtime—no separate `typescript-language-server`
 install is required. See [docs/architecture.md](docs/architecture.md) for the
 complete pipeline stage order and storage design.
 
-Discovery and the default LSP registry recognize 23 languages:
+Discovery and the default LSP registry recognize 24 languages:
 
-> Bash, C, C++, C#, Elixir, Elm, Go, Haskell, Java, JavaScript, Julia,
+> Bash, C, C++, C#, Dart, Elixir, Elm, Go, Haskell, Java, JavaScript, Julia,
 > Kotlin, Lua, Objective-C, OCaml, PHP, Python, Ruby, Rust, Scala, Swift,
 > TypeScript, and Zig.
 
-The default SCIP registry includes TypeScript, Python, Java, Scala, Kotlin,
-Rust, C, C++, C#, Ruby, PHP, Go, and Dart (Dart is not in the walker or default
-LSP registry). Actual structural coverage depends on executable availability,
-host grants, project configuration, and provider output. Run
-`lore install-scip --list` to see installable SCIP indexers; install language
-servers separately on `PATH`.
+The default SCIP registry includes TypeScript, JavaScript, Python, Java, Scala,
+Kotlin, Rust, C, C++, C#, Ruby, PHP, Go, and Dart. For polyglot repositories,
+Lore automatically discovers manifest-anchored `project_units` (with optional
+`.lore.config` `units` tier/exclude settings), runs unit-rooted SCIP indexers
+with bounded concurrency (`scip.concurrency`), pools unit-rooted LSP servers
+(`lsp.maxConcurrentServers`) with tier-ordered round-robin supplementation
+budgets, scopes fallback symbol resolution by language ecosystem and unit,
+resolves unit-rooted imports across monorepo subprojects, and reports per-unit
+validation coverage (`byUnit`, `required` vs `best-effort`). Actual structural
+coverage depends on executable availability, host grants, project
+configuration, and provider output. Run `lore install-scip --list` to see
+installable SCIP indexers; install language servers separately on `PATH`.
 
-## Schema, migration, and validation
+## Schema and validation
 
-Lore uses SQLite schema v4. `lore_meta.schema_version` and SQLite
-`user_version` must both be present and agree. Writable opens apply the ordered
-migration sequence `[1, 2, 3, 4]`, rejecting databases with missing/disagreeing v4
-markers or a newer schema version before mutation. Run in-place upgrades
-explicitly with:
-
-```bash
-npx @jafreck/lore migrate --db ./lore.db
-```
+Lore uses SQLite schema v1 (single alpha schema, no in-place migrations).
+`lore_meta.schema_version` and SQLite `user_version` must both be present and
+agree. Writable opens initialize empty databases directly at v1 and reject any
+non-empty incompatible database before mutating journal mode or on-disk state.
+Rebuild incompatible databases with `lore index`.
 
 `lore doctor` (alias `lore validate`) and `lore mcp` open the database
-read-only and never migrate it. Incompatible databases report `SCHEMA_MISSING`,
-`SCHEMA_OUTDATED`, or `SCHEMA_NEWER`.
+read-only. Incompatible databases report `SCHEMA_MISSING`, `SCHEMA_OUTDATED`,
+or `SCHEMA_NEWER`.
 
 ```bash
 npx @jafreck/lore doctor --db ./lore.db
@@ -338,19 +339,19 @@ The MCP server exposes 13 read-only tools:
 
 | Tool | Purpose |
 |---|---|
-| `lore_architecture` | Codebase overview (modules, hubs, entry points, languages, directories), bounded symbol clusters, symbol SCC cycles, and connected components |
-| `lore_lookup` | File lookup or exact, semantic, and fused symbol lookup with branch, name, kind, path prefix, language, and pagination controls |
-| `lore_search` | Symbol-only FTS5 BM25 (including doc comments and split camelCase/snake_case tokens, multi-term AND→OR), vector, or reciprocal-rank-fused search |
-| `lore_graph` | Stored call, import, inheritance, or type-dependency edges by ID or name/path; configurable `depth` (1–5) with per-edge `hop` distance, plus optional semantic query |
+| `lore_architecture` | Codebase overview (modules, `units`, hubs, entry points, languages, directories), bounded symbol clusters, symbol SCC cycles, and connected components; supports `language` and `unit` filters |
+| `lore_lookup` | File lookup or exact, semantic, and fused symbol lookup with branch, name, kind, path prefix, `language`, `unit`, and pagination controls |
+| `lore_search` | Symbol-only FTS5 BM25 (including doc comments and split camelCase/snake_case tokens, multi-term AND→OR), vector, or reciprocal-rank-fused search with `language` and `unit` filters |
+| `lore_graph` | Stored call, import, inheritance, or type-dependency edges by ID or name/path; configurable `depth` (1–5) with per-edge `hop` distance, `language`/`unit` filters, and optional semantic query |
 | `lore_snippet` | Persisted source lines for an indexed path (repo-relative or absolute) or `symbol_id`, using an optional line range or unambiguous symbol name |
 | `lore_blame` | Live Git blame, line history, or ownership, optionally targeted by an indexed symbol |
 | `lore_history` | Indexed commits by file, SHA, author, ref, semantic message, or recency |
 | `lore_trace` | Forward DFS (bounded by `max_nodes`) or shortest point-to-point resolved call paths with stored-source snippets |
-| `lore_diff` | Added, removed, and signature-changed symbols between indexed branches (`exported_only` defaults to `true`) |
-| `lore_cohesion` | Repo-relative directory cohesion and instability ranking with optional branch and path-prefix filters |
-| `lore_structure` | Repo-relative directory import cycles, DFS back edges, and weak-link outliers |
-| `lore_dependents` | Callers, importers, and subclasses up to `depth` (1–5) hops with per-item `hop` distance and path/`symbol_id` disambiguation, plus direct type references |
-| `lore_metrics` | Complexity ranking (`cyclomatic`, `line_count`, `max_nesting`, `param_count`) for callable symbols with branch and path-prefix filters |
+| `lore_diff` | Added, removed, and signature-changed symbols between indexed branches (`exported_only` defaults to `true`; supports `language` and `unit` filters) |
+| `lore_cohesion` | Repo-relative directory cohesion and instability ranking with optional branch, path-prefix, `language`, and `unit` filters |
+| `lore_structure` | Repo-relative directory import cycles, DFS back edges, and weak-link outliers with optional branch, `language`, and `unit` filters |
+| `lore_dependents` | Callers, importers, and subclasses up to `depth` (1–5) hops with per-item `hop` distance, path/`symbol_id` disambiguation, `language`/`unit` filters, and direct type references |
+| `lore_metrics` | Complexity ranking (`cyclomatic`, `line_count`, `max_nesting`, `param_count`) for callable symbols with branch, path-prefix, `language`, and `unit` filters |
 
 Every tool returns one MCP text item containing JSON; object responses include
 a `freshness` object (`source`, `baseline_age_s`, `dirty_file_count`) when

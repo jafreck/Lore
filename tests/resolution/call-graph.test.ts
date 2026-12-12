@@ -513,4 +513,140 @@ describe('resolveSymbolEdges', () => {
     expect(rel.target_symbol_id).toBe(parentSym);
     expect(rel.resolution_method).toBe('lsp_definition');
   });
+
+  // ─── Polyglot ecosystem & unit scoping ─────────────────────────────────────
+
+  it('isolates cross-ecosystem name fallback (TypeScript does not resolve to Python)', () => {
+    const tsFile = insertFile(db, { path: 'web/app.ts', language: 'typescript' });
+    const pyFile = insertFile(db, { path: 'ml/train.py', language: 'python' });
+    const tsCaller = insertSymbol(db, { fileId: tsFile, name: 'runApp' });
+    insertSymbol(db, { fileId: pyFile, name: 'computeScore' });
+
+    insertSymbolRef(db, { callerId: tsCaller, fileId: tsFile, calleeName: 'computeScore' });
+
+    resolveSymbolEdges(db);
+
+    const ref = db.prepare('SELECT callee_id, resolution_method FROM symbol_refs WHERE caller_id = ?').get(tsCaller) as any;
+    expect(ref.callee_id).toBeNull();
+    expect(ref.resolution_method).toBe('unresolved');
+  });
+
+  it('allows name fallback across compatible languages within js-ts, c-family, and jvm ecosystems', () => {
+    // js-ts: typescript -> javascript
+    const tsFile = insertFile(db, { path: 'web/a.ts', language: 'typescript' });
+    const jsFile = insertFile(db, { path: 'web/b.js', language: 'javascript' });
+    const tsCaller = insertSymbol(db, { fileId: tsFile, name: 'tsMain' });
+    const jsCallee = insertSymbol(db, { fileId: jsFile, name: 'jsHelper' });
+    insertSymbolRef(db, { callerId: tsCaller, fileId: tsFile, calleeName: 'jsHelper' });
+
+    // c-family: cpp -> c
+    const cppFile = insertFile(db, { path: 'native/a.cpp', language: 'cpp' });
+    const cFile = insertFile(db, { path: 'native/b.c', language: 'c' });
+    const cppCaller = insertSymbol(db, { fileId: cppFile, name: 'cppMain' });
+    const cCallee = insertSymbol(db, { fileId: cFile, name: 'cInit' });
+    insertSymbolRef(db, { callerId: cppCaller, fileId: cppFile, calleeName: 'cInit' });
+
+    // jvm: kotlin -> java
+    const ktFile = insertFile(db, { path: 'svc/A.kt', language: 'kotlin' });
+    const javaFile = insertFile(db, { path: 'svc/B.java', language: 'java' });
+    const ktCaller = insertSymbol(db, { fileId: ktFile, name: 'ktRun' });
+    const javaCallee = insertSymbol(db, { fileId: javaFile, name: 'javaServe' });
+    insertSymbolRef(db, { callerId: ktCaller, fileId: ktFile, calleeName: 'javaServe' });
+
+    resolveSymbolEdges(db);
+
+    expect(db.prepare('SELECT callee_id, resolution_method FROM symbol_refs WHERE caller_id = ?').get(tsCaller))
+      .toEqual({ callee_id: jsCallee, resolution_method: 'name_unique' });
+    expect(db.prepare('SELECT callee_id, resolution_method FROM symbol_refs WHERE caller_id = ?').get(cppCaller))
+      .toEqual({ callee_id: cCallee, resolution_method: 'name_unique' });
+    expect(db.prepare('SELECT callee_id, resolution_method FROM symbol_refs WHERE caller_id = ?').get(ktCaller))
+      .toEqual({ callee_id: javaCallee, resolution_method: 'name_unique' });
+  });
+
+  it('resolves same-unit unique symbol with name_unit_unique when another unit defines the same name', () => {
+    db.prepare('INSERT OR IGNORE INTO baseline_generations (branch, generation) VALUES (?, 0)').run('');
+    const unitA = db.prepare(
+      `INSERT INTO project_units (unit_key, branch, root_path, ecosystem, tier, generation)
+       VALUES ('js-ts:pkg-a', '', 'pkg-a', 'js-ts', 'required', 0)`,
+    ).run().lastInsertRowid as number;
+    const unitB = db.prepare(
+      `INSERT INTO project_units (unit_key, branch, root_path, ecosystem, tier, generation)
+       VALUES ('js-ts:pkg-b', '', 'pkg-b', 'js-ts', 'required', 0)`,
+    ).run().lastInsertRowid as number;
+
+    const callerFile = db.prepare(
+      `INSERT INTO files (path, language, branch, layer, unit_id) VALUES ('pkg-a/caller.ts', 'typescript', '', 'baseline', ?)`,
+    ).run(unitA).lastInsertRowid as number;
+    const targetFileA = db.prepare(
+      `INSERT INTO files (path, language, branch, layer, unit_id) VALUES ('pkg-a/util.ts', 'typescript', '', 'baseline', ?)`,
+    ).run(unitA).lastInsertRowid as number;
+    const targetFileB = db.prepare(
+      `INSERT INTO files (path, language, branch, layer, unit_id) VALUES ('pkg-b/util.ts', 'typescript', '', 'baseline', ?)`,
+    ).run(unitB).lastInsertRowid as number;
+
+    const caller = insertSymbol(db, { fileId: callerFile, name: 'runA' });
+    const targetA = insertSymbol(db, { fileId: targetFileA, name: 'sharedHelper' });
+    insertSymbol(db, { fileId: targetFileB, name: 'sharedHelper' });
+
+    insertSymbolRef(db, { callerId: caller, fileId: callerFile, calleeName: 'sharedHelper' });
+
+    resolveSymbolEdges(db);
+
+    expect(db.prepare('SELECT callee_id, resolution_method FROM symbol_refs WHERE caller_id = ?').get(caller))
+      .toEqual({ callee_id: targetA, resolution_method: 'name_unit_unique' });
+  });
+
+  it('resolves unit-local overloads in one file to name_single_file even when another unit defines the same name', () => {
+    db.prepare('INSERT OR IGNORE INTO baseline_generations (branch, generation) VALUES (?, 0)').run('');
+    const unitA = db.prepare(
+      `INSERT INTO project_units (unit_key, branch, root_path, ecosystem, tier, generation)
+       VALUES ('jvm:mod-a', '', 'mod-a', 'jvm', 'required', 0)`,
+    ).run().lastInsertRowid as number;
+    const unitB = db.prepare(
+      `INSERT INTO project_units (unit_key, branch, root_path, ecosystem, tier, generation)
+       VALUES ('jvm:mod-b', '', 'mod-b', 'jvm', 'required', 0)`,
+    ).run().lastInsertRowid as number;
+
+    const callerFile = db.prepare(
+      `INSERT INTO files (path, language, branch, layer, unit_id) VALUES ('mod-a/Caller.java', 'java', '', 'baseline', ?)`,
+    ).run(unitA).lastInsertRowid as number;
+    const targetFileA = db.prepare(
+      `INSERT INTO files (path, language, branch, layer, unit_id) VALUES ('mod-a/Parser.java', 'java', '', 'baseline', ?)`,
+    ).run(unitA).lastInsertRowid as number;
+    const targetFileB = db.prepare(
+      `INSERT INTO files (path, language, branch, layer, unit_id) VALUES ('mod-b/Parser.java', 'java', '', 'baseline', ?)`,
+    ).run(unitB).lastInsertRowid as number;
+
+    const caller = insertSymbol(db, { fileId: callerFile, name: 'handle' });
+    const overload1 = insertSymbol(db, { fileId: targetFileA, name: 'parse', startLine: 1, endLine: 5 });
+    insertSymbol(db, { fileId: targetFileA, name: 'parse', startLine: 7, endLine: 12 });
+    insertSymbol(db, { fileId: targetFileB, name: 'parse', startLine: 1, endLine: 5 });
+
+    insertSymbolRef(db, { callerId: caller, fileId: callerFile, calleeName: 'parse' });
+
+    resolveSymbolEdges(db);
+
+    expect(db.prepare('SELECT callee_id, resolution_method FROM symbol_refs WHERE caller_id = ?').get(caller))
+      .toEqual({ callee_id: overload1, resolution_method: 'name_single_file' });
+  });
+
+  it('preserves cross-ecosystem lsp_definition containment resolution', () => {
+    const tsFile = insertFile(db, { path: 'web/ffi.ts', language: 'typescript' });
+    const rustFile = insertFile(db, { path: 'native/lib.rs', language: 'rust' });
+    const tsCaller = insertSymbol(db, { fileId: tsFile, name: 'callNative', startLine: 1, endLine: 10 });
+    const rustCallee = insertSymbol(db, { fileId: rustFile, name: 'native_fn', startLine: 5, endLine: 15 });
+
+    insertSymbolRef(db, {
+      callerId: tsCaller,
+      fileId: tsFile,
+      calleeName: 'native_fn',
+      definitionPath: 'native/lib.rs',
+      definitionLine: 8,
+    });
+
+    resolveSymbolEdges(db);
+
+    expect(db.prepare('SELECT callee_id, resolution_method FROM symbol_refs WHERE caller_id = ?').get(tsCaller))
+      .toEqual({ callee_id: rustCallee, resolution_method: 'lsp_definition' });
+  });
 });

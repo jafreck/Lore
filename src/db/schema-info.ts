@@ -1,7 +1,7 @@
 import type Database from 'better-sqlite3';
 
 /** Version of the on-disk schema emitted by this Lore build. */
-export const CURRENT_LORE_SCHEMA_VERSION = 4;
+export const CURRENT_LORE_SCHEMA_VERSION = 1;
 export const LORE_META_SCHEMA_VERSION = 'schema_version';
 
 export type LoreSchemaStatus = 'current' | 'outdated' | 'newer' | 'missing';
@@ -40,7 +40,10 @@ export class LoreSchemaCompatibilityError extends Error {
  * SQL or invoking the mutating schema initializer.
  */
 const VALIDATION_SCHEMA: Readonly<Record<string, readonly string[]>> = {
-  files: ['id', 'path', 'branch', 'language', 'source', 'indexed_at', 'layer', 'generation'],
+  project_units: [
+    'id', 'unit_key', 'branch', 'root_path', 'ecosystem', 'manifest_path', 'tier', 'generation',
+  ],
+  files: ['id', 'path', 'branch', 'language', 'source', 'indexed_at', 'layer', 'generation', 'unit_id'],
   symbols: [
     'id', 'file_id', 'name', 'kind', 'start_line', 'start_character', 'end_line',
     'end_character', 'selection_line', 'selection_character', 'signature', 'parent_symbol_id',
@@ -70,9 +73,12 @@ const VALIDATION_SCHEMA: Readonly<Record<string, readonly string[]>> = {
   indexer_runs: [
     'id', 'run_id', 'provider', 'indexer', 'languages_json', 'status', 'attempted',
     'fallback', 'files', 'symbols', 'call_refs', 'type_refs', 'imports', 'message',
-    'details_json',
+    'details_json', 'unit_key', 'unit_root',
   ],
-  effective_files: ['id', 'path', 'branch', 'language', 'source', 'indexed_at', 'layer', 'generation'],
+  effective_project_units: [
+    'id', 'unit_key', 'branch', 'root_path', 'ecosystem', 'manifest_path', 'tier', 'generation',
+  ],
+  effective_files: ['id', 'path', 'branch', 'language', 'source', 'indexed_at', 'layer', 'generation', 'unit_id'],
   effective_symbols: [
     'id', 'file_id', 'name', 'kind', 'start_line', 'end_line',
     'resolved_type_signature', 'resolved_return_type', 'definition_uri', 'definition_path',
