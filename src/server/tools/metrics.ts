@@ -7,12 +7,8 @@
 
 import { z } from 'zod';
 import type { Database } from '../../db/read-only.js';
-import { escapeLikeWildcards } from '../../db/queries/helpers.js';
-import {
-  nullableStorageCharacterToPresentation,
-  nullableStorageLineToPresentation,
-  storageLineToPresentation,
-} from '../../source-coordinates.js';
+import { clampLimit, escapeLikeWildcards } from '../../db/queries/helpers.js';
+import { presentSymbolSpan } from '../../source-coordinates.js';
 import { toIndexedPathPrefix } from '../path-resolution.js';
 
 // ─── Tool definition ──────────────────────────────────────────────────────────
@@ -76,7 +72,7 @@ const SORT_COLUMNS: Record<MetricsSortBy, string> = {
 /** Return symbols ranked by complexity metrics. */
 export function handler(db: Database.Database, args: MetricsArgs = {}): MetricsResult {
   const minCyclomatic = Math.max(0, args.min_cyclomatic ?? 0);
-  const limit = Math.min(Math.max(1, args.limit ?? 20), 200);
+  const limit = clampLimit(args.limit, 20, 200);
   const sortColumn = SORT_COLUMNS[args.sort_by ?? 'cyclomatic'] ?? 'sm.cyclomatic';
 
   const where: string[] = ['sm.cyclomatic >= ?'];
@@ -109,15 +105,7 @@ export function handler(db: Database.Database, args: MetricsArgs = {}): MetricsR
     )
     .all(...params, limit) as ComplexitySymbolRow[];
 
-  const symbols = storedSymbols.map((symbol) => ({
-    ...symbol,
-    start_line: storageLineToPresentation(symbol.start_line),
-    start_character: nullableStorageCharacterToPresentation(symbol.start_character),
-    end_line: storageLineToPresentation(symbol.end_line),
-    end_character: nullableStorageCharacterToPresentation(symbol.end_character),
-    selection_line: nullableStorageLineToPresentation(symbol.selection_line),
-    selection_character: nullableStorageCharacterToPresentation(symbol.selection_character),
-  }));
+  const symbols = storedSymbols.map(presentSymbolSpan);
 
   return { symbols };
 }

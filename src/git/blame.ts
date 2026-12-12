@@ -6,7 +6,9 @@
 
 import { execFile as execFileCb, spawn } from 'node:child_process';
 import { dirname, relative } from 'node:path';
-import type { CommitWithFiles } from '../server/tools/history.js';
+import { expandRenamePathVariants, type CommitWithFiles } from '../db/queries/commits.js';
+
+export { expandRenamePathVariants };
 
 const GIT_BLAME_TIMEOUT_MS = 30_000;
 
@@ -309,25 +311,6 @@ export async function runHistoryLog(
       reject(err);
     });
   });
-}
-
-export function expandRenamePathVariants(path: string): string[] {
-  if (!path.includes('=>')) return [path];
-
-  const braceMatch = path.match(/^(.*)\{([^{}]+)\s=>\s([^{}]+)\}(.*)$/);
-  if (braceMatch) {
-    const [, prefix, oldSegment, newSegment, suffix] = braceMatch;
-    if (prefix != null && oldSegment != null && newSegment != null && suffix != null) {
-      return [`${prefix}${oldSegment}${suffix}`, `${prefix}${newSegment}${suffix}`];
-    }
-  }
-
-  const split = path.split(/\s=>\s/, 2);
-  if (split.length === 2 && split[0] && split[1]) {
-    return [split[0].trim(), split[1].trim()];
-  }
-
-  return [path];
 }
 
 export function normalizePathForMatch(path: string): string {

@@ -17,11 +17,7 @@ import type { Database } from '../../db/read-only.js';
 import { escapeLikeWildcards } from '../../db/queries/helpers.js';
 import { semanticSearchSymbols, type SemanticSymbolRow } from '../../db/queries/semantic.js';
 import type { EmbeddingProvider } from '../../embeddings/embedder.js';
-import {
-  nullableStorageCharacterToPresentation,
-  nullableStorageLineToPresentation,
-  storageLineToPresentation,
-} from '../../source-coordinates.js';
+import { presentSymbolSpan } from '../../source-coordinates.js';
 import { toIndexedPathPrefix } from '../path-resolution.js';
 import { clearQueryEmbeddingCache, embedQuery } from '../query-embedding-cache.js';
 
@@ -257,15 +253,7 @@ function toSearchSymbolResult(row: SemanticSymbolRow): SearchSymbolResult {
 }
 
 function presentSearchSymbol(row: SearchSymbolResult): SearchSymbolResult {
-  return {
-    ...row,
-    start_line: storageLineToPresentation(row.start_line),
-    start_character: nullableStorageCharacterToPresentation(row.start_character),
-    end_line: storageLineToPresentation(row.end_line),
-    end_character: nullableStorageCharacterToPresentation(row.end_character),
-    selection_line: nullableStorageLineToPresentation(row.selection_line),
-    selection_character: nullableStorageCharacterToPresentation(row.selection_character),
-  };
+  return presentSymbolSpan(row);
 }
 
 /**

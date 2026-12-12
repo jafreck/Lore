@@ -45,13 +45,11 @@ import { readRawLoreConfig, type RawLoreConfig } from '../config/lore-config.js'
 import {
   resolveIndexExecutionPolicy,
   type IndexExecutionOptions,
-  type ResolvedIndexExecutionPolicy,
 } from '../execution-policy.js';
 import {
   loadValidationPolicyFromLoreConfig,
   resolveIndexValidationPolicy,
   type IndexValidationPolicy,
-  type ResolvedIndexValidationPolicy,
   type ValidationProfile,
 } from '../validation/config.js';
 import {
@@ -62,7 +60,13 @@ import { collectRefreshChanges, resolveIndexBranch } from './refresh.js';
 import { withDbWriter, type DbWriterLease } from './writer-queue.js';
 import { discoverCompilationDatabase, type ResponseFileLimits } from '../scip/compdb.js';
 import { canonicalScopeRequest, resolveScipScope, type ResolvedScipScope, type ScipScope } from '../scip/scope.js';
-import { runIndexPipeline, type IndexRunMode } from './run-pipeline.js';
+import {
+  runIndexPipeline,
+  type IndexRunMode,
+  type ResolvedIndexBuilderConfiguration,
+} from './run-pipeline.js';
+
+export type { ResolvedIndexBuilderConfiguration };
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -93,15 +97,6 @@ export interface IndexBuilderOptions {
 export interface IndexBuilderRunOptions {
   /** Cooperatively cancel this invocation between batches and active subprocesses. */
   signal?: AbortSignal;
-}
-
-/** Resolved settings snapshot used by one builder instance. */
-export interface ResolvedIndexBuilderConfiguration {
-  lsp: EffectiveLspSettings | null;
-  scip: EffectiveScipSettings | null;
-  scipScope: ScipScope | null;
-  execution: ResolvedIndexExecutionPolicy;
-  validation: ResolvedIndexValidationPolicy | null;
 }
 
 // ─── IndexBuilder (façade) ────────────────────────────────────────────────────

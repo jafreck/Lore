@@ -78,4 +78,20 @@ describe('lore analyze effective overlay state', () => {
       totalEdges: 0,
     });
   });
+
+  it('supports cycles, components, and clusters modes and calls usage when --db is missing', async () => {
+    const db = openDb(dbPath);
+    db.close();
+
+    for (const mode of ['cycles', 'components', 'clusters'] as const) {
+      await runAnalyzeCommand(['analyze', '--db', dbPath, '--mode', mode], {} as LoreLogger);
+      expect(readLastJson(output)).toBeDefined();
+    }
+
+    const exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => { throw new Error('exit'); });
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    await expect(runAnalyzeCommand(['analyze'], {} as LoreLogger)).rejects.toThrow('exit');
+    expect(exitSpy).toHaveBeenCalledWith(1);
+    expect(errSpy).toHaveBeenCalled();
+  });
 });

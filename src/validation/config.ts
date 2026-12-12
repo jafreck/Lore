@@ -2,7 +2,7 @@
 
 import { isAbsolute } from 'node:path';
 import { z } from 'zod';
-import { readRawLoreConfig, type RawLoreConfig } from '../config/lore-config.js';
+import { parseLoreConfigSection, type RawLoreConfig } from '../config/lore-config.js';
 import { RESOLUTION_METHODS, RESOLVED_METHODS, type ResolutionMethod } from '../resolution/resolution-method.js';
 
 export const VALIDATION_PROFILES = ['standard', 'strict', 'migration-grade'] as const;
@@ -131,19 +131,7 @@ export function loadValidationPolicyFromLoreConfig(
   rootDir: string,
   rawConfig?: RawLoreConfig | null,
 ): IndexValidationPolicy | undefined {
-  const parsedConfig = rawConfig !== undefined ? rawConfig : readRawLoreConfig(rootDir);
-  if (!parsedConfig || !Object.prototype.hasOwnProperty.call(parsedConfig, 'validation')) {
-    return undefined;
-  }
-
-  const parsed = ValidationSchema.safeParse(parsedConfig.validation);
-  if (!parsed.success) {
-    const issue = parsed.error.issues[0];
-    throw new Error(
-      `Invalid .lore.config validation settings: ${issue?.path.join('.') ?? 'validation'} ${issue?.message ?? 'invalid value'}`,
-    );
-  }
-  return parsed.data;
+  return parseLoreConfigSection(rootDir, 'validation', ValidationSchema, rawConfig);
 }
 
 /**

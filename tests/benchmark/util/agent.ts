@@ -17,18 +17,6 @@ import type {
   ToolCallRecord,
 } from './types.js';
 
-// ─── System prompt template ───────────────────────────────────────────────────
-
-const SYSTEM_PROMPT = `You are a code analysis agent. You have access to tools for reading files, searching code, and querying a knowledge base. Use these tools to answer the question accurately.
-
-When answering:
-- Be specific about file paths, symbol names, and line numbers
-- Use the available tools to verify your claims
-- Consider architecture, test coverage, and history when relevant
-- If a tool is not available, work with the tools you have
-
-Respond with a clear, structured answer.`;
-
 // ─── Tool execution helpers ───────────────────────────────────────────────────
 
 export interface ToolCallRequest {

@@ -2,7 +2,6 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
-import { openDb } from '../../src/db/schema.js';
 import { LORE_META_SCIP_C_CPP_REPRODUCIBILITY } from '../../src/db/meta.js';
 import { createLoreScipTsconfig } from '../../src/indexer/stages/scip-helpers/process.js';
 import {
@@ -14,7 +13,6 @@ import {
   findContainingSymbol,
 } from '../../src/indexer/stages/scip-indexer.js';
 import type { PipelineContext } from '../../src/indexer/pipeline.js';
-import { getLogger } from '../../src/logger.js';
 import { buildScipIndexBuffer, SymbolRole } from '../helpers/scipFixture.js';
 import { PositionEncoding } from '../../src/scip/scip_pb.js';
 import { installStagingEffectiveViews } from '../../src/indexer/staging-views.js';
@@ -35,60 +33,51 @@ vi.mock('../../src/indexer/stages/scip-helpers/process.js', async (importOrigina
   };
 });
 
+import { createTestPipelineContext, makeTempDir, writeTestSource } from '../helpers/testDb.js';
+import type { DocumentInit } from '../helpers/scipFixture.js';
+
 // ── Helpers ─────────────────────────────────────────────────────────────────
 
 let tmpDir: string;
-
-function makeTmpDir(): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), 'scip-test-'));
-}
+const openDbs: Array<{ close(): void }> = [];
 
 function makeMinimalContext(overrides: Partial<PipelineContext> = {}): PipelineContext {
-  const db = openDb(':memory:');
-  return {
-    db,
-    dbPath: ':memory:',
-    walkerConfig: {
-      rootDir: tmpDir,
-      includeGlobs: ['**/*'],
-      excludeGlobs: [],
-    },
-    branch: 'main',
-    lsp: null,
-    scip: null,
-    embedder: null,
-    log: getLogger(),
-    files: [],
-    history: false,
-    staleSymbolIds: [],
-    changedSourcePaths: [],
-    sourceCache: new Map(),
-    layer: 'baseline',
-    generation: 1,
-    ...overrides,
-  };
+  const ctx = createTestPipelineContext(tmpDir, overrides);
+  openDbs.push(ctx.db);
+  return ctx;
 }
 
-/**
- * Write a source file to disk and pre-populate the sourceCache.
- */
 function writeSource(relativePath: string, content: string, cache: Map<string, string>): string {
-  const absPath = path.resolve(tmpDir, relativePath);
-  fs.mkdirSync(path.dirname(absPath), { recursive: true });
-  fs.writeFileSync(absPath, content, 'utf8');
-  cache.set(absPath, content);
-  return absPath;
+  return writeTestSource(tmpDir, relativePath, content, cache);
+}
+
+async function runScipBuild(
+  sources: Record<string, string>,
+  docs: DocumentInit[],
+  overrides: Partial<PipelineContext> = {},
+): Promise<PipelineContext> {
+  const sourceCache = new Map<string, string>();
+  for (const [relPath, content] of Object.entries(sources)) {
+    writeSource(relPath, content, sourceCache);
+  }
+  loadScipIndexesMock.mockResolvedValue([buildScipIndexBuffer(docs)]);
+  const ctx = makeMinimalContext({ scip: { enabled: true } as any, sourceCache, ...overrides });
+  await new ScipIndexerStage().execute(ctx, 'build');
+  return ctx;
 }
 
 // ── Setup / Teardown ────────────────────────────────────────────────────────
 
 beforeEach(() => {
-  tmpDir = makeTmpDir();
+  tmpDir = makeTempDir('scip-test-');
   loadScipIndexesMock.mockReset();
   loadScipIndexesMock.mockResolvedValue([]);
 });
 
 afterEach(() => {
+  while (openDbs.length > 0) {
+    try { openDbs.pop()!.close(); } catch { /* already closed */ }
+  }
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
@@ -949,180 +938,78 @@ describe('ScipIndexerStage - inline ref insertion', () => {
 // ── createLoreScipTsconfig ──────────────────────────────────────────────────
 
 describe('createLoreScipTsconfig', () => {
-  let tsconfigDir: string;
+  it('returns null for missing or malformed tsconfig and strips emit options when valid', () => {
+    expect(createLoreScipTsconfig(path.join(os.tmpdir(), 'nonexistent-' + Date.now()))).toBeNull();
 
-  beforeEach(() => {
-    tsconfigDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lore-scip-test-'));
-  });
+    fs.writeFileSync(path.join(tmpDir, 'tsconfig.json'), 'not json!!!');
+    expect(createLoreScipTsconfig(tmpDir)).toBeNull();
 
-  afterEach(() => {
-    fs.rmSync(tsconfigDir, { recursive: true, force: true });
-  });
+    fs.writeFileSync(path.join(tmpDir, 'tsconfig.json'), JSON.stringify({}));
+    const minimal = createLoreScipTsconfig(tmpDir);
+    expect(minimal).not.toBeNull();
+    expect(JSON.parse(fs.readFileSync(minimal!, 'utf8')).compilerOptions).toBeDefined();
+    fs.unlinkSync(minimal!);
 
-  it('returns null when no tsconfig.json exists', () => {
-    const result = createLoreScipTsconfig(path.join(os.tmpdir(), 'nonexistent-' + Date.now()));
-    expect(result).toBeNull();
-  });
-
-  it('generates a temp tsconfig when tsconfig.json exists', () => {
-    const tsconfig = {
-      compilerOptions: {
-        strict: true,
-        outDir: './dist',
-        rootDir: './src',
-        declaration: true,
-        target: 'es2020',
-      },
+    fs.writeFileSync(path.join(tmpDir, 'tsconfig.json'), JSON.stringify({
+      compilerOptions: { strict: true, outDir: './dist', rootDir: './src', declaration: true, target: 'es2020' },
       exclude: ['node_modules', 'dist'],
-    };
-    fs.writeFileSync(path.join(tsconfigDir, 'tsconfig.json'), JSON.stringify(tsconfig));
-
-    const result = createLoreScipTsconfig(tsconfigDir);
-    expect(result).not.toBeNull();
-    expect(fs.existsSync(result!)).toBe(true);
-
-    const generated = JSON.parse(fs.readFileSync(result!, 'utf8'));
+    }));
+    const generatedPath = createLoreScipTsconfig(tmpDir)!;
+    const generated = JSON.parse(fs.readFileSync(generatedPath, 'utf8'));
+    expect(generated.compilerOptions).toMatchObject({ strict: true, target: 'es2020' });
     expect(generated.compilerOptions.outDir).toBeUndefined();
     expect(generated.compilerOptions.rootDir).toBeUndefined();
     expect(generated.compilerOptions.declaration).toBeUndefined();
-    expect(generated.compilerOptions.strict).toBe(true);
-    expect(generated.compilerOptions.target).toBe('es2020');
     expect(generated.include).toBeDefined();
     expect(generated.exclude).toBeDefined();
-
-    fs.unlinkSync(result!);
-  });
-
-  it('handles tsconfig.json with no compilerOptions', () => {
-    fs.writeFileSync(path.join(tsconfigDir, 'tsconfig.json'), JSON.stringify({}));
-    const result = createLoreScipTsconfig(tsconfigDir);
-    expect(result).not.toBeNull();
-    const generated = JSON.parse(fs.readFileSync(result!, 'utf8'));
-    expect(generated.compilerOptions).toBeDefined();
-    fs.unlinkSync(result!);
-  });
-
-  it('returns null for malformed tsconfig.json', () => {
-    fs.writeFileSync(path.join(tsconfigDir, 'tsconfig.json'), 'not json!!!');
-    const result = createLoreScipTsconfig(tsconfigDir);
-    expect(result).toBeNull();
+    fs.unlinkSync(generatedPath);
   });
 });
 
 // ── Pure utility function tests ─────────────────────────────────────────────
 
-describe('buildInternalPrefixes', () => {
-  it('extracts prefixes from parsed indexes', () => {
-    const indexes = [{
-      documents: [{
-        symbols: [
-          { symbol: 'scip-typescript npm test-pkg 1.0.0 src/foo.ts/Foo#' },
-        ],
-      }],
-    }];
-    const prefixes = buildInternalPrefixes(indexes);
-    expect(prefixes.size).toBe(1);
-    expect(prefixes.has('scip-typescript npm test-pkg 1.0.0')).toBe(true);
-  });
+describe('SCIP pure helpers', () => {
+  it('buildInternalPrefixes and isExternalSymbol classify internal, external, and local symbols', () => {
+    expect(buildInternalPrefixes([]).size).toBe(0);
+    expect(buildInternalPrefixes([{ documents: [{ symbols: [{ symbol: 'local 0' }] }] }]).size).toBe(0);
 
-  it('returns empty set for empty indexes', () => {
-    const prefixes = buildInternalPrefixes([]);
-    expect(prefixes.size).toBe(0);
-  });
-
-  it('skips local symbols', () => {
-    const indexes = [{
-      documents: [{
-        symbols: [{ symbol: 'local 0' }],
-      }],
-    }];
-    const prefixes = buildInternalPrefixes(indexes);
-    expect(prefixes.size).toBe(0);
-  });
-});
-
-describe('isExternalSymbol', () => {
-  it('returns false when internal prefix matches', () => {
-    const internals = new Set(['scip-typescript npm test-pkg 1.0.0']);
-    expect(isExternalSymbol('scip-typescript npm test-pkg 1.0.0 src/a.ts/x.', internals)).toBe(false);
-  });
-
-  it('returns true when no internal prefix matches', () => {
-    const internals = new Set(['scip-typescript npm test-pkg 1.0.0']);
-    expect(isExternalSymbol('scip-typescript npm @types/node 20.0.0 fs/readFile().', internals)).toBe(true);
-  });
-
-  it('returns false when internal prefixes set is empty', () => {
+    const prefixes = buildInternalPrefixes([{
+      documents: [{ symbols: [{ symbol: 'scip-typescript npm test-pkg 1.0.0 src/foo.ts/Foo#' }] }],
+    }]);
+    expect([...prefixes]).toEqual(['scip-typescript npm test-pkg 1.0.0']);
+    expect(isExternalSymbol('scip-typescript npm test-pkg 1.0.0 src/a.ts/x.', prefixes)).toBe(false);
+    expect(isExternalSymbol('scip-typescript npm @types/node 20.0.0 fs/readFile().', prefixes)).toBe(true);
     expect(isExternalSymbol('anything', new Set())).toBe(false);
   });
-});
 
-describe('buildSymbolDefinitionMap', () => {
-  it('builds map from definition occurrences', () => {
-    const indexes = [{
+  it('buildSymbolDefinitionMap records only non-local definitions', () => {
+    const map = buildSymbolDefinitionMap([{
       documents: [{
         relativePath: 'src/main.ts',
         occurrences: [
           { symbolRoles: SymbolRole.Definition, symbol: 'ts . main . Foo#', range: [10, 5, 10, 8] },
+          { symbolRoles: SymbolRole.Definition, symbol: 'local 0', range: [0, 0, 5] },
           { symbolRoles: 0, symbol: 'ts . main . Bar#', range: [20, 0, 20, 3] },
         ],
       }],
-    }];
-    const map = buildSymbolDefinitionMap(indexes, '/project');
+    }], '/project');
     expect(map.size).toBe(1);
-    expect(map.has('ts . main . Foo#')).toBe(true);
-    const loc = map.get('ts . main . Foo#')!;
-    expect(loc.filePath).toBe(path.resolve('/project', 'src/main.ts'));
-    expect(loc.line).toBe(10);
+    expect(map.get('ts . main . Foo#')).toMatchObject({
+      filePath: path.resolve('/project', 'src/main.ts'),
+      line: 10,
+    });
   });
 
-  it('skips local symbols', () => {
-    const indexes = [{
-      documents: [{
-        relativePath: 'src/main.ts',
-        occurrences: [
-          { symbolRoles: SymbolRole.Definition, symbol: 'local 0', range: [0, 0, 5] },
-        ],
-      }],
-    }];
-    const map = buildSymbolDefinitionMap(indexes, '/project');
-    expect(map.size).toBe(0);
-  });
-});
-
-describe('buildContainmentIndex', () => {
-  it('groups rows by file_id', () => {
-    const rows = [
+  it('buildContainmentIndex and findContainingSymbol resolve narrowest enclosing span', () => {
+    const index = buildContainmentIndex([
       { id: 1, file_id: 100, start_line: 0, end_line: 10 },
       { id: 2, file_id: 100, start_line: 5, end_line: 8 },
       { id: 3, file_id: 200, start_line: 0, end_line: 20 },
-    ];
-    const index = buildContainmentIndex(rows);
+    ]);
     expect(index.size).toBe(2);
     expect(index.get(100)!.length).toBe(2);
-    expect(index.get(200)!.length).toBe(1);
-  });
-});
-
-describe('findContainingSymbol', () => {
-  it('finds the symbol span containing a line', () => {
-    const index = new Map<number, Array<{ id: number; startLine: number; endLine: number }>>();
-    index.set(100, [
-      { id: 1, startLine: 0, endLine: 10 },
-      { id: 2, startLine: 5, endLine: 8 },
-    ]);
-    const result = findContainingSymbol(index, 100, 6);
-    expect(result).toBe(2);
-  });
-
-  it('returns null when no span contains the line', () => {
-    const index = new Map<number, Array<{ id: number; startLine: number; endLine: number }>>();
-    index.set(100, [{ id: 1, startLine: 0, endLine: 5 }]);
+    expect(findContainingSymbol(index, 100, 6)).toBe(2);
     expect(findContainingSymbol(index, 100, 20)).toBeNull();
-  });
-
-  it('returns null for unknown file_id', () => {
-    const index = new Map<number, Array<{ id: number; startLine: number; endLine: number }>>();
     expect(findContainingSymbol(index, 999, 0)).toBeNull();
   });
 });
@@ -1130,1017 +1017,276 @@ describe('findContainingSymbol', () => {
 // ── Additional coverage tests ───────────────────────────────────────────────
 
 describe('ScipIndexerStage - additional branches', () => {
-  it('re-indexes when existing file data already in DB', async () => {
-    const stage = new ScipIndexerStage();
+  it('stages new generation without deleting prior generation until promotion', async () => {
     const sourceCache = new Map<string, string>();
     const sourceCode = 'const x = 1;\n';
     const absPath = writeSource('src/existing.ts', sourceCode, sourceCache);
+    const ctx = makeMinimalContext({ scip: { enabled: true } as any, sourceCache });
 
-    const ctx1 = makeMinimalContext({
-      scip: { enabled: true } as any,
-      sourceCache,
-    });
-
-    // Pre-insert a file row to trigger the "existing file cleanup" branch
-    ctx1.db.prepare(
-      `INSERT INTO files (path, branch, language, size_bytes, last_hash, source, layer, generation)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    ctx.db.prepare(
+      'INSERT INTO files (path, branch, language, size_bytes, last_hash, source, layer, generation) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
     ).run(absPath, 'main', 'typescript', 10, 'oldhash', sourceCode, 'baseline', 0);
+    const { id: fileId } = ctx.db.prepare('SELECT id FROM files WHERE path = ?').get(absPath) as { id: number };
+    ctx.db.prepare(
+      'INSERT INTO symbols (file_id, name, kind, start_line, end_line, layer, generation) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run(fileId, 'oldSym', 'function', 0, 0, 'baseline', 0);
 
-    const fileRow = ctx1.db.prepare('SELECT id FROM files WHERE path = ?').get(absPath) as { id: number };
-    // Insert a symbol and relationship so cleanup code exercises DELETE paths
-    ctx1.db.prepare(
-      `INSERT INTO symbols (file_id, name, kind, start_line, end_line, layer, generation)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    ).run(fileRow.id, 'oldSym', 'function', 0, 0, 'baseline', 0);
-
-    const buf = buildScipIndexBuffer([{
+    loadScipIndexesMock.mockResolvedValue([buildScipIndexBuffer([{
       relativePath: 'src/existing.ts',
       language: 'typescript',
-      occurrences: [{
-        range: [0, 6, 7],
-        symbol: 'scip-typescript npm test-pkg 1.0.0 src/existing.ts/x.',
-        symbolRoles: SymbolRole.Definition,
-      }],
-      symbols: [{
-        symbol: 'scip-typescript npm test-pkg 1.0.0 src/existing.ts/x.',
-        displayName: 'x',
-      }],
-    }]);
+      occurrences: [{ range: [0, 6, 7], symbol: 'scip-typescript npm test-pkg 1.0.0 src/existing.ts/x.', symbolRoles: SymbolRole.Definition }],
+      symbols: [{ symbol: 'scip-typescript npm test-pkg 1.0.0 src/existing.ts/x.', displayName: 'x' }],
+    }])]);
+    installStagingEffectiveViews(ctx.db, ctx.branch, ctx.generation);
+    await new ScipIndexerStage().execute(ctx, 'build');
 
-    loadScipIndexesMock.mockResolvedValue([buf]);
-    installStagingEffectiveViews(ctx1.db, ctx1.branch, ctx1.generation);
-    await stage.execute(ctx1, 'build');
-
-    // The prior generation remains staged until atomic promotion cleanup, but
-    // only the generation under construction is effective on this connection.
-    const syms = ctx1.db.prepare('SELECT name FROM symbols').all() as any[];
-    expect(syms.some((s: any) => s.name === 'x')).toBe(true);
-    expect(syms.some((s: any) => s.name === 'oldSym')).toBe(true);
-    const effective = ctx1.db.prepare('SELECT name FROM effective_symbols').all() as any[];
-    expect(effective.map((symbol: any) => symbol.name)).toEqual(['x']);
-
-    ctx1.db.close();
+    const syms = ctx.db.prepare('SELECT name FROM symbols').all() as Array<{ name: string }>;
+    expect(syms.map((s) => s.name)).toEqual(expect.arrayContaining(['x', 'oldSym']));
+    const effective = ctx.db.prepare('SELECT name FROM effective_symbols').all() as Array<{ name: string }>;
+    expect(effective.map((s) => s.name)).toEqual(['x']);
   });
 
-  it('handles 3-element enclosingRange', async () => {
-    const stage = new ScipIndexerStage();
-    const sourceCache = new Map<string, string>();
-    writeSource('src/enc3.ts', 'const x = 1;\nconst y = 2;\n', sourceCache);
-
-    const buf = buildScipIndexBuffer([{
-      relativePath: 'src/enc3.ts',
-      language: 'typescript',
-      occurrences: [{
-        range: [0, 6, 7],
-        symbol: 'scip-typescript npm test-pkg 1.0.0 src/enc3.ts/x.',
-        symbolRoles: SymbolRole.Definition,
-        enclosingRange: [0, 0, 12],  // 3-element range
+  it.each<[string, number[] | undefined]>([
+    ['3-element enclosingRange', [0, 0, 12]],
+    ['missing enclosingRange', undefined],
+  ])('handles %s', async (_label, enclosingRange) => {
+    const sym = 'scip-typescript npm test-pkg 1.0.0 src/enc.ts/x.';
+    const ctx = await runScipBuild(
+      { 'src/enc.ts': 'const x = 1;\n' },
+      [{
+        relativePath: 'src/enc.ts',
+        language: 'typescript',
+        occurrences: [{ range: [0, 6, 7], symbol: sym, symbolRoles: SymbolRole.Definition, ...(enclosingRange ? { enclosingRange } : {}) }],
+        symbols: [{ symbol: sym, displayName: 'x' }],
       }],
-      symbols: [{
-        symbol: 'scip-typescript npm test-pkg 1.0.0 src/enc3.ts/x.',
-        displayName: 'x',
-      }],
-    }]);
-
-    loadScipIndexesMock.mockResolvedValue([buf]);
-    const ctx = makeMinimalContext({ scip: { enabled: true } as any, sourceCache });
-    await stage.execute(ctx, 'build');
-
-    const sym = ctx.db.prepare('SELECT start_line, end_line FROM symbols').get() as any;
-    expect(sym.start_line).toBe(0);
-    // 3-element range: endLine = startLine
-    expect(sym.end_line).toBe(0);
-
-    ctx.db.close();
+    );
+    expect(ctx.db.prepare('SELECT start_line, end_line FROM symbols').get()).toEqual({ start_line: 0, end_line: 0 });
   });
 
-  it('handles empty enclosingRange (no range)', async () => {
-    const stage = new ScipIndexerStage();
-    const sourceCache = new Map<string, string>();
-    writeSource('src/noenclose.ts', 'let z = 3;\n', sourceCache);
-
-    const buf = buildScipIndexBuffer([{
-      relativePath: 'src/noenclose.ts',
-      language: 'typescript',
-      occurrences: [{
-        range: [0, 4, 5],
-        symbol: 'scip-typescript npm test-pkg 1.0.0 src/noenclose.ts/z.',
-        symbolRoles: SymbolRole.Definition,
-        // no enclosingRange
-      }],
-      symbols: [{
-        symbol: 'scip-typescript npm test-pkg 1.0.0 src/noenclose.ts/z.',
-        displayName: 'z',
-      }],
-    }]);
-
-    loadScipIndexesMock.mockResolvedValue([buf]);
-    const ctx = makeMinimalContext({ scip: { enabled: true } as any, sourceCache });
-    await stage.execute(ctx, 'build');
-
-    const sym = ctx.db.prepare('SELECT start_line, end_line FROM symbols').get() as any;
-    // Without enclosingRange, endLine = line
-    expect(sym.start_line).toBe(0);
-    expect(sym.end_line).toBe(0);
-
-    ctx.db.close();
-  });
-
-  it('uses the SCIP package descriptor when source text has no import syntax', async () => {
-    const stage = new ScipIndexerStage();
-    const sourceCache = new Map<string, string>();
-    // Source has no recognizable import statement; SCIP still marks an import.
-    writeSource('src/noimport.ts', 'console.log("no imports");\n', sourceCache);
-
-    const buf = buildScipIndexBuffer([{
-      relativePath: 'src/noimport.ts',
-      language: 'typescript',
-      occurrences: [
+  it('persists package import metadata and deduplicates duplicate imports', async () => {
+    const helperSymbol = 'scip-typescript npm test-pkg 1.0.0 src/helper.ts/helper().';
+    const ctx = await runScipBuild(
+      {
+        'src/helper.ts': 'export function helper() { return 1; }\n',
+        'src/app.ts': 'import { helper } from "./helper";\nconsole.log(helper());\n',
+      },
+      [
         {
-          range: [0, 0, 7],
-          symbol: 'scip-typescript npm @types/node 20.0.0 console.',
-          symbolRoles: SymbolRole.Import,
+          relativePath: 'src/helper.ts', language: 'typescript',
+          occurrences: [{ range: [0, 16, 22], symbol: helperSymbol, symbolRoles: SymbolRole.Definition }],
+          symbols: [{ symbol: helperSymbol, displayName: 'helper' }],
+        },
+        {
+          relativePath: 'src/app.ts', language: 'typescript',
+          occurrences: [
+            { range: [0, 9, 15], symbol: helperSymbol, symbolRoles: SymbolRole.Import },
+            { range: [0, 9, 15], symbol: helperSymbol, symbolRoles: SymbolRole.Import },
+            { range: [1, 0, 7], symbol: 'scip-typescript npm @types/node 20.0.0 console.', symbolRoles: SymbolRole.Import },
+          ],
+          symbols: [],
         },
       ],
-      symbols: [],
-    }]);
-
-    loadScipIndexesMock.mockResolvedValue([buf]);
-    const ctx = makeMinimalContext({ scip: { enabled: true } as any, sourceCache });
-    await stage.execute(ctx, 'build');
-
-    const imports = ctx.db.prepare('SELECT raw_import FROM file_imports').all() as any[];
-    expect(imports.length).toBeGreaterThanOrEqual(1);
-    // SCIP package metadata supplies the persisted import name.
-    expect(imports[0].raw_import).toBeTruthy();
-
-    ctx.db.close();
-  });
-
-  it('seenImports upgrade - updates resolved_id on duplicate import', async () => {
-    const stage = new ScipIndexerStage();
-    const sourceCache = new Map<string, string>();
-    writeSource('src/helper.ts', 'export function helper() { return 1; }\n', sourceCache);
-    writeSource('src/app.ts', 'import { helper } from "./helper";\nimport { helper } from "./helper";\nconsole.log(helper());\n', sourceCache);
-
-    const helperSymbol = 'scip-typescript npm test-pkg 1.0.0 src/helper.ts/helper().';
-
-    const buf = buildScipIndexBuffer([
-      {
-        relativePath: 'src/helper.ts',
-        language: 'typescript',
-        occurrences: [{
-          range: [0, 16, 22],
-          symbol: helperSymbol,
-          symbolRoles: SymbolRole.Definition,
-        }],
-        symbols: [{
-          symbol: helperSymbol,
-          displayName: 'helper',
-        }],
-      },
-      {
-        relativePath: 'src/app.ts',
-        language: 'typescript',
-        occurrences: [
-          {
-            range: [0, 9, 15],
-            symbol: helperSymbol,
-            symbolRoles: SymbolRole.Import,
-          },
-          {
-            range: [1, 9, 15],
-            symbol: helperSymbol,
-            symbolRoles: SymbolRole.Import,
-          },
-        ],
-        symbols: [],
-      },
-    ]);
-
-    loadScipIndexesMock.mockResolvedValue([buf]);
-    const ctx = makeMinimalContext({ scip: { enabled: true } as any, sourceCache });
-    await stage.execute(ctx, 'build');
-
+    );
     const imports = ctx.db.prepare(
       `SELECT raw_import, resolved_id FROM file_imports WHERE file_id = (SELECT id FROM files WHERE path LIKE '%app.ts')`,
-    ).all() as any[];
-    // Should have only one import row (deduped)
-    expect(imports.length).toBe(1);
-
-    ctx.db.close();
+    ).all() as Array<{ raw_import: string; resolved_id: number | null }>;
+    expect(imports).toHaveLength(2);
+    expect(imports.every((i) => i.raw_import.length > 0)).toBe(true);
   });
 
-  it('relationship disambiguation: extends when target is a class', async () => {
-    const stage = new ScipIndexerStage();
-    const sourceCache = new Map<string, string>();
-    writeSource('src/extend.ts', 'class Base {}\nclass Child extends Base {}\n', sourceCache);
-
-    const baseSymbol = 'scip-typescript npm test-pkg 1.0.0 src/extend.ts/Base#';
-    const childSymbol = 'scip-typescript npm test-pkg 1.0.0 src/extend.ts/Child#';
-
-    const buf = buildScipIndexBuffer([{
-      relativePath: 'src/extend.ts',
-      language: 'typescript',
-      occurrences: [
-        { range: [0, 6, 10], symbol: baseSymbol, symbolRoles: SymbolRole.Definition, enclosingRange: [0, 0, 0, 13] },
-        { range: [1, 6, 11], symbol: childSymbol, symbolRoles: SymbolRole.Definition, enclosingRange: [1, 0, 1, 28] },
-      ],
-      symbols: [
-        { symbol: baseSymbol, documentation: ['class Base'], displayName: 'Base' },
-        {
-          symbol: childSymbol,
-          documentation: ['class Child'],
-          displayName: 'Child',
-          relationships: [{ symbol: baseSymbol, isImplementation: true }],
-        },
-      ],
-    }]);
-
-    loadScipIndexesMock.mockResolvedValue([buf]);
-    const ctx = makeMinimalContext({ scip: { enabled: true } as any, sourceCache });
-    await stage.execute(ctx, 'build');
-
-    const rels = ctx.db.prepare('SELECT relationship_type, target_symbol_name FROM symbol_relationships').all() as any[];
-    expect(rels.length).toBe(1);
-    expect(rels[0].relationship_type).toBe('extends');
-    expect(rels[0].target_symbol_name).toBe('Base');
-
-    ctx.db.close();
-  });
-
-  it('relationship disambiguation: type_definition relationship', async () => {
-    const stage = new ScipIndexerStage();
-    const sourceCache = new Map<string, string>();
-    writeSource('src/typedef.ts', 'type Alias = string;\nconst x: Alias = "hello";\n', sourceCache);
-
-    const aliasSymbol = 'scip-typescript npm test-pkg 1.0.0 src/typedef.ts/Alias#';
-    const xSymbol = 'scip-typescript npm test-pkg 1.0.0 src/typedef.ts/x.';
-
-    const buf = buildScipIndexBuffer([{
-      relativePath: 'src/typedef.ts',
-      language: 'typescript',
-      occurrences: [
-        { range: [0, 5, 10], symbol: aliasSymbol, symbolRoles: SymbolRole.Definition },
-        { range: [1, 6, 7], symbol: xSymbol, symbolRoles: SymbolRole.Definition },
-      ],
-      symbols: [
-        { symbol: aliasSymbol, documentation: ['type Alias'], displayName: 'Alias' },
-        {
-          symbol: xSymbol,
-          documentation: ['const x: Alias'],
-          displayName: 'x',
-          relationships: [{ symbol: aliasSymbol, isTypeDefinition: true }],
-        },
-      ],
-    }]);
-
-    loadScipIndexesMock.mockResolvedValue([buf]);
-    const ctx = makeMinimalContext({ scip: { enabled: true } as any, sourceCache });
-    await stage.execute(ctx, 'build');
-
-    const rels = ctx.db.prepare('SELECT relationship_type FROM symbol_relationships').all() as any[];
-    expect(rels.length).toBe(1);
-    expect(rels[0].relationship_type).toBe('type_definition');
-
-    ctx.db.close();
-  });
-
-  it('relationship: defines relationship', async () => {
-    const stage = new ScipIndexerStage();
-    const sourceCache = new Map<string, string>();
-    writeSource('src/defines.ts', 'module MyModule {}\n', sourceCache);
-
-    const modSymbol = 'scip-typescript npm test-pkg 1.0.0 src/defines.ts/MyModule.';
-    const childSymbol = 'scip-typescript npm test-pkg 1.0.0 src/defines.ts/MyModule.inner.';
-
-    const buf = buildScipIndexBuffer([{
-      relativePath: 'src/defines.ts',
-      language: 'typescript',
-      occurrences: [
-        { range: [0, 7, 15], symbol: modSymbol, symbolRoles: SymbolRole.Definition },
-        { range: [0, 7, 15], symbol: childSymbol, symbolRoles: SymbolRole.Definition },
-      ],
-      symbols: [
-        { symbol: modSymbol, documentation: ['module MyModule'], displayName: 'MyModule' },
-        {
-          symbol: childSymbol,
-          documentation: ['const inner'],
-          displayName: 'inner',
-          relationships: [{ symbol: modSymbol, isDefinition: true }],
-        },
-      ],
-    }]);
-
-    loadScipIndexesMock.mockResolvedValue([buf]);
-    const ctx = makeMinimalContext({ scip: { enabled: true } as any, sourceCache });
-    await stage.execute(ctx, 'build');
-
-    const rels = ctx.db.prepare('SELECT relationship_type FROM symbol_relationships').all() as any[];
-    expect(rels.length).toBe(1);
-    expect(rels[0].relationship_type).toBe('defines');
-
-    ctx.db.close();
-  });
-
-  it('relationship with resolved target updates target_symbol_id', async () => {
-    const stage = new ScipIndexerStage();
-    const sourceCache = new Map<string, string>();
-    writeSource('src/resolve_target.ts', 'interface I {}\nclass C implements I {}\n', sourceCache);
-
-    const iSymbol = 'scip-typescript npm test-pkg 1.0.0 src/resolve_target.ts/I#';
-    const cSymbol = 'scip-typescript npm test-pkg 1.0.0 src/resolve_target.ts/C#';
-
-    const buf = buildScipIndexBuffer([{
-      relativePath: 'src/resolve_target.ts',
-      language: 'typescript',
-      occurrences: [
-        { range: [0, 10, 11], symbol: iSymbol, symbolRoles: SymbolRole.Definition, enclosingRange: [0, 0, 0, 14] },
-        { range: [1, 6, 7], symbol: cSymbol, symbolRoles: SymbolRole.Definition, enclosingRange: [1, 0, 1, 23] },
-      ],
-      symbols: [
-        { symbol: iSymbol, documentation: ['interface I'], displayName: 'I' },
-        {
-          symbol: cSymbol,
-          documentation: ['class C'],
-          displayName: 'C',
-          relationships: [{ symbol: iSymbol, isImplementation: true }],
-        },
-      ],
-    }]);
-
-    loadScipIndexesMock.mockResolvedValue([buf]);
-    const ctx = makeMinimalContext({ scip: { enabled: true } as any, sourceCache });
-    await stage.execute(ctx, 'build');
-
-    const rels = ctx.db.prepare(
-      'SELECT target_symbol_id, resolution_method FROM symbol_relationships',
-    ).all() as any[];
-    expect(rels.length).toBe(1);
-    // target_symbol_id should be resolved since both symbols are in the same file
-    expect(rels[0].target_symbol_id).toBeTruthy();
-    expect(rels[0].resolution_method).toBe('scip_definition');
-
-    ctx.db.close();
+  it.each<[string, string, string, string, string, { isImplementation?: boolean; isTypeDefinition?: boolean; isDefinition?: boolean }, string]>([
+    ['extends (class target)', 'class Base {}\nclass Child extends Base {}\n', 'scip-typescript npm test-pkg 1.0.0 src/r.ts/Base#', 'class Base', 'scip-typescript npm test-pkg 1.0.0 src/r.ts/Child#', { isImplementation: true }, 'extends'],
+    ['implements (interface target)', 'interface I {}\nclass C implements I {}\n', 'scip-typescript npm test-pkg 1.0.0 src/r.ts/I#', 'interface I', 'scip-typescript npm test-pkg 1.0.0 src/r.ts/C#', { isImplementation: true }, 'implements'],
+    ['type_definition', 'type Alias = string;\nconst x: Alias = "a";\n', 'scip-typescript npm test-pkg 1.0.0 src/r.ts/Alias#', 'type Alias', 'scip-typescript npm test-pkg 1.0.0 src/r.ts/x.', { isTypeDefinition: true }, 'type_definition'],
+    ['defines', 'module M {}\n', 'scip-typescript npm test-pkg 1.0.0 src/r.ts/M.', 'module M', 'scip-typescript npm test-pkg 1.0.0 src/r.ts/M.inner.', { isDefinition: true }, 'defines'],
+  ])('classifies relationship: %s', async (_label, source, targetSym, targetDoc, sourceSym, relFlags, expectedType) => {
+    const ctx = await runScipBuild(
+      { 'src/r.ts': source },
+      [{
+        relativePath: 'src/r.ts',
+        language: 'typescript',
+        occurrences: [
+          { range: [0, 6, 10], symbol: targetSym, symbolRoles: SymbolRole.Definition },
+          { range: [1, 6, 11], symbol: sourceSym, symbolRoles: SymbolRole.Definition },
+        ],
+        symbols: [
+          { symbol: targetSym, documentation: [targetDoc], displayName: 'Target' },
+          { symbol: sourceSym, documentation: ['class Src'], displayName: 'Src', relationships: [{ symbol: targetSym, ...relFlags }] },
+        ],
+      }],
+    );
+    const rels = ctx.db.prepare('SELECT relationship_type, target_symbol_id, resolution_method FROM symbol_relationships').all() as Array<{
+      relationship_type: string; target_symbol_id: number | null; resolution_method: string;
+    }>;
+    expect(rels).toHaveLength(1);
+    expect(rels[0]!.relationship_type).toBe(expectedType);
+    if (expectedType === 'implements') {
+      expect(rels[0]!.target_symbol_id).toBeTruthy();
+      expect(rels[0]!.resolution_method).toBe('scip_definition');
+    }
   });
 });
 
 describe('ScipIndexerStage - inline ref additional branches', () => {
-  it('inserts external call refs', async () => {
-    const stage = new ScipIndexerStage();
-    const sourceCache = new Map<string, string>();
+  it('handles external calls, type refs, receiver calls, top-level no-caller skips, and term skips', async () => {
+    const fooSym = 'scip-typescript npm test-pkg 1.0.0 src/all.ts/Foo#';
+    const barSym = 'scip-typescript npm test-pkg 1.0.0 src/all.ts/Foo#bar().';
+    const callerSym = 'scip-typescript npm test-pkg 1.0.0 src/all.ts/caller().';
+    const valSym = 'scip-typescript npm test-pkg 1.0.0 src/all.ts/val.';
+    const extLogSym = 'scip-typescript npm @types/node 20.0.0 console/log().';
 
-    const sourceCode = [
-      'function caller() {',
-      '  console.log("hello");',
-      '}',
-    ].join('\n');
-    writeSource('src/ext.ts', sourceCode, sourceCache);
+    const ctx = await runScipBuild(
+      {
+        'src/all.ts': 'class Foo { bar() {} }\nconst val = 1;\nfunction caller(x: Foo) { x.bar(); console.log(val); }\nconsole.log(0);\n',
+      },
+      [{
+        relativePath: 'src/all.ts',
+        language: 'typescript',
+        occurrences: [
+          { range: [0, 6, 9], symbol: fooSym, symbolRoles: SymbolRole.Definition, enclosingRange: [0, 0, 0, 22] },
+          { range: [0, 12, 15], symbol: barSym, symbolRoles: SymbolRole.Definition, enclosingRange: [0, 12, 0, 20] },
+          { range: [1, 6, 9], symbol: valSym, symbolRoles: SymbolRole.Definition },
+          { range: [2, 9, 15], symbol: callerSym, symbolRoles: SymbolRole.Definition, enclosingRange: [2, 0, 2, 54] },
+          { range: [2, 19, 22], symbol: fooSym, symbolRoles: 0 },
+          { range: [2, 28, 31], symbol: barSym, symbolRoles: 0 },
+          { range: [2, 43, 46], symbol: extLogSym, symbolRoles: 0 },
+          { range: [2, 47, 50], symbol: valSym, symbolRoles: 0 },
+          { range: [3, 8, 11], symbol: extLogSym, symbolRoles: 0 },
+        ],
+        symbols: [
+          { symbol: fooSym, documentation: ['class Foo'], displayName: 'Foo' },
+          { symbol: barSym, documentation: ['method bar(): void'], displayName: 'bar' },
+          { symbol: valSym, documentation: ['const val: number'], displayName: 'val' },
+          { symbol: callerSym, documentation: ['function caller(x: Foo): void'], displayName: 'caller' },
+        ],
+      }],
+    );
 
-    const callerSymbol = 'scip-typescript npm test-pkg 1.0.0 src/ext.ts/caller().';
-    const consoleLogSymbol = 'scip-typescript npm @types/node 20.0.0 console/log().';
-
-    const buf = buildScipIndexBuffer([{
-      relativePath: 'src/ext.ts',
-      language: 'typescript',
-      occurrences: [
-        {
-          range: [0, 9, 15],
-          symbol: callerSymbol,
-          symbolRoles: SymbolRole.Definition,
-          enclosingRange: [0, 0, 2, 1],
-        },
-        {
-          range: [1, 10, 13],
-          symbol: consoleLogSymbol,
-          symbolRoles: 0,
-        },
-      ],
-      symbols: [
-        { symbol: callerSymbol, documentation: ['function caller(): void'], displayName: 'caller' },
-      ],
-    }]);
-
-    loadScipIndexesMock.mockResolvedValue([buf]);
-    const ctx = makeMinimalContext({ scip: { enabled: true } as any, sourceCache });
-    await stage.execute(ctx, 'build');
-
-    const refs = ctx.db.prepare('SELECT resolution_method, callee_name FROM symbol_refs').all() as any[];
-    const extRef = refs.find((r: any) => r.resolution_method === 'external_definition');
-    expect(extRef).toBeDefined();
-
-    ctx.db.close();
-  });
-
-  it('handles type ref insertion with method-call classification', async () => {
-    const stage = new ScipIndexerStage();
-    const sourceCache = new Map<string, string>();
-
-    const sourceCode = [
-      'class MyType {}',
-      'function use(x: MyType) {',
-      '  const y: MyType = x;',
-      '  return y;',
-      '}',
-    ].join('\n');
-    writeSource('src/typeref2.ts', sourceCode, sourceCache);
-
-    const typeSymbol = 'scip-typescript npm test-pkg 1.0.0 src/typeref2.ts/MyType#';
-    const funcSymbol = 'scip-typescript npm test-pkg 1.0.0 src/typeref2.ts/use().';
-
-    const buf = buildScipIndexBuffer([{
-      relativePath: 'src/typeref2.ts',
-      language: 'typescript',
-      occurrences: [
-        { range: [0, 6, 12], symbol: typeSymbol, symbolRoles: SymbolRole.Definition, enclosingRange: [0, 0, 0, 15] },
-        { range: [1, 9, 12], symbol: funcSymbol, symbolRoles: SymbolRole.Definition, enclosingRange: [1, 0, 4, 1] },
-        // Type reference occurrence (not a definition)
-        { range: [2, 12, 18], symbol: typeSymbol, symbolRoles: 0 },
-      ],
-      symbols: [
-        { symbol: typeSymbol, documentation: ['class MyType'], displayName: 'MyType' },
-        { symbol: funcSymbol, documentation: ['function use(x: MyType): MyType'], displayName: 'use' },
-      ],
-    }]);
-
-    loadScipIndexesMock.mockResolvedValue([buf]);
-    const ctx = makeMinimalContext({ scip: { enabled: true } as any, sourceCache });
-    await stage.execute(ctx, 'build');
-
-    const typeRefs = ctx.db.prepare('SELECT type_name, ref_kind FROM type_refs').all() as any[];
-    expect(typeRefs.length).toBeGreaterThanOrEqual(1);
-
-    ctx.db.close();
-  });
-
-  it('handles call ref with receiver name', async () => {
-    const stage = new ScipIndexerStage();
-    const sourceCache = new Map<string, string>();
-
-    const sourceCode = [
-      'class Foo {',
-      '  bar() { return 1; }',
-      '}',
-      'function caller() {',
-      '  const f = new Foo();',
-      '  f.bar();',
-      '}',
-    ].join('\n');
-    writeSource('src/receiver.ts', sourceCode, sourceCache);
-
-    const fooSymbol = 'scip-typescript npm test-pkg 1.0.0 src/receiver.ts/Foo#';
-    const barSymbol = 'scip-typescript npm test-pkg 1.0.0 src/receiver.ts/Foo#bar().';
-    const callerSymbol = 'scip-typescript npm test-pkg 1.0.0 src/receiver.ts/caller().';
-
-    const buf = buildScipIndexBuffer([{
-      relativePath: 'src/receiver.ts',
-      language: 'typescript',
-      occurrences: [
-        { range: [0, 6, 9], symbol: fooSymbol, symbolRoles: SymbolRole.Definition, enclosingRange: [0, 0, 2, 1] },
-        { range: [1, 2, 5], symbol: barSymbol, symbolRoles: SymbolRole.Definition, enclosingRange: [1, 2, 1, 22] },
-        { range: [3, 9, 15], symbol: callerSymbol, symbolRoles: SymbolRole.Definition, enclosingRange: [3, 0, 6, 1] },
-        // Reference to bar() inside caller
-        { range: [5, 4, 7], symbol: barSymbol, symbolRoles: 0 },
-      ],
-      symbols: [
-        { symbol: fooSymbol, documentation: ['class Foo'], displayName: 'Foo' },
-        { symbol: barSymbol, documentation: ['method bar(): number'], displayName: 'bar' },
-        { symbol: callerSymbol, documentation: ['function caller(): void'], displayName: 'caller' },
-      ],
-    }]);
-
-    loadScipIndexesMock.mockResolvedValue([buf]);
-    const ctx = makeMinimalContext({ scip: { enabled: true } as any, sourceCache });
-    await stage.execute(ctx, 'build');
-
-    const refs = ctx.db.prepare('SELECT callee_name FROM symbol_refs').all() as any[];
-    expect(refs.length).toBeGreaterThanOrEqual(1);
-
-    ctx.db.close();
-  });
-
-  it('skips refs with no containing symbol (refsNoCaller)', async () => {
-    const stage = new ScipIndexerStage();
-    const sourceCache = new Map<string, string>();
-
-    // A single line top-level file — calls at top level have no enclosing function
-    const sourceCode = 'console.log("top");\n';
-    writeSource('src/toplevel.ts', sourceCode, sourceCache);
-
-    const logSymbol = 'scip-typescript npm @types/node 20.0.0 console/log().';
-
-    const buf = buildScipIndexBuffer([{
-      relativePath: 'src/toplevel.ts',
-      language: 'typescript',
-      occurrences: [
-        // No definitions — just a reference at top level
-        { range: [0, 8, 11], symbol: logSymbol, symbolRoles: 0 },
-      ],
-      symbols: [],
-    }]);
-
-    loadScipIndexesMock.mockResolvedValue([buf]);
-    const ctx = makeMinimalContext({ scip: { enabled: true } as any, sourceCache });
-    await stage.execute(ctx, 'build');
-
-    // Should complete without errors — ref is skipped because no caller
-    const refs = ctx.db.prepare('SELECT * FROM symbol_refs').all() as any[];
-    expect(refs.length).toBe(0);
-
-    ctx.db.close();
-  });
-
-  it('handles skip refKind with isCallExpression fallback', async () => {
-    const stage = new ScipIndexerStage();
-    const sourceCache = new Map<string, string>();
-
-    const sourceCode = [
-      'const myFn = () => 42;',
-      'function caller() {',
-      '  return myFn();',
-      '}',
-    ].join('\n');
-    writeSource('src/arrowcall.ts', sourceCode, sourceCache);
-
-    const myFnSymbol = 'scip-typescript npm test-pkg 1.0.0 src/arrowcall.ts/myFn.';
-    const callerSymbol = 'scip-typescript npm test-pkg 1.0.0 src/arrowcall.ts/caller().';
-
-    const buf = buildScipIndexBuffer([{
-      relativePath: 'src/arrowcall.ts',
-      language: 'typescript',
-      occurrences: [
-        { range: [0, 6, 10], symbol: myFnSymbol, symbolRoles: SymbolRole.Definition },
-        { range: [1, 9, 15], symbol: callerSymbol, symbolRoles: SymbolRole.Definition, enclosingRange: [1, 0, 3, 1] },
-        // Reference to myFn (term-value symbol ending in '.') — triggers 'skip' refKind
-        { range: [2, 9, 13], symbol: myFnSymbol, symbolRoles: 0 },
-      ],
-      symbols: [
-        { symbol: myFnSymbol, documentation: ['const myFn: () => number'], displayName: 'myFn' },
-        { symbol: callerSymbol, documentation: ['function caller(): number'], displayName: 'caller' },
-      ],
-    }]);
-
-    loadScipIndexesMock.mockResolvedValue([buf]);
-    const ctx = makeMinimalContext({ scip: { enabled: true } as any, sourceCache });
-    await stage.execute(ctx, 'build');
-
-    // The key thing is no crash and correct processing
-    ctx.db.close();
-  });
-
-  it('skips non-call term refs', async () => {
-    const stage = new ScipIndexerStage();
-    const sourceCache = new Map<string, string>();
-
-    const sourceCode = [
-      'const x = 42;',
-      'function fn() {',
-      '  return x;',  // just a read, not a call
-      '}',
-    ].join('\n');
-    writeSource('src/nonref.ts', sourceCode, sourceCache);
-
-    const xSymbol = 'scip-typescript npm test-pkg 1.0.0 src/nonref.ts/x.';
-    const fnSymbol = 'scip-typescript npm test-pkg 1.0.0 src/nonref.ts/fn().';
-
-    const buf = buildScipIndexBuffer([{
-      relativePath: 'src/nonref.ts',
-      language: 'typescript',
-      occurrences: [
-        { range: [0, 6, 7], symbol: xSymbol, symbolRoles: SymbolRole.Definition },
-        { range: [1, 9, 11], symbol: fnSymbol, symbolRoles: SymbolRole.Definition, enclosingRange: [1, 0, 3, 1] },
-        // Reference to x (term-value, ends in '.') — not a call → should be skipped
-        { range: [2, 9, 10], symbol: xSymbol, symbolRoles: 0 },
-      ],
-      symbols: [
-        { symbol: xSymbol, documentation: ['const x: number'], displayName: 'x' },
-        { symbol: fnSymbol, documentation: ['function fn(): number'], displayName: 'fn' },
-      ],
-    }]);
-
-    loadScipIndexesMock.mockResolvedValue([buf]);
-    const ctx = makeMinimalContext({ scip: { enabled: true } as any, sourceCache });
-    await stage.execute(ctx, 'build');
-
-    // x is just read, not called, so no call ref
-    ctx.db.close();
+    const callRefs = ctx.db.prepare('SELECT callee_name, resolution_method FROM symbol_refs').all() as Array<{ callee_name: string; resolution_method: string }>;
+    expect(callRefs).toContainEqual(expect.objectContaining({ callee_name: 'bar', resolution_method: 'scip_definition' }));
+    expect(callRefs).toContainEqual(expect.objectContaining({ resolution_method: 'external_definition' }));
+    expect(callRefs.some((r) => r.callee_name === 'val')).toBe(false);
+    expect(callRefs).toHaveLength(2);
+    const typeRefs = ctx.db.prepare('SELECT type_name FROM type_refs').all() as Array<{ type_name: string }>;
+    expect(typeRefs).toContainEqual({ type_name: 'Foo' });
   });
 });
 
 // ── Forward-declaration → definition directionality ─────────────────────────
 
 describe('ScipIndexerStage - forward declaration directionality', () => {
-  it('header forward declaration definition_path points to implementation file', async () => {
-    const stage = new ScipIndexerStage();
-    const sourceCache = new Map<string, string>();
+  it.each([
+    ['header before impl', false],
+    ['impl before header', true],
+  ])('resolves forward declarations and calls to implementation (%s)', async (_label, implFirst) => {
+    const funcSym = 'scip-clang pkg include/buf.h/buffer_create().';
+    const runSym = 'scip-clang pkg src/main.c/run().';
+    const headerDoc: DocumentInit = {
+      relativePath: 'include/buf.h', language: 'c',
+      occurrences: [{ range: [0, 4, 17], symbol: funcSym, symbolRoles: SymbolRole.Definition | SymbolRole.ForwardDefinition, enclosingRange: [0, 0, 0, 31] }],
+      symbols: [{ symbol: funcSym, documentation: ['int buffer_create(int capacity)'], displayName: 'buffer_create' }],
+    };
+    const implDoc: DocumentInit = {
+      relativePath: 'src/buf.c', language: 'c',
+      occurrences: [{ range: [0, 4, 17], symbol: funcSym, symbolRoles: SymbolRole.Definition, enclosingRange: [0, 0, 2, 1] }],
+      symbols: [{ symbol: funcSym, documentation: ['int buffer_create(int capacity)'], displayName: 'buffer_create' }],
+    };
+    const callerDoc: DocumentInit = {
+      relativePath: 'src/main.c', language: 'c',
+      occurrences: [
+        { range: [0, 5, 8], symbol: runSym, symbolRoles: SymbolRole.Definition, enclosingRange: [0, 0, 0, 35] },
+        { range: [0, 17, 30], symbol: funcSym, symbolRoles: 0 },
+      ],
+      symbols: [{ symbol: runSym, documentation: ['void run(void)'], displayName: 'run' }],
+    };
 
-    // Header with a forward declaration
-    const headerSource = [
-      '/* Public API */',
-      'int buffer_create(int capacity);',
-    ].join('\n');
-    writeSource('lib/buffer.h', headerSource, sourceCache);
-
-    // Implementation file with the real definition
-    const implSource = [
-      '#include "buffer.h"',
-      'int buffer_create(int capacity) {',
-      '  return capacity > 0 ? 1 : 0;',
-      '}',
-    ].join('\n');
-    writeSource('lib/buffer.c', implSource, sourceCache);
-
-    // Caller that references buffer_create
-    const callerSource = [
-      '#include "buffer.h"',
-      'void run() {',
-      '  buffer_create(42);',
-      '}',
-    ].join('\n');
-    writeSource('src/main.c', callerSource, sourceCache);
-
-    const funcSymbol = 'scip-clang pkg lib/buffer.h/buffer_create().';
-    const runSymbol = 'scip-clang pkg src/main.c/run().';
-
-    // SCIP index: header has ForwardDefinition, impl has Definition
-    const buf = buildScipIndexBuffer([
+    const ctx = await runScipBuild(
       {
-        relativePath: 'lib/buffer.h',
-        language: 'c',
-        occurrences: [
-          {
-            range: [1, 4, 17],
-            symbol: funcSymbol,
-            symbolRoles: SymbolRole.Definition | SymbolRole.ForwardDefinition,
-            enclosingRange: [1, 0, 1, 31],
-          },
-        ],
-        symbols: [
-          {
-            symbol: funcSymbol,
-            documentation: ['int buffer_create(int capacity)'],
-            displayName: 'buffer_create',
-          },
-        ],
+        'include/buf.h': 'int buffer_create(int capacity);\n',
+        'src/buf.c': 'int buffer_create(int capacity) {\n  return capacity > 0;\n}\n',
+        'src/main.c': 'void run(void) { buffer_create(42); }\n',
       },
-      {
-        relativePath: 'lib/buffer.c',
-        language: 'c',
-        occurrences: [
-          {
-            range: [1, 4, 17],
-            symbol: funcSymbol,
-            symbolRoles: SymbolRole.Definition,
-            enclosingRange: [1, 0, 3, 1],
-          },
-        ],
-        symbols: [
-          {
-            symbol: funcSymbol,
-            documentation: ['int buffer_create(int capacity)'],
-            displayName: 'buffer_create',
-          },
-        ],
-      },
-      {
-        relativePath: 'src/main.c',
-        language: 'c',
-        occurrences: [
-          {
-            range: [1, 5, 8],
-            symbol: runSymbol,
-            symbolRoles: SymbolRole.Definition,
-            enclosingRange: [1, 0, 3, 1],
-          },
-          {
-            range: [2, 2, 15],
-            symbol: funcSymbol,
-            symbolRoles: 0, // reference
-          },
-        ],
-        symbols: [
-          {
-            symbol: runSymbol,
-            documentation: ['void run()'],
-            displayName: 'run',
-          },
-        ],
-      },
-    ]);
+      implFirst ? [implDoc, headerDoc, callerDoc] : [headerDoc, implDoc, callerDoc],
+    );
 
-    loadScipIndexesMock.mockResolvedValue([buf]);
-    const ctx = makeMinimalContext({
-      scip: { enabled: true } as any,
-      sourceCache,
-    });
-    await stage.execute(ctx, 'build');
-
-    const implAbsPath = path.resolve(tmpDir, 'lib/buffer.c');
-    const headerAbsPath = path.resolve(tmpDir, 'lib/buffer.h');
-
-    // Both header and implementation get symbol rows
+    const implAbs = path.resolve(tmpDir, 'src/buf.c');
     const symbols = ctx.db.prepare(
-      "SELECT s.name, s.definition_path, f.path as file_path FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.name = 'buffer_create' ORDER BY f.path",
-    ).all() as any[];
-    expect(symbols.length).toBe(2);
-
-    // Header declaration's definition_path should point to the IMPLEMENTATION
-    const headerSym = symbols.find((s: any) => s.file_path === headerAbsPath);
-    expect(headerSym).toBeDefined();
-    expect(headerSym.definition_path).toBe(implAbsPath);
-
-    // Implementation's definition_path should point to itself
-    const implSym = symbols.find((s: any) => s.file_path === implAbsPath);
-    expect(implSym).toBeDefined();
-    expect(implSym.definition_path).toBe(implAbsPath);
-
-    // Refs to buffer_create should resolve to the implementation, not the header
-    const refs = ctx.db.prepare(
-      "SELECT definition_path FROM symbol_refs WHERE callee_name = 'buffer_create'",
-    ).all() as any[];
-    expect(refs.length).toBeGreaterThanOrEqual(1);
-    for (const ref of refs) {
-      expect(ref.definition_path).toBe(implAbsPath);
-    }
-    const resolvedCallee = ctx.db.prepare(
-      `SELECT f.path
-         FROM symbol_refs sr
-         JOIN symbols callee ON callee.id = sr.callee_id
-         JOIN files f ON f.id = callee.file_id
-        WHERE sr.callee_name = 'buffer_create'`,
-    ).get() as { path: string };
-    expect(resolvedCallee.path).toBe(implAbsPath);
-
-    ctx.db.close();
-  });
-
-  it('works regardless of document order (impl processed before header)', async () => {
-    const stage = new ScipIndexerStage();
-    const sourceCache = new Map<string, string>();
-
-    const headerSource = 'void decompress(void* dst, const void* src);';
-    writeSource('include/codec.h', headerSource, sourceCache);
-
-    const implSource = [
-      'void decompress(void* dst, const void* src) {',
-      '  /* implementation */',
-      '}',
-    ].join('\n');
-    writeSource('src/codec.c', implSource, sourceCache);
-
-    const callerSource = [
-      '#include "codec.h"',
-      'void run(void) { decompress(0, 0); }',
-    ].join('\n');
-    writeSource('src/main.c', callerSource, sourceCache);
-
-    const funcSymbol = 'scip-clang pkg include/codec.h/decompress().';
-    const runSymbol = 'scip-clang pkg src/main.c/run().';
-
-    // SCIP index: implementation FIRST, then header — tests that
-    // buildSymbolDefinitionMap correctly picks the real definition
-    // even when the forward declaration comes second.
-    const buf = buildScipIndexBuffer([
-      {
-        relativePath: 'src/codec.c',
-        language: 'c',
-        occurrences: [{
-          range: [0, 5, 15],
-          symbol: funcSymbol,
-          symbolRoles: SymbolRole.Definition,
-          enclosingRange: [0, 0, 2, 1],
-        }],
-        symbols: [{
-          symbol: funcSymbol,
-          documentation: ['void decompress(void* dst, const void* src)'],
-          displayName: 'decompress',
-        }],
-      },
-      {
-        relativePath: 'include/codec.h',
-        language: 'c',
-        occurrences: [{
-          range: [0, 5, 15],
-          symbol: funcSymbol,
-          symbolRoles: SymbolRole.Definition | SymbolRole.ForwardDefinition,
-          enclosingRange: [0, 0, 0, 45],
-        }],
-        symbols: [{
-          symbol: funcSymbol,
-          documentation: ['void decompress(void* dst, const void* src)'],
-          displayName: 'decompress',
-        }],
-      },
-      {
-        relativePath: 'src/main.c',
-        language: 'c',
-        occurrences: [
-          {
-            range: [1, 5, 8],
-            symbol: runSymbol,
-            symbolRoles: SymbolRole.Definition,
-            enclosingRange: [1, 0, 1, 37],
-          },
-          {
-            range: [1, 17, 27],
-            symbol: funcSymbol,
-            symbolRoles: 0,
-          },
-        ],
-        symbols: [{
-          symbol: runSymbol,
-          documentation: ['void run(void)'],
-          displayName: 'run',
-        }],
-      },
-    ]);
-
-    loadScipIndexesMock.mockResolvedValue([buf]);
-    const ctx = makeMinimalContext({
-      scip: { enabled: true } as any,
-      sourceCache,
-    });
-    await stage.execute(ctx, 'build');
-
-    const implAbsPath = path.resolve(tmpDir, 'src/codec.c');
-    const headerAbsPath = path.resolve(tmpDir, 'include/codec.h');
-
-    const symbols = ctx.db.prepare(
-      "SELECT s.definition_path, f.path as file_path FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.name = 'decompress'",
-    ).all() as any[];
-    expect(symbols.length).toBe(2);
-
-    const headerSym = symbols.find((s: any) => s.file_path === headerAbsPath);
-    expect(headerSym).toBeDefined();
-    expect(headerSym.definition_path).toBe(implAbsPath);
-
-    const implSym = symbols.find((s: any) => s.file_path === implAbsPath);
-    expect(implSym).toBeDefined();
-    expect(implSym.definition_path).toBe(implAbsPath);
+      "SELECT s.definition_path, f.path as file_path FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.name = 'buffer_create'",
+    ).all() as Array<{ definition_path: string; file_path: string }>;
+    expect(symbols).toHaveLength(2);
+    expect(symbols.every((s) => s.definition_path === implAbs)).toBe(true);
 
     const resolvedCallee = ctx.db.prepare(
-      `SELECT f.path
-         FROM symbol_refs sr
-         JOIN symbols callee ON callee.id = sr.callee_id
-         JOIN files f ON f.id = callee.file_id
-        WHERE sr.callee_name = 'decompress'`,
-    ).get() as { path: string };
-    expect(resolvedCallee.path).toBe(implAbsPath);
-
-    ctx.db.close();
+      `SELECT f.path, sr.definition_path FROM symbol_refs sr JOIN symbols callee ON callee.id = sr.callee_id JOIN files f ON f.id = callee.file_id WHERE sr.callee_name = 'buffer_create'`,
+    ).get() as { path: string; definition_path: string };
+    expect(resolvedCallee).toEqual({ path: implAbs, definition_path: implAbs });
   });
 
-  it('forward declaration without matching implementation retains self-referential definition_path', async () => {
-    const stage = new ScipIndexerStage();
-    const sourceCache = new Map<string, string>();
-
-    const headerSource = 'void unimplemented_func(void);';
-    writeSource('include/api.h', headerSource, sourceCache);
-
-    const funcSymbol = 'scip-clang pkg include/api.h/unimplemented_func().';
-
-    // Only a forward declaration, no implementation in the index
-    const buf = buildScipIndexBuffer([{
-      relativePath: 'include/api.h',
-      language: 'c',
-      occurrences: [{
-        range: [0, 5, 24],
-        symbol: funcSymbol,
-        symbolRoles: SymbolRole.Definition | SymbolRole.ForwardDefinition,
-        enclosingRange: [0, 0, 0, 30],
+  it('forward declaration without implementation retains self-referential definition_path', async () => {
+    const funcSym = 'scip-clang pkg include/api.h/unimplemented_func().';
+    const ctx = await runScipBuild(
+      { 'include/api.h': 'void unimplemented_func(void);\n' },
+      [{
+        relativePath: 'include/api.h', language: 'c',
+        occurrences: [{ range: [0, 5, 24], symbol: funcSym, symbolRoles: SymbolRole.Definition | SymbolRole.ForwardDefinition, enclosingRange: [0, 0, 0, 30] }],
+        symbols: [{ symbol: funcSym, documentation: ['void unimplemented_func(void)'], displayName: 'unimplemented_func' }],
       }],
-      symbols: [{
-        symbol: funcSymbol,
-        documentation: ['void unimplemented_func(void)'],
-        displayName: 'unimplemented_func',
-      }],
-    }]);
-
-    loadScipIndexesMock.mockResolvedValue([buf]);
-    const ctx = makeMinimalContext({
-      scip: { enabled: true } as any,
-      sourceCache,
-    });
-    await stage.execute(ctx, 'build');
-
-    const headerAbsPath = path.resolve(tmpDir, 'include/api.h');
-
-    const symbols = ctx.db.prepare(
-      "SELECT s.definition_path, f.path as file_path FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.name = 'unimplemented_func'",
-    ).all() as any[];
-    expect(symbols.length).toBe(1);
-    // No implementation exists, so definition_path stays self-referential
-    expect(symbols[0].definition_path).toBe(headerAbsPath);
-
-    ctx.db.close();
+    );
+    const sym = ctx.db.prepare("SELECT definition_path FROM symbols WHERE name = 'unimplemented_func'").get() as { definition_path: string };
+    expect(sym.definition_path).toBe(path.resolve(tmpDir, 'include/api.h'));
   });
 });
 
 // ── Macro name recovery ─────────────────────────────────────────────────────
 
 describe('ScipIndexerStage - macro name recovery', () => {
-  it('recovers real macro name from source #define directive', async () => {
-    const stage = new ScipIndexerStage();
-    const sourceCache = new Map<string, string>();
+  it('recovers real macro names from #define directives and uses them on call edges', async () => {
+    const header = ['#ifndef MY_HEADER_H', '#define MY_HEADER_H', '#define MAX_BUFFER_SIZE 1024', '#define SQUARE(x) ((x) * (x))', '#endif'].join('\n');
+    const cSrc = ['#define CHECK(value) ((value) != 0)', 'int run(void) {', '  return CHECK(1);', '}'].join('\n');
+    const guardSym = 'cxx . . $ `include/config.h:2:9`!';
+    const maxBufSym = 'cxx . . $ `include/config.h:3:9`!';
+    const squareSym = 'cxx . . $ `include/config.h:4:9`!';
+    const checkSym = 'cxx . . $ `src/check.c:1:9`!';
+    const runSym = 'cxx . . $ run(1234567890abcdef).';
 
-    const headerSource = [
-      '#ifndef MY_HEADER_H',
-      '#define MY_HEADER_H',
-      '',
-      '#define MAX_BUFFER_SIZE 1024',
-      '#define VERSION_MAJOR   2',
-      '#define SQUARE(x) ((x) * (x))',
-      '',
-      '#endif',
-    ].join('\n');
-    writeSource('include/config.h', headerSource, sourceCache);
-
-    // scip-clang emits location-based identifiers for macros
-    const guardSymbol = 'cxx . . $ `include/config.h:2:9`!';
-    const maxBufSymbol = 'cxx . . $ `include/config.h:4:9`!';
-    const versionSymbol = 'cxx . . $ `include/config.h:5:9`!';
-    const squareSymbol = 'cxx . . $ `include/config.h:6:9`!';
-
-    const buf = buildScipIndexBuffer([{
-      relativePath: 'include/config.h',
-      language: 'c',
-      occurrences: [
-        { range: [1, 8, 19], symbol: guardSymbol, symbolRoles: SymbolRole.Definition },
-        { range: [3, 8, 23], symbol: maxBufSymbol, symbolRoles: SymbolRole.Definition },
-        { range: [4, 8, 21], symbol: versionSymbol, symbolRoles: SymbolRole.Definition },
-        { range: [5, 8, 14], symbol: squareSymbol, symbolRoles: SymbolRole.Definition },
+    const ctx = await runScipBuild(
+      { 'include/config.h': header, 'src/check.c': cSrc },
+      [
+        {
+          relativePath: 'include/config.h', language: 'c',
+          occurrences: [
+            { range: [1, 8, 19], symbol: guardSym, symbolRoles: SymbolRole.Definition },
+            { range: [2, 8, 23], symbol: maxBufSym, symbolRoles: SymbolRole.Definition },
+            { range: [3, 8, 14], symbol: squareSym, symbolRoles: SymbolRole.Definition },
+          ],
+          symbols: [
+            { symbol: guardSym, documentation: ['No documentation available.'] },
+            { symbol: maxBufSym, documentation: ['No documentation available.'] },
+            { symbol: squareSym, documentation: ['No documentation available.'] },
+          ],
+        },
+        {
+          relativePath: 'src/check.c', language: 'CPP',
+          occurrences: [
+            { range: [0, 8, 13], symbol: checkSym, symbolRoles: SymbolRole.Definition },
+            { range: [1, 4, 7], symbol: runSym, symbolRoles: SymbolRole.Definition },
+            { range: [2, 9, 14], symbol: checkSym, symbolRoles: 0, syntaxKind: 17 },
+          ],
+          symbols: [
+            { symbol: checkSym, documentation: ['No documentation available.'] },
+            { symbol: runSym, documentation: ['int run(void)'] },
+          ],
+        },
       ],
-      symbols: [
-        { symbol: guardSymbol, documentation: ['No documentation available.'] },
-        { symbol: maxBufSymbol, documentation: ['No documentation available.'] },
-        { symbol: versionSymbol, documentation: ['No documentation available.'] },
-        { symbol: squareSymbol, documentation: ['No documentation available.'] },
-      ],
-    }]);
+    );
 
-    loadScipIndexesMock.mockResolvedValue([buf]);
-    const ctx = makeMinimalContext({
-      scip: { enabled: true } as any,
-      sourceCache,
-    });
-    await stage.execute(ctx, 'build');
-
-    const symbols = ctx.db.prepare(
-      "SELECT name, kind FROM symbols WHERE kind = 'macro' ORDER BY start_line",
-    ).all() as any[];
-
-    const names = symbols.map((s: any) => s.name);
-    expect(names).toContain('MY_HEADER_H');
-    expect(names).toContain('MAX_BUFFER_SIZE');
-    expect(names).toContain('VERSION_MAJOR');
-    expect(names).toContain('SQUARE');
-
-    // Preserve their semantic kind for downstream migration planning.
-    for (const s of symbols) {
-      expect(s.kind).toBe('macro');
-    }
-
-    ctx.db.close();
-  });
-
-  it('uses the recovered macro name on resolved call edges', async () => {
-    const stage = new ScipIndexerStage();
-    const sourceCache = new Map<string, string>();
-    const source = [
-      '#define CHECK(value) ((value) != 0)',
-      'int run(void) {',
-      '  return CHECK(1);',
-      '}',
-    ].join('\n');
-    writeSource('src/check.c', source, sourceCache);
-
-    const macroSymbol = 'cxx . . $ `src/check.c:1:9`!';
-    const runSymbol = 'cxx . . $ run(1234567890abcdef).';
-    const buf = buildScipIndexBuffer([{
-      relativePath: 'src/check.c',
-      language: 'CPP',
-      occurrences: [
-        { range: [0, 8, 13], symbol: macroSymbol, symbolRoles: SymbolRole.Definition },
-        { range: [1, 4, 7], symbol: runSymbol, symbolRoles: SymbolRole.Definition },
-        { range: [2, 9, 14], symbol: macroSymbol, symbolRoles: 0, syntaxKind: 17 },
-      ],
-      symbols: [
-        { symbol: macroSymbol, documentation: ['No documentation available.'] },
-        { symbol: runSymbol, documentation: ['int run(void)'] },
-      ],
-    }]);
-
-    loadScipIndexesMock.mockResolvedValue([buf]);
-    const ctx = makeMinimalContext({ scip: { enabled: true } as any, sourceCache });
-    await stage.execute(ctx, 'build');
+    const macros = ctx.db.prepare("SELECT name, kind FROM symbols WHERE kind = 'macro'").all() as Array<{ name: string; kind: string }>;
+    expect(macros.map((m) => m.name)).toEqual(expect.arrayContaining(['MY_HEADER_H', 'MAX_BUFFER_SIZE', 'SQUARE', 'CHECK']));
 
     const ref = ctx.db.prepare(
       "SELECT sr.callee_name, sr.callee_id, s.name AS target_name FROM symbol_refs sr LEFT JOIN symbols s ON s.id = sr.callee_id WHERE sr.callee_name = 'CHECK'",
     ).get() as { callee_name: string; callee_id: number; target_name: string };
     expect(ref).toMatchObject({ callee_name: 'CHECK', target_name: 'CHECK' });
     expect(ref.callee_id).toBeGreaterThan(0);
-
-    ctx.db.close();
   });
 });

@@ -19,7 +19,7 @@ describe('DEFAULT_LSP_SERVER_REGISTRY', () => {
   });
 
   it('each entry has command and args', () => {
-    for (const [lang, cfg] of Object.entries(DEFAULT_LSP_SERVER_REGISTRY)) {
+    for (const [, cfg] of Object.entries(DEFAULT_LSP_SERVER_REGISTRY)) {
       expect(cfg).toHaveProperty('command');
       expect(cfg).toHaveProperty('args');
       expect(typeof cfg.command).toBe('string');

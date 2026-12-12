@@ -10,10 +10,10 @@
  * updates when a language server is available.
  */
 
-import { accessSync, constants, existsSync, realpathSync, statSync } from 'node:fs';
-import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
-import { homedir } from 'node:os';
+import { realpathSync, statSync } from 'node:fs';
+import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { getLoreBinDir, resolveExecutableOnPath } from '../executable-resolution.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -117,7 +117,7 @@ export function resolveScipIndexerRegistry(
   for (const [lang, cmd] of Object.entries(registry)) {
     let resolvedPath = resolveCache.get(cmd.command);
     if (resolvedPath === undefined) {
-      resolvedPath = resolveExecutableOnPath(cmd.command, env);
+      resolvedPath = resolveScipExecutablePath(cmd.command, env);
       resolveCache.set(cmd.command, resolvedPath);
     }
     resolved[lang] = {
@@ -132,12 +132,7 @@ export function resolveScipIndexerRegistry(
   return resolved;
 }
 
-// ─── PATH resolution (shared with LSP registry pattern) ──────────────────────
-
-/** Directory where Lore stores managed SCIP indexer binaries. */
-function getLoreBinDir(): string {
-  return join(homedir(), '.lore', 'bin');
-}
+// ─── PATH resolution ─────────────────────────────────────────────────────────
 
 export interface CollectHoistedBinDirsOptions {
   /** Starting directories to walk upward from. Defaults to Lore package root and process.cwd(). */
@@ -211,28 +206,6 @@ export function collectHoistedBinDirs(options: CollectHoistedBinDirsOptions = {}
 }
 
 /**
- * Resolve an npm-bundled binary (e.g. scip-typescript or scip-python shipped as
- * an npm dep) by searching Lore's own and hoisted ancestor `node_modules/.bin` dirs.
- */
-function resolveNpmBundledBinary(
-  command: string,
-  env: NodeJS.ProcessEnv = process.env,
-  hoistedBinDirs?: readonly string[],
-): string | null {
-  const extensions = process.platform === 'win32'
-    ? (env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';').filter((e) => e.length > 0)
-    : [''];
-  const dirs = hoistedBinDirs ?? collectHoistedBinDirs();
-  for (const dir of dirs) {
-    for (const ext of extensions) {
-      const candidate = join(dir, process.platform === 'win32' ? `${command}${ext}` : command);
-      if (isExecutable(candidate)) return candidate;
-    }
-  }
-  return null;
-}
-
-/**
  * Resolve a SCIP indexer executable across `~/.lore/bin`, hoisted
  * `node_modules/.bin` directories, and `env.PATH`.
  */
@@ -241,51 +214,6 @@ export function resolveScipExecutablePath(
   env: NodeJS.ProcessEnv = process.env,
   hoistedBinDirs?: readonly string[],
 ): string | null {
-  return resolveExecutableOnPath(command, env, hoistedBinDirs);
-}
-
-function resolveExecutableOnPath(
-  command: string,
-  env: NodeJS.ProcessEnv = process.env,
-  hoistedBinDirs?: readonly string[],
-): string | null {
-  if (!command.trim()) return null;
-
-  if (command.includes('/') || command.includes('\\') || isAbsolute(command)) {
-    return isExecutable(command) ? command : null;
-  }
-
-  // 1. Check Lore managed bin directory (~/.lore/bin/)
-  const loreBin = join(getLoreBinDir(), command);
-  if (isExecutable(loreBin)) return loreBin;
-
-  // 2. Check npm-bundled & hoisted ancestor binaries (node_modules/.bin/)
-  const npmBin = resolveNpmBundledBinary(command, env, hoistedBinDirs);
-  if (npmBin) return npmBin;
-
-  // 3. Check system PATH
-  const pathValue = env.PATH ?? '';
-  if (!pathValue) return null;
-
-  const pathEntries = pathValue.split(delimiter).filter((e) => e.length > 0);
-  const extensions = process.platform === 'win32'
-    ? (env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';').filter((e) => e.length > 0)
-    : [''];
-
-  for (const entry of pathEntries) {
-    for (const ext of extensions) {
-      const candidate = join(entry, process.platform === 'win32' ? `${command}${ext}` : command);
-      if (isExecutable(candidate)) return candidate;
-    }
-  }
-  return null;
-}
-
-function isExecutable(filePath: string): boolean {
-  try {
-    accessSync(filePath, process.platform === 'win32' ? constants.F_OK : constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
+  const extraDirs = [getLoreBinDir(), ...(hoistedBinDirs ?? collectHoistedBinDirs())];
+  return resolveExecutableOnPath(command, env, extraDirs);
 }

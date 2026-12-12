@@ -55,6 +55,32 @@ export function readRawLoreConfig(rootDir: string): RawLoreConfig | null {
 }
 
 /**
+ * Read and validate one named top-level section from `<rootDir>/.lore.config`.
+ * Returns `undefined` when the file or section is absent; throws a formatted
+ * error when the section fails schema validation.
+ */
+export function parseLoreConfigSection<T>(
+  rootDir: string,
+  sectionKey: string,
+  schema: z.ZodType<T>,
+  rawConfig?: RawLoreConfig | null,
+): T | undefined {
+  const parsedConfig = rawConfig !== undefined ? rawConfig : readRawLoreConfig(rootDir);
+  if (!parsedConfig || !Object.prototype.hasOwnProperty.call(parsedConfig, sectionKey)) {
+    return undefined;
+  }
+
+  const parsed = schema.safeParse(parsedConfig[sectionKey]);
+  if (!parsed.success) {
+    const issue = parsed.error.issues[0];
+    throw new Error(
+      `Invalid .lore.config ${sectionKey} settings: ${issue?.path.join('.') ?? sectionKey} ${issue?.message ?? 'invalid value'}`,
+    );
+  }
+  return parsed.data;
+}
+
+/**
  * Merge per-language command overrides only when the caller's explicit host
  * grant (`allowCustomCommands`) is true. When false, all untrusted command,
  * args, and cwd overrides are dropped.

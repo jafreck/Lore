@@ -41,13 +41,33 @@ export interface GeneralHealthInput {
   issues: IndexHealthIssue[];
 }
 
+const severity = (condition: boolean): 'warning' | 'error' => (condition ? 'error' : 'warning');
+
 export function evaluateGeneralHealth(input: GeneralHealthInput): void {
-  const {
-    policy, rows, selected, symbolLessRows, invalidSpanRows, pathDuplicates,
-    symbolDuplicates, internalUnresolved, provenance, freshness, rootDir, branch, issues,
-  } = input;
+  const { policy, selected, provenance, freshness, rootDir, branch, issues } = input;
   const strict = policy.profile !== 'standard';
-  const severity = (condition: boolean): 'warning' | 'error' => condition ? 'error' : 'warning';
+
+  evaluateCoreIntegrityIssues(input, strict);
+
+  const relevantLanguages = new Set(selected.map((row) => row.language));
+  const structuralRows = provenance.indexers.filter((row) =>
+    row.provider === 'scip' || row.provider === 'lsp' || row.provider === 'compdb');
+
+  evaluateNativeCompilerDiagnostics(policy, relevantLanguages, structuralRows, provenance, issues);
+  evaluateProviderAndProvenanceIssues(policy, relevantLanguages, structuralRows, provenance, issues);
+
+  if (policy.profile === 'migration-grade') {
+    evaluateMigrationGradeProvenance({ selected, provenance, rootDir, branch, issues });
+  }
+
+  evaluateFreshnessIssues(policy, freshness, strict, issues);
+}
+
+function evaluateCoreIntegrityIssues(input: GeneralHealthInput, strict: boolean): void {
+  const {
+    policy, rows, selected, symbolLessRows, invalidSpanRows,
+    pathDuplicates, symbolDuplicates, internalUnresolved, issues,
+  } = input;
 
   if (rows.length === 0) {
     issues.push({
@@ -120,10 +140,15 @@ export function evaluateGeneralHealth(input: GeneralHealthInput): void {
       actual: internalUnresolved.length,
     });
   }
+}
 
-  const relevantLanguages = new Set(selected.map((row) => row.language));
-  const structuralRows = provenance.indexers.filter((row) =>
-    row.provider === 'scip' || row.provider === 'lsp' || row.provider === 'compdb');
+function evaluateNativeCompilerDiagnostics(
+  policy: ResolvedIndexValidationPolicy,
+  relevantLanguages: ReadonlySet<string>,
+  structuralRows: IndexHealthReport['provenance']['indexers'],
+  provenance: IndexHealthReport['provenance'],
+  issues: IndexHealthIssue[],
+): void {
   const nativeLanguages = new Set<string>();
   for (const lang of relevantLanguages) {
     if (lang === 'c' || lang === 'cpp') nativeLanguages.add(lang);
@@ -134,14 +159,15 @@ export function evaluateGeneralHealth(input: GeneralHealthInput): void {
   const nativeScipRows = structuralRows.filter(row => row.provider === 'scip'
     && row.languages.some(language => nativeLanguages.has(language)));
   const strictExecutedNative = policy.requireExecutedCompilerDiagnostics && nativeLanguages.size > 0;
+  const required = policy.profile === 'migration-grade'
+    || policy.requireIndexerSuccess
+    || strictExecutedNative;
+
   for (const row of nativeScipRows) {
     const evidence = readCompilerDiagnosticEvidence(row.details);
     const details = row.details && typeof row.details === 'object'
       ? row.details as Record<string, unknown> : {};
     const command = typeof details.command === 'string' ? details.command : row.indexer;
-    const required = policy.profile === 'migration-grade'
-      || policy.requireIndexerSuccess
-      || strictExecutedNative;
     if (evidence && hasCompilerErrors(evidence.summary)) {
       issues.push({
         severity: severity(required),
@@ -181,43 +207,52 @@ export function evaluateGeneralHealth(input: GeneralHealthInput): void {
       });
     }
   }
-  if (strictExecutedNative) {
-    const attemptedNative = nativeScipRows.filter(row => row.attempted);
-    const hasUnverifiedError = () => issues.some(issue =>
-      issue.severity === 'error' && issue.code === 'SCIP_COMPILER_DIAGNOSTICS_UNVERIFIED');
-    if (attemptedNative.length === 0 && !hasUnverifiedError()) {
-      issues.push({
-        severity: 'error',
-        code: 'SCIP_COMPILER_DIAGNOSTICS_UNVERIFIED',
-        message: 'Scoped C/C++ certification requires an executed SCIP provider with compiler diagnostics; no attempted provider was recorded.',
-      });
-    }
-    const relevantCompilerDiagnostics = provenance.diagnostics.compiler.filter(row =>
-      row.languages.some(language => nativeLanguages.has(language)),
-    );
-    const hasCleanDiagnosticRow = (details: unknown): boolean => {
-      const ev = readCompilerDiagnosticEvidence(details);
-      return Boolean(ev?.requested && ev.complete && !hasCompilerErrors(ev.summary));
-    };
-    if ((relevantCompilerDiagnostics.length === 0
-      || relevantCompilerDiagnostics.some(row => !hasCleanDiagnosticRow(row.details)))
-      && !hasUnverifiedError()) {
-      issues.push({
-        severity: 'error',
-        code: 'SCIP_COMPILER_DIAGNOSTICS_UNVERIFIED',
-        message: 'Scoped C/C++ certification requires complete clean compiler evidence in report.provenance.diagnostics.compiler.',
-      });
-    }
-    const hasSuccessfulNative = attemptedNative.some(row =>
-      row.status === 'succeeded' && hasCleanDiagnosticRow(row.details));
-    if (!hasSuccessfulNative && !hasUnverifiedError()) {
-      issues.push({
-        severity: 'error',
-        code: 'SCIP_COMPILER_DIAGNOSTICS_UNVERIFIED',
-        message: 'Scoped C/C++ certification has no successful SCIP provider with clean compiler evidence.',
-      });
-    }
+
+  if (!strictExecutedNative) return;
+  const attemptedNative = nativeScipRows.filter(row => row.attempted);
+  const hasUnverifiedError = () => issues.some(issue =>
+    issue.severity === 'error' && issue.code === 'SCIP_COMPILER_DIAGNOSTICS_UNVERIFIED');
+  if (attemptedNative.length === 0 && !hasUnverifiedError()) {
+    issues.push({
+      severity: 'error',
+      code: 'SCIP_COMPILER_DIAGNOSTICS_UNVERIFIED',
+      message: 'Scoped C/C++ certification requires an executed SCIP provider with compiler diagnostics; no attempted provider was recorded.',
+    });
   }
+  const relevantCompilerDiagnostics = provenance.diagnostics.compiler.filter(row =>
+    row.languages.some(language => nativeLanguages.has(language)),
+  );
+  const hasCleanDiagnosticRow = (details: unknown): boolean => {
+    const ev = readCompilerDiagnosticEvidence(details);
+    return Boolean(ev?.requested && ev.complete && !hasCompilerErrors(ev.summary));
+  };
+  if ((relevantCompilerDiagnostics.length === 0
+    || relevantCompilerDiagnostics.some(row => !hasCleanDiagnosticRow(row.details)))
+    && !hasUnverifiedError()) {
+    issues.push({
+      severity: 'error',
+      code: 'SCIP_COMPILER_DIAGNOSTICS_UNVERIFIED',
+      message: 'Scoped C/C++ certification requires complete clean compiler evidence in report.provenance.diagnostics.compiler.',
+    });
+  }
+  const hasSuccessfulNative = attemptedNative.some(row =>
+    row.status === 'succeeded' && hasCleanDiagnosticRow(row.details));
+  if (!hasSuccessfulNative && !hasUnverifiedError()) {
+    issues.push({
+      severity: 'error',
+      code: 'SCIP_COMPILER_DIAGNOSTICS_UNVERIFIED',
+      message: 'Scoped C/C++ certification has no successful SCIP provider with clean compiler evidence.',
+    });
+  }
+}
+
+function evaluateProviderAndProvenanceIssues(
+  policy: ResolvedIndexValidationPolicy,
+  relevantLanguages: ReadonlySet<string>,
+  structuralRows: IndexHealthReport['provenance']['indexers'],
+  provenance: IndexHealthReport['provenance'],
+  issues: IndexHealthIssue[],
+): void {
   const failed = structuralRows.filter((row) =>
     ['failed', 'unavailable', 'degraded'].includes(row.status)
       && (row.languages.length === 0 || row.languages.some((language) => relevantLanguages.has(language))));
@@ -275,17 +310,14 @@ export function evaluateGeneralHealth(input: GeneralHealthInput): void {
       });
     }
   }
+}
 
-  if (policy.profile === 'migration-grade') {
-    evaluateMigrationGradeProvenance({
-      selected,
-      provenance,
-      rootDir,
-      branch,
-      issues,
-    });
-  }
-
+function evaluateFreshnessIssues(
+  policy: ResolvedIndexValidationPolicy,
+  freshness: IndexHealthReport['freshness'],
+  strict: boolean,
+  issues: IndexHealthIssue[],
+): void {
   if (freshness.pendingGeneration !== null) {
     issues.push({
       severity: strict ? 'error' : 'warning',

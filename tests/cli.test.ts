@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
   CliArgumentError,
   explicitLspEnabled,
@@ -198,7 +198,7 @@ describe('CLI args', () => {
     });
 
     it('all values are non-empty arrays of strings', () => {
-      for (const [lang, exts] of Object.entries(LANG_TO_EXTS)) {
+      for (const [, exts] of Object.entries(LANG_TO_EXTS)) {
         expect(Array.isArray(exts)).toBe(true);
         expect(exts.length).toBeGreaterThan(0);
         for (const ext of exts) {

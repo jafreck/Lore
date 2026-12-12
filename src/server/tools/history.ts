@@ -6,6 +6,7 @@
 
 import { z } from 'zod';
 import type { Database } from '../../db/read-only.js';
+import { clampLimit } from '../../db/queries/helpers.js';
 import {
   getCommitBySha,
   listRecentCommits,
@@ -17,6 +18,7 @@ import {
   type CommitRow,
   type CommitFileRow,
   type CommitRefRow,
+  type CommitWithFiles,
 } from '../../db/queries/commits.js';
 import type { EmbeddingProvider } from '../../embeddings/embedder.js';
 import { getIndexRootDir, isAbsoluteLikePath, toRepoRelativePath } from '../path-resolution.js';
@@ -58,10 +60,7 @@ export const toolDef = {
 
 export type HistoryArgs = z.infer<z.ZodObject<typeof inputSchema>>;
 
-export interface CommitWithFiles extends CommitRow {
-  files?: CommitFileRow[];
-  refs?: CommitRefRow[];
-}
+export type { CommitWithFiles };
 
 export interface CommitEnrichmentOptions {
   includeFiles?: boolean;
@@ -77,11 +76,6 @@ export interface HistoryResult {
 
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 200;
-
-function clampLimit(limit?: number): number {
-  if (limit == null) return DEFAULT_LIMIT;
-  return Math.min(Math.max(1, Math.floor(limit)), MAX_LIMIT);
-}
 
 /** Batch-fetch files for multiple commits in a single query, grouped by SHA. */
 function batchListCommitFiles(
@@ -155,7 +149,7 @@ export async function handler(
   args: HistoryArgs,
   embedder?: EmbeddingProvider,
 ): Promise<HistoryResult> {
-  const limit = clampLimit(args.limit);
+  const limit = clampLimit(args.limit, DEFAULT_LIMIT, MAX_LIMIT);
 
   switch (args.mode) {
     case 'file': {

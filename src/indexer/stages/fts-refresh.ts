@@ -8,6 +8,11 @@
 
 import type { Database } from '../../db/schema.js';
 import type { PipelineContext, PipelineStage } from '../pipeline.js';
+import {
+  deleteRowsByIds,
+  SQLITE_PARAMETER_BATCH,
+  uniqueIds,
+} from './stage-helpers.js';
 
 interface FtsSourceRow {
   id: number;
@@ -18,8 +23,6 @@ interface FtsSourceRow {
   resolved_type_signature: string | null;
   resolved_return_type: string | null;
 }
-
-const SQLITE_PARAMETER_BATCH = 400;
 
 /**
  * Split camelCase, PascalCase, snake_case, kebab-case, and qualified identifiers
@@ -134,14 +137,5 @@ function refreshOverlayFts(context: PipelineContext): void {
 }
 
 function deleteFtsRows(db: Database.Database, ids: readonly number[]): void {
-  for (let offset = 0; offset < ids.length; offset += SQLITE_PARAMETER_BATCH) {
-    const batch = ids.slice(offset, offset + SQLITE_PARAMETER_BATCH);
-    db.prepare(
-      `DELETE FROM symbols_fts WHERE rowid IN (${batch.map(() => '?').join(', ')})`,
-    ).run(...batch);
-  }
-}
-
-function uniqueIds(ids: readonly number[]): number[] {
-  return [...new Set(ids.filter((id) => Number.isSafeInteger(id) && id > 0))];
+  deleteRowsByIds(db, 'symbols_fts', 'rowid', ids);
 }

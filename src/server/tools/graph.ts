@@ -181,34 +181,18 @@ export interface GraphSemanticNode {
   file_path?: string;
 }
 
-function getStructuralEdges(
-  db: Database.Database,
-  args: GraphArgs,
-  limit: number,
-): GraphEdge[] {
-  if (args.kind === 'call') {
-    // Symbol-level: symbol_refs rows
-    const conditions: string[] = ['(sr.callee_id IS NULL OR s_callee.id IS NOT NULL)'];
-    const params: Array<string | number> = [];
+interface EdgeQuerySpec {
+  selectFrom: string;
+  sourceCol: string;
+  targetCol: string;
+  branchCol: string;
+  baseConditions: readonly string[];
+  present: boolean;
+}
 
-    if (args.source_id !== undefined) {
-      conditions.push('sr.caller_id = ?');
-      params.push(args.source_id);
-    }
-    if (args.target_id !== undefined) {
-      conditions.push('sr.callee_id = ?');
-      params.push(args.target_id);
-    }
-    if (args.branch !== undefined) {
-      conditions.push('f_caller.branch = ?');
-      params.push(args.branch);
-    }
-
-    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    params.push(limit);
-
-    const sql =
-      `SELECT sr.caller_id  AS source_id,
+const STRUCTURAL_EDGE_QUERIES: Record<GraphArgs['kind'], EdgeQuerySpec> = {
+  call: {
+    selectFrom: `SELECT sr.caller_id  AS source_id,
               s_caller.name AS source_name,
               s_caller.parent_symbol_id AS source_parent_symbol_id,
               sp_caller.name AS source_parent_name,
@@ -229,74 +213,30 @@ function getStructuralEdges(
          JOIN effective_files f_caller ON f_caller.id = s_caller.file_id
          LEFT JOIN effective_symbols sp_caller ON sp_caller.id = s_caller.parent_symbol_id
          LEFT JOIN effective_symbols s_callee ON s_callee.id = sr.callee_id
-         LEFT JOIN effective_files f_callee ON f_callee.id = s_callee.file_id
-        ${whereClause}
-        LIMIT ?`;
-
-    const edges = db.prepare(sql).all(...params) as GraphEdge[];
-    return edges.map(presentGraphEdge);
-  } else if (args.kind === 'import') {
-    // File-level: file_imports rows
-    const conditions: string[] = ['(fi.resolved_id IS NULL OR f_dst.id IS NOT NULL)'];
-    const params: Array<string | number> = [];
-
-    if (args.source_id !== undefined) {
-      conditions.push('fi.file_id = ?');
-      params.push(args.source_id);
-    }
-    if (args.target_id !== undefined) {
-      conditions.push('fi.resolved_id = ?');
-      params.push(args.target_id);
-    }
-    if (args.branch !== undefined) {
-      conditions.push('f_src.branch = ?');
-      params.push(args.branch);
-    }
-
-    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    params.push(limit);
-
-    const sql =
-      `SELECT fi.file_id   AS source_id,
+         LEFT JOIN effective_files f_callee ON f_callee.id = s_callee.file_id`,
+    sourceCol: 'sr.caller_id',
+    targetCol: 'sr.callee_id',
+    branchCol: 'f_caller.branch',
+    baseConditions: ['(sr.callee_id IS NULL OR s_callee.id IS NOT NULL)'],
+    present: true,
+  },
+  import: {
+    selectFrom: `SELECT fi.file_id   AS source_id,
               f_src.path   AS source_name,
               f_src.branch AS source_branch,
               fi.resolved_id AS target_id,
               COALESCE(f_dst.path, fi.raw_import) AS target_name
          FROM effective_file_imports fi
          JOIN effective_files f_src ON f_src.id = fi.file_id
-         LEFT JOIN effective_files f_dst ON f_dst.id = fi.resolved_id
-        ${whereClause}
-        LIMIT ?`;
-
-    const edges = db.prepare(sql).all(...params) as GraphEdge[];
-
-    return edges;
-  } else if (args.kind === 'inheritance') {
-    // Symbol-level inheritance edges (e.g., class extends, implements)
-    const conditions: string[] = [
-      "rel.relationship_type IN ('extends', 'implements')",
-      '(rel.target_symbol_id IS NULL OR s_dst.id IS NOT NULL)',
-    ];
-    const params: Array<string | number> = [];
-
-    if (args.source_id !== undefined) {
-      conditions.push('rel.source_symbol_id = ?');
-      params.push(args.source_id);
-    }
-    if (args.target_id !== undefined) {
-      conditions.push('rel.target_symbol_id = ?');
-      params.push(args.target_id);
-    }
-    if (args.branch !== undefined) {
-      conditions.push('f_src.branch = ?');
-      params.push(args.branch);
-    }
-
-    const whereClause = `WHERE ${conditions.join(' AND ')}`;
-    params.push(limit);
-
-    const sql =
-      `SELECT rel.source_symbol_id AS source_id,
+         LEFT JOIN effective_files f_dst ON f_dst.id = fi.resolved_id`,
+    sourceCol: 'fi.file_id',
+    targetCol: 'fi.resolved_id',
+    branchCol: 'f_src.branch',
+    baseConditions: ['(fi.resolved_id IS NULL OR f_dst.id IS NOT NULL)'],
+    present: false,
+  },
+  inheritance: {
+    selectFrom: `SELECT rel.source_symbol_id AS source_id,
               s_src.name AS source_name,
               f_src.path AS source_file_path,
               f_src.branch AS source_branch,
@@ -314,36 +254,18 @@ function getStructuralEdges(
          JOIN effective_symbols s_src ON s_src.id = rel.source_symbol_id
          JOIN effective_files f_src ON f_src.id = s_src.file_id
          LEFT JOIN effective_symbols s_dst ON s_dst.id = rel.target_symbol_id
-         LEFT JOIN effective_files f_dst ON f_dst.id = s_dst.file_id
-        ${whereClause}
-        LIMIT ?`;
-
-    const edges = db.prepare(sql).all(...params) as GraphEdge[];
-
-    return edges.map(presentGraphEdge);
-  } else {
-    // type_dependency: symbol → referenced type edges
-    const conditions: string[] = ['(tr.type_id IS NULL OR s_dst.id IS NOT NULL)'];
-    const params: Array<string | number> = [];
-
-    if (args.source_id !== undefined) {
-      conditions.push('tr.symbol_id = ?');
-      params.push(args.source_id);
-    }
-    if (args.target_id !== undefined) {
-      conditions.push('tr.type_id = ?');
-      params.push(args.target_id);
-    }
-    if (args.branch !== undefined) {
-      conditions.push('f_src.branch = ?');
-      params.push(args.branch);
-    }
-
-    const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
-    params.push(limit);
-
-    const sql =
-      `SELECT tr.symbol_id AS source_id,
+         LEFT JOIN effective_files f_dst ON f_dst.id = s_dst.file_id`,
+    sourceCol: 'rel.source_symbol_id',
+    targetCol: 'rel.target_symbol_id',
+    branchCol: 'f_src.branch',
+    baseConditions: [
+      "rel.relationship_type IN ('extends', 'implements')",
+      '(rel.target_symbol_id IS NULL OR s_dst.id IS NOT NULL)',
+    ],
+    present: true,
+  },
+  type_dependency: {
+    selectFrom: `SELECT tr.symbol_id AS source_id,
               COALESCE(s_src.name, '') AS source_name,
               f_src.path AS source_file_path,
               f_src.branch AS source_branch,
@@ -361,14 +283,40 @@ function getStructuralEdges(
          JOIN effective_files f_src ON f_src.id = tr.file_id
          LEFT JOIN effective_symbols s_src ON s_src.id = tr.symbol_id
          LEFT JOIN effective_symbols s_dst ON s_dst.id = tr.type_id
-         LEFT JOIN effective_files f_dst ON f_dst.id = s_dst.file_id
-        ${whereClause}
-        LIMIT ?`;
+         LEFT JOIN effective_files f_dst ON f_dst.id = s_dst.file_id`,
+    sourceCol: 'tr.symbol_id',
+    targetCol: 'tr.type_id',
+    branchCol: 'f_src.branch',
+    baseConditions: ['(tr.type_id IS NULL OR s_dst.id IS NOT NULL)'],
+    present: true,
+  },
+};
 
-    const edges = db.prepare(sql).all(...params) as GraphEdge[];
+function getStructuralEdges(
+  db: Database.Database,
+  args: GraphArgs,
+  limit: number,
+): GraphEdge[] {
+  const spec = STRUCTURAL_EDGE_QUERIES[args.kind] ?? STRUCTURAL_EDGE_QUERIES.type_dependency;
+  const conditions = [...spec.baseConditions];
+  const params: Array<string | number> = [];
 
-    return edges.map(presentGraphEdge);
+  if (args.source_id !== undefined) {
+    conditions.push(`${spec.sourceCol} = ?`);
+    params.push(args.source_id);
   }
+  if (args.target_id !== undefined) {
+    conditions.push(`${spec.targetCol} = ?`);
+    params.push(args.target_id);
+  }
+  if (args.branch !== undefined) {
+    conditions.push(`${spec.branchCol} = ?`);
+    params.push(args.branch);
+  }
+
+  const whereClause = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+  const edges = db.prepare(`${spec.selectFrom}\n        ${whereClause}\n        LIMIT ?`).all(...params, limit) as GraphEdge[];
+  return spec.present ? edges.map(presentGraphEdge) : edges;
 }
 
 function presentGraphEdge(edge: GraphEdge): GraphEdge {

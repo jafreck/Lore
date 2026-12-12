@@ -143,170 +143,13 @@ export class LoreHttpServer {
 
     const sessions = new Map<string, SessionEntry>();
     const pendingSessions = new Set<SessionEntry>();
-    let initializingSessions = 0;
+    const initCounter = { count: 0 };
     this._sessions = sessions;
     this.pendingSessions = pendingSessions;
 
     const db = this.db;
-    const embedder = this.embedder;
-
-    const handleRequest = async (req: http.IncomingMessage, res: http.ServerResponse): Promise<void> => {
-      if (this.stopping) {
-        res.writeHead(503, { 'Content-Type': 'application/json' }).end(jsonRpcError(503, 'Server shutting down'));
-        return;
-      }
-      const expectedHosts = new Set([`localhost:${this._port}`, `127.0.0.1:${this._port}`]);
-      if (!req.headers.host || !expectedHosts.has(req.headers.host)) {
-        res.writeHead(403, { 'Content-Type': 'application/json' }).end(jsonRpcError(403, 'Forbidden'));
-        return;
-      }
-
-      if (req.method === 'POST') {
-        const declaredLength = Number(req.headers['content-length']);
-        if (Number.isFinite(declaredLength) && declaredLength > this.options.maxRequestBytes) {
-          req.resume();
-          throw new PayloadTooLargeError();
-        }
-        const raw = await new Promise<string>((resolveBody, rejectBody) => {
-          const chunks: Buffer[] = [];
-          let total = 0;
-          let complete = false;
-          const cleanup = () => {
-            req.off('data', onData);
-            req.off('end', onEnd);
-            req.off('error', onError);
-          };
-          const onData = (chunk: Buffer) => {
-            if (complete) return;
-            total += chunk.length;
-            if (total > this.options.maxRequestBytes) {
-              complete = true;
-              cleanup();
-              req.resume();
-              rejectBody(new PayloadTooLargeError());
-              return;
-            }
-            chunks.push(chunk);
-          };
-          const onEnd = () => {
-            if (complete) return;
-            complete = true;
-            cleanup();
-            resolveBody(Buffer.concat(chunks).toString('utf8'));
-          };
-          const onError = (error: Error) => {
-            if (complete) return;
-            complete = true;
-            cleanup();
-            rejectBody(error);
-          };
-          req.on('data', onData);
-          req.on('end', onEnd);
-          req.on('error', onError);
-        });
-        let body: unknown;
-        try { body = JSON.parse(raw); } catch { /* leave body undefined */ }
-
-        const sessionId = req.headers['mcp-session-id'] as string | undefined;
-        const entry = sessionId ? sessions.get(sessionId) : undefined;
-
-        if (entry) {
-          entry.lastActivityMs = Date.now();
-          await entry.transport.handleRequest(req, res, body);
-        } else if (!sessionId && isInitializeRequest(body)) {
-          if (sessions.size + initializingSessions >= this.options.maxSessions) {
-            res.writeHead(503, { 'Content-Type': 'application/json' }).end(jsonRpcError(503, 'Session limit reached'));
-            return;
-          }
-          initializingSessions++;
-          let newEntry!: SessionEntry;
-          let mcpServer: Awaited<ReturnType<typeof createLoreMcpServer>> | undefined;
-          const transport = new StreamableHTTPServerTransport({
-            sessionIdGenerator: () => randomUUID(),
-            enableDnsRebindingProtection: true,
-            allowedHosts: [...expectedHosts],
-            onsessioninitialized: async (sid) => {
-              newEntry.sessionId = sid;
-              if (this.stopping) {
-                await newEntry.close();
-                return;
-              }
-              sessions.set(sid, newEntry);
-            },
-            onsessionclosed: async (sid) => {
-              const closing = sessions.get(sid);
-              if (closing) await closing.close(false);
-            },
-          });
-          let closePromise: Promise<void> | undefined;
-          newEntry = {
-            transport,
-            lastActivityMs: Date.now(),
-            close: (closeTransport = true) => {
-              if (closePromise) return closePromise;
-              if (newEntry.sessionId) sessions.delete(newEntry.sessionId);
-              closePromise = (async () => {
-                const operations: Promise<unknown>[] = [];
-                if (closeTransport) operations.unshift(transport.close());
-                if (mcpServer) operations.push(mcpServer.close());
-                const results = await Promise.allSettled(operations);
-                for (const result of results) {
-                  if (result.status === 'rejected') {
-                    loreLogger?.warn('http-server', 'Failed to close MCP session resource', {
-                      error: result.reason instanceof Error ? result.reason.message : String(result.reason),
-                    });
-                  }
-                }
-              })();
-              return closePromise;
-            },
-          };
-          pendingSessions.add(newEntry);
-
-          try {
-            mcpServer = await createLoreMcpServer(db, embedder, serverOptions);
-            await mcpServer.connect(transport);
-            await transport.handleRequest(req, res, body);
-          } catch (error) {
-            await this.settleWithin(newEntry.close(), this.options.stopTimeoutMs);
-            throw error;
-          } finally {
-            initializingSessions--;
-            pendingSessions.delete(newEntry);
-          }
-        } else {
-          res.writeHead(400, { 'Content-Type': 'application/json' }).end(JSON.stringify({
-            jsonrpc: '2.0',
-            error: { code: -32000, message: 'Bad Request: No valid session ID provided' },
-            id: null,
-          }));
-        }
-      } else if (req.method === 'GET') {
-        const sessionId = req.headers['mcp-session-id'] as string | undefined;
-        const entry = sessionId ? sessions.get(sessionId) : undefined;
-        if (entry) {
-          entry.lastActivityMs = Date.now();
-          await entry.transport.handleRequest(req, res);
-        } else {
-          res.writeHead(400).end();
-        }
-      } else if (req.method === 'DELETE') {
-        const sessionId = req.headers['mcp-session-id'] as string | undefined;
-        const entry = sessionId ? sessions.get(sessionId) : undefined;
-        if (entry) {
-          entry.lastActivityMs = Date.now();
-          await entry.transport.handleRequest(req, res);
-          await entry.close();
-        } else {
-          res.writeHead(404).end();
-        }
-      } else {
-        res.writeHead(405).end();
-      }
-    };
-
     const httpServer = http.createServer((req, res) => {
-      void handleRequest(req, res).catch((error: unknown) => {
+      void this.handleHttpRequest(req, res, db, serverOptions, sessions, pendingSessions, initCounter).catch((error: unknown) => {
         const tooLarge = error instanceof PayloadTooLargeError;
         loreLogger?.error('http-server', 'MCP request failed', {
           error: error instanceof Error ? error.message : String(error),
@@ -350,6 +193,147 @@ export class LoreHttpServer {
         });
       }, this.options.sessionSweepIntervalMs);
       this.sessionSweepTimer.unref();
+    }
+  }
+
+  private async handleHttpRequest(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    db: Database.Database,
+    serverOptions: LoreServerOptions,
+    sessions: Map<string, SessionEntry>,
+    pendingSessions: Set<SessionEntry>,
+    initCounter: { count: number },
+  ): Promise<void> {
+    if (this.stopping) {
+      res.writeHead(503, { 'Content-Type': 'application/json' }).end(jsonRpcError(503, 'Server shutting down'));
+      return;
+    }
+    const expectedHosts = new Set([`localhost:${this._port}`, `127.0.0.1:${this._port}`]);
+    if (!req.headers.host || !expectedHosts.has(req.headers.host)) {
+      res.writeHead(403, { 'Content-Type': 'application/json' }).end(jsonRpcError(403, 'Forbidden'));
+      return;
+    }
+
+    const sessionId = req.headers['mcp-session-id'] as string | undefined;
+    const entry = sessionId ? sessions.get(sessionId) : undefined;
+
+    if (req.method === 'POST') {
+      const raw = await readRequestBody(req, this.options.maxRequestBytes);
+      let body: unknown;
+      try { body = JSON.parse(raw); } catch { /* leave body undefined */ }
+
+      if (entry) {
+        entry.lastActivityMs = Date.now();
+        await entry.transport.handleRequest(req, res, body);
+      } else if (!sessionId && isInitializeRequest(body)) {
+        await this.initializeMcpSession(
+          req, res, body, db, serverOptions, expectedHosts, sessions, pendingSessions, initCounter,
+        );
+      } else {
+        res.writeHead(400, { 'Content-Type': 'application/json' }).end(JSON.stringify({
+          jsonrpc: '2.0',
+          error: { code: -32000, message: 'Bad Request: No valid session ID provided' },
+          id: null,
+        }));
+      }
+      return;
+    }
+
+    if (req.method === 'GET') {
+      if (entry) {
+        entry.lastActivityMs = Date.now();
+        await entry.transport.handleRequest(req, res);
+      } else {
+        res.writeHead(400).end();
+      }
+      return;
+    }
+
+    if (req.method === 'DELETE') {
+      if (entry) {
+        entry.lastActivityMs = Date.now();
+        await entry.transport.handleRequest(req, res);
+        await entry.close();
+      } else {
+        res.writeHead(404).end();
+      }
+      return;
+    }
+
+    res.writeHead(405).end();
+  }
+
+  private async initializeMcpSession(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+    body: unknown,
+    db: Database.Database,
+    serverOptions: LoreServerOptions,
+    expectedHosts: ReadonlySet<string>,
+    sessions: Map<string, SessionEntry>,
+    pendingSessions: Set<SessionEntry>,
+    initCounter: { count: number },
+  ): Promise<void> {
+    if (sessions.size + initCounter.count >= this.options.maxSessions) {
+      res.writeHead(503, { 'Content-Type': 'application/json' }).end(jsonRpcError(503, 'Session limit reached'));
+      return;
+    }
+    initCounter.count++;
+    let newEntry!: SessionEntry;
+    let mcpServer: Awaited<ReturnType<typeof createLoreMcpServer>> | undefined;
+    const transport = new StreamableHTTPServerTransport({
+      sessionIdGenerator: () => randomUUID(),
+      enableDnsRebindingProtection: true,
+      allowedHosts: [...expectedHosts],
+      onsessioninitialized: async (sid) => {
+        newEntry.sessionId = sid;
+        if (this.stopping) {
+          await newEntry.close();
+          return;
+        }
+        sessions.set(sid, newEntry);
+      },
+      onsessionclosed: async (sid) => {
+        const closing = sessions.get(sid);
+        if (closing) await closing.close(false);
+      },
+    });
+    let closePromise: Promise<void> | undefined;
+    newEntry = {
+      transport,
+      lastActivityMs: Date.now(),
+      close: (closeTransport = true) => {
+        if (closePromise) return closePromise;
+        if (newEntry.sessionId) sessions.delete(newEntry.sessionId);
+        closePromise = (async () => {
+          const operations: Promise<unknown>[] = [];
+          if (closeTransport) operations.unshift(transport.close());
+          if (mcpServer) operations.push(mcpServer.close());
+          const results = await Promise.allSettled(operations);
+          for (const result of results) {
+            if (result.status === 'rejected') {
+              this.loreLogger?.warn('http-server', 'Failed to close MCP session resource', {
+                error: result.reason instanceof Error ? result.reason.message : String(result.reason),
+              });
+            }
+          }
+        })();
+        return closePromise;
+      },
+    };
+    pendingSessions.add(newEntry);
+
+    try {
+      mcpServer = await createLoreMcpServer(db, this.embedder, serverOptions);
+      await mcpServer.connect(transport);
+      await transport.handleRequest(req, res, body);
+    } catch (error) {
+      await this.settleWithin(newEntry.close(), this.options.stopTimeoutMs);
+      throw error;
+    } finally {
+      initCounter.count--;
+      pendingSessions.delete(newEntry);
     }
   }
 
@@ -438,4 +422,49 @@ export class LoreHttpServer {
     this.loreLogger?.close();
     this.loreLogger = undefined;
   }
+}
+
+async function readRequestBody(req: http.IncomingMessage, maxRequestBytes: number): Promise<string> {
+  const declaredLength = Number(req.headers['content-length']);
+  if (Number.isFinite(declaredLength) && declaredLength > maxRequestBytes) {
+    req.resume();
+    throw new PayloadTooLargeError();
+  }
+  return new Promise<string>((resolveBody, rejectBody) => {
+    const chunks: Buffer[] = [];
+    let total = 0;
+    let complete = false;
+    const cleanup = () => {
+      req.off('data', onData);
+      req.off('end', onEnd);
+      req.off('error', onError);
+    };
+    const onData = (chunk: Buffer) => {
+      if (complete) return;
+      total += chunk.length;
+      if (total > maxRequestBytes) {
+        complete = true;
+        cleanup();
+        req.resume();
+        rejectBody(new PayloadTooLargeError());
+        return;
+      }
+      chunks.push(chunk);
+    };
+    const onEnd = () => {
+      if (complete) return;
+      complete = true;
+      cleanup();
+      resolveBody(Buffer.concat(chunks).toString('utf8'));
+    };
+    const onError = (error: Error) => {
+      if (complete) return;
+      complete = true;
+      cleanup();
+      rejectBody(error);
+    };
+    req.on('data', onData);
+    req.on('end', onEnd);
+    req.on('error', onError);
+  });
 }

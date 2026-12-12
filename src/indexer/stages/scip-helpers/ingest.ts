@@ -9,7 +9,7 @@
 
 import { pathToFileURL } from 'node:url';
 import type { Database } from '../../../db/schema.js';
-import { getLogger } from '../../../logger.js';
+import type { getLogger } from '../../../logger.js';
 import {
   detectLanguageForPath,
   type CFamilyLanguageEvidence,

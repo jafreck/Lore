@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import type { Database } from '../../../src/db/schema.js';
 import { openPromotedTestDb as openDb } from '../../helpers/promotedDb.js';
-import { handler, toolDef, type GraphArgs } from '../../../src/server/tools/graph.js';
+import { handler, toolDef } from '../../../src/server/tools/graph.js';
 
 function seedCallGraph(db: Database.Database) {
   db.prepare(

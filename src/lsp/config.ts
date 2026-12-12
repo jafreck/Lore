@@ -4,7 +4,7 @@ import { z } from 'zod';
 import {
   CommandOverrideSchema,
   mergeCommandOverrides,
-  readRawLoreConfig,
+  parseLoreConfigSection,
   type RawLoreConfig,
 } from '../config/lore-config.js';
 import {
@@ -66,18 +66,9 @@ export function loadLspSettingsFromLoreConfig(
   rootDir: string,
   rawConfig?: RawLoreConfig | null,
 ): LspSettingsOverrides {
-  const parsedConfig = rawConfig !== undefined ? rawConfig : readRawLoreConfig(rootDir);
-  if (!parsedConfig || !Object.prototype.hasOwnProperty.call(parsedConfig, 'lsp')) {
-    return {};
-  }
+  const lsp = parseLoreConfigSection(rootDir, 'lsp', LspSchema, rawConfig);
+  if (!lsp) return {};
 
-  const lspParse = LspSchema.safeParse(parsedConfig.lsp);
-  if (!lspParse.success) {
-    const issue = lspParse.error.issues[0];
-    throw new Error(`Invalid .lore.config lsp settings: ${issue?.path.join('.') ?? 'lsp'} ${issue?.message ?? 'invalid value'}`);
-  }
-
-  const lsp = lspParse.data;
   if (lsp.servers) {
     for (const language of Object.keys(lsp.servers)) {
       if (!SUPPORTED_LANGUAGES.includes(language)) {

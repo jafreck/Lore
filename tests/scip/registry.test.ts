@@ -5,7 +5,6 @@ import {
   getDefaultScipIndexerRegistry,
   mergeScipIndexerRegistry,
   resolveScipIndexerRegistry,
-  type ScipIndexerRegistry,
   type ScipIndexerRegistryOverrides,
 } from '../../src/scip/registry.js';
 
@@ -28,7 +27,7 @@ describe('SCIP_SUPPORTED_LANGUAGES', () => {
 
 describe('DEFAULT_SCIP_INDEXER_REGISTRY', () => {
   it('has command and args for each entry', () => {
-    for (const [lang, cmd] of Object.entries(DEFAULT_SCIP_INDEXER_REGISTRY)) {
+    for (const [, cmd] of Object.entries(DEFAULT_SCIP_INDEXER_REGISTRY)) {
       expect(typeof cmd.command).toBe('string');
       expect(cmd.command.length).toBeGreaterThan(0);
       expect(Array.isArray(cmd.args)).toBe(true);

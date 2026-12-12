@@ -63,8 +63,6 @@ export const toolDef = {
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
-type AnalysisMode = 'cycles' | 'layers' | 'outliers' | 'all';
-
 export type StructureArgs = z.infer<z.ZodObject<typeof inputSchema>>;
 
 export interface StructureCycle {

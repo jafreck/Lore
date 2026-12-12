@@ -5,18 +5,18 @@
  * identity resolution, and persisted-embedding compatibility checks.
  */
 
-import { delimiter, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { constants, createReadStream, readFileSync } from 'node:fs';
 import { access, readFile, realpath, stat } from 'node:fs/promises';
-import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import fg from 'fast-glob';
 import type Database from 'better-sqlite3';
 import { getLoreMeta } from '../db/meta.js';
 import { walkFiles, type WalkerConfig } from '../discovery/walker.js';
+import { getExecutableCandidates, getLoreBinDir } from '../executable-resolution.js';
 import type { IndexExecutionOptions } from '../execution-policy.js';
 import { discoverCompilationDatabase } from '../scip/compdb.js';
 import { loadScipSettingsFromLoreConfig, resolveEffectiveScipSettings } from '../scip/config.js';
@@ -174,24 +174,13 @@ export function executableCandidates(
   includeLoreLocations: boolean,
   hoistedBinDirs?: readonly string[],
 ): string[] {
-  if (isAbsolute(command) || command.includes('/') || command.includes('\\')) {
-    return [isAbsolute(command) ? command : resolve(workingDirectory, command)];
-  }
-  const extensions = process.platform === 'win32'
-    ? (process.env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean)
-    : [''];
-  const directories = [
-    ...(includeLoreLocations ? [
-      resolve(homedir(), '.lore', 'bin'),
-      ...(hoistedBinDirs ?? collectHoistedBinDirs()),
-    ] : []),
-    ...(process.env.PATH ?? '').split(delimiter).filter(Boolean),
-  ];
-  return [...new Set(directories.flatMap(directory =>
-    extensions.map(extension => resolve(
-      directory,
-      process.platform === 'win32' ? `${command}${extension}` : command,
-    ))))];
+  const extraDirs = includeLoreLocations
+    ? [getLoreBinDir(), ...(hoistedBinDirs ?? collectHoistedBinDirs())]
+    : undefined;
+  return getExecutableCandidates(command, {
+    workingDirectory,
+    extraDirs,
+  }).map((candidate) => resolve(candidate));
 }
 
 async function hashFile(filePath: string): Promise<string> {

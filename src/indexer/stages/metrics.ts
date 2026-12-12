@@ -12,12 +12,16 @@
 
 import type { Database } from '../../db/schema.js';
 import type { PipelineContext, PipelineStage } from '../pipeline.js';
+import {
+  deleteRowsByIds,
+  SQLITE_PARAMETER_BATCH,
+  uniqueIds,
+} from './stage-helpers.js';
 
 const CALLABLE_KINDS = new Set(['function', 'method', 'constructor']);
 const HASH_COMMENT_LANGUAGES = new Set(['python', 'ruby', 'elixir', 'bash', 'julia']);
 const INDENT_NESTING_LANGUAGES = new Set(['python']);
 const KEYWORD_LOGIC_LANGUAGES = new Set(['python', 'ruby', 'elixir', 'lua']);
-const SQLITE_PARAMETER_BATCH = 400;
 
 export interface ComputedSymbolMetrics {
   lineCount: number;
@@ -418,14 +422,5 @@ function insertMetricRowsInTx(
 }
 
 function deleteMetricRows(db: Database.Database, ids: readonly number[]): void {
-  for (let offset = 0; offset < ids.length; offset += SQLITE_PARAMETER_BATCH) {
-    const batch = ids.slice(offset, offset + SQLITE_PARAMETER_BATCH);
-    db.prepare(
-      `DELETE FROM symbol_metrics WHERE symbol_id IN (${batch.map(() => '?').join(', ')})`,
-    ).run(...batch);
-  }
-}
-
-function uniqueIds(ids: readonly number[]): number[] {
-  return [...new Set(ids.filter((id) => Number.isSafeInteger(id) && id > 0))];
+  deleteRowsByIds(db, 'symbol_metrics', 'symbol_id', ids);
 }

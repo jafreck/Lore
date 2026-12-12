@@ -6,6 +6,7 @@
 
 import { z } from 'zod';
 import type { Database } from '../../db/read-only.js';
+import { clampLimit } from '../../db/queries/helpers.js';
 import { storageLineToPresentation } from '../../source-coordinates.js';
 import { toIndexedPathPrefix } from '../path-resolution.js';
 
@@ -90,7 +91,7 @@ export interface DiffResult {
 export function handler(db: Database.Database, args: DiffArgs): DiffResult {
   const oldBranch = args.old_branch;
   const newBranch = args.new_branch ?? resolveDefaultBranch(db, oldBranch);
-  const limit = Math.min(Math.max(1, args.limit ?? 50), 500);
+  const limit = clampLimit(args.limit, 50, 500);
 
   const filterClauses: string[] = [];
   const filterParams: unknown[] = [];

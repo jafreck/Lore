@@ -87,24 +87,6 @@ function insertCallRef(
   return Number((info as any).lastInsertRowid);
 }
 
-function insertTypeRef(
-  db: Database.Database,
-  fileId: number,
-  symbolId: number,
-  typeName: string,
-  line: number,
-  char: number,
-  resolutionMethod = 'unresolved',
-  definitionPath: string | null = null,
-): number {
-  const info = db.prepare(
-    `INSERT INTO type_refs (file_id, symbol_id, type_name, type_name_bare, ref_kind,
-       ref_line, ref_character, resolution_method, definition_path, layer, generation)
-     VALUES (?, ?, ?, ?, 'annotation', ?, ?, ?, ?, 'baseline', 1)`,
-  ).run(fileId, symbolId, typeName, typeName, line, char, resolutionMethod, definitionPath);
-  return Number((info as any).lastInsertRowid);
-}
-
 // ── Tests ───────────────────────────────────────────────────────────────────────
 
 describe('LspEnrichmentStage.execute', () => {

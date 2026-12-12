@@ -1,7 +1,7 @@
 import type Database from 'better-sqlite3';
 import { RESOLVED_METHODS, type ResolutionMethod } from '../resolution/resolution-method.js';
 import type { IndexValidationPolicy, RequiredIndexSymbol } from './config.js';
-import type { IndexHealthIssue } from './index-health.js';
+import type { IndexHealthIssue } from './types.js';
 
 export function evaluateRequiredFacts(
   db: Database.Database,

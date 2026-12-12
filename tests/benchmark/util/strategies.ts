@@ -237,16 +237,6 @@ function historyGrepSteps(task: BenchmarkTask): ScriptedStep[] {
   return steps;
 }
 
-function coverageGrepSteps(task: BenchmarkTask): ScriptedStep[] {
-  return [
-    { toolName: 'grep_search', args: { pattern: 'function|class|export', include: '*.ts' } },
-    ...(task.expectedFiles ?? []).map((f) => ({
-      toolName: 'read_file' as const,
-      args: { path: f },
-    })),
-  ];
-}
-
 function genericGrepSteps(task: BenchmarkTask): ScriptedStep[] {
   const symbols = extractSymbolsFromPrompt(task.prompt);
   return symbols.map((sym) => ({
@@ -311,27 +301,6 @@ function blastRadiusLoreSteps(task: BenchmarkTask): ScriptedStep[] {
     steps.push({
       toolName: 'lore_graph',
       args: { symbol_id: 0, direction: 'incoming', edge_kind: 'call' },
-    });
-  }
-
-  return steps;
-}
-
-function importGraphLoreSteps(
-  task: BenchmarkTask,
-  direction: 'incoming' | 'outgoing',
-): ScriptedStep[] {
-  const files = extractFilesFromPrompt(task.prompt);
-  const steps: ScriptedStep[] = [];
-
-  for (const file of files) {
-    steps.push({
-      toolName: 'lore_lookup',
-      args: { kind: 'file', query: file },
-    });
-    steps.push({
-      toolName: 'lore_graph',
-      args: { symbol_id: 0, direction, edge_kind: 'both' },
     });
   }
 

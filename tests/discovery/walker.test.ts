@@ -11,7 +11,6 @@ import {
   EXT_TO_LANG,
   DEFAULT_EXCLUDES,
   SUPPORTED_WALKER_LANGUAGES,
-  type WalkerConfig,
 } from '../../src/discovery/walker.js';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────

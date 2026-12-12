@@ -93,3 +93,26 @@ export function presentationRangeToStorage(range: PresentationRange): StorageRan
     end: presentationPositionToStorage(range.end),
   };
 }
+
+/** Shape of a symbol row carrying zero-based storage span coordinates. */
+export interface StorageSymbolSpanFields {
+  start_line: number;
+  start_character: number | null;
+  end_line: number;
+  end_character: number | null;
+  selection_line: number | null;
+  selection_character: number | null;
+}
+
+/** Convert a symbol row's zero-based storage span fields to one-based presentation coordinates. */
+export function presentSymbolSpan<T extends StorageSymbolSpanFields>(row: T): T {
+  return {
+    ...row,
+    start_line: storageLineToPresentation(row.start_line),
+    start_character: nullableStorageCharacterToPresentation(row.start_character),
+    end_line: storageLineToPresentation(row.end_line),
+    end_character: nullableStorageCharacterToPresentation(row.end_character),
+    selection_line: nullableStorageLineToPresentation(row.selection_line),
+    selection_character: nullableStorageCharacterToPresentation(row.selection_character),
+  };
+}

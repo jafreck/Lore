@@ -149,4 +149,113 @@ describe('LspClient', () => {
       await expect(client.close()).resolves.not.toThrow();
     });
   });
+
+  describe('live JSON-RPC protocol over stdio', () => {
+    const FAKE_LSP_SCRIPT = `
+      let buf = Buffer.alloc(0);
+      function send(msg) {
+        const body = Buffer.from(JSON.stringify(msg), 'utf8');
+        process.stdout.write('Content-Length: ' + body.length + '\\r\\n\\r\\n');
+        process.stdout.write(body);
+      }
+      process.stdin.on('data', (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        while (true) {
+          const sep = buf.indexOf('\\r\\n\\r\\n');
+          if (sep === -1) break;
+          const m = buf.slice(0, sep).toString('ascii').match(/Content-Length:\\s*(\\d+)/i);
+          if (!m) break;
+          const len = Number(m[1]);
+          if (buf.length < sep + 4 + len) break;
+          const msg = JSON.parse(buf.slice(sep + 4, sep + 4 + len).toString('utf8'));
+          buf = buf.slice(sep + 4 + len);
+          if (msg.method === 'initialize') {
+            send({ jsonrpc: '2.0', method: 'window/logMessage', params: { type: 3, message: 'hi' } });
+            send({ jsonrpc: '2.0', id: msg.id, result: { capabilities: {} } });
+          } else if (msg.method === 'textDocument/documentSymbol') {
+            const uri = msg.params.textDocument.uri;
+            send({ jsonrpc: '2.0', id: msg.id, result: uri.includes('null') ? null : [{ name: 'fn', kind: 12, range: { start: { line: 0, character: 0 }, end: { line: 0, character: 10 } }, selectionRange: { start: { line: 0, character: 0 }, end: { line: 0, character: 2 } } }] });
+          } else if (msg.method === 'textDocument/hover') {
+            if (msg.params.position.line === 99) {
+              send({ jsonrpc: '2.0', id: msg.id, error: { code: -32603, message: 'hover boom' } });
+            } else {
+              send({ jsonrpc: '2.0', id: msg.id, result: { contents: '() => void' } });
+            }
+          } else if (msg.method === 'textDocument/definition') {
+            send({ jsonrpc: '2.0', id: msg.id, result: { uri: 'file:///def.ts', range: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } } } });
+          } else if (msg.method === 'textDocument/prepareCallHierarchy') {
+            send({ jsonrpc: '2.0', id: msg.id, result: [{ name: 'fn', kind: 12, uri: 'file:///a.ts', range: { start: { line: 0, character: 0 }, end: { line: 0, character: 5 } }, selectionRange: { start: { line: 0, character: 0 }, end: { line: 0, character: 2 } } }] });
+          } else if (msg.method === 'callHierarchy/outgoingCalls') {
+            send({ jsonrpc: '2.0', id: msg.id, result: [{ to: msg.params.item, fromRanges: [] }] });
+          } else if (msg.method === 'callHierarchy/incomingCalls') {
+            send({ jsonrpc: '2.0', id: msg.id, result: [{ from: msg.params.item, fromRanges: [] }] });
+          } else if (msg.method === 'shutdown') {
+            send({ jsonrpc: '2.0', id: msg.id, result: null });
+          } else if (msg.method === 'exit') {
+            process.exit(0);
+          }
+        }
+      });
+    `;
+
+    it('handles full LSP session: start, document sync, symbols, hover, definition, call hierarchy, errors, and clean close', async () => {
+      const client = new LspClient(
+        { command: process.execPath, args: ['-e', FAKE_LSP_SCRIPT] },
+        { rootUri: 'file:///workspace', requestTimeoutMs: 2000 },
+      );
+      clients.push(client);
+      await client.start();
+      await client.start(); // idempotent second start
+
+      const doc = { uri: 'file:///a.ts' };
+      client.didOpen({ uri: doc.uri, languageId: 'typescript', version: 1, text: 'function fn() {}' });
+      client.didChange({ uri: doc.uri, version: 2 }, [{ text: 'function fn() { return 1; }' }]);
+
+      const syms = await client.documentSymbol(doc);
+      expect(syms).toHaveLength(1);
+      expect(syms[0]!.name).toBe('fn');
+      expect(await client.documentSymbol({ uri: 'file:///null.ts' })).toEqual([]);
+
+      expect(await client.hover(doc, { line: 0, character: 0 })).toEqual({ contents: '() => void' });
+      await expect(client.hover(doc, { line: 99, character: 0 })).rejects.toThrow(/hover boom/);
+      expect(await client.definition(doc, { line: 0, character: 0 })).toMatchObject({ uri: 'file:///def.ts' });
+
+      const items = await client.prepareCallHierarchy(doc, { line: 0, character: 0 });
+      expect(items).toHaveLength(1);
+      expect(await client.callHierarchyOutgoing(items[0]!)).toHaveLength(1);
+      expect(await client.callHierarchyIncoming(items[0]!)).toHaveLength(1);
+
+      client.didClose(doc);
+      await client.close();
+    });
+
+    it('rejects in-flight requests when server exits unexpectedly', async () => {
+      const crashScript = `
+        let buf = Buffer.alloc(0);
+        process.stdin.on('data', (c) => {
+          buf = Buffer.concat([buf, c]);
+          const sep = buf.indexOf('\\r\\n\\r\\n');
+          if (sep === -1) return;
+          const m = buf.slice(0, sep).toString('ascii').match(/Content-Length:\\s*(\\d+)/i);
+          if (!m || buf.length < sep + 4 + Number(m[1])) return;
+          const msg = JSON.parse(buf.slice(sep + 4, sep + 4 + Number(m[1])).toString('utf8'));
+          buf = buf.slice(sep + 4 + Number(m[1]));
+          if (msg.method === 'initialize') {
+            const b = Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { capabilities: {} } }));
+            process.stdout.write('Content-Length: ' + b.length + '\\r\\n\\r\\n');
+            process.stdout.write(b);
+          } else if (msg.method === 'textDocument/hover') {
+            process.exit(1);
+          }
+        });
+      `;
+      const client = new LspClient(
+        { command: process.execPath, args: ['-e', crashScript] },
+        { requestTimeoutMs: 2000 },
+      );
+      clients.push(client);
+      await client.start();
+      await expect(client.hover({ uri: 'file:///a.ts' }, { line: 0, character: 0 })).rejects.toThrow();
+    });
+  });
 });
