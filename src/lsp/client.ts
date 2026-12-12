@@ -559,7 +559,7 @@ export class LspClient {
         exitPromise.then(() => true),
         new Promise<boolean>((resolve) => {
           const timer = setTimeout(() => resolve(false), sigkillTimeout);
-          exitPromise.then(() => clearTimeout(timer));
+          void exitPromise.then(() => clearTimeout(timer));
         }),
       ]);
 

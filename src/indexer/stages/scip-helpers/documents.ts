@@ -571,6 +571,6 @@ function compareOrigins(left: ScipDocumentOrigin, right: ScipDocumentOrigin): nu
 }
 
 /** ECMAScript code-unit order is deterministic and does not consult locale data. */
-function compareStableText(left: string, right: string): number {
+export function compareStableText(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
 }

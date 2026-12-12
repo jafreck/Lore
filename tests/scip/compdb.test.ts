@@ -749,4 +749,55 @@ describe('build execution policy', () => {
     expect(calls.some(call => call.args.includes('-j4'))).toBe(false);
     expect(calls.at(-1)?.args.slice(-1)).toEqual(['make']);
   });
+
+  it('handles meson reuse/setup, missing bear, ./configure failure, and bounded default IO reads', async () => {
+    const out = '/project/.lore-compdb/compile_commands.json';
+
+    // Meson reuses existing meson-private + compile_commands.json without spawning meson
+    const mesonReuseCalls: string[] = [];
+    const reuseIo = mockIO(new Map([[out, '[]']]), new Set(['/project/.lore-compdb/meson-private']));
+    reuseIo.execFileAsync = async (cmd) => { mesonReuseCalls.push(cmd); return { stdout: '', stderr: '' }; };
+    expect(await generateCompdb('/project', 'meson', 5_000, reuseIo, { allowBuildExecution: true })).toBe(out);
+    expect(mesonReuseCalls).toEqual([]);
+
+    // Meson setup runs when meson-private is absent
+    const setupContents = new Map<string, string>();
+    const setupIo = mockIO(setupContents, new Set());
+    setupIo.execFileAsync = async () => { setupContents.set(out, '[]'); return { stdout: '', stderr: 'meson note' }; };
+    expect(await generateCompdb('/project', 'meson', 5_000, setupIo, { allowBuildExecution: true })).toBe(out);
+
+    // Bear unavailable returns null
+    const noBearIo = mockIO(new Map(), new Set(['/project/Makefile']));
+    noBearIo.execFileAsync = async () => { throw new Error('ENOENT bear'); };
+    expect(await generateCompdb('/project', 'make', 5_000, noBearIo, { allowBuildExecution: true })).toBeNull();
+
+    // ./configure failure is logged and make still runs via bear
+    const cfgContents = new Map<string, string>();
+    const cfgIo = mockIO(cfgContents, new Set(['/project/configure']));
+    cfgIo.execFileAsync = async (cmd, args) => {
+      if (cmd === './configure') throw new Error('configure failed');
+      if (cmd === 'bear' && args.includes('--output')) cfgContents.set(out, '[]');
+      return { stdout: '', stderr: '' };
+    };
+    expect(await generateCompdb('/project', 'make', 5_000, cfgIo, { allowBuildExecution: true })).toBe(out);
+
+    // Unknown build system returns null
+    expect(await generateCompdb('/project', 'none', 5_000, cfgIo, { allowBuildExecution: true })).toBeNull();
+
+    // Bounded real file reader rejects files exceeding maxBytes
+    const { createDefaultCompdbIO } = await import('../../src/scip/compdb-generate.js');
+    const fs = await import('node:fs');
+    const os = await import('node:os');
+    const path = await import('node:path');
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lore-compdb-io-'));
+    try {
+      const f = path.join(dir, 'small.json');
+      fs.writeFileSync(f, '0123456789', 'utf8');
+      const defIo = createDefaultCompdbIO();
+      expect(defIo.readFileSync(f, 100)).toBe('0123456789');
+      expect(() => defIo.readFileSync(f, 4)).toThrow(/exceeds the 4-byte read limit/);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

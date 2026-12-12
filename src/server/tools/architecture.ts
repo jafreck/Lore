@@ -11,6 +11,7 @@
 
 import { z } from 'zod';
 import type { Database } from '../../db/read-only.js';
+import { clampInt, clampLimit } from '../../db/queries/helpers.js';
 import {
   buildCodebaseSummary,
   clusterSymbols,
@@ -317,8 +318,8 @@ function computeHubsAndEntryPoints(
 export function handler(db: Database.Database, args: ArchitectureArgs = {}): ArchitectureResult {
   const mode = args.mode ?? 'overview';
   const edgeKinds: EdgeKind = args.edge_kinds ?? 'both';
-  const limit = Math.min(Math.max(1, Math.floor(args.limit ?? 30)), 200);
-  const maxLines = Math.min(Math.max(10, Math.floor(args.max_lines_per_module ?? 500)), 10_000);
+  const limit = clampLimit(args.limit, 30, 200);
+  const maxLines = clampInt(args.max_lines_per_module, 500, 10, 10_000);
   const branch = args.branch;
   const rootDir = resolveEffectiveRootDir(db, branch);
 

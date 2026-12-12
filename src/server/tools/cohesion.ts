@@ -8,7 +8,7 @@
 
 import { z } from 'zod';
 import type { Database } from '../../db/read-only.js';
-import { escapeLikeWildcards } from '../../db/queries/helpers.js';
+import { clampLimit, escapeLikeWildcards } from '../../db/queries/helpers.js';
 import {
   resolveEffectiveRootDir,
   resolveDirectorySegment,
@@ -67,7 +67,7 @@ const MAX_EDGES = 10_000;
 /** Rank directories by module cohesion. */
 export function handler(db: Database.Database, args: CohesionArgs): CohesionResult {
   const depth = Math.max(1, args.depth ?? 2);
-  const limit = Math.min(Math.max(1, args.limit ?? 20), 200);
+  const limit = clampLimit(args.limit, 20, 200);
 
   const conditions: string[] = ['sr.callee_id IS NOT NULL'];
   const params: Array<string | number> = [];

@@ -150,7 +150,7 @@ export class CSourceSpanResolver {
     return null;
   }
 
-  private findBodyStart(startOffset: number, scanEnd: number, constructor: boolean): number | null {
+  private findBodyStart(startOffset: number, scanEnd: number, isConstructor: boolean): number | null {
     let parenDepth = 0;
     let bracketDepth = 0;
     let sawParameterList = false;
@@ -169,7 +169,7 @@ export class CSourceSpanResolver {
       const atTopLevel = parenDepth === 0 && bracketDepth === 0;
 
       if (ch === '(') {
-        if (constructor && inConstructorInitializers && atTopLevel && initializerDesignatorSeen) {
+        if (isConstructor && inConstructorInitializers && atTopLevel && initializerDesignatorSeen) {
           initializerParen = true;
         }
         parenDepth++;
@@ -192,15 +192,15 @@ export class CSourceSpanResolver {
       } else if (atTopLevel && ch === ';') {
         return null;
       } else if (
-        constructor && atTopLevel && ch === ':' && sawParameterList
+        isConstructor && atTopLevel && ch === ':' && sawParameterList
         && this.source[i - 1] !== ':' && this.source[i + 1] !== ':'
       ) {
         inConstructorInitializers = true;
         initializerDesignatorSeen = false;
-      } else if (constructor && inConstructorInitializers && atTopLevel && ch === ',') {
+      } else if (isConstructor && inConstructorInitializers && atTopLevel && ch === ',') {
         initializerDesignatorSeen = false;
       } else if (atTopLevel && ch === '{') {
-        if (constructor && inConstructorInitializers && initializerDesignatorSeen) {
+        if (isConstructor && inConstructorInitializers && initializerDesignatorSeen) {
           const initializerEnd = findMatchingBrace(this.source, i, scanEnd);
           if (initializerEnd === null) return null;
           initializerDesignatorSeen = false;
@@ -209,7 +209,7 @@ export class CSourceSpanResolver {
         }
         return i;
       } else if (
-        constructor && inConstructorInitializers && atTopLevel
+        isConstructor && inConstructorInitializers && atTopLevel
         && !isWhitespace(ch)
       ) {
         initializerDesignatorSeen = true;

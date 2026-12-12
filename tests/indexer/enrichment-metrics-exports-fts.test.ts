@@ -296,4 +296,57 @@ describe('FTS identifier splitting, doc_comment indexing, multi-term search, dif
     expect(text).toContain('Opens SQLite knowledge base');
     expect(text).toContain('(path: string): Database');
   });
+
+  describe('export-detection across languages', () => {
+    it('collects explicit exports for TS/JS (named, default, CJS) and Python __all__', () => {
+      const tsExports = collectFileExplicitExports('typescript', [
+        'export { foo, localFn as publicFn };',
+        'export type { Bar };',
+        'export { ignored } from "./other";',
+        'export default myDefault;',
+        'export default function inlineFn() {}',
+        'exports.cjsProp = 1;',
+        'module.exports.modProp = 2;',
+        'module.exports = { shorthand, aliased: targetIdent };',
+      ].join('\n'));
+      expect([...tsExports].sort()).toEqual(['Bar', 'cjsProp', 'foo', 'localFn', 'modProp', 'myDefault', 'shorthand', 'targetIdent']);
+      expect([...collectFileExplicitExports('python', '__all__ = ["PubA", \'PubB\']')]).toEqual(['PubA', 'PubB']);
+      expect(collectFileExplicitExports('typescript', undefined).size).toBe(0);
+    });
+
+    it.each<[string, Parameters<typeof inferIsExported>[0], 0 | 1]>([
+      ['empty name', { language: 'typescript', name: '', kind: 'function', parentSymbolId: null }, 0],
+      ['parameter kind', { language: 'typescript', name: 'x', kind: 'parameter', parentSymbolId: null }, 0],
+      ['ts ambient .d.ts declare', { language: 'typescript', name: 'Foo', kind: 'class', parentSymbolId: null, sourceLine: 'declare class Foo {}', filePath: 'a.d.ts' }, 1],
+      ['ts nested symbol', { language: 'typescript', name: 'm', kind: 'method', parentSymbolId: 1, sourceLine: 'export m()' }, 0],
+      ['go exported method', { language: 'go', name: 'Serve', kind: 'method', parentSymbolId: 1 }, 1],
+      ['go unexported fn', { language: 'go', name: 'helper', kind: 'function', parentSymbolId: null }, 0],
+      ['go nested non-method', { language: 'go', name: 'Field', kind: 'property', parentSymbolId: 1 }, 0],
+      ['rust pub fn', { language: 'rust', name: 'run', kind: 'function', parentSymbolId: null, sourceLine: 'pub fn run()' }, 1],
+      ['rust pub(super)', { language: 'rust', name: 'inner', kind: 'function', parentSymbolId: null, sourceLine: 'pub(super) fn inner()' }, 0],
+      ['rust nested non-method', { language: 'rust', name: 'f', kind: 'property', parentSymbolId: 1, sourceLine: 'pub f: i32' }, 0],
+      ['java public', { language: 'java', name: 'run', kind: 'method', parentSymbolId: 1, sourceLine: 'public void run()' }, 1],
+      ['java private', { language: 'java', name: 'run', kind: 'method', parentSymbolId: 1, sourceLine: 'private void run()' }, 0],
+      ['swift open', { language: 'swift', name: 'Base', kind: 'class', parentSymbolId: null, sourceLine: 'open class Base {}' }, 1],
+      ['csharp default internal', { language: 'csharp', name: 'Foo', kind: 'class', parentSymbolId: null, sourceLine: 'class Foo {}' }, 0],
+      ['kotlin top-level default public', { language: 'kotlin', name: 'run', kind: 'function', parentSymbolId: null, sourceLine: 'fun run()' }, 1],
+      ['kotlin internal', { language: 'kotlin', name: 'run', kind: 'function', parentSymbolId: null, sourceLine: 'internal fun run()' }, 0],
+      ['kotlin nested', { language: 'kotlin', name: 'm', kind: 'method', parentSymbolId: 1, sourceLine: 'fun m()' }, 0],
+      ['python __all__ overrides', { language: 'python', name: 'a', kind: 'function', parentSymbolId: null, explicitExports: new Set(['b']) }, 0],
+      ['python nested', { language: 'python', name: 'm', kind: 'method', parentSymbolId: 1 }, 0],
+      ['c forward decl', { language: 'c', name: 'api', kind: 'function', parentSymbolId: null, isForwardDeclaration: true }, 1],
+      ['c header symbol', { language: 'c', name: 'api', kind: 'function', parentSymbolId: null, filePath: 'inc/api.h' }, 1],
+      ['c static fn', { language: 'c', name: 'helper', kind: 'function', parentSymbolId: null, sourceLine: 'static int helper(void)' }, 0],
+      ['c non-static fn', { language: 'c', name: 'entry', kind: 'function', parentSymbolId: null, sourceLine: 'int entry(void)' }, 1],
+      ['c nested', { language: 'c', name: 'f', kind: 'property', parentSymbolId: 1 }, 0],
+      ['zig pub', { language: 'zig', name: 'init', kind: 'function', parentSymbolId: null, sourceLine: 'pub fn init() void' }, 1],
+      ['zig private', { language: 'zig', name: 'init', kind: 'function', parentSymbolId: null, sourceLine: 'fn init() void' }, 0],
+      ['elixir def', { language: 'elixir', name: 'run', kind: 'function', parentSymbolId: null, sourceLine: 'def run(x), do: x' }, 1],
+      ['elixir defp', { language: 'elixir', name: 'priv', kind: 'function', parentSymbolId: null, sourceLine: 'defp priv(x), do: x' }, 0],
+      ['default language public', { language: 'ruby', name: 'run', kind: 'function', parentSymbolId: null }, 1],
+      ['default language underscore', { language: 'ruby', name: '_priv', kind: 'function', parentSymbolId: null }, 0],
+    ])('inferIsExported(%s) -> %d', (_label, input, expected) => {
+      expect(inferIsExported(input)).toBe(expected);
+    });
+  });
 });

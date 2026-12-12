@@ -10,13 +10,16 @@
 
 import { existsSync, mkdirSync, chmodSync, createWriteStream, unlinkSync } from 'node:fs';
 import { join, dirname } from 'node:path';
-import { homedir, platform, arch } from 'node:os';
+import { platform, arch } from 'node:os';
 import { pipeline } from 'node:stream/promises';
 import { execFile } from 'node:child_process';
 import * as childProcess from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
+import { getLoreBinDir } from '../executable-resolution.js';
 import { getLogger } from '../logger.js';
+
+export { getLoreBinDir };
 
 const execFileAsync = promisify(execFile);
 
@@ -55,10 +58,6 @@ export interface InstallerIO {
 }
 
 // ─── Default I/O ──────────────────────────────────────────────────────────────
-
-export function getLoreBinDir(): string {
-  return join(homedir(), '.lore', 'bin');
-}
 
 async function defaultDownloadFile(url: string, destPath: string): Promise<void> {
   const response = await fetch(url, {

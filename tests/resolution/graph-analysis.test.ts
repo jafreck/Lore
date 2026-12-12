@@ -163,7 +163,7 @@ describe('findConnectedComponents', () => {
     const fid = insertFile(db, { path: 'a.ts' });
     const a = insertSymbol(db, { fileId: fid, name: 'a' });
     const b = insertSymbol(db, { fileId: fid, name: 'b' });
-    const c = insertSymbol(db, { fileId: fid, name: 'c' });
+    insertSymbol(db, { fileId: fid, name: 'c' });
 
     // a→b, c is isolated
     insertResolvedSymbolRef(db, { callerId: a, fileId: fid, calleeId: b, calleeName: 'b' });
@@ -177,9 +177,9 @@ describe('findConnectedComponents', () => {
   it('finds file-level connected components', () => {
     const f1 = insertFile(db, { path: 'a.ts' });
     const f2 = insertFile(db, { path: 'b.ts' });
-    const f3 = insertFile(db, { path: 'c.ts' });
+    insertFile(db, { path: 'c.ts' });
     insertFileImport(db, f1, './b', f2);
-    // f3 is isolated
+    // c.ts is isolated
 
     const comps = findConnectedComponents(db, { scope: 'file' });
     expect(comps).toHaveLength(1);
@@ -189,7 +189,7 @@ describe('findConnectedComponents', () => {
   it('filters by branch at file scope', () => {
     const f1 = insertFile(db, { path: 'a.ts', branch: 'main' });
     const f2 = insertFile(db, { path: 'b.ts', branch: 'main' });
-    const f3 = insertFile(db, { path: 'a.ts', branch: 'feature' });
+    insertFile(db, { path: 'a.ts', branch: 'feature' });
     insertFileImport(db, f1, './b', f2);
 
     const comps = findConnectedComponents(db, { scope: 'file', branch: 'main' });

@@ -32,6 +32,11 @@ export interface CommitRefRow {
   ref_type: string;
 }
 
+export interface CommitWithFiles extends CommitRow {
+  files?: CommitFileRow[];
+  refs?: CommitRefRow[];
+}
+
 export interface CommitStatsFilters {
   since?: string;
   until?: string;
@@ -134,7 +139,7 @@ function buildCommitStatsWhere(filters: CommitStatsFilters): { where: string; pa
   };
 }
 
-function expandRenamePathVariants(path: string): string[] {
+export function expandRenamePathVariants(path: string): string[] {
   if (!path.includes('=>')) {
     return [path];
   }
@@ -142,7 +147,9 @@ function expandRenamePathVariants(path: string): string[] {
   const braceMatch = path.match(/^(.*)\{([^{}]+)\s=>\s([^{}]+)\}(.*)$/);
   if (braceMatch) {
     const [, prefix, oldSegment, newSegment, suffix] = braceMatch;
-    return [`${prefix}${oldSegment}${suffix}`, `${prefix}${newSegment}${suffix}`];
+    if (prefix != null && oldSegment != null && newSegment != null && suffix != null) {
+      return [`${prefix}${oldSegment}${suffix}`, `${prefix}${newSegment}${suffix}`];
+    }
   }
 
   const split = path.split(/\s=>\s/, 2);

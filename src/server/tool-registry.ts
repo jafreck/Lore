@@ -47,7 +47,20 @@ export interface ToolDefinition {
  */
 export interface ToolModule {
   def: ToolDefinition;
-  handlerFactory: (deps: ToolDependencies) => (args: any) => unknown | Promise<unknown>;
+  handlerFactory: (deps: ToolDependencies) => (args: unknown) => unknown | Promise<unknown>;
+}
+
+function createToolModule<A>(
+  def: ToolDefinition,
+  factory: (deps: ToolDependencies) => (args: A) => unknown | Promise<unknown>,
+): ToolModule {
+  return {
+    def,
+    handlerFactory: (deps) => {
+      const fn = factory(deps);
+      return (args) => fn(args as A);
+    },
+  };
 }
 
 /** Dependencies that handler factories may draw from. */
@@ -132,57 +145,57 @@ export function registerTools(
 /** Builds the complete list of tool modules to register. */
 export function buildToolModules(): ToolModule[] {
   return [
-    {
-      def: architecture.toolDef,
-      handlerFactory: (deps) => (args) => architecture.handler(deps.db, args ?? {}),
-    },
-    {
-      def: lookup.toolDef,
-      handlerFactory: (deps) => (args) => lookup.handler(deps.db, args, deps.embedder),
-    },
-    {
-      def: graph.toolDef,
-      handlerFactory: (deps) => (args) => graph.handler(deps.db, args, deps.embedder),
-    },
-    {
-      def: search.toolDef,
-      handlerFactory: (deps) => (args) => search.handler(deps.db, args, deps.embedder, deps.searchObserver),
-    },
-    {
-      def: snippet.toolDef,
-      handlerFactory: (deps) => (args) => snippet.handler(deps.db, args),
-    },
-    {
-      def: blame.toolDef,
-      handlerFactory: (deps) => (args) => blame.handler(deps.db, args),
-    },
-    {
-      def: history.toolDef,
-      handlerFactory: (deps) => (args) => history.handler(deps.db, args, deps.embedder),
-    },
-    {
-      def: trace.toolDef,
-      handlerFactory: (deps) => (args) => trace.handler(deps.db, args),
-    },
-    {
-      def: diff.toolDef,
-      handlerFactory: (deps) => (args) => diff.handler(deps.db, args),
-    },
-    {
-      def: cohesion.toolDef,
-      handlerFactory: (deps) => (args) => cohesion.handler(deps.db, args ?? {}),
-    },
-    {
-      def: structure.toolDef,
-      handlerFactory: (deps) => (args) => structure.handler(deps.db, args),
-    },
-    {
-      def: dependents.toolDef,
-      handlerFactory: (deps) => (args) => dependents.handler(deps.db, args),
-    },
-    {
-      def: metrics.toolDef,
-      handlerFactory: (deps) => (args) => metrics.handler(deps.db, args ?? {}),
-    },
+    createToolModule<architecture.ArchitectureArgs | undefined>(
+      architecture.toolDef,
+      (deps) => (args) => architecture.handler(deps.db, args ?? {}),
+    ),
+    createToolModule<lookup.LookupArgs>(
+      lookup.toolDef,
+      (deps) => (args) => lookup.handler(deps.db, args, deps.embedder),
+    ),
+    createToolModule<graph.GraphArgs>(
+      graph.toolDef,
+      (deps) => (args) => graph.handler(deps.db, args, deps.embedder),
+    ),
+    createToolModule<search.SearchArgs>(
+      search.toolDef,
+      (deps) => (args) => search.handler(deps.db, args, deps.embedder, deps.searchObserver),
+    ),
+    createToolModule<snippet.SnippetArgs>(
+      snippet.toolDef,
+      (deps) => (args) => snippet.handler(deps.db, args),
+    ),
+    createToolModule<blame.BlameArgs>(
+      blame.toolDef,
+      (deps) => (args) => blame.handler(deps.db, args),
+    ),
+    createToolModule<history.HistoryArgs>(
+      history.toolDef,
+      (deps) => (args) => history.handler(deps.db, args, deps.embedder),
+    ),
+    createToolModule<trace.TraceArgs>(
+      trace.toolDef,
+      (deps) => (args) => trace.handler(deps.db, args),
+    ),
+    createToolModule<diff.DiffArgs>(
+      diff.toolDef,
+      (deps) => (args) => diff.handler(deps.db, args),
+    ),
+    createToolModule<cohesion.CohesionArgs | undefined>(
+      cohesion.toolDef,
+      (deps) => (args) => cohesion.handler(deps.db, args ?? {}),
+    ),
+    createToolModule<structure.StructureArgs>(
+      structure.toolDef,
+      (deps) => (args) => structure.handler(deps.db, args),
+    ),
+    createToolModule<dependents.DependentsArgs>(
+      dependents.toolDef,
+      (deps) => (args) => dependents.handler(deps.db, args),
+    ),
+    createToolModule<metrics.MetricsArgs | undefined>(
+      metrics.toolDef,
+      (deps) => (args) => metrics.handler(deps.db, args ?? {}),
+    ),
   ];
 }

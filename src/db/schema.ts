@@ -15,6 +15,7 @@ import {
   inspectLoreSchema,
   LORE_META_SCHEMA_VERSION,
   LoreSchemaCompatibilityError,
+  quoteIdentifier,
   readLoreSchemaVersionMarkers,
 } from './schema-info.js';
 
@@ -895,10 +896,6 @@ function ensureGenerationAwareFilesTable(db: Database.Database): void {
   if (violations.length > 0) {
     throw new Error('files generation migration left invalid foreign-key references');
   }
-}
-
-function quoteIdentifier(identifier: string): string {
-  return `'${identifier.replace(/'/gu, "''")}'`;
 }
 
 function quoteDoubleIdentifier(identifier: string): string {

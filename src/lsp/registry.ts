@@ -1,6 +1,8 @@
-import { accessSync, constants } from 'node:fs';
 import { createRequire } from 'node:module';
-import { delimiter, dirname, isAbsolute, join } from 'node:path';
+import { dirname, join } from 'node:path';
+import { resolveExecutableOnPath } from '../executable-resolution.js';
+
+export { resolveExecutableOnPath };
 
 /**
  * The source languages recognized by Lore's walker and default LSP registry.
@@ -87,33 +89,6 @@ export function mergeLspServerRegistry(overrides: LspServerRegistryOverrides = {
   return merged;
 }
 
-export function resolveExecutableOnPath(command: string, env: NodeJS.ProcessEnv = process.env): string | null {
-  if (!command.trim()) return null;
-
-  if (command.includes('/') || command.includes('\\') || isAbsolute(command)) {
-    return isExecutable(command) ? command : null;
-  }
-
-  const pathValue = env.PATH ?? '';
-  if (!pathValue) return null;
-
-  const pathEntries = pathValue.split(delimiter).filter((entry) => entry.length > 0);
-  const extensions = process.platform === 'win32'
-    ? (env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';').filter((entry) => entry.length > 0)
-    : [''];
-
-  for (const entry of pathEntries) {
-    for (const extension of extensions) {
-      const candidate = join(entry, process.platform === 'win32' ? `${command}${extension}` : command);
-      if (isExecutable(candidate)) {
-        return candidate;
-      }
-    }
-  }
-
-  return null;
-}
-
 export function resolveLspServerRegistry(
   registry: LspServerRegistry = DEFAULT_LSP_SERVER_REGISTRY,
   env: NodeJS.ProcessEnv = process.env,
@@ -158,13 +133,4 @@ function cloneRegistry(registry: LspServerRegistry): LspServerRegistry {
     };
   }
   return cloned;
-}
-
-function isExecutable(filePath: string): boolean {
-  try {
-    accessSync(filePath, process.platform === 'win32' ? constants.F_OK : constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
 }

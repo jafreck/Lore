@@ -235,6 +235,6 @@ function parseVersion(value: string | undefined): number | null {
   return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : null;
 }
 
-function quoteIdentifier(identifier: string): string {
+export function quoteIdentifier(identifier: string): string {
   return `'${identifier.replace(/'/gu, "''")}'`;
 }

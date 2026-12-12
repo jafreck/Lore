@@ -22,6 +22,7 @@ import type { Database } from '../../db/schema.js';
 import type { EmbeddingProvider } from '../../embeddings/embedder.js';
 import { createVec0Tables } from '../../db/vec.js';
 import { getLoreMeta } from '../../db/meta.js';
+import { hasTable } from '../../db/queries/helpers.js';
 import { buildStructuralEmbeddingText, hashEmbeddingText, tokenAwareBatch, estimateTokens, MAX_BATCH_TOKENS, MAX_BATCH_ITEMS } from '../../embeddings/embedder.js';
 
 /**
@@ -320,14 +321,8 @@ function deleteSymbolEmbeddings(db: Database.Database, symbolIds: number[]): voi
   if (symbolIds.length === 0) return;
   // Chunk to stay within SQLite's SQLITE_MAX_VARIABLE_NUMBER limit (default 999).
   const CHUNK = 900;
-  for (const table of [
-    'symbol_embeddings',
-    'symbol_embeddings_hashes',
-  ]) {
-    const hasTable = db.prepare(
-      "SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?",
-    ).get(table) as { present: number } | undefined;
-    if (!hasTable) continue;
+  for (const table of ['symbol_embeddings', 'symbol_embeddings_hashes'] as const) {
+    if (!hasTable(db, table)) continue;
     for (let i = 0; i < symbolIds.length; i += CHUNK) {
       const chunk = symbolIds.slice(i, i + CHUNK);
       db.prepare(

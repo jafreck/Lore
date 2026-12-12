@@ -6,11 +6,7 @@
 
 import type Database from 'better-sqlite3';
 import { escapeLikeWildcards } from './helpers.js';
-import {
-  nullableStorageCharacterToPresentation,
-  nullableStorageLineToPresentation,
-  storageLineToPresentation,
-} from '../../source-coordinates.js';
+import { presentSymbolSpan } from '../../source-coordinates.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -135,15 +131,7 @@ function applySymbolFilters(where: string[], params: Array<string | number>, opt
 }
 
 export function presentSymbolRow<T extends SymbolRow>(row: T): T {
-  return {
-    ...row,
-    start_line: storageLineToPresentation(row.start_line),
-    start_character: nullableStorageCharacterToPresentation(row.start_character),
-    end_line: storageLineToPresentation(row.end_line),
-    end_character: nullableStorageCharacterToPresentation(row.end_character),
-    selection_line: nullableStorageLineToPresentation(row.selection_line),
-    selection_character: nullableStorageCharacterToPresentation(row.selection_character),
-  };
+  return presentSymbolSpan(row);
 }
 
 // ─── Public API ───────────────────────────────────────────────────────────────
@@ -200,15 +188,7 @@ export function listSymbolRangesByName(
         ORDER BY f.path ASC, f.branch ASC, s.start_line ASC, s.end_line ASC, s.id ASC`,
     )
     .all(...params) as SymbolRangeMatch[];
-  return rows.map((row) => ({
-    ...row,
-    start_line: storageLineToPresentation(row.start_line),
-    start_character: nullableStorageCharacterToPresentation(row.start_character),
-    end_line: storageLineToPresentation(row.end_line),
-    end_character: nullableStorageCharacterToPresentation(row.end_character),
-    selection_line: nullableStorageLineToPresentation(row.selection_line),
-    selection_character: nullableStorageCharacterToPresentation(row.selection_character),
-  }));
+  return rows.map(presentSymbolSpan);
 }
 
 /**

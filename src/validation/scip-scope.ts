@@ -8,7 +8,7 @@ import {
   type ResolvedScipScope,
   type ScipScope,
 } from '../scip/scope.js';
-import type { IndexHealthIssue, IndexHealthReport, IndexerRunInfo } from './index-health.js';
+import type { IndexHealthIssue, IndexHealthReport, IndexerRunInfo } from './types.js';
 
 const HashSchema = z.string().regex(/^[a-f0-9]{64}$/u);
 const ResponseLimitsSchema = z.object({

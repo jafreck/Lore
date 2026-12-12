@@ -303,7 +303,7 @@ function stddev(values: number[]): number {
  */
 export function formatReport(report: AggregateReport): string {
   const showStd = report.totalRuns > 1;
-  const pctStd = (m: number, s: number) => showStd ? ` (σ=${(s * 100).toFixed(1)}pp)` : '';
+  const pctStd = (_m: number, s: number) => showStd ? ` (σ=${(s * 100).toFixed(1)}pp)` : '';
   const numStd = (s: number, unit = '') => showStd ? ` (σ=${s.toFixed(1)}${unit})` : '';
 
   return [

@@ -8,13 +8,13 @@
 
 import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import { join } from 'node:path';
-import { existsSync, unlinkSync, rmSync, mkdtempSync } from 'node:fs';
+import { mkdtempSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { RepoManager } from './util/repo-manager.js';
 import { indexRepo } from './util/indexer.js';
 import { buildToolsForArm } from './util/tool-providers.js';
 import { runScriptedAgent, runProgrammaticAgent } from './util/agent.js';
-import { buildControlStrategy, buildLoreStrategy, buildDynamicLoreStrategy } from './util/strategies.js';
+import { buildControlStrategy, buildDynamicLoreStrategy } from './util/strategies.js';
 import { scoreRun, aggregateScores, formatReport, compareReports } from './util/scorer.js';
 import { getTasksForRepo } from './util/tasks.js';
 

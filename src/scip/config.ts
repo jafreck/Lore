@@ -13,7 +13,7 @@ import { z } from 'zod';
 import {
   CommandOverrideSchema,
   mergeCommandOverrides,
-  readRawLoreConfig,
+  parseLoreConfigSection,
   type RawLoreConfig,
 } from '../config/lore-config.js';
 import {
@@ -85,20 +85,9 @@ export function loadScipSettingsFromLoreConfig(
   rootDir: string,
   rawConfig?: RawLoreConfig | null,
 ): ScipSettingsOverrides {
-  const parsedConfig = rawConfig !== undefined ? rawConfig : readRawLoreConfig(rootDir);
-  if (!parsedConfig || !Object.prototype.hasOwnProperty.call(parsedConfig, 'scip')) {
-    return {};
-  }
+  const scip = parseLoreConfigSection(rootDir, 'scip', ScipSchema, rawConfig);
+  if (!scip) return {};
 
-  const parse = ScipSchema.safeParse(parsedConfig.scip);
-  if (!parse.success) {
-    const issue = parse.error.issues[0];
-    throw new Error(
-      `Invalid .lore.config scip settings: ${issue?.path.join('.') ?? 'scip'} ${issue?.message ?? 'invalid value'}`,
-    );
-  }
-
-  const scip = parse.data;
   return {
     ...(scip.enabled !== undefined && { enabled: scip.enabled }),
     ...(scip.timeoutMs !== undefined && { timeoutMs: scip.timeoutMs }),

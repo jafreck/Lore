@@ -76,12 +76,6 @@ function insertTypeRef(db: Database.Database, opts: {
   ).lastInsertRowid as number;
 }
 
-function insertFileImport(db: Database.Database, fileId: number, rawImport: string, resolvedId: number | null): number {
-  return db.prepare(
-    `INSERT INTO file_imports (file_id, raw_import, resolved_id) VALUES (?, ?, ?)`,
-  ).run(fileId, rawImport, resolvedId).lastInsertRowid as number;
-}
-
 // ─── normalizeTypeName ────────────────────────────────────────────────────────
 
 describe('normalizeTypeName', () => {
