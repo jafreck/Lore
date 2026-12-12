@@ -50,6 +50,12 @@ export interface IndexValidationPolicy {
   thresholds?: IndexCoverageThresholds;
   /** Threshold overrides keyed by Lore language name. */
   languages?: Record<string, IndexCoverageThresholds>;
+  /** Threshold overrides keyed by project unit key (e.g. "go:services/api"). */
+  units?: Record<string, IndexCoverageThresholds>;
+  /** Languages whose structural coverage is required (all others default to best-effort when specified). */
+  requiredLanguages?: string[];
+  /** Languages whose structural coverage is best-effort (missing symbols emit warnings instead of errors). */
+  bestEffortLanguages?: string[];
   requireStructuralIndex?: boolean;
   requireValidSpans?: boolean;
   requireIndexerSuccess?: boolean;
@@ -68,6 +74,7 @@ export interface ResolvedIndexValidationPolicy extends IndexValidationPolicy {
   requiredGlobs: string[];
   thresholds: IndexCoverageThresholds;
   languages: Record<string, IndexCoverageThresholds>;
+  units: Record<string, IndexCoverageThresholds>;
   requireStructuralIndex: boolean;
   requireValidSpans: boolean;
   requireIndexerSuccess: boolean;
@@ -116,6 +123,9 @@ const ValidationSchema = z.object({
   requiredCalls: z.array(RequiredCallSchema).optional(),
   thresholds: ThresholdSchema.optional(),
   languages: z.record(z.string(), ThresholdSchema).optional(),
+  units: z.record(z.string(), ThresholdSchema).optional(),
+  requiredLanguages: z.array(z.string().min(1)).optional(),
+  bestEffortLanguages: z.array(z.string().min(1)).optional(),
   requireStructuralIndex: z.boolean().optional(),
   requireValidSpans: z.boolean().optional(),
   requireIndexerSuccess: z.boolean().optional(),
@@ -148,6 +158,8 @@ export function resolveIndexValidationPolicy(
   const migrationGrade = profile === 'migration-grade';
   const requiredSymbols = explicit.requiredSymbols ?? configured.requiredSymbols;
   const requiredCalls = explicit.requiredCalls ?? configured.requiredCalls;
+  const requiredLanguages = explicit.requiredLanguages ?? configured.requiredLanguages;
+  const bestEffortLanguages = explicit.bestEffortLanguages ?? configured.bestEffortLanguages;
   const mergedLanguages: Record<string, IndexCoverageThresholds> = {};
   for (const language of new Set([
     ...Object.keys(configured.languages ?? {}),
@@ -156,6 +168,16 @@ export function resolveIndexValidationPolicy(
     mergedLanguages[language] = {
       ...(configured.languages?.[language] ?? {}),
       ...(explicit.languages?.[language] ?? {}),
+    };
+  }
+  const mergedUnits: Record<string, IndexCoverageThresholds> = {};
+  for (const unitKey of new Set([
+    ...Object.keys(configured.units ?? {}),
+    ...Object.keys(explicit.units ?? {}),
+  ])) {
+    mergedUnits[unitKey] = {
+      ...(configured.units?.[unitKey] ?? {}),
+      ...(explicit.units?.[unitKey] ?? {}),
     };
   }
 
@@ -172,6 +194,9 @@ export function resolveIndexValidationPolicy(
       ...(explicit.thresholds ?? {}),
     },
     languages: mergedLanguages,
+    units: mergedUnits,
+    ...(requiredLanguages !== undefined && { requiredLanguages: [...requiredLanguages] }),
+    ...(bestEffortLanguages !== undefined && { bestEffortLanguages: [...bestEffortLanguages] }),
     requireStructuralIndex:
       explicit.requireStructuralIndex
       ?? configured.requireStructuralIndex

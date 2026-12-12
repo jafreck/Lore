@@ -12,6 +12,16 @@ export { LspEnrichmentStage } from './lsp-enrichment.js';
 export { EmbeddingStage } from './embedding.js';
 export { FtsRefreshStage } from './fts-refresh.js';
 export { ReverseDepsStage } from './reverse-deps.js';
+export {
+  CrossLanguageBridgeStage,
+  extractIdlSymbols,
+  extractFfiDeclarations,
+} from './cross-language-bridges.js';
+export type {
+  ExtractedIdlSymbol,
+  ExtractedFfiDecl,
+  FfiMechanism,
+} from './cross-language-bridges.js';
 export { MetricsStage, computeSymbolMetrics, countParameters, maskCommentsAndStrings } from './metrics.js';
 export type { ComputedSymbolMetrics } from './metrics.js';
 export { collectFileExplicitExports, inferIsExported } from './export-detection.js';

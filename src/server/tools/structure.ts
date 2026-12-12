@@ -11,7 +11,11 @@
 
 import { z } from 'zod';
 import type { Database } from '../../db/read-only.js';
-import { findStronglyConnectedComponents } from '../../resolution/graph-analysis.js';
+import {
+  findStronglyConnectedComponents,
+  normalizeUnitFilter,
+  unitFileExistsClause,
+} from '../../resolution/graph-analysis.js';
 import {
   resolveEffectiveRootDir,
   resolveDirectorySegment,
@@ -44,6 +48,14 @@ const inputSchema = {
         'to src/server). Default: 2.',
     ),
   branch: z.string().optional().describe('Optional branch name to filter file_imports by source file branch.'),
+  language: z
+    .string()
+    .optional()
+    .describe('Optional source language filter (keeps import edges where source or target file matches).'),
+  unit: z
+    .string()
+    .optional()
+    .describe('Optional project unit filter (matches unit_key or root_path; keeps import edges where source or target file matches).'),
   limit: z.number().min(1).max(500).optional().describe('Maximum number of results per analysis (default 20).'),
 };
 
@@ -92,6 +104,7 @@ export interface StructureResult {
   layer_violations?: LayerViolation[];
   outliers?: OutlierEdge[];
   truncated?: boolean;
+  languages_sampled?: Record<string, number>;
 }
 
 // ─── Directory graph construction ─────────────────────────────────────────────
@@ -110,6 +123,8 @@ interface DirGraph {
   adjacency: Map<string, Map<string, DirEdge>>;
   /** True when the DB query hit MAX_EDGES and results may be incomplete. */
   truncated: boolean;
+  /** Language edge counts observed in the sampled edges. */
+  languagesSampled: Record<string, number>;
 }
 
 /**
@@ -117,7 +132,13 @@ interface DirGraph {
  * Each file is mapped to its repo-relative directory prefix at the given depth,
  * and edges between distinct directories are deduplicated with counts.
  */
-function buildDirGraph(db: Database.Database, depth: number, branch?: string): DirGraph {
+function buildDirGraph(
+  db: Database.Database,
+  depth: number,
+  branch?: string,
+  language?: string,
+  unit?: string,
+): DirGraph {
   const conditions: string[] = ['fi.resolved_id IS NOT NULL'];
   const params: Array<string | number> = [];
 
@@ -125,18 +146,33 @@ function buildDirGraph(db: Database.Database, depth: number, branch?: string): D
     conditions.push('f_src.branch = ?');
     params.push(branch);
   }
+  if (language !== undefined) {
+    conditions.push('(f_src.language = ? OR f_dst.language = ?)');
+    params.push(language, language);
+  }
+  if (unit !== undefined) {
+    const normalizedUnit = normalizeUnitFilter(unit);
+    conditions.push(`(${unitFileExistsClause('f_src')} OR ${unitFileExistsClause('f_dst')})`);
+    params.push(normalizedUnit, normalizedUnit, normalizedUnit, normalizedUnit);
+  }
 
   const whereClause = conditions.join(' AND ');
 
   const rows = db.prepare(
-    `SELECT f_src.path AS src_path, f_dst.path AS dst_path
+    `SELECT f_src.path AS src_path, f_dst.path AS dst_path,
+            f_src.language AS src_language, f_dst.language AS dst_language
       FROM effective_file_imports fi
       JOIN effective_files f_src ON f_src.id = fi.file_id
       JOIN effective_files f_dst ON f_dst.id = fi.resolved_id
       WHERE ${whereClause}
       ORDER BY fi.file_id, fi.resolved_id
       LIMIT ?`,
-  ).all(...params, MAX_EDGES) as Array<{ src_path: string; dst_path: string }>;
+  ).all(...params, MAX_EDGES) as Array<{
+    src_path: string;
+    dst_path: string;
+    src_language: string;
+    dst_language: string;
+  }>;
 
   const truncated = rows.length >= MAX_EDGES;
   const rootDir = resolveEffectiveRootDir(
@@ -147,8 +183,14 @@ function buildDirGraph(db: Database.Database, depth: number, branch?: string): D
 
   const directories = new Set<string>();
   const adjacency = new Map<string, Map<string, DirEdge>>();
+  const languagesSampled: Record<string, number> = {};
 
-  for (const { src_path, dst_path } of rows) {
+  for (const { src_path, dst_path, src_language, dst_language } of rows) {
+    languagesSampled[src_language] = (languagesSampled[src_language] ?? 0) + 1;
+    if (dst_language !== src_language) {
+      languagesSampled[dst_language] = (languagesSampled[dst_language] ?? 0) + 1;
+    }
+
     const srcDir = resolveDirectorySegment(src_path, depth, rootDir);
     const dstDir = resolveDirectorySegment(dst_path, depth, rootDir);
 
@@ -179,7 +221,7 @@ function buildDirGraph(db: Database.Database, depth: number, branch?: string): D
     }
   }
 
-  return { directories, adjacency, truncated };
+  return { directories, adjacency, truncated, languagesSampled };
 }
 
 // ─── Analysis A: Tarjan's SCC for directory-level cycles ──────────────────────
@@ -354,11 +396,25 @@ export function handler(db: Database.Database, args: StructureArgs): StructureRe
   const depth = Math.max(1, Math.min(args.depth ?? 2, 10));
   const limit = Math.max(1, Math.min(args.limit ?? 20, 500));
 
-  const graph = buildDirGraph(db, depth, args.branch);
+  const graph = buildDirGraph(db, depth, args.branch, args.language, args.unit);
   const result: StructureResult = {};
 
   if (graph.truncated) {
     result.truncated = true;
+    if (args.language === undefined && args.unit === undefined) {
+      const dbLangCount = (
+        db
+          .prepare(
+            args.branch !== undefined
+              ? 'SELECT COUNT(DISTINCT language) AS cnt FROM effective_files WHERE branch = ?'
+              : 'SELECT COUNT(DISTINCT language) AS cnt FROM effective_files',
+          )
+          .get(...(args.branch !== undefined ? [args.branch] : [])) as { cnt: number }
+      ).cnt;
+      if (Object.keys(graph.languagesSampled).length > 1 || dbLangCount > 1) {
+        result.languages_sampled = graph.languagesSampled;
+      }
+    }
   }
 
   if (analysis === 'cycles' || analysis === 'all') {

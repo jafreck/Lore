@@ -7,6 +7,7 @@
 import { z } from 'zod';
 import type { Database } from '../../db/read-only.js';
 import { clampLimit } from '../../db/queries/helpers.js';
+import { normalizeUnitFilter, unitFileExistsClause } from '../../resolution/graph-analysis.js';
 import { storageLineToPresentation } from '../../source-coordinates.js';
 import { toIndexedPathPrefix } from '../path-resolution.js';
 
@@ -23,6 +24,11 @@ const inputSchema = {
     .optional()
     .describe('Limit results to files whose path starts with this prefix (repo-relative or absolute).'),
   kind: z.string().optional().describe('Limit results to symbols of this kind (e.g. "function", "class").'),
+  language: z.string().optional().describe('Limit results to files of this source language.'),
+  unit: z
+    .string()
+    .optional()
+    .describe('Limit results to files belonging to this project unit (matches unit_key or root_path).'),
   exported_only: z
     .boolean()
     .optional()
@@ -114,6 +120,19 @@ export function handler(db: Database.Database, args: DiffArgs): DiffResult {
     changedFilterClauses.push('AND r_new.kind = ?');
     changedFilterParams.push(args.kind);
   }
+  if (args.language !== undefined) {
+    filterClauses.push('AND r.language = ?');
+    filterParams.push(args.language);
+    changedFilterClauses.push('AND r_new.language = ?');
+    changedFilterParams.push(args.language);
+  }
+  if (args.unit !== undefined) {
+    const normalizedUnit = normalizeUnitFilter(args.unit);
+    filterClauses.push(`AND ${unitFileExistsClause('r')}`);
+    filterParams.push(normalizedUnit, normalizedUnit);
+    changedFilterClauses.push(`AND ${unitFileExistsClause('r_new')}`);
+    changedFilterParams.push(normalizedUnit, normalizedUnit);
+  }
 
   const filters = filterClauses.join(' ');
   const changedFilters = changedFilterClauses.join(' ');
@@ -125,7 +144,7 @@ export function handler(db: Database.Database, args: DiffArgs): DiffResult {
   // (name, kind, file) group so that line-shift noise is eliminated.
   const rankedCte = `WITH ranked AS (
     SELECT s.id, s.file_id, s.name, s.kind, s.start_line, s.signature,
-           f.path, f.branch,
+           f.path, f.branch, f.language, f.unit_id,
            ROW_NUMBER() OVER (PARTITION BY s.name, s.kind, s.file_id ORDER BY s.start_line) AS ordinal
     FROM effective_symbols s
     JOIN effective_files f ON f.id = s.file_id

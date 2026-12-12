@@ -1,4 +1,5 @@
 import type { Database } from '../../db/schema.js';
+import { isIdlLanguage } from '../../languages/registry.js';
 import type { DocumentSymbol } from '../../lsp/client.js';
 
 const SCIP_SPAN_LANGUAGES = new Set(['c', 'cpp']);
@@ -129,6 +130,10 @@ export function planBaselineLspSupplementation(
   let degenerateSpanFiles = 0;
 
   for (const file of uniqueFiles.values()) {
+    // IDL files (.proto, .graphql, .wit) are extracted deterministically by
+    // CrossLanguageBridgeStage and do not have language servers.
+    if (isIdlLanguage(file.language)) continue;
+
     const fileRows = rowsByPath.get(file.path) ?? [];
     const fileId = fileRows[0]?.file_id;
     if (fileId === undefined) continue;

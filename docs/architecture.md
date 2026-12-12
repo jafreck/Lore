@@ -164,6 +164,7 @@ ScipIndexerStage
     → ImportResolutionStage
     → [LspEnrichmentStage + git-history]
     → symbol-resolution
+    → CrossLanguageBridgeStage
     → ReverseDepsStage
     → MetricsStage
     → EmbeddingStage
@@ -178,14 +179,15 @@ in the active builder pipeline.
 
 | Stage | Current responsibility |
 |---|---|
-| `ScipIndexerStage` | Baseline only. Read precomputed indexes or run authorized available indexers; normalize coordinates; infer `symbols.is_exported` via `export-detection.ts`; write files, symbols, imports, calls, type refs, relationships, enrichment metadata, and virtual-dispatch calls. |
-| `FileDiscoveryStage` | Canonicalize symlinked roots, walk the configured source scope, store snapshots and SHA-256 hashes for files not already inserted by SCIP, populate the byte-budget source cache, handle overlay replacements/deletions, and reconcile hidden targets. |
-| `LspExtractionStage` | For baseline supplementation or changed overlay files, use `documentSymbol`, outgoing call hierarchy, hover, and definition requests to write symbols (with `is_exported` inference), call refs, and metadata. It does not create general type refs, imports, or annotations. |
-| `ImportResolutionStage` | Extract literal C/C++ includes missing from SCIP, resolve effective imports to effective files or external dependencies, and use validated compdb include paths before bounded path heuristics. |
-| `LspEnrichmentStage` | Enrich remaining eligible symbols and edges with hover/definition metadata in three-file batches. Overlay extraction already enriches ordinary changed files. |
+| `ScipIndexerStage` | Baseline only. Discover/persist `project_units`, read per-unit or repo precomputed indexes or run authorized indexers per unit with bounded concurrency (`scip.concurrency`); normalize coordinates; infer `symbols.is_exported` via `export-detection.ts`; write files (with `unit_id`), symbols, imports, calls, type refs, relationships, enrichment metadata, and virtual-dispatch calls. |
+| `FileDiscoveryStage` | Canonicalize symlinked roots, walk the configured source scope (including IDL files), ensure/persist `project_units`, store snapshots and SHA-256 hashes (with `unit_id`) for files not already inserted by SCIP, populate the byte-budget source cache, handle overlay replacements/deletions, and reconcile hidden targets. |
+| `LspExtractionStage` | For baseline supplementation (allocated via tier-ordered round-robin across `(unit, language)` buckets) or changed overlay files, run unit-rooted language servers in a bounded pool (`lsp.maxConcurrentServers`) using `documentSymbol`, outgoing call hierarchy, hover, and definition requests to write symbols (with `is_exported` inference), call refs, and metadata. Skips IDL files. |
+| `ImportResolutionStage` | Extract literal C/C++ includes and comment-masked source imports for non-SCIP/LSP-only files, resolve effective imports relative to each file's owning `project_unit` and enclosing workspace (`tsconfig` `paths`, JS/TS workspaces, `go.work`/`go.mod`, Cargo workspaces, Python/JVM roots), and use per-unit validated compdb include paths before bounded path heuristics. |
+| `LspEnrichmentStage` | Enrich remaining eligible non-SCIP symbols and edges with hover/definition metadata using pooled unit-rooted language servers. Overlay extraction already enriches ordinary changed files. |
 | Git history | When requested, upsert commits, per-file change statistics, refs, and the ingestion watermark concurrently with LSP enrichment. |
-| Symbol resolution | Reconcile effective targets, then resolve still-unresolved call, type, and relationship edges. |
-| `ReverseDepsStage` | Build candidate reverse dependencies for baselines or refresh outgoing and inbound rows for affected overlay paths. |
+| Symbol resolution | Reconcile effective targets, then resolve still-unresolved call, type, and relationship edges with ecosystem-scoped and unit-aware fallback matching. |
+| `CrossLanguageBridgeStage` | Extract deterministic symbols from IDL files (`.proto`, `.graphql`/`.gql`, `.wit`), link implementing/consuming/generated code symbols across languages via `idl_contract`, and link C-ABI exports with FFI imports (`cgo`, Rust `extern "C"`, Python `ctypes`/`cffi`/PyO3, Node `napi`, C# `DllImport`, Java `native`/JNI) via `ffi_binding`. |
+| `ReverseDepsStage` | Build candidate reverse dependencies (`import`, `ref`, and `cross_language`) for baselines or refresh outgoing and inbound rows for affected overlay paths. |
 | `MetricsStage` | Compute deterministic `line_count`, `param_count`, `cyclomatic`, and `max_nesting` for callable symbols from persisted source snapshots, spans, and signatures. |
 | `EmbeddingStage` | When a provider exists, embed eligible effective symbols (kind, name, signature, type, and doc comment) and optional commit messages; overlay work deletes hidden IDs and hashes inputs to skip unchanged text. |
 | `FtsRefreshStage` | Insert candidate FTS rows (including `doc_comment` and camelCase/snake_case split identifier tokens) for a baseline or replace only stale/changed overlay symbol rows. |
@@ -200,10 +202,19 @@ path, rejects links that leave the indexed root, and de-duplicates physical
 files. Discovery guarantees a snapshot for recognized in-scope files; it does
 not guarantee structural symbols.
 
-The walker and default LSP registry share 24 language names (driven from
-`src/languages/registry.ts`): Bash, C, C++, C#, Dart, Elixir, Elm, Go, Haskell,
-Java, JavaScript, Julia, Kotlin, Lua, Objective-C, OCaml, PHP, Python, Ruby,
-Rust, Scala, Swift, TypeScript, and Zig.
+The walker recognizes 24 programming languages plus 3 IDL formats (`protobuf`,
+`graphql`, `wit`) driven from `src/languages/registry.ts`. The default LSP
+registry covers all 24 programming languages: Bash, C, C++, C#, Dart, Elixir,
+Elm, Go, Haskell, Java, JavaScript, Julia, Kotlin, Lua, Objective-C, OCaml, PHP,
+Python, Ruby, Rust, Scala, Swift, TypeScript, and Zig.
+
+`src/discovery/units.ts` groups walked files into manifest-anchored
+`project_units` per language ecosystem (with nearest-enclosing ownership,
+workspace linking, root fallbacks, and `.lore.config` `units` overrides from
+`src/config/units-config.ts`). Validation reports per-unit coverage (`byUnit`),
+evaluates per-unit `policy.units` thresholds, and treats `best-effort` units,
+`bestEffortLanguages`, and IDL files as warning-only when structural symbols
+are absent.
 
 ### SCIP baseline
 

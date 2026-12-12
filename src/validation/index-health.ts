@@ -29,6 +29,7 @@ import { validateScipScope } from './scip-scope.js';
 import {
   aggregateCoverage,
   aggregateCoverageBy,
+  aggregateCoverageByUnit,
   aggregateRelationshipCoverage,
   aggregateResolutionMethods,
   applyCandidateProvenance,
@@ -36,6 +37,7 @@ import {
   classifyInternalImports,
   countBy,
   countRowsByFileLanguage,
+  countRowsByFileUnit,
   detailObject,
   emptyCoverage,
   excessCount,
@@ -54,6 +56,7 @@ import {
   referenceCoverage,
 } from './queries.js';
 import {
+  effectiveFileTier,
   evaluateGeneralHealth,
   evaluateRequiredGlobs,
   evaluateThresholds,
@@ -78,6 +81,7 @@ import {
   type ResolutionMethodMetric,
   type SpanHealthSample,
   type SpanRow,
+  type UnitCoverageMetrics,
   type UnresolvedInternalSample,
   type ValidateIndexOptions,
 } from './types.js';
@@ -98,6 +102,7 @@ export {
   type ReferenceCoverage,
   type ResolutionMethodMetric,
   type SpanHealthSample,
+  type UnitCoverageMetrics,
   type UnresolvedInternalSample,
   type ValidateIndexOptions,
 };
@@ -176,6 +181,10 @@ function validateOpenDatabase(
     ...row,
     extension: extname(row.path).toLowerCase() || '(none)',
     relativePath: relativeIndexPath(rootDir, row.path),
+    unitKey: row.unit_key ?? null,
+    unitRoot: row.unit_root ?? null,
+    unitEcosystem: row.unit_ecosystem ?? null,
+    unitTier: row.unit_tier === 'best-effort' ? 'best-effort' : 'required',
   }));
   const issues: IndexHealthIssue[] = [];
   const scipScope = validateScipScope({
@@ -199,6 +208,7 @@ function validateOpenDatabase(
   const overall = aggregateCoverage(selected);
   const byLanguage = aggregateCoverageBy(selected, (row) => row.language);
   const byExtension = aggregateCoverageBy(selected, (row) => row.extension);
+  const byUnit = aggregateCoverageByUnit(selected);
   const symbolLessRows = selected.filter((row) => row.symbols === 0);
   const symbolLessSamples = symbolLessRows.slice(0, maxSamples).map(toFileSample);
 
@@ -266,6 +276,9 @@ function validateOpenDatabase(
   const invalidByLanguage = countRowsByFileLanguage(invalidSpanRows, byId);
   const duplicatesByLanguage = countRowsByFileLanguage(symbolDuplicates, byId, 'count');
   const unresolvedByLanguage = countRowsByFileLanguage(internalUnresolved, byId);
+  const invalidByUnit = countRowsByFileUnit(invalidSpanRows, byId);
+  const duplicatesByUnit = countRowsByFileUnit(symbolDuplicates, byId, 'count');
+  const unresolvedByUnit = countRowsByFileUnit(internalUnresolved, byId);
 
   evaluateGeneralHealth({
     policy,
@@ -292,16 +305,32 @@ function validateOpenDatabase(
       message: `Cannot validate recorded semantic requirements: ${error instanceof Error ? error.message : String(error)}`,
     });
   }
-  evaluateThresholds('overall', overall, policy.thresholds, {
-    invalidSpans: invalidSpanRows.length,
-    duplicateSymbols: excessCount(symbolDuplicates),
-    unresolvedInternal: internalUnresolved.length,
-  }, issues);
+  const requiredSymbolLessCount = symbolLessRows.filter(
+    (row) => effectiveFileTier(row, policy) === 'required',
+  ).length;
+  evaluateThresholds(
+    'overall',
+    { ...overall, symbolLessFiles: requiredSymbolLessCount },
+    policy.thresholds,
+    {
+      invalidSpans: invalidSpanRows.length,
+      duplicateSymbols: excessCount(symbolDuplicates),
+      unresolvedInternal: internalUnresolved.length,
+    },
+    issues,
+  );
   for (const [language, thresholds] of Object.entries(policy.languages)) {
     evaluateThresholds(`language:${language}`, byLanguage[language] ?? emptyCoverage(), thresholds, {
       invalidSpans: invalidByLanguage[language] ?? 0,
       duplicateSymbols: duplicatesByLanguage[language] ?? 0,
       unresolvedInternal: unresolvedByLanguage[language] ?? 0,
+    }, issues);
+  }
+  for (const [unitKey, thresholds] of Object.entries(policy.units)) {
+    evaluateThresholds(`unit:${unitKey}`, byUnit[unitKey] ?? emptyCoverage(), thresholds, {
+      invalidSpans: invalidByUnit[unitKey] ?? 0,
+      duplicateSymbols: duplicatesByUnit[unitKey] ?? 0,
+      unresolvedInternal: unresolvedByUnit[unitKey] ?? 0,
     }, issues);
   }
 
@@ -341,7 +370,7 @@ function validateOpenDatabase(
       indexedFiles: rows.length,
       selectedFiles: selected.length,
     },
-    coverage: { overall, byLanguage, byExtension },
+    coverage: { overall, byLanguage, byExtension, byUnit },
     symbolLessFiles: {
       total: symbolLessRows.length,
       files: symbolLessSamples,
@@ -448,7 +477,7 @@ function incompatibleSchemaReport(
       indexedFiles: 0,
       selectedFiles: 0,
     },
-    coverage: { overall: emptyCoverage(), byLanguage: {}, byExtension: {} },
+    coverage: { overall: emptyCoverage(), byLanguage: {}, byExtension: {}, byUnit: {} },
     symbolLessFiles: { total: 0, files: [], truncated: false },
     spans: { total: 0, invalid: 0, validRate: null, byEntity: {}, samples: [], truncated: false },
     duplicates: {
@@ -477,7 +506,8 @@ function incompatibleSchemaReport(
 
 const POLICY_OPTION_KEYS: ReadonlyArray<keyof IndexValidationPolicy> = [
   'profile', 'includeGlobs', 'excludeGlobs', 'requiredGlobs', 'requiredSymbols',
-  'requiredCalls', 'thresholds', 'languages', 'requireStructuralIndex',
+  'requiredCalls', 'thresholds', 'languages', 'units', 'requiredLanguages',
+  'bestEffortLanguages', 'requireStructuralIndex',
   'requireValidSpans', 'requireIndexerSuccess', 'requireProvenance',
   'requireExecutedCompilerDiagnostics', 'failOnWarnings', 'maxBaselineAgeSeconds',
   'maxDirtyFiles',
@@ -509,6 +539,15 @@ export function formatIndexHealthReport(report: IndexHealthReport): string {
     lines.push(
       `  ${language}: ${coverage.files} files, ${coverage.symbols} symbols, ${formatPercent(coverage.symbolCoverage)} symbol coverage`,
     );
+  }
+  const unitEntries = Object.entries(report.coverage.byUnit);
+  if (unitEntries.length > 0) {
+    lines.push(`Units (${unitEntries.length}):`);
+    for (const [unitKey, coverage] of unitEntries) {
+      lines.push(
+        `  ${unitKey} [${coverage.tier}] (${coverage.rootPath}): ${coverage.files} files, ${coverage.symbols} symbols, ${formatPercent(coverage.symbolCoverage)} symbol coverage`,
+      );
+    }
   }
   for (const diagnostic of report.provenance.diagnostics.positionConversions) {
     const details = detailObject(diagnostic.details, 'positionConversion');

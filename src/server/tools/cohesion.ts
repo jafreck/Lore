@@ -9,6 +9,7 @@
 import { z } from 'zod';
 import type { Database } from '../../db/read-only.js';
 import { clampLimit, escapeLikeWildcards } from '../../db/queries/helpers.js';
+import { normalizeUnitFilter, unitFileExistsClause } from '../../resolution/graph-analysis.js';
 import {
   resolveEffectiveRootDir,
   resolveDirectorySegment,
@@ -30,6 +31,14 @@ const inputSchema = {
     .string()
     .optional()
     .describe('Optional file-path prefix (repo-relative or absolute) to scope analysis.'),
+  language: z
+    .string()
+    .optional()
+    .describe('Optional source language filter (keeps edges where caller or callee file matches).'),
+  unit: z
+    .string()
+    .optional()
+    .describe('Optional project unit filter (matches unit_key or root_path; keeps edges where caller or callee file matches).'),
 };
 
 export const toolDef = {
@@ -59,6 +68,7 @@ export interface DirectoryCohesion {
 export interface CohesionResult {
   directories: DirectoryCohesion[];
   truncated?: boolean;
+  languages_sampled?: Record<string, number>;
 }
 
 /** Hard ceiling on the number of symbol-ref edges fetched from the DB. */
@@ -82,12 +92,23 @@ export function handler(db: Database.Database, args: CohesionArgs): CohesionResu
     conditions.push(`(f_caller.path LIKE ? ESCAPE '\\' OR f_callee.path LIKE ? ESCAPE '\\')`);
     params.push(pattern, pattern);
   }
+  if (args.language !== undefined) {
+    conditions.push('(f_caller.language = ? OR f_callee.language = ?)');
+    params.push(args.language, args.language);
+  }
+  if (args.unit !== undefined) {
+    const normalizedUnit = normalizeUnitFilter(args.unit);
+    conditions.push(`(${unitFileExistsClause('f_caller')} OR ${unitFileExistsClause('f_callee')})`);
+    params.push(normalizedUnit, normalizedUnit, normalizedUnit, normalizedUnit);
+  }
 
   // Fetch resolved edges with their caller/callee file paths, capped to MAX_EDGES.
   const rows = db
     .prepare(
       `SELECT f_caller.path AS caller_path,
-              f_callee.path AS callee_path
+              f_callee.path AS callee_path,
+              f_caller.language AS caller_language,
+              f_callee.language AS callee_language
          FROM effective_symbol_refs sr
          JOIN effective_symbols s_caller ON s_caller.id = sr.caller_id
          JOIN effective_files f_caller   ON f_caller.id = s_caller.file_id
@@ -96,7 +117,12 @@ export function handler(db: Database.Database, args: CohesionArgs): CohesionResu
         WHERE ${conditions.join(' AND ')}
         LIMIT ?`,
     )
-    .all(...params, MAX_EDGES) as Array<{ caller_path: string; callee_path: string }>;
+    .all(...params, MAX_EDGES) as Array<{
+      caller_path: string;
+      callee_path: string;
+      caller_language: string;
+      callee_language: string;
+    }>;
 
   const truncated = rows.length >= MAX_EDGES;
   const rootDir = resolveEffectiveRootDir(
@@ -120,7 +146,13 @@ export function handler(db: Database.Database, args: CohesionArgs): CohesionResu
     return entry;
   }
 
+  const languagesSampled: Record<string, number> = {};
   for (const row of rows) {
+    languagesSampled[row.caller_language] = (languagesSampled[row.caller_language] ?? 0) + 1;
+    if (row.callee_language !== row.caller_language) {
+      languagesSampled[row.callee_language] = (languagesSampled[row.callee_language] ?? 0) + 1;
+    }
+
     const callerDir = resolveDirectorySegment(row.caller_path, depth, rootDir);
     const calleeDir = resolveDirectorySegment(row.callee_path, depth, rootDir);
 
@@ -165,6 +197,20 @@ export function handler(db: Database.Database, args: CohesionArgs): CohesionResu
   const result: CohesionResult = { directories: directories.slice(0, limit) };
   if (truncated) {
     result.truncated = true;
+    if (args.language === undefined && args.unit === undefined) {
+      const dbLangCount = (
+        db
+          .prepare(
+            args.branch !== undefined
+              ? 'SELECT COUNT(DISTINCT language) AS cnt FROM effective_files WHERE branch = ?'
+              : 'SELECT COUNT(DISTINCT language) AS cnt FROM effective_files',
+          )
+          .get(...(args.branch !== undefined ? [args.branch] : [])) as { cnt: number }
+      ).cnt;
+      if (Object.keys(languagesSampled).length > 1 || dbLangCount > 1) {
+        result.languages_sampled = languagesSampled;
+      }
+    }
   }
   return result;
 }

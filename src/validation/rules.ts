@@ -7,13 +7,13 @@
 
 import { realpathSync } from 'node:fs';
 import { relative, resolve, sep } from 'node:path';
+import { isIdlLanguage } from '../languages/registry.js';
 import { hasCompilerErrors, isScipClangCommand, readCompilerDiagnosticEvidence } from '../scip/diagnostics.js';
 import type {
   IndexCoverageThresholds,
   ResolvedIndexValidationPolicy,
 } from './config.js';
 import {
-  aggregateCoverageBy,
   excessCount,
   numericDetail,
 } from './queries.js';
@@ -43,6 +43,23 @@ export interface GeneralHealthInput {
 
 const severity = (condition: boolean): 'warning' | 'error' => (condition ? 'error' : 'warning');
 
+export function effectiveFileTier(
+  row: InternalFileCoverageRow,
+  policy: ResolvedIndexValidationPolicy,
+): 'required' | 'best-effort' {
+  if (row.unitTier === 'best-effort') return 'best-effort';
+  if (policy.bestEffortLanguages?.includes(row.language)) return 'best-effort';
+  if (
+    policy.requiredLanguages
+    && policy.requiredLanguages.length > 0
+    && !policy.requiredLanguages.includes(row.language)
+  ) {
+    return 'best-effort';
+  }
+  if (isIdlLanguage(row.language)) return 'best-effort';
+  return 'required';
+}
+
 export function evaluateGeneralHealth(input: GeneralHealthInput): void {
   const { policy, selected, provenance, freshness, rootDir, branch, issues } = input;
   const strict = policy.profile !== 'standard';
@@ -57,7 +74,7 @@ export function evaluateGeneralHealth(input: GeneralHealthInput): void {
   evaluateProviderAndProvenanceIssues(policy, relevantLanguages, structuralRows, provenance, issues);
 
   if (policy.profile === 'migration-grade') {
-    evaluateMigrationGradeProvenance({ selected, provenance, rootDir, branch, issues });
+    evaluateMigrationGradeProvenance({ policy, selected, provenance, rootDir, branch, issues });
   }
 
   evaluateFreshnessIssues(policy, freshness, strict, issues);
@@ -84,28 +101,62 @@ function evaluateCoreIntegrityIssues(input: GeneralHealthInput, strict: boolean)
   }
 
   if (policy.requireStructuralIndex && selected.length > 0) {
-    const missingLanguages = Object.entries(aggregateCoverageBy(selected, (row) => row.language))
-      .filter(([, metrics]) => metrics.symbols === 0)
-      .map(([language]) => language)
-      .sort();
-    if (missingLanguages.length > 0) {
+    const byLanguageRows = new Map<string, InternalFileCoverageRow[]>();
+    for (const row of selected) {
+      const bucket = byLanguageRows.get(row.language) ?? [];
+      bucket.push(row);
+      byLanguageRows.set(row.language, bucket);
+    }
+    const requiredMissing: string[] = [];
+    const bestEffortMissing: string[] = [];
+    for (const [language, languageRows] of [...byLanguageRows.entries()].sort(([left], [right]) => left.localeCompare(right))) {
+      const totalSymbols = languageRows.reduce((acc, row) => acc + row.symbols, 0);
+      if (totalSymbols > 0) continue;
+      if (languageRows.some((row) => effectiveFileTier(row, policy) === 'required')) {
+        requiredMissing.push(language);
+      } else {
+        bestEffortMissing.push(language);
+      }
+    }
+    if (requiredMissing.length > 0) {
       issues.push({
         severity: 'error',
         code: 'STRUCTURAL_INDEX_MISSING',
-        scope: missingLanguages.join(','),
-        message: `No structural symbols were indexed for: ${missingLanguages.join(', ')}.`,
+        scope: requiredMissing.join(','),
+        message: `No structural symbols were indexed for: ${requiredMissing.join(', ')}.`,
+      });
+    }
+    if (bestEffortMissing.length > 0) {
+      issues.push({
+        severity: 'warning',
+        code: 'BEST_EFFORT_STRUCTURAL_MISSING',
+        scope: bestEffortMissing.join(','),
+        message: `No structural symbols were indexed for best-effort language(s): ${bestEffortMissing.join(', ')}.`,
       });
     }
   }
 
   if (symbolLessRows.length > 0 && policy.thresholds.maxSymbolLessFiles === undefined) {
-    issues.push({
-      severity: severity(strict),
-      code: 'SYMBOL_LESS_FILES',
-      message: `${symbolLessRows.length} selected source file(s) contain no symbols.`,
-      actual: symbolLessRows.length,
-      paths: symbolLessRows.slice(0, 10).map((row) => row.relativePath),
-    });
+    const requiredSymbolLess = symbolLessRows.filter(
+      (row) => effectiveFileTier(row, policy) === 'required',
+    );
+    if (requiredSymbolLess.length > 0) {
+      issues.push({
+        severity: severity(strict),
+        code: 'SYMBOL_LESS_FILES',
+        message: `${requiredSymbolLess.length} selected source file(s) contain no symbols.`,
+        actual: requiredSymbolLess.length,
+        paths: requiredSymbolLess.slice(0, 10).map((row) => row.relativePath),
+      });
+    } else {
+      issues.push({
+        severity: 'warning',
+        code: 'SYMBOL_LESS_FILES',
+        message: `${symbolLessRows.length} selected best-effort source file(s) contain no symbols.`,
+        actual: symbolLessRows.length,
+        paths: symbolLessRows.slice(0, 10).map((row) => row.relativePath),
+      });
+    }
   }
   if (invalidSpanRows.length > 0
     && (policy.requireValidSpans || policy.thresholds.maxInvalidSpans === undefined)) {
@@ -350,13 +401,14 @@ function evaluateFreshnessIssues(
 }
 
 function evaluateMigrationGradeProvenance(input: {
+  policy: ResolvedIndexValidationPolicy;
   selected: InternalFileCoverageRow[];
   provenance: IndexHealthReport['provenance'];
   rootDir: string | null;
   branch: string | undefined;
   issues: IndexHealthIssue[];
 }): void {
-  const { selected, provenance, rootDir, branch, issues } = input;
+  const { policy, selected, provenance, rootDir, branch, issues } = input;
   const baseline = provenance.latestBaselineRun;
   if (!baseline) return;
 
@@ -418,7 +470,11 @@ function evaluateMigrationGradeProvenance(input: {
     row.runId === baseline.id
     && (row.provider === 'scip' || row.provider === 'lsp')
     && row.status === 'succeeded');
-  const requiredLanguages = [...new Set(selected.map((row) => row.language))].sort();
+  const requiredLanguages = [...new Set(
+    selected
+      .filter((row) => effectiveFileTier(row, policy) === 'required')
+      .map((row) => row.language),
+  )].sort();
   const missingLanguages = requiredLanguages.filter((language) =>
     !baselineStructuralRows.some((row) => row.languages.includes(language)));
   if (missingLanguages.length > 0) {

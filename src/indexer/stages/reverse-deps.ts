@@ -38,6 +38,29 @@ export class ReverseDepsStage implements PipelineStage {
             AND sr.file_id IS NOT NULL
             AND sr.file_id != s_callee.file_id
         `);
+        // From cross-language symbol_relationships (IDL contracts & FFI bindings):
+        // if a code symbol in file A links to a target symbol in file B (IDL or
+        // FFI export), then B→A is a cross_language dependency.
+        db.exec(`
+          INSERT OR IGNORE INTO reverse_deps (file_id, dependent_id, dep_kind)
+          SELECT s_target.file_id, rel.file_id, 'cross_language'
+          FROM effective_symbol_relationships rel
+          JOIN effective_symbols s_target ON s_target.id = rel.target_symbol_id
+          WHERE rel.target_symbol_id IS NOT NULL
+            AND rel.file_id != s_target.file_id
+            AND rel.resolution_method IN ('idl_contract', 'ffi_binding')
+        `);
+        // From cross-language symbol_refs (IDL contracts & FFI bindings):
+        db.exec(`
+          INSERT OR IGNORE INTO reverse_deps (file_id, dependent_id, dep_kind)
+          SELECT s_callee.file_id, sr.file_id, 'cross_language'
+          FROM effective_symbol_refs sr
+          JOIN effective_symbols s_callee ON s_callee.id = sr.callee_id
+          WHERE sr.callee_id IS NOT NULL
+            AND sr.file_id IS NOT NULL
+            AND sr.file_id != s_callee.file_id
+            AND sr.resolution_method IN ('idl_contract', 'ffi_binding')
+        `);
       })();
     } else {
       // Update mode: refresh reverse_deps for changed files only.
@@ -110,11 +133,57 @@ export class ReverseDepsStage implements PipelineStage {
             AND sr.file_id != s_callee.file_id
         `);
 
+        // Re-insert outbound and inbound cross-language edges (IDL & FFI)
+        const insertFromCrossLangRels = db.prepare(`
+          INSERT OR IGNORE INTO reverse_deps (file_id, dependent_id, dep_kind)
+          SELECT s_target.file_id, rel.file_id, 'cross_language'
+          FROM effective_symbol_relationships rel
+          JOIN effective_symbols s_target ON s_target.id = rel.target_symbol_id
+          WHERE rel.target_symbol_id IS NOT NULL
+            AND rel.file_id = ?
+            AND rel.file_id != s_target.file_id
+            AND rel.resolution_method IN ('idl_contract', 'ffi_binding')
+        `);
+        const insertFromCrossLangRefs = db.prepare(`
+          INSERT OR IGNORE INTO reverse_deps (file_id, dependent_id, dep_kind)
+          SELECT s_callee.file_id, sr.file_id, 'cross_language'
+          FROM effective_symbol_refs sr
+          JOIN effective_symbols s_callee ON s_callee.id = sr.callee_id
+          WHERE sr.callee_id IS NOT NULL
+            AND sr.file_id = ?
+            AND sr.file_id != s_callee.file_id
+            AND sr.resolution_method IN ('idl_contract', 'ffi_binding')
+        `);
+        const insertInboundCrossLangRels = db.prepare(`
+          INSERT OR IGNORE INTO reverse_deps (file_id, dependent_id, dep_kind)
+          SELECT s_target.file_id, rel.file_id, 'cross_language'
+          FROM effective_symbol_relationships rel
+          JOIN effective_symbols s_target ON s_target.id = rel.target_symbol_id
+          WHERE rel.target_symbol_id IS NOT NULL
+            AND s_target.file_id = ?
+            AND rel.file_id != s_target.file_id
+            AND rel.resolution_method IN ('idl_contract', 'ffi_binding')
+        `);
+        const insertInboundCrossLangRefs = db.prepare(`
+          INSERT OR IGNORE INTO reverse_deps (file_id, dependent_id, dep_kind)
+          SELECT s_callee.file_id, sr.file_id, 'cross_language'
+          FROM effective_symbol_refs sr
+          JOIN effective_symbols s_callee ON s_callee.id = sr.callee_id
+          WHERE sr.callee_id IS NOT NULL
+            AND s_callee.file_id = ?
+            AND sr.file_id != s_callee.file_id
+            AND sr.resolution_method IN ('idl_contract', 'ffi_binding')
+        `);
+
         for (const fid of effectiveFileIds) {
           insertFromImports.run(fid);
           insertFromRefs.run(fid);
           insertInboundImports.run(fid);
           insertInboundRefs.run(fid);
+          insertFromCrossLangRels.run(fid);
+          insertFromCrossLangRefs.run(fid);
+          insertInboundCrossLangRels.run(fid);
+          insertInboundCrossLangRefs.run(fid);
         }
       })();
     }

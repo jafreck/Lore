@@ -13,6 +13,7 @@ import { z } from 'zod';
 import type { Database } from '../../db/read-only.js';
 import { getFileById } from '../../db/queries/files.js';
 import { getSymbolById } from '../../db/queries/symbols.js';
+import { normalizeUnitFilter, unitFileExistsClause } from '../../resolution/graph-analysis.js';
 import {
   nullableStorageCharacterToPresentation,
   nullableStorageLineToPresentation,
@@ -49,6 +50,11 @@ const inputSchema = {
     .optional()
     .describe('Maximum transitive hop depth for callers, importers, and subclasses (1 = direct only, default 5, max 5).'),
   branch: z.string().optional().describe('Optional branch name to filter results.'),
+  language: z.string().optional().describe('Optional source language filter applied to returned dependent items.'),
+  unit: z
+    .string()
+    .optional()
+    .describe('Optional project unit filter (matches unit_key or root_path) applied to returned dependent items.'),
   compact: z
     .boolean()
     .optional()
@@ -91,6 +97,7 @@ interface CallerEntry {
   caller_parent_name?: string | null;
   caller_kind: string;
   caller_file: string;
+  language?: string;
   hop: number;
   line?: number;
   character?: number | null;
@@ -102,6 +109,7 @@ type CompactCallerEntry = Omit<CallerEntry, 'line' | 'character' | 'resolution_m
 interface ImporterEntry {
   file_id: number;
   file_path: string;
+  language?: string;
   raw_import: string;
   hop: number;
 }
@@ -113,6 +121,7 @@ interface SubclassEntry {
   symbol_name: string;
   symbol_kind: string;
   file: string;
+  language?: string;
   relationship_type: string;
   hop: number;
   line?: number;
@@ -127,6 +136,7 @@ interface TypeRefEntry {
   symbol_name: string;
   symbol_kind: string;
   file: string;
+  language?: string;
   ref_kind: string;
   line?: number;
   character?: number | null;
@@ -134,6 +144,17 @@ interface TypeRefEntry {
 }
 
 type CompactTypeRefEntry = Omit<TypeRefEntry, 'line' | 'character' | 'resolution_method'>;
+
+export interface CrossLanguageDependent {
+  symbol_id: number;
+  name: string;
+  kind: string;
+  file_path: string;
+  language: string;
+  relationship_type: string;
+  resolution_method: string;
+  line: number | null;
+}
 
 export interface DependentsResult {
   target: DependentTarget;
@@ -143,6 +164,7 @@ export interface DependentsResult {
     subclasses: SubclassEntry[] | CompactSubclassEntry[];
     type_references: TypeRefEntry[] | CompactTypeRefEntry[];
   };
+  cross_language_dependents?: CrossLanguageDependent[];
   depth_used: number;
   total_count: number;
   truncated: boolean;
@@ -157,6 +179,7 @@ interface RawCallerRow {
   caller_name: string;
   caller_kind: string;
   caller_file: string;
+  language: string;
   caller_parent_symbol_id: number | null;
   enclosing_name: string | null;
   hop: number;
@@ -168,6 +191,7 @@ interface RawCallerRow {
 interface RawImporterRow {
   file_id: number;
   file_path: string;
+  language: string;
   raw_import: string;
   hop: number;
 }
@@ -177,6 +201,7 @@ interface RawSubclassRow {
   symbol_name: string;
   symbol_kind: string;
   file: string;
+  language: string;
   relationship_type: string;
   hop: number;
   line: number | null;
@@ -189,6 +214,7 @@ interface RawTypeRefRow {
   symbol_name: string;
   symbol_kind: string;
   file: string;
+  language: string;
   ref_kind: string;
   line: number;
   character: number | null;
@@ -201,6 +227,8 @@ function queryTypeReferences(
   db: Database.Database,
   symbolIds: number[],
   branch: string | undefined,
+  language: string | undefined,
+  unit: string | undefined,
   limit: number,
 ): RawTypeRefRow[] {
   if (symbolIds.length === 0) return [];
@@ -211,6 +239,15 @@ function queryTypeReferences(
     conditions.push('f.branch = ?');
     params.push(branch);
   }
+  if (language !== undefined) {
+    conditions.push('f.language = ?');
+    params.push(language);
+  }
+  if (unit !== undefined) {
+    const normalizedUnit = normalizeUnitFilter(unit);
+    conditions.push(unitFileExistsClause('f'));
+    params.push(normalizedUnit, normalizedUnit);
+  }
   params.push(limit);
 
   return db
@@ -219,6 +256,7 @@ function queryTypeReferences(
               COALESCE(s.name, '') AS symbol_name,
               COALESCE(s.kind, '') AS symbol_kind,
               f.path AS file,
+              f.language AS language,
               tr.ref_kind,
               tr.ref_line AS line,
               tr.ref_character AS character,
@@ -231,6 +269,169 @@ function queryTypeReferences(
         LIMIT ?`,
     )
     .all(...params) as RawTypeRefRow[];
+}
+
+function queryCrossLanguageDependents(
+  db: Database.Database,
+  targetSymbolIds: number[],
+  branch: string | undefined,
+  language: string | undefined,
+  unit: string | undefined,
+  limit: number,
+): CrossLanguageDependent[] {
+  if (targetSymbolIds.length === 0) return [];
+  const placeholders = targetSymbolIds.map(() => '?').join(', ');
+  const targetIdSet = new Set(targetSymbolIds);
+
+  const buildDepFilter = (fileAlias: string): { sql: string; params: Array<string | number> } => {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (branch !== undefined) {
+      clauses.push(`${fileAlias}.branch = ?`);
+      params.push(branch);
+    }
+    if (language !== undefined) {
+      clauses.push(`${fileAlias}.language = ?`);
+      params.push(language);
+    }
+    if (unit !== undefined) {
+      const normalizedUnit = normalizeUnitFilter(unit);
+      clauses.push(unitFileExistsClause(fileAlias));
+      params.push(normalizedUnit, normalizedUnit);
+    }
+    return {
+      sql: clauses.length > 0 ? `AND ${clauses.join(' AND ')}` : '',
+      params,
+    };
+  };
+
+  const results: CrossLanguageDependent[] = [];
+
+  // 1. Inbound cross-language symbol_relationships (source -> target)
+  const relInFilter = buildDepFilter('f_src');
+  const relInRows = db
+    .prepare(
+      `SELECT s_src.id AS symbol_id,
+              s_src.name AS name,
+              s_src.kind AS kind,
+              f_src.path AS file_path,
+              f_src.language AS language,
+              rel.relationship_type AS relationship_type,
+              rel.resolution_method AS resolution_method,
+              rel.line AS line
+         FROM effective_symbol_relationships rel
+         JOIN effective_symbols s_src ON s_src.id = rel.source_symbol_id
+         JOIN effective_files f_src ON f_src.id = s_src.file_id
+         JOIN effective_symbols s_dst ON s_dst.id = rel.target_symbol_id
+         JOIN effective_files f_dst ON f_dst.id = s_dst.file_id
+        WHERE rel.target_symbol_id IN (${placeholders})
+          AND rel.source_symbol_id IS NOT NULL
+          AND (rel.resolution_method IN ('idl_contract', 'ffi_binding') OR f_src.language != f_dst.language)
+          ${relInFilter.sql}
+        LIMIT ?`,
+    )
+    .all(...targetSymbolIds, ...relInFilter.params, limit) as CrossLanguageDependent[];
+  results.push(...relInRows);
+
+  // 2. Outbound contract/FFI-linked symbol_relationships (target -> linked peer)
+  const relOutFilter = buildDepFilter('f_dst');
+  const relOutRows = db
+    .prepare(
+      `SELECT s_dst.id AS symbol_id,
+              s_dst.name AS name,
+              s_dst.kind AS kind,
+              f_dst.path AS file_path,
+              f_dst.language AS language,
+              rel.relationship_type AS relationship_type,
+              rel.resolution_method AS resolution_method,
+              rel.line AS line
+         FROM effective_symbol_relationships rel
+         JOIN effective_symbols s_src ON s_src.id = rel.source_symbol_id
+         JOIN effective_files f_src ON f_src.id = s_src.file_id
+         JOIN effective_symbols s_dst ON s_dst.id = rel.target_symbol_id
+         JOIN effective_files f_dst ON f_dst.id = s_dst.file_id
+        WHERE rel.source_symbol_id IN (${placeholders})
+          AND rel.target_symbol_id IS NOT NULL
+          AND rel.resolution_method IN ('idl_contract', 'ffi_binding')
+          ${relOutFilter.sql}
+        LIMIT ?`,
+    )
+    .all(...targetSymbolIds, ...relOutFilter.params, limit) as CrossLanguageDependent[];
+  results.push(...relOutRows);
+
+  // 3. Inbound cross-language symbol_refs (caller -> target)
+  const refInFilter = buildDepFilter('f_caller');
+  const refInRows = db
+    .prepare(
+      `SELECT s_caller.id AS symbol_id,
+              s_caller.name AS name,
+              s_caller.kind AS kind,
+              f_caller.path AS file_path,
+              f_caller.language AS language,
+              CASE WHEN sr.call_kind IN ('direct', '') THEN 'call' ELSE sr.call_kind END AS relationship_type,
+              sr.resolution_method AS resolution_method,
+              sr.call_line AS line
+         FROM effective_symbol_refs sr
+         JOIN effective_symbols s_caller ON s_caller.id = sr.caller_id
+         JOIN effective_files f_caller ON f_caller.id = s_caller.file_id
+         JOIN effective_symbols s_callee ON s_callee.id = sr.callee_id
+         JOIN effective_files f_callee ON f_callee.id = s_callee.file_id
+        WHERE sr.callee_id IN (${placeholders})
+          AND (sr.resolution_method IN ('idl_contract', 'ffi_binding') OR f_caller.language != f_callee.language)
+          ${refInFilter.sql}
+        LIMIT ?`,
+    )
+    .all(...targetSymbolIds, ...refInFilter.params, limit) as CrossLanguageDependent[];
+  results.push(...refInRows);
+
+  // 4. Outbound contract/FFI-linked symbol_refs (target -> linked peer)
+  const refOutFilter = buildDepFilter('f_callee');
+  const refOutRows = db
+    .prepare(
+      `SELECT s_callee.id AS symbol_id,
+              s_callee.name AS name,
+              s_callee.kind AS kind,
+              f_callee.path AS file_path,
+              f_callee.language AS language,
+              CASE WHEN sr.call_kind IN ('direct', '') THEN 'call' ELSE sr.call_kind END AS relationship_type,
+              sr.resolution_method AS resolution_method,
+              sr.call_line AS line
+         FROM effective_symbol_refs sr
+         JOIN effective_symbols s_caller ON s_caller.id = sr.caller_id
+         JOIN effective_files f_caller ON f_caller.id = s_caller.file_id
+         JOIN effective_symbols s_callee ON s_callee.id = sr.callee_id
+         JOIN effective_files f_callee ON f_callee.id = s_callee.file_id
+        WHERE sr.caller_id IN (${placeholders})
+          AND sr.callee_id IS NOT NULL
+          AND sr.resolution_method IN ('idl_contract', 'ffi_binding')
+          ${refOutFilter.sql}
+        LIMIT ?`,
+    )
+    .all(...targetSymbolIds, ...refOutFilter.params, limit) as CrossLanguageDependent[];
+  results.push(...refOutRows);
+
+  const deduped = new Map<string, CrossLanguageDependent>();
+  for (const row of results) {
+    if (targetIdSet.has(row.symbol_id)) continue;
+    const presentedLine = nullableStorageLineToPresentation(row.line);
+    const key = `${row.symbol_id}:${row.relationship_type}:${row.resolution_method}:${presentedLine ?? ''}`;
+    if (!deduped.has(key)) {
+      deduped.set(key, {
+        symbol_id: row.symbol_id,
+        name: row.name,
+        kind: row.kind,
+        file_path: row.file_path,
+        language: row.language,
+        relationship_type: row.relationship_type,
+        resolution_method: row.resolution_method,
+        line: presentedLine,
+      });
+    }
+  }
+
+  return [...deduped.values()]
+    .sort((a, b) => a.file_path.localeCompare(b.file_path) || a.name.localeCompare(b.name) || a.symbol_id - b.symbol_id)
+    .slice(0, limit);
 }
 
 /** For kind="file", find all symbols defined in the given file(s) so we can query their callers. */
@@ -268,6 +469,7 @@ function formatCaller(row: RawCallerRow, compact: boolean): CallerEntry | Compac
     caller_name: row.caller_name,
     caller_kind: row.caller_kind,
     caller_file: row.caller_file,
+    language: row.language,
     hop: row.hop,
     ...(row.caller_parent_symbol_id != null && { caller_parent_symbol_id: row.caller_parent_symbol_id }),
     ...(row.enclosing_name != null && { caller_parent_name: row.enclosing_name }),
@@ -288,6 +490,7 @@ function formatSubclass(row: RawSubclassRow, compact: boolean): SubclassEntry | 
     symbol_name: row.symbol_name,
     symbol_kind: row.symbol_kind,
     file: row.file,
+    language: row.language,
     relationship_type: row.relationship_type,
     hop: row.hop,
   };
@@ -307,6 +510,7 @@ function formatTypeRef(row: RawTypeRefRow, compact: boolean): TypeRefEntry | Com
     symbol_name: row.symbol_name,
     symbol_kind: row.symbol_kind,
     file: row.file,
+    language: row.language,
     ref_kind: row.ref_kind,
   };
   return compact
@@ -347,6 +551,7 @@ const CALLERS_SPEC: ReverseGraphSpec = {
     s.name AS caller_name,
     s.kind AS caller_kind,
     f.path AS caller_file,
+    f.language AS language,
     s.parent_symbol_id AS caller_parent_symbol_id,
     sp.name AS enclosing_name,
     MIN(sr.call_line) AS line,
@@ -358,7 +563,7 @@ const CALLERS_SPEC: ReverseGraphSpec = {
     LEFT JOIN effective_symbols sp ON sp.id = s.parent_symbol_id
     JOIN effective_symbol_refs sr ON sr.caller_id = e.symbol_id
     JOIN min_depths tgt ON tgt.symbol_id = sr.callee_id AND tgt.hop < e.hop`,
-  groupBy: 'e.symbol_id, e.hop, s.name, s.kind, f.path, s.parent_symbol_id, sp.name',
+  groupBy: 'e.symbol_id, e.hop, s.name, s.kind, f.path, f.language, s.parent_symbol_id, sp.name',
   orderBy: 'e.hop ASC, f.path ASC, s.name ASC',
 };
 
@@ -372,12 +577,13 @@ const IMPORTERS_SPEC: ReverseGraphSpec = {
     e.file_id,
     e.hop,
     f.path AS file_path,
+    f.language AS language,
     MIN(fi.raw_import) AS raw_import`,
   outerJoins: `
     JOIN effective_files f ON f.id = e.file_id
     JOIN effective_file_imports fi ON fi.file_id = e.file_id
     JOIN min_depths tgt ON tgt.file_id = fi.resolved_id AND tgt.hop < e.hop`,
-  groupBy: 'e.file_id, e.hop, f.path',
+  groupBy: 'e.file_id, e.hop, f.path, f.language',
   orderBy: 'e.hop ASC, f.path ASC',
 };
 
@@ -395,6 +601,7 @@ const SUBCLASSES_SPEC: ReverseGraphSpec = {
     s.name AS symbol_name,
     s.kind AS symbol_kind,
     f.path AS file,
+    f.language AS language,
     MIN(rel.relationship_type) AS relationship_type,
     MIN(rel.line) AS line,
     MIN(rel.character) AS character,
@@ -405,7 +612,7 @@ const SUBCLASSES_SPEC: ReverseGraphSpec = {
     JOIN effective_symbol_relationships rel ON rel.source_symbol_id = e.symbol_id
     JOIN min_depths tgt ON tgt.symbol_id = rel.target_symbol_id AND tgt.hop < e.hop`,
   outerExtraWhere: "AND rel.relationship_type IN ('extends', 'implements')",
-  groupBy: 'e.symbol_id, e.hop, s.name, s.kind, f.path',
+  groupBy: 'e.symbol_id, e.hop, s.name, s.kind, f.path, f.language',
   orderBy: 'e.hop ASC, f.path ASC, s.name ASC',
 };
 
@@ -414,6 +621,8 @@ function expandReverseGraph<TRow>(
   spec: ReverseGraphSpec,
   seedIds: number[],
   branch: string | undefined,
+  language: string | undefined,
+  unit: string | undefined,
   depth: number,
   limit: number,
 ): TRow[] {
@@ -423,9 +632,20 @@ function expandReverseGraph<TRow>(
   const params: Array<string | number> = [...seedIds, depth];
   const recursiveBranchJoin = branch !== undefined ? (spec.recursiveBranchJoin ?? '') : '';
   const recursiveBranchCond = branch !== undefined ? 'AND f_r.branch = ?' : '';
-  const outerBranchCond = branch !== undefined ? 'AND f.branch = ?' : '';
+  const outerExtraClauses: string[] = [];
   if (branch !== undefined) {
-    params.push(branch, branch);
+    params.push(branch);
+    outerExtraClauses.push('AND f.branch = ?');
+    params.push(branch);
+  }
+  if (language !== undefined) {
+    outerExtraClauses.push('AND f.language = ?');
+    params.push(language);
+  }
+  if (unit !== undefined) {
+    const normalizedUnit = normalizeUnitFilter(unit);
+    outerExtraClauses.push(`AND ${unitFileExistsClause('f')}`);
+    params.push(normalizedUnit, normalizedUnit);
   }
   params.push(limit);
 
@@ -450,7 +670,7 @@ function expandReverseGraph<TRow>(
        SELECT ${spec.outerSelect}
        FROM min_depths e
        ${spec.outerJoins}
-       WHERE e.hop > 0 ${spec.outerExtraWhere ?? ''} ${outerBranchCond}
+       WHERE e.hop > 0 ${spec.outerExtraWhere ?? ''} ${outerExtraClauses.join(' ')}
        GROUP BY ${spec.groupBy}
        ORDER BY ${spec.orderBy}
        LIMIT ?`,
@@ -497,19 +717,47 @@ function handleFileDependents(
   };
 
   // Get importers of this file
-  const importerRows = expandReverseGraph<RawImporterRow>(db, IMPORTERS_SPEC, [file.id], args.branch, depth, limit);
+  const importerRows = expandReverseGraph<RawImporterRow>(
+    db,
+    IMPORTERS_SPEC,
+    [file.id],
+    args.branch,
+    args.language,
+    args.unit,
+    depth,
+    limit,
+  );
 
   // Get symbols defined in this file, then find callers from other files
   const symbolIds = getSymbolIdsInFiles(db, [file.id], args.branch);
-  const callerRows = expandReverseGraph<RawCallerRow>(db, CALLERS_SPEC, symbolIds, args.branch, depth, limit)
+  const callerRows = expandReverseGraph<RawCallerRow>(
+    db,
+    CALLERS_SPEC,
+    symbolIds,
+    args.branch,
+    args.language,
+    args.unit,
+    depth,
+    limit,
+  )
     // Exclude callers that are within the same file
     .filter((row) => row.caller_file !== file.path);
 
   // For files, subclasses and type_references target symbols within the file
-  const subclassRows = expandReverseGraph<RawSubclassRow>(db, SUBCLASSES_SPEC, symbolIds, args.branch, depth, limit);
-  const typeRefRows = queryTypeReferences(db, symbolIds, args.branch, limit);
+  const subclassRows = expandReverseGraph<RawSubclassRow>(
+    db,
+    SUBCLASSES_SPEC,
+    symbolIds,
+    args.branch,
+    args.language,
+    args.unit,
+    depth,
+    limit,
+  );
+  const typeRefRows = queryTypeReferences(db, symbolIds, args.branch, args.language, args.unit, limit);
+  const crossLangRows = queryCrossLanguageDependents(db, symbolIds, args.branch, args.language, args.unit, limit);
 
-  return buildResult(target, callerRows, importerRows, subclassRows, typeRefRows, compact, depth, limit);
+  return buildResult(target, callerRows, importerRows, subclassRows, typeRefRows, crossLangRows, compact, depth, limit);
 }
 
 function handleSymbolDependents(
@@ -548,14 +796,50 @@ function handleSymbolDependents(
     file: primaryFile?.path,
   };
 
-  const callerRows = expandReverseGraph<RawCallerRow>(db, CALLERS_SPEC, [primarySymbol.id], args.branch, depth, limit);
-  const subclassRows = expandReverseGraph<RawSubclassRow>(db, SUBCLASSES_SPEC, [primarySymbol.id], args.branch, depth, limit);
-  const typeRefRows = queryTypeReferences(db, [primarySymbol.id], args.branch, limit);
+  const callerRows = expandReverseGraph<RawCallerRow>(
+    db,
+    CALLERS_SPEC,
+    [primarySymbol.id],
+    args.branch,
+    args.language,
+    args.unit,
+    depth,
+    limit,
+  );
+  const subclassRows = expandReverseGraph<RawSubclassRow>(
+    db,
+    SUBCLASSES_SPEC,
+    [primarySymbol.id],
+    args.branch,
+    args.language,
+    args.unit,
+    depth,
+    limit,
+  );
+  const typeRefRows = queryTypeReferences(db, [primarySymbol.id], args.branch, args.language, args.unit, limit);
 
   // For symbols, importers are files that import the file containing this symbol
-  const importerRows = expandReverseGraph<RawImporterRow>(db, IMPORTERS_SPEC, [primarySymbol.file_id], args.branch, depth, limit);
+  const importerRows = expandReverseGraph<RawImporterRow>(
+    db,
+    IMPORTERS_SPEC,
+    [primarySymbol.file_id],
+    args.branch,
+    args.language,
+    args.unit,
+    depth,
+    limit,
+  );
 
-  return buildResult(target, callerRows, importerRows, subclassRows, typeRefRows, compact, depth, limit);
+  const crossLangRows = queryCrossLanguageDependents(
+    db,
+    [primarySymbol.id],
+    args.branch,
+    args.language,
+    args.unit,
+    limit,
+  );
+
+  return buildResult(target, callerRows, importerRows, subclassRows, typeRefRows, crossLangRows, compact, depth, limit);
 }
 
 function buildResult(
@@ -564,24 +848,33 @@ function buildResult(
   importerRows: RawImporterRow[],
   subclassRows: RawSubclassRow[],
   typeRefRows: RawTypeRefRow[],
+  crossLanguageDependents: CrossLanguageDependent[],
   compact: boolean,
   depth: number,
   limit: number,
 ): DependentsResult {
   const callers = callerRows.map((row) => formatCaller(row, compact));
   const importers = compact
-    ? importerRows.map(({ file_id, file_path, hop }): CompactImporterEntry => ({ file_id, file_path, hop }))
+    ? importerRows.map(({ file_id, file_path, language, hop }): CompactImporterEntry => ({ file_id, file_path, language, hop }))
     : importerRows;
   const subclasses = subclassRows.map((row) => formatSubclass(row, compact));
   const typeRefs = typeRefRows.map((row) => formatTypeRef(row, compact));
 
-  const total = callers.length + importers.length + subclasses.length + typeRefs.length;
+  const countedSymbolIds = new Set<number>([
+    ...callerRows.map((r) => r.caller_id),
+    ...subclassRows.map((r) => r.symbol_id),
+    ...typeRefRows.map((r) => r.symbol_id),
+  ]);
+  const extraCrossLangCount = crossLanguageDependents.filter((d) => !countedSymbolIds.has(d.symbol_id)).length;
+
+  const total = callers.length + importers.length + subclasses.length + typeRefs.length + extraCrossLangCount;
   const truncated =
     callerRows.length >= limit
     || importerRows.length >= limit
     || subclassRows.length >= limit
-    || typeRefRows.length >= limit;
-  return {
+    || typeRefRows.length >= limit
+    || crossLanguageDependents.length >= limit;
+  const result: DependentsResult = {
     target,
     dependents: {
       callers,
@@ -589,8 +882,10 @@ function buildResult(
       subclasses,
       type_references: typeRefs,
     },
+    cross_language_dependents: crossLanguageDependents,
     depth_used: depth,
     total_count: total,
     truncated,
   };
+  return result;
 }

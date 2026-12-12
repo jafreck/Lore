@@ -48,6 +48,10 @@ describe('EXT_TO_LANG', () => {
     expect(EXT_TO_LANG['.jsx']).toBe('javascript');
     expect(EXT_TO_LANG['.tsx']).toBe('typescript');
     expect(EXT_TO_LANG['.dart']).toBe('dart');
+    expect(EXT_TO_LANG['.proto']).toBe('protobuf');
+    expect(EXT_TO_LANG['.graphql']).toBe('graphql');
+    expect(EXT_TO_LANG['.gql']).toBe('graphql');
+    expect(EXT_TO_LANG['.wit']).toBe('wit');
   });
 
   it('has no undefined values', () => {
@@ -268,14 +272,20 @@ describe('walkFiles', () => {
     mkFile('src/index.ts', 'export const x = 1;');
     mkFile('src/main.py', 'x = 1');
     mkFile('src/App.java', 'class App {}');
+    mkFile('proto/service.proto', 'syntax = "proto3";');
+    mkFile('schema/api.graphql', 'type Query { ok: Boolean }');
+    mkFile('wit/world.wit', 'package acme:demo;');
 
     const files = await walkFiles({ rootDir: tmpDir });
-    expect(files.length).toBe(3);
+    expect(files.length).toBe(6);
 
     const byLang = new Map(files.map((f) => [f.language, f.path]));
     expect(byLang.has('typescript')).toBe(true);
     expect(byLang.has('python')).toBe(true);
     expect(byLang.has('java')).toBe(true);
+    expect(byLang.has('protobuf')).toBe(true);
+    expect(byLang.has('graphql')).toBe(true);
+    expect(byLang.has('wit')).toBe(true);
   });
 
   it('returns absolute paths', async () => {

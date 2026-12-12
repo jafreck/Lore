@@ -49,6 +49,14 @@ export interface CoverageMetrics {
   imports: ImportCoverage;
 }
 
+export interface UnitCoverageMetrics extends CoverageMetrics {
+  unitKey: string;
+  rootPath: string;
+  ecosystem: string;
+  tier: 'required' | 'best-effort';
+  languages: string[];
+}
+
 export interface FileHealthSample {
   path: string;
   relativePath: string;
@@ -111,6 +119,8 @@ export interface IndexerRunInfo {
   provider: string;
   indexer: string;
   languages: string[];
+  unitKey?: string | null;
+  unitRoot?: string | null;
   status: string;
   attempted: boolean;
   fallback: boolean;
@@ -163,6 +173,7 @@ export interface IndexHealthReport {
     overall: CoverageMetrics;
     byLanguage: Record<string, CoverageMetrics>;
     byExtension: Record<string, CoverageMetrics>;
+    byUnit: Record<string, UnitCoverageMetrics>;
   };
   symbolLessFiles: {
     total: number;
@@ -266,6 +277,10 @@ export interface FileCoverageRow {
   indexed_at: number;
   layer: string;
   generation: number;
+  unit_key: string | null;
+  unit_root: string | null;
+  unit_ecosystem: string | null;
+  unit_tier: string | null;
   symbols: number;
   calls: number;
   calls_resolved: number;
@@ -282,6 +297,10 @@ export interface FileCoverageRow {
 export interface InternalFileCoverageRow extends FileCoverageRow {
   extension: string;
   relativePath: string;
+  unitKey: string | null;
+  unitRoot: string | null;
+  unitEcosystem: string | null;
+  unitTier: 'required' | 'best-effort';
 }
 
 export interface SpanRow {

@@ -17,6 +17,7 @@ import type { Database } from '../../db/read-only.js';
 import { escapeLikeWildcards } from '../../db/queries/helpers.js';
 import { semanticSearchSymbols, type SemanticSymbolRow } from '../../db/queries/semantic.js';
 import type { EmbeddingProvider } from '../../embeddings/embedder.js';
+import { normalizeUnitFilter, unitFileExistsClause } from '../../resolution/graph-analysis.js';
 import { presentSymbolSpan } from '../../source-coordinates.js';
 import { toIndexedPathPrefix } from '../path-resolution.js';
 import { clearQueryEmbeddingCache, embedQuery } from '../query-embedding-cache.js';
@@ -59,6 +60,10 @@ const inputSchema = {
   limit: z.number().optional().describe('Maximum number of results to return (default 20).'),
   path_prefix: z.string().optional().describe('Optional source file path prefix filter for symbol results.'),
   language: z.string().optional().describe('Optional source language filter for symbol results.'),
+  unit: z
+    .string()
+    .optional()
+    .describe('Optional project unit filter (matches unit_key or root_path) for symbol results.'),
   kind: z.string().optional().describe('Optional symbol kind filter for symbol results.'),
   branch: z
     .string()
@@ -154,18 +159,47 @@ const SYMBOL_ENRICHMENT_COLUMNS =
 interface SymbolSearchFilters {
   path_prefix?: string;
   language?: string;
+  unit?: string;
   kind?: string;
+}
+
+interface UnitFileScope {
+  fileIds: Set<number>;
+  filePaths: Set<string>;
+}
+
+function loadUnitFileScope(
+  db: Database.Database,
+  unit: string,
+  branch?: string,
+): UnitFileScope {
+  const normalizedUnit = normalizeUnitFilter(unit);
+  const where = [unitFileExistsClause('f')];
+  const params: Array<string | number> = [normalizedUnit, normalizedUnit];
+  if (branch !== undefined) {
+    where.push('f.branch = ?');
+    params.push(branch);
+  }
+  const rows = db
+    .prepare(`SELECT f.id, f.path FROM effective_files f WHERE ${where.join(' AND ')}`)
+    .all(...params) as Array<{ id: number; path: string }>;
+  return {
+    fileIds: new Set(rows.map((r) => r.id)),
+    filePaths: new Set(rows.map((r) => r.path)),
+  };
 }
 
 function matchesSemanticFilters(
   row: SearchResultItem,
   branch?: string,
   filters?: SymbolSearchFilters,
+  unitScope?: UnitFileScope,
 ): boolean {
   if (branch !== undefined && row.branch !== branch) return false;
   if (filters?.path_prefix && !row.file_path.startsWith(filters.path_prefix)) return false;
   if (filters?.language && row.language !== filters.language) return false;
   if (filters?.kind && row.kind !== filters.kind) return false;
+  if (unitScope && !unitScope.filePaths.has(row.file_path)) return false;
   return true;
 }
 
@@ -185,6 +219,11 @@ function structuralSearch(
   if (branch !== undefined) { extraClauses.push('f.branch = ?'); extraParams.push(branch); }
   if (filters?.path_prefix) { extraClauses.push(`f.path LIKE ? ESCAPE '\\'`); extraParams.push(`${escapeLikeWildcards(filters.path_prefix)}%`); }
   if (filters?.language) { extraClauses.push('f.language = ?'); extraParams.push(filters.language); }
+  if (filters?.unit !== undefined) {
+    const normalizedUnit = normalizeUnitFilter(filters.unit);
+    extraClauses.push(unitFileExistsClause('f'));
+    extraParams.push(normalizedUnit, normalizedUnit);
+  }
   if (filters?.kind) { extraClauses.push('s.kind = ?'); extraParams.push(filters.kind); }
   const extraSql = extraClauses.length > 0 ? ` AND ${extraClauses.join(' AND ')}` : '';
   const ftsSql = `SELECT 'symbol' AS result_type,
@@ -264,9 +303,10 @@ function postFilterSemanticResults(
   results: SearchResultItem[] | null,
   branch?: string,
   filters?: SymbolSearchFilters,
+  unitScope?: UnitFileScope,
 ): SearchResultItem[] | null {
-  if (!results || !filters) return results;
-  const filtered = results.filter((row) => matchesSemanticFilters(row, branch, filters));
+  if (!results || (!filters && !unitScope)) return results;
+  const filtered = results.filter((row) => matchesSemanticFilters(row, branch, filters, unitScope));
   return filtered.length > 0 ? filtered : null;
 }
 
@@ -281,19 +321,28 @@ async function semanticSearch(
   embedder: EmbeddingProvider,
   branch?: string,
   filters?: SymbolSearchFilters,
+  unitScope?: UnitFileScope,
 ): Promise<SearchResultItem[] | null> {
   try {
+    if (unitScope && unitScope.fileIds.size === 0) return null;
     const queryVec = await embedQuery(embedder, query);
     if (!queryVec) return null;
 
-    const rows = semanticSearchSymbols(db, {
+    const candidateLimit = unitScope ? Math.min(4096, Math.max(limit * 10, 200)) : limit;
+    const rawRows = semanticSearchSymbols(db, {
       queryVector: queryVec,
       branch,
       kind: filters?.kind,
       pathPrefix: filters?.path_prefix,
       language: filters?.language,
-      limit,
-    }).map(toSearchSymbolResult);
+      limit: candidateLimit,
+    });
+    const scopedRows = unitScope
+      ? rawRows
+          .filter((row) => (row.file_id !== undefined ? unitScope.fileIds.has(row.file_id) : unitScope.filePaths.has(row.file_path)))
+          .slice(0, limit)
+      : rawRows;
+    const rows = scopedRows.map(toSearchSymbolResult);
 
     return rows.length > 0 ? rows : null;
   } catch {
@@ -353,8 +402,10 @@ export async function handler(
   const filters: SymbolSearchFilters = {
     path_prefix: toIndexedPathPrefix(db, args.path_prefix, args.branch),
     language: args.language,
+    unit: args.unit,
     kind: args.kind,
   };
+  const unitScope = args.unit !== undefined ? loadUnitFileScope(db, args.unit, args.branch) : undefined;
 
   const structural = structuralSearch(db, args.query, limit, args.branch, filters);
 
@@ -366,9 +417,9 @@ export async function handler(
     // No query-time embedder available — callers can detect this degradation.
     result = { results: structural, mode_used: 'structural (no query-time embedder)' };
   } else {
-    let semantic = await semanticSearch(db, args.query, limit, embedder, args.branch, filters);
+    let semantic = await semanticSearch(db, args.query, limit, embedder, args.branch, filters, unitScope);
     // Defense-in-depth: vec0 KNN may return candidates outside the requested scope.
-    semantic = postFilterSemanticResults(semantic, args.branch, filters);
+    semantic = postFilterSemanticResults(semantic, args.branch, filters, unitScope);
 
     if (mode === 'semantic') {
       result = semantic

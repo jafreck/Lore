@@ -100,8 +100,10 @@ describe('canonical language registry', () => {
   });
 
   it('keeps walker, LSP, and SCIP registries aligned with the canonical registry', () => {
-    expect(EXT_TO_LANG).toBe(CODE_EXT_TO_LANG);
-    expect(SUPPORTED_WALKER_LANGUAGES).toBe(SUPPORTED_CODE_LANGUAGES);
+    expect(EXT_TO_LANG).toEqual({ ...CODE_EXT_TO_LANG, ...IDL_EXT_TO_LANG });
+    expect(SUPPORTED_WALKER_LANGUAGES).toEqual(
+      [...new Set([...SUPPORTED_CODE_LANGUAGES, ...Object.values(IDL_EXT_TO_LANG)])].sort(),
+    );
     expect(SUPPORTED_LANGUAGES).toBe(SUPPORTED_CODE_LANGUAGES);
 
     expect(EXT_TO_LANG['.dart']).toBe('dart');

@@ -58,10 +58,15 @@ custom-command grant is present.
 
 `IndexBuilderOptions.scipScope` is a separate host-owned coverage boundary.
 Only programmatic options or explicit `--scip-scope-language`,
-`--scip-scope-include`, and `--scip-scope-exclude` flags supply it. Repository
-fields cannot broaden, narrow, or supply this scope, and repository validation
-policies are ignored for explicitly scoped certification. Scope intersects
-`WalkerConfig` after canonical root/symlink checks. It grants none of the
+`--scip-scope-unit`, `--scip-scope-include`, and `--scip-scope-exclude` flags
+supply it. Repository fields cannot broaden, narrow, or supply this scope, and
+repository validation policies are ignored for explicitly scoped certification.
+Similarly, `.lore.config` `units` definitions (`root`, `compdbPath`, `tiers`,
+and per-unit `scip`/`lsp` booleans) are untrusted repository requests: paths
+are strictly containment-checked against the canonical project root and
+host-approved roots, and unit entries never grant subprocess, build, custom
+command, or install authority. Scope intersects `WalkerConfig` after canonical
+root/symlink checks. It grants none of the
 capabilities in the table: `lsp: false` still disables LSP, and missing execution
 permission still produces skipped providers and failed migration-grade coverage.
 Repository provider settings can still prevent execution, but cannot turn

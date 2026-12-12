@@ -55,6 +55,7 @@ Options:
   --lsp / --no-lsp         Force-enable/disable index-time LSP support (enabled by default)
   --scip / --no-scip       Force-enable/disable index-time SCIP indexing (enabled by default)
   --scip-scope-language <lang>  Host SCIP scope language (repeatable; index/doctor/validate)
+  --scip-scope-unit <unit>      Host SCIP scope unit id or root path (repeatable; index/doctor/validate)
   --scip-scope-include <glob>  Host SCIP scope include (repeatable; intersects walker selection)
   --scip-scope-exclude <glob>  Host SCIP scope exclusion (repeatable; no execution grant)
   --allow-subprocess-execution  Allow built-in SCIP indexers and LSP servers (default: off)
@@ -170,6 +171,7 @@ const PROVIDER_OPTIONS = {
 
 const SCIP_SCOPE_OPTIONS = {
   '--scip-scope-language': repeatableValueOption,
+  '--scip-scope-unit': repeatableValueOption,
   '--scip-scope-include': repeatableValueOption,
   '--scip-scope-exclude': repeatableValueOption,
 } satisfies Record<string, CliOptionSchema>;
@@ -512,13 +514,22 @@ export function commonIndexOptionsFromArgs(args: ParsedCliArgs): {
 
 export function scipScopeFromArgs(args: CliArgSource): ScipScope | undefined {
   const languages = optionValues(args, '--scip-scope-language');
+  const units = optionValues(args, '--scip-scope-unit');
   const includeGlobs = optionValues(args, '--scip-scope-include');
   const excludeGlobs = optionValues(args, '--scip-scope-exclude');
-  if (languages.length === 0 && includeGlobs.length === 0 && excludeGlobs.length === 0) return undefined;
+  if (
+    languages.length === 0
+    && units.length === 0
+    && includeGlobs.length === 0
+    && excludeGlobs.length === 0
+  ) {
+    return undefined;
+  }
   if (hasOption(args, '--no-scip')) throw new CliArgumentError('--no-scip cannot be used together with SCIP scope flags');
   try {
     return canonicalScopeRequest({
-      languages,
+      ...(languages.length > 0 && { languages }),
+      ...(units.length > 0 && { units }),
       ...(includeGlobs.length > 0 && { includeGlobs }),
       ...(excludeGlobs.length > 0 && { excludeGlobs }),
     });

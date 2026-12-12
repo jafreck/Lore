@@ -16,6 +16,7 @@
  */
 
 import type { Database } from '../db/schema.js';
+import { getLanguageEcosystem, type LanguageEcosystem } from '../languages/registry.js';
 import type { ResolutionMethod } from './resolution-method.js';
 import { RESOLVED_METHODS } from './resolution-method.js';
 import { storageLineToPresentation } from '../source-coordinates.js';
@@ -31,6 +32,55 @@ export interface GraphAnalysisOptions {
   methods?: ResolutionMethod[];
   /** Branch filter. */
   branch?: string;
+  /** Optional source language filter. */
+  language?: string;
+  /** Optional project unit filter (matches unit_key or root_path). */
+  unit?: string;
+}
+
+/**
+ * Normalize a caller-supplied project unit filter so leading `./` and trailing
+ * `/` are stripped while preserving root `'.'` intact.
+ */
+export function normalizeUnitFilter(unit: string): string {
+  let normalized = unit.trim().replace(/\\/g, '/');
+  while (normalized.startsWith('./') && normalized.length > 2) {
+    normalized = normalized.slice(2);
+  }
+  while (normalized.length > 1 && normalized.endsWith('/')) {
+    normalized = normalized.slice(0, -1);
+  }
+  if (normalized === './') {
+    return '.';
+  }
+  return normalized;
+}
+
+/** SQL predicate matching `fileAlias.unit_id` against an effective project unit by `unit_key` or `root_path`. */
+export function unitFileExistsClause(fileAlias: string): string {
+  return `EXISTS (SELECT 1 FROM effective_project_units u WHERE u.id = ${fileAlias}.unit_id AND (u.unit_key = ? OR u.root_path = ?))`;
+}
+
+function appendFileScopeConditions(
+  where: string[],
+  params: Array<string | number>,
+  fileAlias: string,
+  options: Pick<GraphAnalysisOptions, 'branch' | 'language' | 'unit'>,
+  includeBranch = true,
+): void {
+  if (includeBranch && options.branch !== undefined) {
+    where.push(`${fileAlias}.branch = ?`);
+    params.push(options.branch);
+  }
+  if (options.language !== undefined) {
+    where.push(`${fileAlias}.language = ?`);
+    params.push(options.language);
+  }
+  if (options.unit !== undefined) {
+    const normalizedUnit = normalizeUnitFilter(options.unit);
+    where.push(unitFileExistsClause(fileAlias));
+    params.push(normalizedUnit, normalizedUnit);
+  }
 }
 
 export interface LineSpan {
@@ -181,7 +231,6 @@ function loadSymbolEdges(
 ): SymbolEdge[] {
   const edgeKinds = options.edgeKinds ?? 'both';
   const methods = options.methods ?? [...RESOLVED_METHODS];
-  const branch = options.branch;
 
   if (methods.length === 0) return [];
 
@@ -192,10 +241,8 @@ function loadSymbolEdges(
     const where = [`sr.callee_id IS NOT NULL`, `sr.resolution_method IN (${placeholders})`];
     const params: Array<string | number> = [...methods];
 
-    if (branch !== undefined) {
-      where.push('f.branch = ?');
-      params.push(branch);
-    }
+    appendFileScopeConditions(where, params, 'f', options, true);
+    appendFileScopeConditions(where, params, 'tf', options, false);
 
     const rows = db.prepare(
       `SELECT sr.caller_id AS source, sr.callee_id AS target
@@ -203,6 +250,7 @@ function loadSymbolEdges(
          JOIN effective_symbols s ON s.id = sr.caller_id
          JOIN effective_symbols target ON target.id = sr.callee_id
          JOIN effective_files f ON f.id = s.file_id
+         JOIN effective_files tf ON tf.id = target.file_id
         WHERE ${where.join(' AND ')}`,
     ).all(...params) as SymbolEdge[];
     edges.push(...rows);
@@ -212,10 +260,8 @@ function loadSymbolEdges(
     const where = [`tr.type_id IS NOT NULL`, `tr.resolution_method IN (${placeholders})`];
     const params: Array<string | number> = [...methods];
 
-    if (branch !== undefined) {
-      where.push('f.branch = ?');
-      params.push(branch);
-    }
+    appendFileScopeConditions(where, params, 'f', options, true);
+    appendFileScopeConditions(where, params, 'tf', options, false);
 
     const rows = db.prepare(
       `SELECT tr.symbol_id AS source, tr.type_id AS target
@@ -223,6 +269,7 @@ function loadSymbolEdges(
          JOIN effective_symbols source ON source.id = tr.symbol_id
          JOIN effective_symbols target ON target.id = tr.type_id
          JOIN effective_files f ON f.id = tr.file_id
+         JOIN effective_files tf ON tf.id = target.file_id
         WHERE tr.symbol_id IS NOT NULL AND ${where.join(' AND ')}`,
     ).all(...params) as SymbolEdge[];
     edges.push(...rows);
@@ -293,30 +340,29 @@ function findFileComponents(
   db: Database.Database,
   options: GraphAnalysisOptions,
 ): number[][] {
-  const branch = options.branch;
+  const fileWhere: string[] = [];
+  const fileParams: Array<string | number> = [];
+  appendFileScopeConditions(fileWhere, fileParams, 'f', options, true);
+  const fileWhereSql = fileWhere.length > 0 ? `WHERE ${fileWhere.join(' AND ')}` : '';
 
-  const allFiles = (
-    branch !== undefined
-      ? db.prepare('SELECT id FROM effective_files WHERE branch = ?').all(branch)
-      : db.prepare('SELECT id FROM effective_files').all()
-  ) as Array<{ id: number }>;
+  const allFiles = db
+    .prepare(`SELECT f.id FROM effective_files f ${fileWhereSql}`)
+    .all(...fileParams) as Array<{ id: number }>;
 
-  const edges = (
-    branch !== undefined
-      ? db.prepare(
-          `SELECT fi.file_id AS source, fi.resolved_id AS target
-             FROM effective_file_imports fi
-             JOIN effective_files f ON f.id = fi.file_id
-             JOIN effective_files target ON target.id = fi.resolved_id
-            WHERE fi.resolved_id IS NOT NULL AND f.branch = ?`,
-        ).all(branch)
-      : db.prepare(
-          `SELECT fi.file_id AS source, fi.resolved_id AS target
-             FROM effective_file_imports fi
-             JOIN effective_files target ON target.id = fi.resolved_id
-            WHERE fi.resolved_id IS NOT NULL`,
-        ).all()
-  ) as SymbolEdge[];
+  const edgeWhere: string[] = ['fi.resolved_id IS NOT NULL'];
+  const edgeParams: Array<string | number> = [];
+  appendFileScopeConditions(edgeWhere, edgeParams, 'f', options, true);
+  appendFileScopeConditions(edgeWhere, edgeParams, 'target', options, false);
+
+  const edges = db
+    .prepare(
+      `SELECT fi.file_id AS source, fi.resolved_id AS target
+         FROM effective_file_imports fi
+         JOIN effective_files f ON f.id = fi.file_id
+         JOIN effective_files target ON target.id = fi.resolved_id
+        WHERE ${edgeWhere.join(' AND ')}`,
+    )
+    .all(...edgeParams) as SymbolEdge[];
 
   const uf = new UnionFind<number>();
   for (const f of allFiles) uf.makeSet(f.id);
@@ -427,11 +473,49 @@ export interface SymbolCluster {
   internalEdges: number;
   /** Number of external edges (edges crossing cluster boundaries). */
   externalEdges: number;
+  /** Dominant language ecosystem of the symbols in this cluster. */
+  ecosystem?: LanguageEcosystem;
 }
 
 interface SymbolRowInfo extends LineSpan {
   id: number;
   name: string;
+  language: string;
+  filePath: string;
+  ecosystem: LanguageEcosystem;
+}
+
+function dominantEcosystem(members: readonly SymbolRowInfo[]): LanguageEcosystem {
+  const counts = new Map<LanguageEcosystem, number>();
+  for (const member of members) {
+    counts.set(member.ecosystem, (counts.get(member.ecosystem) ?? 0) + 1);
+  }
+  let best: LanguageEcosystem = members[0]?.ecosystem ?? 'unknown';
+  let bestCount = -1;
+  for (const [ecosystem, count] of counts) {
+    if (count > bestCount || (count === bestCount && ecosystem.localeCompare(best) < 0)) {
+      best = ecosystem;
+      bestCount = count;
+    }
+  }
+  return best;
+}
+
+function sharedDirPrefixDepth(membersA: readonly SymbolRowInfo[], membersB: readonly SymbolRowInfo[]): number {
+  let maxDepth = 0;
+  for (const a of membersA) {
+    const partsA = a.filePath.replace(/\\/g, '/').split('/').slice(0, -1);
+    for (const b of membersB) {
+      const partsB = b.filePath.replace(/\\/g, '/').split('/').slice(0, -1);
+      let depth = 0;
+      const len = Math.min(partsA.length, partsB.length);
+      while (depth < len && partsA[depth] === partsB[depth]) {
+        depth++;
+      }
+      if (depth > maxDepth) maxDepth = depth;
+    }
+  }
+  return maxDepth;
 }
 
 /**
@@ -489,22 +573,29 @@ export function clusterSymbols(
   const maxLines = options.maxLinesPerCluster ?? 500;
   const minClusterLines = options.minClusterLines ?? 30;
   const preserveAcyclicity = options.preserveAcyclicity ?? true;
-  const branch = options.branch;
 
-  // Load all symbols with exact line spans
-  const symbolRows = (
-    branch !== undefined
-      ? db.prepare(
-          `SELECT s.id, s.file_id AS fileId, s.name, s.start_line AS startLine, s.end_line AS endLine
-             FROM effective_symbols s JOIN effective_files f ON f.id = s.file_id
-            WHERE f.branch = ?`,
-        ).all(branch)
-      : db.prepare(
-          'SELECT id, file_id AS fileId, name, start_line AS startLine, end_line AS endLine FROM effective_symbols',
-        ).all()
-  ) as SymbolRowInfo[];
+  // Load all symbols with exact line spans and language metadata
+  const symWhere: string[] = [];
+  const symParams: Array<string | number> = [];
+  appendFileScopeConditions(symWhere, symParams, 'f', options, true);
+  const symWhereSql = symWhere.length > 0 ? `WHERE ${symWhere.join(' AND ')}` : '';
 
-  if (symbolRows.length === 0) return [];
+  const rawSymbolRows = db
+    .prepare(
+      `SELECT s.id, s.file_id AS fileId, s.name, s.start_line AS startLine, s.end_line AS endLine,
+              f.language AS language, f.path AS filePath
+         FROM effective_symbols s
+         JOIN effective_files f ON f.id = s.file_id
+        ${symWhereSql}`,
+    )
+    .all(...symParams) as Array<Omit<SymbolRowInfo, 'ecosystem'>>;
+
+  if (rawSymbolRows.length === 0) return [];
+
+  const symbolRows: SymbolRowInfo[] = rawSymbolRows.map((row) => ({
+    ...row,
+    ecosystem: getLanguageEcosystem(row.language),
+  }));
 
   const symbolById = new Map<number, SymbolRowInfo>();
   for (const s of symbolRows) symbolById.set(s.id, s);
@@ -670,7 +761,14 @@ export function clusterSymbols(
     }
   }
 
-  // Step 4: Fold undersized clusters (< minClusterLines) into heaviest neighbor
+  // Step 4: Fold undersized clusters (< minClusterLines) into heaviest direct
+  // neighbor, or fall back to same-ecosystem affinity folding (never folding
+  // across different ecosystems without an explicit edge).
+  const clusterEcosystem = new Map<number, LanguageEcosystem>();
+  for (const [root, members] of clusterMembers) {
+    clusterEcosystem.set(root, dominantEcosystem(members));
+  }
+
   for (const root of [...clusterMembers.keys()]) {
     const currentRoot = clusterUf.find(root);
     const members = clusterMembers.get(currentRoot);
@@ -699,8 +797,38 @@ export function clusterSymbols(
       }
     }
 
+    // No explicit edge connects this undersized cluster to a mergeable neighbor:
+    // consider affinity folding only into clusters of the same language ecosystem.
+    if (bestNeighbor === undefined) {
+      const currentEco = clusterEcosystem.get(currentRoot) ?? dominantEcosystem(members);
+      let bestSharedDepth = -1;
+      let bestLines = Number.POSITIVE_INFINITY;
+      for (const [candidateRoot, candidateMembers] of clusterMembers) {
+        if (candidateRoot === currentRoot) continue;
+        const candidateEco = clusterEcosystem.get(candidateRoot) ?? dominantEcosystem(candidateMembers);
+        if (candidateEco !== currentEco) continue;
+        if (!canMerge(currentRoot, candidateRoot)) continue;
+
+        const sharedDepth = sharedDirPrefixDepth(members, candidateMembers);
+        const candidateLines = computeNonOverlappingLines(candidateMembers);
+        if (
+          sharedDepth > bestSharedDepth
+          || (sharedDepth === bestSharedDepth && candidateLines < bestLines)
+          || (sharedDepth === bestSharedDepth && candidateLines === bestLines && (bestNeighbor === undefined || candidateRoot < bestNeighbor))
+        ) {
+          bestSharedDepth = sharedDepth;
+          bestLines = candidateLines;
+          bestNeighbor = candidateRoot;
+        }
+      }
+    }
+
     if (bestNeighbor !== undefined) {
-      mergeRoots(currentRoot, bestNeighbor);
+      const mergedRoot = mergeRoots(currentRoot, bestNeighbor);
+      const mergedMembers = clusterMembers.get(mergedRoot);
+      if (mergedMembers) {
+        clusterEcosystem.set(mergedRoot, dominantEcosystem(mergedMembers));
+      }
     }
   }
 
@@ -709,7 +837,8 @@ export function clusterSymbols(
     const symbolIds = members.map(m => m.id).sort((a, b) => a - b);
     const fileIds = [...new Set(members.map(m => m.fileId))].sort((a, b) => a - b);
     const totalLines = computeNonOverlappingLines(members);
-    return { root, symbolIds, fileIds, totalLines };
+    const ecosystem = dominantEcosystem(members);
+    return { root, symbolIds, fileIds, totalLines, ecosystem };
   });
 
   entries.sort((a, b) =>
@@ -753,6 +882,7 @@ export function clusterSymbols(
       dependsOn: [...dependsOnSet].sort((a, b) => a - b),
       internalEdges,
       externalEdges,
+      ecosystem: entry.ecosystem,
     });
   }
 
@@ -822,25 +952,23 @@ export function buildCodebaseSummary(
   db: Database.Database,
   options: CodebaseSummaryOptions = {},
 ): CodebaseSummary {
-  const branch = options.branch;
+  const fileWhere: string[] = [];
+  const fileParams: Array<string | number> = [];
+  appendFileScopeConditions(fileWhere, fileParams, 'f', options, true);
+  const fileWhereSql = fileWhere.length > 0 ? `WHERE ${fileWhere.join(' AND ')}` : '';
 
-  const fileRows = (
-    branch !== undefined
-      ? db.prepare('SELECT id, path FROM effective_files WHERE branch = ?').all(branch)
-      : db.prepare('SELECT id, path FROM effective_files').all()
-  ) as Array<{ id: number; path: string }>;
+  const fileRows = db
+    .prepare(`SELECT f.id, f.path FROM effective_files f ${fileWhereSql}`)
+    .all(...fileParams) as Array<{ id: number; path: string }>;
 
-  const symbolRows = (
-    branch !== undefined
-      ? db.prepare(
-          `SELECT s.id, s.file_id AS fileId, s.name, s.end_line AS endLine
-             FROM effective_symbols s JOIN effective_files f ON f.id = s.file_id
-            WHERE f.branch = ?`,
-        ).all(branch)
-      : db.prepare(
-          'SELECT id, file_id AS fileId, name, end_line AS endLine FROM effective_symbols',
-        ).all()
-  ) as Array<{ id: number; fileId: number; name: string; endLine: number }>;
+  const symbolRows = db
+    .prepare(
+      `SELECT s.id, s.file_id AS fileId, s.name, s.end_line AS endLine
+         FROM effective_symbols s
+         JOIN effective_files f ON f.id = s.file_id
+        ${fileWhereSql}`,
+    )
+    .all(...fileParams) as Array<{ id: number; fileId: number; name: string; endLine: number }>;
 
   const loadedEdges = loadSymbolEdges(db, options);
   const symbolDegree = new Map<number, number>();

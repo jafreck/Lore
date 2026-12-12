@@ -14,7 +14,8 @@ documentation corpus or dependency crawler).
 - Active stage order: `ScipIndexerStage` → `FileDiscoveryStage` →
   `LspExtractionStage` → `ImportResolutionStage` →
   [`LspEnrichmentStage` + `git-history`] → `symbol-resolution` →
-  `ReverseDepsStage` → `MetricsStage` → `EmbeddingStage` → `FtsRefreshStage`.
+  `CrossLanguageBridgeStage` → `ReverseDepsStage` → `MetricsStage` →
+  `EmbeddingStage` → `FtsRefreshStage`.
 - Baseline validation and generation promotion run in `IndexBuilder` after the
   stage pipeline; promotion is not an active pipeline stage.
 - SCIP is the primary baseline structural source and does not run for overlay

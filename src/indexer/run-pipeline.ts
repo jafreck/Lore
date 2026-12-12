@@ -41,6 +41,7 @@ import {
   LspEnrichmentStage,
   EmbeddingStage,
   FtsRefreshStage,
+  CrossLanguageBridgeStage,
   ReverseDepsStage,
   MetricsStage,
 } from './stages/index.js';
@@ -359,6 +360,7 @@ function createIndexPipeline(): IndexPipeline {
     new ImportResolutionStage(),
     [new LspEnrichmentStage(), historyStage()],
     resolutionStage(),
+    new CrossLanguageBridgeStage(),
     new ReverseDepsStage(),
     new MetricsStage(),
     new EmbeddingStage(),

@@ -17,6 +17,8 @@ import {
   clusterSymbols,
   detectSymbolCycles,
   findConnectedComponents,
+  normalizeUnitFilter,
+  unitFileExistsClause,
   type EdgeKind,
 } from '../../resolution/graph-analysis.js';
 import {
@@ -51,6 +53,11 @@ const inputSchema = {
     .optional()
     .describe('Maximum non-overlapping lines per module/cluster (default 500).'),
   branch: z.string().optional().describe('Optional branch name to scope the analysis.'),
+  language: z.string().optional().describe('Optional source language filter to scope the analysis.'),
+  unit: z
+    .string()
+    .optional()
+    .describe('Optional project unit filter (matches unit_key or root_path) to scope the analysis.'),
   limit: z
     .number()
     .int()
@@ -111,6 +118,23 @@ export interface ArchitectureModule {
   depended_on_by: number[];
 }
 
+export interface ArchitectureUnitSummary {
+  id: string;
+  root_path: string;
+  ecosystem: string;
+  languages: string[];
+  files: number;
+  symbols: number;
+  tier: string;
+}
+
+export interface ArchitectureCrossLanguageEdges {
+  total: number;
+  idl_contract: number;
+  ffi_binding: number;
+  other: number;
+}
+
 export interface ArchitectureOverviewResult {
   mode: 'overview';
   totals: {
@@ -120,6 +144,8 @@ export interface ArchitectureOverviewResult {
     lines: number;
     languages: Record<string, number>;
   };
+  units: ArchitectureUnitSummary[];
+  cross_language_edges: ArchitectureCrossLanguageEdges;
   directories: ArchitectureDirectorySummary[];
   modules: ArchitectureModule[];
   total_modules: number;
@@ -241,12 +267,40 @@ function loadFileMetaMap(
 function computeHubsAndEntryPoints(
   db: Database.Database,
   branch: string | undefined,
+  language: string | undefined,
+  unit: string | undefined,
   rootDir: string | undefined,
   hubLimit: number,
   entryLimit: number,
 ): { hubs: ArchitectureHub[]; entryPoints: ArchitectureEntryPoint[] } {
-  const branchJoin = branch !== undefined ? 'AND f.branch = ?' : '';
-  const branchParam = branch !== undefined ? [branch] : [];
+  const outerConditions: string[] = ['(COALESCE(in_deg.cnt, 0) > 0 OR COALESCE(out_deg.cnt, 0) > 0)'];
+  const outerParams: Array<string | number> = [];
+
+  const inConditions: string[] = ['sr.callee_id IS NOT NULL', 'sr.caller_id != sr.callee_id'];
+  const inParams: Array<string | number> = [];
+  const outConditions: string[] = ['sr.callee_id IS NOT NULL', 'sr.caller_id != sr.callee_id'];
+  const outParams: Array<string | number> = [];
+
+  if (branch !== undefined) {
+    outerConditions.push('f.branch = ?');
+    outerParams.push(branch);
+  }
+  if (language !== undefined) {
+    outerConditions.push('f.language = ?');
+    outerParams.push(language);
+    inConditions.push('fc.language = ?');
+    inParams.push(language);
+    outConditions.push('ft.language = ?');
+    outParams.push(language);
+  }
+  if (unit !== undefined) {
+    outerConditions.push(unitFileExistsClause('f'));
+    outerParams.push(unit, unit);
+    inConditions.push(unitFileExistsClause('fc'));
+    inParams.push(unit, unit);
+    outConditions.push(unitFileExistsClause('ft'));
+    outParams.push(unit, unit);
+  }
 
   const rows = db
     .prepare(
@@ -259,19 +313,21 @@ function computeHubsAndEntryPoints(
            SELECT sr.callee_id AS sid, COUNT(DISTINCT sr.caller_id) AS cnt
              FROM effective_symbol_refs sr
              JOIN effective_symbols sc ON sc.id = sr.caller_id
-            WHERE sr.callee_id IS NOT NULL AND sr.caller_id != sr.callee_id
+             JOIN effective_files fc ON fc.id = sc.file_id
+            WHERE ${inConditions.join(' AND ')}
             GROUP BY sr.callee_id
          ) in_deg ON in_deg.sid = s.id
          LEFT JOIN (
            SELECT sr.caller_id AS sid, COUNT(DISTINCT sr.callee_id) AS cnt
              FROM effective_symbol_refs sr
              JOIN effective_symbols st ON st.id = sr.callee_id
-            WHERE sr.callee_id IS NOT NULL AND sr.caller_id != sr.callee_id
+             JOIN effective_files ft ON ft.id = st.file_id
+            WHERE ${outConditions.join(' AND ')}
             GROUP BY sr.caller_id
          ) out_deg ON out_deg.sid = s.id
-        WHERE (COALESCE(in_deg.cnt, 0) > 0 OR COALESCE(out_deg.cnt, 0) > 0) ${branchJoin}`,
+        WHERE ${outerConditions.join(' AND ')}`,
     )
-    .all(...branchParam) as Array<{
+    .all(...inParams, ...outParams, ...outerParams) as Array<{
       id: number;
       name: string;
       kind: string;
@@ -311,6 +367,197 @@ function computeHubsAndEntryPoints(
   return { hubs, entryPoints };
 }
 
+function computeUnitSummaries(
+  db: Database.Database,
+  branch: string | undefined,
+  language: string | undefined,
+  unit: string | undefined,
+): ArchitectureUnitSummary[] {
+  const fileJoinClauses: string[] = ['f.unit_id = u.id'];
+  const params: Array<string | number> = [];
+
+  if (branch !== undefined) {
+    fileJoinClauses.push('f.branch = ?');
+    params.push(branch);
+  }
+  if (language !== undefined) {
+    fileJoinClauses.push('f.language = ?');
+    params.push(language);
+  }
+
+  const unitWhereClauses: string[] = [];
+  if (branch !== undefined) {
+    unitWhereClauses.push('u.branch = ?');
+    params.push(branch);
+  }
+  if (unit !== undefined) {
+    unitWhereClauses.push('(u.unit_key = ? OR u.root_path = ?)');
+    params.push(unit, unit);
+  }
+
+  const unitWhereSql = unitWhereClauses.length > 0 ? `WHERE ${unitWhereClauses.join(' AND ')}` : '';
+
+  const rows = db
+    .prepare(
+      `SELECT u.unit_key AS id,
+              u.root_path,
+              u.ecosystem,
+              u.tier,
+              f.id AS file_id,
+              f.language,
+              COUNT(s.id) AS sym_count
+         FROM effective_project_units u
+         LEFT JOIN effective_files f ON ${fileJoinClauses.join(' AND ')}
+         LEFT JOIN effective_symbols s ON s.file_id = f.id
+        ${unitWhereSql}
+        GROUP BY u.id, u.unit_key, u.root_path, u.ecosystem, u.tier, f.id, f.language
+        ORDER BY u.unit_key ASC`,
+    )
+    .all(...params) as Array<{
+      id: string;
+      root_path: string;
+      ecosystem: string;
+      tier: string;
+      file_id: number | null;
+      language: string | null;
+      sym_count: number;
+    }>;
+
+  const grouped = new Map<
+    string,
+    {
+      id: string;
+      root_path: string;
+      ecosystem: string;
+      tier: string;
+      languages: Set<string>;
+      files: number;
+      symbols: number;
+    }
+  >();
+
+  for (const row of rows) {
+    let entry = grouped.get(row.id);
+    if (!entry) {
+      entry = {
+        id: row.id,
+        root_path: row.root_path,
+        ecosystem: row.ecosystem,
+        tier: row.tier,
+        languages: new Set<string>(),
+        files: 0,
+        symbols: 0,
+      };
+      grouped.set(row.id, entry);
+    }
+    if (row.file_id !== null) {
+      entry.files++;
+      entry.symbols += row.sym_count;
+      if (row.language) {
+        entry.languages.add(row.language);
+      }
+    }
+  }
+
+  const summaries: ArchitectureUnitSummary[] = [];
+  for (const entry of grouped.values()) {
+    if (language !== undefined && entry.files === 0) continue;
+    summaries.push({
+      id: entry.id,
+      root_path: entry.root_path,
+      ecosystem: entry.ecosystem,
+      languages: [...entry.languages].sort(),
+      files: entry.files,
+      symbols: entry.symbols,
+      tier: entry.tier,
+    });
+  }
+
+  summaries.sort((a, b) => b.files - a.files || a.id.localeCompare(b.id));
+  return summaries;
+}
+
+function computeCrossLanguageEdges(
+  db: Database.Database,
+  branch: string | undefined,
+  language: string | undefined,
+  unit: string | undefined,
+): ArchitectureCrossLanguageEdges {
+  const buildFilter = (): { clauses: string[]; params: Array<string | number> } => {
+    const clauses: string[] = [];
+    const params: Array<string | number> = [];
+    if (branch !== undefined) {
+      clauses.push('f_src.branch = ?');
+      params.push(branch);
+    }
+    if (language !== undefined) {
+      clauses.push('(f_src.language = ? OR f_dst.language = ?)');
+      params.push(language, language);
+    }
+    if (unit !== undefined) {
+      clauses.push(`(${unitFileExistsClause('f_src')} OR ${unitFileExistsClause('f_dst')})`);
+      params.push(unit, unit, unit, unit);
+    }
+    return { clauses, params };
+  };
+
+  const refFilter = buildFilter();
+  const refExtra = refFilter.clauses.length > 0 ? `AND ${refFilter.clauses.join(' AND ')}` : '';
+  const refRows = db
+    .prepare(
+      `SELECT sr.resolution_method, COUNT(*) AS cnt
+         FROM effective_symbol_refs sr
+         JOIN effective_symbols s_src ON s_src.id = sr.caller_id
+         JOIN effective_files f_src ON f_src.id = s_src.file_id
+         JOIN effective_symbols s_dst ON s_dst.id = sr.callee_id
+         JOIN effective_files f_dst ON f_dst.id = s_dst.file_id
+        WHERE sr.callee_id IS NOT NULL
+          AND (f_src.language != f_dst.language OR sr.resolution_method IN ('idl_contract', 'ffi_binding'))
+          ${refExtra}
+        GROUP BY sr.resolution_method`,
+    )
+    .all(...refFilter.params) as Array<{ resolution_method: string; cnt: number }>;
+
+  const relFilter = buildFilter();
+  const relExtra = relFilter.clauses.length > 0 ? `AND ${relFilter.clauses.join(' AND ')}` : '';
+  const relRows = db
+    .prepare(
+      `SELECT rel.resolution_method, COUNT(*) AS cnt
+         FROM effective_symbol_relationships rel
+         JOIN effective_symbols s_src ON s_src.id = rel.source_symbol_id
+         JOIN effective_files f_src ON f_src.id = s_src.file_id
+         JOIN effective_symbols s_dst ON s_dst.id = rel.target_symbol_id
+         JOIN effective_files f_dst ON f_dst.id = s_dst.file_id
+        WHERE rel.source_symbol_id IS NOT NULL
+          AND rel.target_symbol_id IS NOT NULL
+          AND (f_src.language != f_dst.language OR rel.resolution_method IN ('idl_contract', 'ffi_binding'))
+          ${relExtra}
+        GROUP BY rel.resolution_method`,
+    )
+    .all(...relFilter.params) as Array<{ resolution_method: string; cnt: number }>;
+
+  let idlContract = 0;
+  let ffiBinding = 0;
+  let other = 0;
+
+  for (const row of [...refRows, ...relRows]) {
+    if (row.resolution_method === 'idl_contract') {
+      idlContract += row.cnt;
+    } else if (row.resolution_method === 'ffi_binding') {
+      ffiBinding += row.cnt;
+    } else {
+      other += row.cnt;
+    }
+  }
+
+  return {
+    total: idlContract + ffiBinding + other,
+    idl_contract: idlContract,
+    ffi_binding: ffiBinding,
+    other,
+  };
+}
+
 // ─── Handler ──────────────────────────────────────────────────────────────────
 
 /** Produce architectural overview and graph-analysis insights for MCP agents. */
@@ -320,10 +567,12 @@ export function handler(db: Database.Database, args: ArchitectureArgs = {}): Arc
   const limit = clampLimit(args.limit, 30, 200);
   const maxLines = clampInt(args.max_lines_per_module, 500, 10, 10_000);
   const branch = args.branch;
+  const language = args.language;
+  const unit = args.unit !== undefined ? normalizeUnitFilter(args.unit) : undefined;
   const rootDir = resolveEffectiveRootDir(db, branch);
 
   if (mode === 'cycles') {
-    const rawCycles = detectSymbolCycles(db, { edgeKinds, branch });
+    const rawCycles = detectSymbolCycles(db, { edgeKinds, branch, language, unit });
     const sorted = [...rawCycles].sort((a, b) => b.length - a.length || (a[0] ?? 0) - (b[0] ?? 0));
     const shown = sorted.slice(0, limit);
     const meta = loadSymbolMetaMap(db, shown.flat(), rootDir);
@@ -341,7 +590,7 @@ export function handler(db: Database.Database, args: ArchitectureArgs = {}): Arc
 
   if (mode === 'components') {
     const scope = args.scope ?? 'symbol';
-    const rawComponents = findConnectedComponents(db, { scope, edgeKinds, branch });
+    const rawComponents = findConnectedComponents(db, { scope, edgeKinds, branch, language, unit });
     const sorted = [...rawComponents].sort((a, b) => b.length - a.length || (a[0] ?? 0) - (b[0] ?? 0));
     const shown = sorted.slice(0, limit);
     if (scope === 'file') {
@@ -377,6 +626,8 @@ export function handler(db: Database.Database, args: ArchitectureArgs = {}): Arc
     const rawClusters = clusterSymbols(db, {
       edgeKinds,
       branch,
+      language,
+      unit,
       maxLinesPerCluster: maxLines,
     });
     const shown = rawClusters.slice(0, limit);
@@ -410,20 +661,36 @@ export function handler(db: Database.Database, args: ArchitectureArgs = {}): Arc
   const summary = buildCodebaseSummary(db, {
     edgeKinds,
     branch,
+    language,
+    unit,
     maxLinesPerModule: maxLines,
   });
 
   // Language breakdown & top-level directory breakdown
-  const branchWhere = branch !== undefined ? 'WHERE f.branch = ?' : '';
+  const fileStatConditions: string[] = [];
+  const fileStatParams: Array<string | number> = [];
+  if (branch !== undefined) {
+    fileStatConditions.push('f.branch = ?');
+    fileStatParams.push(branch);
+  }
+  if (language !== undefined) {
+    fileStatConditions.push('f.language = ?');
+    fileStatParams.push(language);
+  }
+  if (unit !== undefined) {
+    fileStatConditions.push(unitFileExistsClause('f'));
+    fileStatParams.push(unit, unit);
+  }
+  const fileStatsWhere = fileStatConditions.length > 0 ? `WHERE ${fileStatConditions.join(' AND ')}` : '';
   const fileStatsRows = db
     .prepare(
       `SELECT f.path, f.language, COUNT(s.id) AS sym_count
          FROM effective_files f
          LEFT JOIN effective_symbols s ON s.file_id = f.id
-        ${branchWhere}
+        ${fileStatsWhere}
         GROUP BY f.id, f.path, f.language`,
     )
-    .all(...(branch !== undefined ? [branch] : [])) as Array<{ path: string; language: string; sym_count: number }>;
+    .all(...fileStatParams) as Array<{ path: string; language: string; sym_count: number }>;
 
   const languages: Record<string, number> = {};
   const dirStats = new Map<string, { files: number; symbols: number }>();
@@ -454,10 +721,15 @@ export function handler(db: Database.Database, args: ArchitectureArgs = {}): Arc
   const { hubs, entryPoints } = computeHubsAndEntryPoints(
     db,
     branch,
+    language,
+    unit,
     rootDir,
     Math.min(limit, 15),
     Math.min(limit, 15),
   );
+
+  const units = computeUnitSummaries(db, branch, language, unit);
+  const crossLanguageEdges = computeCrossLanguageEdges(db, branch, language, unit);
 
   return {
     mode: 'overview',
@@ -468,6 +740,8 @@ export function handler(db: Database.Database, args: ArchitectureArgs = {}): Arc
       lines: summary.totalLines,
       languages,
     },
+    units,
+    cross_language_edges: crossLanguageEdges,
     directories,
     modules,
     total_modules: summary.modules.length,

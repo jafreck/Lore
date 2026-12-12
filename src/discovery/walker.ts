@@ -10,7 +10,7 @@ import { realpathSync } from 'node:fs';
 import { sep } from 'node:path';
 import {
   CODE_EXT_TO_LANG,
-  SUPPORTED_CODE_LANGUAGES,
+  IDL_EXT_TO_LANG,
 } from '../languages/registry.js';
 import {
   buildCFamilyLanguageEvidence,
@@ -75,10 +75,15 @@ export interface FileEntry {
 
 // ─── Extension → Language mapping ────────────────────────────────────────────
 
-export const EXT_TO_LANG: Record<string, string> = CODE_EXT_TO_LANG;
+export const EXT_TO_LANG: Record<string, string> = Object.freeze({
+  ...CODE_EXT_TO_LANG,
+  ...IDL_EXT_TO_LANG,
+});
 
 /** Sorted list of all distinct extractor languages supported by the walker. */
-export const SUPPORTED_WALKER_LANGUAGES: readonly string[] = SUPPORTED_CODE_LANGUAGES;
+export const SUPPORTED_WALKER_LANGUAGES: readonly string[] = Object.freeze(
+  [...new Set(Object.values(EXT_TO_LANG))].sort(),
+);
 
 // Paths always excluded unless the caller overrides them.
 export const DEFAULT_EXCLUDES = [

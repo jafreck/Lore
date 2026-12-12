@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import fg from 'fast-glob';
+import { discoverProjectUnits, type ResolvedProjectUnits } from '../discovery/units.js';
 import {
   DEFAULT_EXCLUDES,
   SUPPORTED_WALKER_LANGUAGES,
@@ -11,6 +12,7 @@ import {
   type FileEntry,
   type WalkerConfig,
 } from '../discovery/walker.js';
+import { LANGUAGE_BY_ID } from '../languages/registry.js';
 import type { LoadedCompilationDatabase } from './compdb.js';
 
 export interface FilteredCompilationDatabaseIdentity {
@@ -23,7 +25,8 @@ export interface FilteredCompilationDatabaseIdentity {
 }
 
 export interface ScipScope {
-  languages: readonly string[];
+  languages?: readonly string[];
+  units?: readonly string[];
   includeGlobs?: readonly string[];
   excludeGlobs?: readonly string[];
 }
@@ -33,6 +36,7 @@ export interface ResolvedScipScope {
   rootDir: string;
   requested: {
     languages: string[];
+    units?: string[];
     includeGlobs: string[];
     excludeGlobs: string[];
   };
@@ -43,6 +47,7 @@ export interface ResolvedScipScope {
   };
   effectiveFiles: Array<{ path: string; language: string }>;
   languageCounts: Record<string, number>;
+  unitCounts?: Record<string, number>;
   scopeHash: string;
 }
 
@@ -57,18 +62,61 @@ function normalizeGlobs(globs: readonly string[] | undefined, defaults: string[]
   return [...new Set(normalized)].sort();
 }
 
-export function canonicalScopeRequest(scope: ScipScope): ResolvedScipScope['requested'] {
-  if (!Array.isArray(scope.languages) || scope.languages.length === 0) {
-    throw new Error('SCIP scope requires at least one language');
+function normalizeUnitPathPart(raw: string, original: string): string {
+  const strippedLeading = raw.replace(/^(\.\/)+/u, '');
+  const stripped = strippedLeading.replace(/\/+$/u, '');
+  const normalized = stripped === '' ? (raw.startsWith('.') ? '.' : '') : stripped;
+  if (!normalized || isAbsolute(normalized) || normalized.split('/').includes('..')) {
+    throw new Error(`SCIP scope requires nonempty, root-relative unit specifiers: ${original}`);
   }
-  const languages = [...new Set(scope.languages)].sort();
+  return normalized;
+}
+
+function normalizeUnitSpecifier(unit: unknown): string {
+  if (typeof unit !== 'string') {
+    throw new Error(`SCIP scope requires nonempty, root-relative unit specifiers: ${String(unit)}`);
+  }
+  const trimmed = unit.trim();
+  if (!trimmed || trimmed.includes('\\') || isAbsolute(trimmed)) {
+    throw new Error(`SCIP scope requires nonempty, root-relative unit specifiers: ${unit}`);
+  }
+  const colonIdx = trimmed.indexOf(':');
+  if (colonIdx !== -1) {
+    const prefix = trimmed.slice(0, colonIdx);
+    const rootPart = trimmed.slice(colonIdx + 1);
+    if (!prefix || !rootPart || isAbsolute(rootPart)) {
+      throw new Error(`SCIP scope requires nonempty, root-relative unit specifiers: ${unit}`);
+    }
+    return `${prefix}:${normalizeUnitPathPart(rootPart, unit)}`;
+  }
+  return normalizeUnitPathPart(trimmed, unit);
+}
+
+function normalizeUnits(units: readonly string[] | undefined): string[] {
+  if (units === undefined) return [];
+  if (!Array.isArray(units)) {
+    throw new Error('SCIP scope units must be an array of unit specifiers');
+  }
+  return [...new Set(units.map((unit) => normalizeUnitSpecifier(unit)))].sort();
+}
+
+export function canonicalScopeRequest(scope: ScipScope): ResolvedScipScope['requested'] {
+  if (scope.languages !== undefined && !Array.isArray(scope.languages)) {
+    throw new Error('SCIP scope languages must be an array of language names');
+  }
+  const languages = [...new Set(scope.languages ?? [])].sort();
+  const units = normalizeUnits(scope.units);
+  if (languages.length === 0 && units.length === 0) {
+    throw new Error('SCIP scope requires at least one language or unit');
+  }
   for (const language of languages) {
-    if (!SUPPORTED_WALKER_LANGUAGES.includes(language)) {
+    if (!SUPPORTED_WALKER_LANGUAGES.includes(language) && !LANGUAGE_BY_ID.has(language)) {
       throw new Error(`Unknown SCIP scope language: ${String(language)}`);
     }
   }
   return {
     languages,
+    ...(units.length > 0 && { units }),
     includeGlobs: normalizeGlobs(scope.includeGlobs, ['**/*']),
     excludeGlobs: normalizeGlobs(scope.excludeGlobs, []),
   };
@@ -95,6 +143,22 @@ export function resolveScipScope(
 ): ResolvedScipScope {
   const rootDir = realpathSync(walkerConfig.rootDir);
   const requested = canonicalScopeRequest(scope);
+  let discoveredUnits: ResolvedProjectUnits | undefined;
+  let unitAllowedPaths: Set<string> | undefined;
+  let matchedUnitRoots: string[] | undefined;
+  let effectiveLanguages = requested.languages;
+
+  if (requested.units && requested.units.length > 0) {
+    discoveredUnits = discoverProjectUnits(rootDir, walkerFiles);
+    const matchedUnits = discoveredUnits.units.filter((unit) =>
+      requested.units!.includes(unit.id) || requested.units!.includes(unit.rootPath));
+    unitAllowedPaths = new Set(matchedUnits.flatMap((unit) => unit.files));
+    matchedUnitRoots = matchedUnits.map((unit) => unit.absRootPath);
+    if (effectiveLanguages.length === 0) {
+      effectiveLanguages = [...new Set(matchedUnits.flatMap((unit) => unit.languages))].sort();
+    }
+  }
+
   const matchingPaths = fg.sync(requested.includeGlobs, {
     cwd: rootDir,
     absolute: true,
@@ -107,30 +171,57 @@ export function resolveScipScope(
   const selectedPaths = new Set<string>();
   let walkerPaths: Set<string> | undefined;
   for (const filePath of matchingPaths) {
+    if (matchedUnitRoots && !matchedUnitRoots.some((unitRoot) =>
+      filePath === unitRoot || filePath.startsWith(unitRoot + sep))) {
+      continue;
+    }
     const canonicalPath = realpathSync(filePath);
     const language = detectLanguageForPath(canonicalPath, walkerConfig);
     const cFamilyHeader = sourceExtension(canonicalPath) === '.h'
-      && requested.languages.some(candidate => candidate === 'c' || candidate === 'cpp');
-    if (!language || (!requested.languages.includes(language) && !cFamilyHeader)) continue;
+      && effectiveLanguages.some((candidate) => candidate === 'c' || candidate === 'cpp');
+    if (!language || (!effectiveLanguages.includes(language) && !cFamilyHeader)) continue;
     if (canonicalPath !== rootDir && !canonicalPath.startsWith(rootDir + sep)) {
       walkerPaths ??= new Set(walkFilePathsSync({ ...walkerConfig, rootDir }));
       if (walkerPaths.has(filePath)) canonicalScopedPath(rootDir, filePath);
       continue;
     }
-    if (matchingPathSet.has(canonicalPath)) selectedPaths.add(canonicalPath);
+    if (matchingPathSet.has(canonicalPath) && (!unitAllowedPaths || unitAllowedPaths.has(canonicalPath))) {
+      selectedPaths.add(canonicalPath);
+    }
   }
   const effectiveFiles = walkerFiles
-    .filter((file) => requested.languages.includes(file.language) && selectedPaths.has(file.path))
+    .filter((file) => effectiveLanguages.includes(file.language) && selectedPaths.has(file.path))
     .map((file) => ({ path: relative(rootDir, file.path).split(sep).join('/'), language: file.language }))
     .sort((left, right) => left.path < right.path ? -1 : left.path > right.path ? 1 : 0);
-  const languageCounts = Object.fromEntries(requested.languages.map((language) => [language, 0]));
+  const languageCounts = Object.fromEntries(effectiveLanguages.map((language) => [language, 0]));
   for (const file of effectiveFiles) languageCounts[file.language]!++;
+  let unitCounts: Record<string, number> | undefined;
+  if (requested.units && discoveredUnits) {
+    unitCounts = Object.fromEntries(requested.units.map((spec) => [spec, 0]));
+    for (const file of effectiveFiles) {
+      const ownerUnit = discoveredUnits.fileToUnit.get(resolve(rootDir, file.path));
+      if (!ownerUnit) continue;
+      for (const spec of requested.units) {
+        if (ownerUnit.id === spec || ownerUnit.rootPath === spec) {
+          unitCounts[spec]!++;
+        }
+      }
+    }
+  }
   const walker = {
     includeGlobs: [...new Set(walkerConfig.includeGlobs?.length ? walkerConfig.includeGlobs : ['**/*'])].sort(),
     excludeGlobs: [...new Set(walkerConfig.excludeGlobs ?? [])].sort(),
     extensions: walkerConfig.extensions ? [...new Set(walkerConfig.extensions)].sort() : null,
   };
-  const manifest = { schemaVersion: 1 as const, rootDir, requested, walker, effectiveFiles, languageCounts };
+  const manifest = {
+    schemaVersion: 1 as const,
+    rootDir,
+    requested,
+    walker,
+    effectiveFiles,
+    languageCounts,
+    ...(unitCounts !== undefined && { unitCounts }),
+  };
   return { ...manifest, scopeHash: createHash('sha256').update(JSON.stringify(manifest)).digest('hex') };
 }
 

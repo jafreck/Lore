@@ -8,6 +8,7 @@
 
 import type Database from 'better-sqlite3';
 import { getLoreMeta } from '../db/meta.js';
+import { getLanguageEcosystem } from '../languages/registry.js';
 import type {
   CoverageMetrics,
   DuplicateSymbolRow,
@@ -22,6 +23,7 @@ import type {
   ResolutionMethodMetric,
   ResolutionMethodRow,
   SpanRow,
+  UnitCoverageMetrics,
   ValidateIndexOptions,
 } from './types.js';
 
@@ -64,6 +66,10 @@ export function readFileCoverage(
           GROUP BY r.file_id
     )
     SELECT f.id, f.path, f.branch, f.language, f.indexed_at, f.layer, f.generation,
+           u.unit_key AS unit_key,
+           u.root_path AS unit_root,
+           u.ecosystem AS unit_ecosystem,
+           u.tier AS unit_tier,
            COALESCE(sc.total, 0) AS symbols,
            COALESCE(cc.total, 0) AS calls,
            COALESCE(cc.resolved, 0) AS calls_resolved,
@@ -76,6 +82,7 @@ export function readFileCoverage(
            COALESCE(ic.external_resolved, 0) AS imports_external_resolved,
            COALESCE(ic.heuristic, 0) AS imports_heuristic
     FROM effective_files f
+    LEFT JOIN effective_project_units u ON u.id = f.unit_id
     LEFT JOIN symbol_counts sc ON sc.file_id = f.id
     LEFT JOIN call_counts cc ON cc.file_id = f.id
     LEFT JOIN type_counts tc ON tc.file_id = f.id
@@ -636,6 +643,42 @@ export function aggregateCoverageBy(
     .map(([name, values]) => [name, aggregateCoverage(values)]));
 }
 
+export function effectiveFileUnitKey(row: InternalFileCoverageRow): string {
+  return row.unitKey ?? `${getLanguageEcosystem(row.language)}:.`;
+}
+
+export function aggregateCoverageByUnit(
+  rows: readonly InternalFileCoverageRow[],
+): Record<string, UnitCoverageMetrics> {
+  const grouped = new Map<string, InternalFileCoverageRow[]>();
+  for (const row of rows) {
+    const unitKey = effectiveFileUnitKey(row);
+    const values = grouped.get(unitKey) ?? [];
+    values.push(row);
+    grouped.set(unitKey, values);
+  }
+  return Object.fromEntries([...grouped.entries()]
+    .sort(([left], [right]) => left.localeCompare(right))
+    .map(([unitKey, values]) => {
+      const first = values[0]!;
+      const rootPath = values.find((row) => row.unitRoot !== null)?.unitRoot ?? '.';
+      const ecosystem = values.find((row) => row.unitEcosystem !== null)?.unitEcosystem
+        ?? getLanguageEcosystem(first.language);
+      const tier: 'required' | 'best-effort' = values.every((row) => row.unitTier === 'best-effort')
+        ? 'best-effort'
+        : 'required';
+      const languages = [...new Set(values.map((row) => row.language))].sort();
+      return [unitKey, {
+        ...aggregateCoverage(values),
+        unitKey,
+        rootPath,
+        ecosystem,
+        tier,
+        languages,
+      }];
+    }));
+}
+
 export function referenceCoverage(total: number, resolved: number, external: number): ReferenceCoverage {
   const classified = Math.min(total, resolved + external);
   return {
@@ -693,6 +736,23 @@ export function countRowsByFileLanguage<T extends { file_id: number }>(
     const raw = excessField ? row[excessField] : 1;
     const amount = typeof raw === 'number' ? (excessField ? Math.max(0, raw - 1) : raw) : 1;
     result[language] = (result[language] ?? 0) + amount;
+  }
+  return result;
+}
+
+export function countRowsByFileUnit<T extends { file_id: number }>(
+  rows: T[],
+  files: Map<number, InternalFileCoverageRow>,
+  excessField?: keyof T,
+): Record<string, number> {
+  const result: Record<string, number> = {};
+  for (const row of rows) {
+    const file = files.get(row.file_id);
+    if (!file) continue;
+    const unitKey = effectiveFileUnitKey(file);
+    const raw = excessField ? row[excessField] : 1;
+    const amount = typeof raw === 'number' ? (excessField ? Math.max(0, raw - 1) : raw) : 1;
+    result[unitKey] = (result[unitKey] ?? 0) + amount;
   }
   return result;
 }
@@ -799,6 +859,8 @@ interface IndexerRunDbRow {
   provider: string;
   indexer: string;
   languages_json: string;
+  unit_key: string | null;
+  unit_root: string | null;
   status: string;
   attempted: number;
   fallback: number;
@@ -836,6 +898,8 @@ function mapIndexerRun(row: IndexerRunDbRow): IndexerRunInfo {
     languages: Array.isArray(parsedLanguages)
       ? parsedLanguages.filter((value): value is string => typeof value === 'string')
       : [],
+    unitKey: row.unit_key ?? null,
+    unitRoot: row.unit_root ?? null,
     status: row.status,
     attempted: row.attempted !== 0,
     fallback: row.fallback !== 0,

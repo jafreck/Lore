@@ -55,6 +55,7 @@ const IMPORTANT_OPTIONS: ReadonlyArray<{
   { command: 'index', option: '--no-lsp' },
   { command: 'index', option: '--scip' },
   { command: 'index', option: '--scip-scope-language', value: 'c' },
+  { command: 'index', option: '--scip-scope-unit', value: 'services/api' },
   { command: 'index', option: '--scip-scope-include', value: 'lib/**/*.{c,h}' },
   { command: 'index', option: '--scip-scope-exclude', value: '**/generated/**' },
   { command: 'index', option: '--no-scip' },
@@ -195,11 +196,19 @@ describe('documentation contracts', () => {
     const lookup = definitions.get('lore_lookup')!;
     const dependents = definitions.get('lore_dependents')!;
     const diff = definitions.get('lore_diff')!;
+    const architectureTool = definitions.get('lore_architecture')!;
+    const graphTool = definitions.get('lore_graph')!;
 
     expect(snippet.inputSchema).toHaveProperty('path');
     expect(snippet.inputSchema).toHaveProperty('symbol_id');
     expect(Object.keys(lookup.inputSchema)).toEqual(expect.arrayContaining([
-      'mode', 'symbol_kind', 'path_prefix', 'language',
+      'mode', 'symbol_kind', 'path_prefix', 'language', 'unit',
+    ]));
+    expect(Object.keys(architectureTool.inputSchema)).toEqual(expect.arrayContaining([
+      'language', 'unit',
+    ]));
+    expect(Object.keys(graphTool.inputSchema)).toEqual(expect.arrayContaining([
+      'language', 'unit', 'cross_language_only',
     ]));
     expect(dependents.description).toMatch(/type references are direct/iu);
     expect(diff.description).toContain('is_exported = 1');
