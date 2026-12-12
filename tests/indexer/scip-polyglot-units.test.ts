@@ -194,6 +194,52 @@ describe('multi-unit SCIP orchestration', () => {
       { unitKey: 'js-ts:scripts', unitRoot: 'scripts', languages: ['javascript'], status: 'succeeded' },
     ]);
   });
+
+  it('retries with a synthesized files-scoped tsconfig when --infer-tsconfig fails with ENOENT on a broken symlink', async () => {
+    const root = makeTempDir();
+    writeFile(root, 'scripts/browser/package.json', '{"name":"browser-tests"}');
+    const jsFile = writeFile(root, 'scripts/browser/browser-tests.js', 'export function run() {}\n');
+
+    const seenCalls: Array<{ args: string[]; fallbackFiles?: string[] }> = [];
+    const diagnostics: ScipIndexLoadDiagnostics = {};
+    const buffers = await loadScipIndexes(
+      baseSettings({
+        indexers: {
+          javascript: { command: 'scip-typescript', args: ['index', '--output', '{output}'] },
+        },
+      }),
+      root,
+      mockIO({
+        execFile: async (_cmd, args) => {
+          if (args.includes('--infer-tsconfig')) {
+            seenCalls.push({ args: [...args] });
+            throw new Error(
+              "Error: ENOENT: no such file or directory, stat '/repo/scripts/browser/broken.wasm'\n"
+              + '    at inferTsconfig (scip-typescript/dist/src/inferTsconfig.js:46:5)',
+            );
+          }
+          const cfgPath = args[args.length - 1]!;
+          const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+          seenCalls.push({ args: [...args], fallbackFiles: cfg.files });
+          const outIdx = args.indexOf('--output');
+          fs.writeFileSync(args[outIdx + 1]!, new Uint8Array([42]));
+        },
+      }),
+      diagnostics,
+      undefined,
+      undefined,
+      { files: [{ path: jsFile, language: 'javascript' }] },
+    );
+
+    expect(buffers).toEqual([new Uint8Array([42])]);
+    expect(seenCalls).toHaveLength(2);
+    expect(seenCalls[0]!.args).toContain('--infer-tsconfig');
+    expect(seenCalls[1]!.args).not.toContain('--infer-tsconfig');
+    expect(seenCalls[1]!.fallbackFiles).toEqual([jsFile]);
+    expect(diagnostics.indexers).toMatchObject([
+      { unitKey: 'js-ts:scripts/browser', unitRoot: 'scripts/browser', languages: ['javascript'], status: 'succeeded' },
+    ]);
+  });
 });
 
 describe('createLoreScipTsconfig security and rebasing', () => {

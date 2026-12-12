@@ -377,4 +377,48 @@ describe('polyglot SQL-pushed MCP tool filters', () => {
       expect.objectContaining({ file_path: '/repo/services/api/routes/users.py', language: 'python' }),
     ]);
   });
+
+  it('disambiguates colliding symbol names across units via unit and language filters in lore_dependents and lore_graph', async () => {
+    // Seed identical symbol name `handleRequest` in both TS web and Python API units
+    db.prepare(
+      `INSERT INTO symbols (id, file_id, name, kind, start_line, end_line, signature, is_exported)
+       VALUES (20, 1, 'handleRequest', 'function', 21, 25, '(): void', 1),
+              (21, 3, 'handleRequest', 'function', 23, 27, 'def handleRequest()', 1)`,
+    ).run();
+    db.prepare(
+      `INSERT INTO symbol_refs (caller_id, file_id, callee_id, callee_name, call_line, call_kind, resolution_method)
+       VALUES (1, 1, 20, 'handleRequest', 4, 'direct', 'scip_definition'),
+              (20, 1, 2, 'getTheme', 22, 'direct', 'scip_definition'),
+              (5, 3, 21, 'handleRequest', 5, 'direct', 'scip_definition'),
+              (21, 3, 6, 'loadUser', 24, 'direct', 'scip_definition')`,
+    ).run();
+
+    // Without unit/language, both tools still report ambiguity
+    expect(() => dependentsHandler(db, { kind: 'symbol', query: 'handleRequest', branch: 'main' }))
+      .toThrow(/Ambiguous/u);
+    await expect(graphHandler(db, { kind: 'call', source_name: 'handleRequest', branch: 'main' }))
+      .rejects.toThrow(/Ambiguous/u);
+
+    // With unit filter, lore_dependents resolves cleanly to the matching unit's symbol
+    const webDeps = dependentsHandler(db, {
+      kind: 'symbol',
+      query: 'handleRequest',
+      branch: 'main',
+      unit: 'js-ts:packages/web',
+      compact: true,
+    });
+    expect(webDeps.target.file).toBe('/repo/packages/web/ui/button.ts');
+    expect(webDeps.dependents.callers.map((c) => c.caller_name)).toEqual(['renderButton']);
+
+    // With language filter, lore_graph resolves cleanly to the Python symbol
+    const pyGraph = await graphHandler(db, {
+      kind: 'call',
+      source_name: 'handleRequest',
+      branch: 'main',
+      language: 'python',
+      depth: 1,
+      compact: true,
+    });
+    expect(pyGraph.edges.map((e) => e.target_name)).toEqual(['loadUser']);
+  });
 });

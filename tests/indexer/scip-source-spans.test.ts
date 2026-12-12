@@ -147,4 +147,42 @@ describe('CSourceSpanResolver', () => {
     const resolver = new CSourceSpanResolver(source);
     expect(resolver.findMacroSpan(0)).toEqual({ startLine: 0, endLine: 3, endCharacter: 13 });
   });
+
+  it('recovers Go function, method, and struct spans while ignoring raw backtick strings and interface declarations', () => {
+    const source = [
+      'package demo',
+      '',
+      'type Reader interface {',
+      '\tRead(p []byte) (int, error)',
+      '\tClose() error',
+      '}',
+      '',
+      'type Config struct {',
+      '\tEndpoint string',
+      '}',
+      '',
+      'func (c *Config) Render(',
+      '\tname string,',
+      ') struct{ ok bool } {',
+      '\ttmpl := `raw } brace { literal`',
+      '\t_ = tmpl',
+      '\treturn struct{ ok bool }{ok: true}',
+      '}',
+    ].join('\n');
+
+    const resolver = new CSourceSpanResolver(
+      source,
+      PositionEncoding.UTF8CodeUnitOffsetFromLineStart,
+      {},
+      'go',
+    );
+    // Interface methods have no body and must not swallow subsequent blocks
+    expect(resolver.findBraceDelimitedSpan(3, 1, 'method')).toBeNull();
+    expect(resolver.findBraceDelimitedSpan(4, 1, 'method')).toBeNull();
+    // Struct / interface type_alias definitions recover their block
+    expect(resolver.findBraceDelimitedSpan(2, 5, 'type_alias')).toEqual({ startLine: 2, endLine: 5, endCharacter: 1 });
+    expect(resolver.findBraceDelimitedSpan(7, 5, 'type_alias')).toEqual({ startLine: 7, endLine: 9, endCharacter: 1 });
+    // Multiline method with inline struct{} return type and raw backtick string with braces
+    expect(resolver.findBraceDelimitedSpan(11, 17, 'method')).toEqual({ startLine: 11, endLine: 17, endCharacter: 1 });
+  });
 });

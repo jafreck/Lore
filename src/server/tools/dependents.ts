@@ -585,9 +585,11 @@ function handleSymbolDependents(
       name: args.query,
       path: args.path,
       branch: args.branch,
+      language: args.language,
+      unit: args.unit,
       notFoundMessage: `No symbol found matching name "${args.query}"${pathHint}`,
       ambiguousMessage: (count, candidates) =>
-        `Ambiguous: ${count} symbols match "${args.query}". Pass \`path\` or \`symbol_id\` to disambiguate. Candidates: ${JSON.stringify(candidates)}`,
+        `Ambiguous: ${count} symbols match "${args.query}". Pass \`path\`, \`unit\`, \`language\`, or \`symbol_id\` to disambiguate. Candidates: ${JSON.stringify(candidates)}`,
     });
   }
 

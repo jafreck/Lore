@@ -421,6 +421,8 @@ function resolveAnchorId(
   anchorName: string | undefined,
   anchorPath: string | undefined,
   branch: string | undefined,
+  language: string | undefined,
+  unit: string | undefined,
   role: 'source' | 'target',
 ): number | undefined {
   if (explicitId !== undefined) return explicitId;
@@ -440,9 +442,11 @@ function resolveAnchorId(
     name: trimmedName,
     path: anchorPath,
     branch,
+    language,
+    unit,
     notFoundMessage: `No symbol found matching ${role}_name "${trimmedName}"${pathHint}`,
     ambiguousMessage: (count, candidates) =>
-      `Ambiguous ${role}_name "${trimmedName}" (${count} matches). Provide \`${role}_path\` or \`${role}_id\` to disambiguate. Candidates: ${JSON.stringify(candidates)}`,
+      `Ambiguous ${role}_name "${trimmedName}" (${count} matches). Provide \`${role}_path\`, \`unit\`, \`language\`, or \`${role}_id\` to disambiguate. Candidates: ${JSON.stringify(candidates)}`,
   });
   return symbol.id;
 }
@@ -477,10 +481,10 @@ export async function handler(
   const compact = effectiveArgs.compact ?? false;
 
   const resolvedSourceId = resolveAnchorId(
-    db, effectiveArgs.kind, effectiveArgs.source_id, effectiveArgs.source_name, effectiveArgs.source_path, effectiveArgs.branch, 'source',
+    db, effectiveArgs.kind, effectiveArgs.source_id, effectiveArgs.source_name, effectiveArgs.source_path, effectiveArgs.branch, effectiveArgs.language, effectiveArgs.unit, 'source',
   );
   const resolvedTargetId = resolveAnchorId(
-    db, effectiveArgs.kind, effectiveArgs.target_id, effectiveArgs.target_name, effectiveArgs.target_path, effectiveArgs.branch, 'target',
+    db, effectiveArgs.kind, effectiveArgs.target_id, effectiveArgs.target_name, effectiveArgs.target_path, effectiveArgs.branch, effectiveArgs.language, effectiveArgs.unit, 'target',
   );
 
   // Point-to-point: when both source and target are provided, query

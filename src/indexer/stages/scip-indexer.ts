@@ -937,8 +937,8 @@ function ingestFilesSymbolsAndImports(
       const hash = crypto.createHash('sha256').update(source).digest('hex');
       let sourceSpanResolver: CSourceSpanResolver | null = null;
       const getSourceSpanResolver = (): CSourceSpanResolver | null => {
-        if (loreLang !== 'c' && loreLang !== 'cpp') return null;
-        sourceSpanResolver ??= new CSourceSpanResolver(source, doc.positionEncoding);
+        if (loreLang !== 'c' && loreLang !== 'cpp' && loreLang !== 'go') return null;
+        sourceSpanResolver ??= new CSourceSpanResolver(source, doc.positionEncoding, {}, loreLang);
         return sourceSpanResolver;
       };
 
@@ -978,12 +978,14 @@ function ingestFilesSymbolsAndImports(
 
         let symbolStartLine = defLoc.startLine;
         let symbolEndLine = defLoc.endLine;
-        if ((loreLang === 'c' || loreLang === 'cpp') && symbolEndLine <= symbolStartLine) {
+        if ((loreLang === 'c' || loreLang === 'cpp' || loreLang === 'go') && symbolEndLine <= symbolStartLine) {
           const resolver = getSourceSpanResolver();
-          const inferredSpan = kind === 'macro'
+          const isBraceBlockKind = kind === 'function' || kind === 'method' || kind === 'constructor'
+            || kind === 'class' || kind === 'interface' || kind === 'enum'
+            || (loreLang === 'go' && kind === 'type_alias');
+          const inferredSpan = (loreLang === 'c' || loreLang === 'cpp') && kind === 'macro'
             ? resolver?.findMacroSpan(defLoc.line) ?? null
-            : (kind === 'function' || kind === 'method' || kind === 'constructor'
-                || kind === 'class' || kind === 'interface' || kind === 'enum')
+            : isBraceBlockKind
               ? resolver?.findBraceDelimitedSpan(defLoc.line, defLoc.character, kind) ?? null
               : null;
           if (inferredSpan && inferredSpan.endLine > symbolEndLine) {
