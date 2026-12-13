@@ -89,8 +89,14 @@ const inputSchema = {
         'from edge records. IDs, names, hop, and call_kind/ref_kind are preserved. Default false.',
     ),
   branch: z.string().optional().describe('Optional branch name to filter edges by source branch.'),
-  language: z.string().optional().describe('Optional source language filter (e.g. "typescript", "python").'),
-  unit: z.string().optional().describe('Optional project unit filter (unit_key or repo-relative root_path).'),
+  language: z
+    .string()
+    .optional()
+    .describe('Optional source language filter (e.g. "typescript", "python"); also narrows ambiguous anchor names (use `source_path`/`target_path` or IDs for cross-language edges).'),
+  unit: z
+    .string()
+    .optional()
+    .describe('Optional project unit filter (unit_key or repo-relative root_path); also narrows ambiguous anchor names (use `source_path`/`target_path` or IDs for cross-unit edges).'),
   mode: z
     .enum(['structural', 'semantic'])
     .optional()
@@ -421,6 +427,8 @@ function resolveAnchorId(
   anchorName: string | undefined,
   anchorPath: string | undefined,
   branch: string | undefined,
+  language: string | undefined,
+  unit: string | undefined,
   role: 'source' | 'target',
 ): number | undefined {
   if (explicitId !== undefined) return explicitId;
@@ -440,9 +448,13 @@ function resolveAnchorId(
     name: trimmedName,
     path: anchorPath,
     branch,
+    language,
+    unit,
     notFoundMessage: `No symbol found matching ${role}_name "${trimmedName}"${pathHint}`,
     ambiguousMessage: (count, candidates) =>
       `Ambiguous ${role}_name "${trimmedName}" (${count} matches). Provide \`${role}_path\` or \`${role}_id\` to disambiguate. Candidates: ${JSON.stringify(candidates)}`,
+    ambiguousScopeMismatchMessage: (count, scopeDescription, candidates) =>
+      `Ambiguous ${role}_name "${trimmedName}" (${count} matches, none in ${scopeDescription}). Provide \`${role}_path\` or \`${role}_id\` to disambiguate. Candidates: ${JSON.stringify(candidates)}`,
   });
   return symbol.id;
 }
@@ -477,10 +489,10 @@ export async function handler(
   const compact = effectiveArgs.compact ?? false;
 
   const resolvedSourceId = resolveAnchorId(
-    db, effectiveArgs.kind, effectiveArgs.source_id, effectiveArgs.source_name, effectiveArgs.source_path, effectiveArgs.branch, 'source',
+    db, effectiveArgs.kind, effectiveArgs.source_id, effectiveArgs.source_name, effectiveArgs.source_path, effectiveArgs.branch, effectiveArgs.language, effectiveArgs.unit, 'source',
   );
   const resolvedTargetId = resolveAnchorId(
-    db, effectiveArgs.kind, effectiveArgs.target_id, effectiveArgs.target_name, effectiveArgs.target_path, effectiveArgs.branch, 'target',
+    db, effectiveArgs.kind, effectiveArgs.target_id, effectiveArgs.target_name, effectiveArgs.target_path, effectiveArgs.branch, effectiveArgs.language, effectiveArgs.unit, 'target',
   );
 
   // Point-to-point: when both source and target are provided, query

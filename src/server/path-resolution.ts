@@ -119,26 +119,63 @@ export interface ResolveUniqueSymbolOptions {
   name: string;
   path?: string;
   branch?: string;
+  language?: string;
+  unit?: string;
   /** Custom error message when no matching symbol is found. */
   notFoundMessage?: string;
   /** Custom error message formatter when multiple symbols match. */
   ambiguousMessage?: (count: number, candidates: SymbolDisambiguationCandidate[]) => string;
+  /** Custom error message formatter when multiple symbols match globally, but none match the requested language/unit. */
+  ambiguousScopeMismatchMessage?: (
+    count: number,
+    scopeDescription: string,
+    candidates: SymbolDisambiguationCandidate[],
+  ) => string;
 }
 
 /**
  * Resolve a symbol name (optionally constrained to an indexed file path and
  * branch) to a single `SymbolRow`, throwing a clear error if missing or
- * ambiguous.
+ * ambiguous. When multiple symbols match and `language` or `unit` is provided,
+ * those filters are used to disambiguate the target symbol.
  */
 export function resolveUniqueSymbol(
   db: Database.Database,
   options: ResolveUniqueSymbolOptions,
 ): SymbolRow {
-  const { name, path, branch } = options;
+  const { name, path, branch, language, unit } = options;
+  const resolvedFile = path?.trim() ? resolveIndexedFile(db, path, branch) : undefined;
   let symbols = getSymbolsByName(db, name, { branch, matchMode: 'exact' });
   if (path?.trim()) {
-    const file = resolveIndexedFile(db, path, branch);
-    symbols = file ? symbols.filter((s) => s.file_id === file.id) : [];
+    symbols = resolvedFile ? symbols.filter((s) => s.file_id === resolvedFile.id) : [];
+  }
+  if (symbols.length > 1 && (language !== undefined || unit !== undefined)) {
+    let narrowed = getSymbolsByName(db, name, { branch, language, unit, matchMode: 'exact' });
+    if (path?.trim()) {
+      narrowed = resolvedFile ? narrowed.filter((s) => s.file_id === resolvedFile.id) : [];
+    }
+    if (narrowed.length === 1) {
+      return narrowed[0]!;
+    }
+    if (narrowed.length > 1) {
+      symbols = narrowed;
+    } else {
+      const candidates: SymbolDisambiguationCandidate[] = symbols.slice(0, 10).map((s) => ({
+        id: s.id,
+        name: s.name,
+        kind: s.kind,
+        file: s.file_path ?? getFileById(db, s.file_id, branch)?.path ?? '',
+      }));
+      const scopeDescription = [
+        ...(unit !== undefined ? [`unit "${unit}"`] : []),
+        ...(language !== undefined ? [`language "${language}"`] : []),
+      ].join(' / ');
+      throw new Error(
+        options.ambiguousScopeMismatchMessage
+          ? options.ambiguousScopeMismatchMessage(symbols.length, scopeDescription, candidates)
+          : `Ambiguous symbol "${name}" (${symbols.length} matches, none in ${scopeDescription}). Provide a file path or symbol ID to disambiguate. Candidates: ${JSON.stringify(candidates)}`,
+      );
+    }
   }
   if (symbols.length === 0) {
     const pathHint = path ? ` in "${path}"` : '';

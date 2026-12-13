@@ -32,14 +32,17 @@ export const DEFAULT_C_SOURCE_SCAN_LIMITS: Readonly<CSourceScanLimits> = Object.
 export class CSourceSpanResolver {
   private readonly positions: ScipSourcePositionConverter;
   private readonly limits: CSourceScanLimits;
+  private readonly isGo: boolean;
 
   constructor(
     private readonly source: string,
     private readonly positionEncoding: PositionEncoding = PositionEncoding.UnspecifiedPositionEncoding,
     limits: Partial<CSourceScanLimits> = {},
+    language?: string,
   ) {
     this.positions = new ScipSourcePositionConverter(source);
     this.limits = { ...DEFAULT_C_SOURCE_SCAN_LIMITS, ...limits };
+    this.isGo = language === 'go';
   }
 
   /**
@@ -64,10 +67,10 @@ export class CSourceSpanResolver {
       startOffset + this.limits.maxCharacters,
       lineLimit ?? this.source.length,
     );
-    const bodyStart = this.findBodyStart(startOffset, scanEnd, kind === 'constructor');
+    const bodyStart = this.findBodyStart(startOffset, scanEnd, kind);
     if (bodyStart === null) return null;
 
-    const bodyEnd = findMatchingBrace(this.source, bodyStart, scanEnd);
+    const bodyEnd = findMatchingBrace(this.source, bodyStart, scanEnd, this.isGo);
     if (bodyEnd === null) return null;
     const endLine = offsetToLine(this.positions, definitionLine, bodyEnd);
     const endLineStart = this.positions.lineStart(endLine);
@@ -150,17 +153,30 @@ export class CSourceSpanResolver {
     return null;
   }
 
-  private findBodyStart(startOffset: number, scanEnd: number, isConstructor: boolean): number | null {
+  private findBodyStart(startOffset: number, scanEnd: number, kind: string): number | null {
+    const isConstructor = !this.isGo && kind === 'constructor';
+    const isGoCallable = this.isGo && (kind === 'function' || kind === 'method' || kind === 'constructor');
     let parenDepth = 0;
     let bracketDepth = 0;
     let sawParameterList = false;
     let inConstructorInitializers = false;
     let initializerDesignatorSeen = false;
     let initializerParen = false;
+    let lastWord = '';
+    let lastNonWsChar = '';
 
     for (let i = startOffset; i < scanEnd;) {
-      const skippedTo = skipNonStructural(this.source, i, scanEnd);
+      const skippedTo = skipNonStructural(this.source, i, scanEnd, this.isGo);
       if (skippedTo !== i) {
+        // In Go, a line comment or a block comment containing a newline triggers ASI at top level.
+        if (this.isGo && parenDepth === 0 && bracketDepth === 0) {
+          const isLineComment = this.source[i] === '/' && this.source[i + 1] === '/';
+          const isMultilineBlockComment = this.source[i] === '/' && this.source[i + 1] === '*'
+            && this.source.slice(i, skippedTo).includes('\n');
+          if ((isLineComment || isMultilineBlockComment) && !isGoContinuationChar(lastNonWsChar)) {
+            return null;
+          }
+        }
         i = skippedTo;
         continue;
       }
@@ -168,11 +184,21 @@ export class CSourceSpanResolver {
       const ch = this.source[i]!;
       const atTopLevel = parenDepth === 0 && bracketDepth === 0;
 
+      if (this.isGo && atTopLevel && ch === '\n') {
+        if (!isGoContinuationChar(lastNonWsChar)) {
+          return null;
+        }
+        i++;
+        continue;
+      }
+
       if (ch === '(') {
         if (isConstructor && inConstructorInitializers && atTopLevel && initializerDesignatorSeen) {
           initializerParen = true;
         }
         parenDepth++;
+        lastWord = '';
+        lastNonWsChar = ch;
       } else if (ch === ')') {
         if (parenDepth > 0) {
           parenDepth--;
@@ -185,11 +211,17 @@ export class CSourceSpanResolver {
             }
           }
         }
+        lastWord = '';
+        lastNonWsChar = ch;
       } else if (ch === '[') {
         bracketDepth++;
+        lastWord = '';
+        lastNonWsChar = ch;
       } else if (ch === ']') {
         if (bracketDepth > 0) bracketDepth--;
-      } else if (atTopLevel && ch === ';') {
+        lastWord = '';
+        lastNonWsChar = ch;
+      } else if (atTopLevel && (ch === ';' || ch === '}')) {
         return null;
       } else if (
         isConstructor && atTopLevel && ch === ':' && sawParameterList
@@ -197,28 +229,60 @@ export class CSourceSpanResolver {
       ) {
         inConstructorInitializers = true;
         initializerDesignatorSeen = false;
+        lastWord = '';
+        lastNonWsChar = ch;
       } else if (isConstructor && inConstructorInitializers && atTopLevel && ch === ',') {
         initializerDesignatorSeen = false;
+        lastWord = '';
+        lastNonWsChar = ch;
       } else if (atTopLevel && ch === '{') {
         if (isConstructor && inConstructorInitializers && initializerDesignatorSeen) {
-          const initializerEnd = findMatchingBrace(this.source, i, scanEnd);
+          const initializerEnd = findMatchingBrace(this.source, i, scanEnd, this.isGo);
           if (initializerEnd === null) return null;
           initializerDesignatorSeen = false;
           i = initializerEnd + 1;
+          lastWord = '';
+          lastNonWsChar = '}';
+          continue;
+        }
+        // In Go, skip inline struct{...} / interface{...} return types on callables.
+        if (isGoCallable && (lastWord === 'struct' || lastWord === 'interface')) {
+          const inlineEnd = findMatchingBrace(this.source, i, scanEnd, true);
+          if (inlineEnd === null) return null;
+          i = inlineEnd + 1;
+          lastWord = '';
+          lastNonWsChar = '}';
           continue;
         }
         return i;
-      } else if (
-        isConstructor && inConstructorInitializers && atTopLevel
-        && !isWhitespace(ch)
-      ) {
-        initializerDesignatorSeen = true;
+      } else if (!isWhitespace(ch)) {
+        if (isConstructor && inConstructorInitializers && atTopLevel) {
+          initializerDesignatorSeen = true;
+        }
+        if (isGoCallable && atTopLevel && isGoIdentifierChar(ch)) {
+          let wordEnd = i + 1;
+          while (wordEnd < scanEnd && isGoIdentifierChar(this.source[wordEnd]!)) wordEnd++;
+          lastWord = this.source.slice(i, wordEnd);
+          lastNonWsChar = this.source[wordEnd - 1]!;
+          i = wordEnd;
+          continue;
+        }
+        lastWord = '';
+        lastNonWsChar = ch;
       }
 
       i++;
     }
     return null;
   }
+}
+
+function isGoContinuationChar(ch: string): boolean {
+  return ch === ',' || ch === '*' || ch === '=';
+}
+
+function isGoIdentifierChar(ch: string): boolean {
+  return /[\p{L}\p{N}_]/u.test(ch);
 }
 
 function offsetToLine(
@@ -241,10 +305,10 @@ function offsetToLine(
   return low;
 }
 
-function findMatchingBrace(source: string, openingBrace: number, scanEnd: number): number | null {
+function findMatchingBrace(source: string, openingBrace: number, scanEnd: number, isGo = false): number | null {
   let depth = 0;
   for (let i = openingBrace; i < scanEnd;) {
-    const skippedTo = skipNonStructural(source, i, scanEnd);
+    const skippedTo = skipNonStructural(source, i, scanEnd, isGo);
     if (skippedTo !== i) {
       i = skippedTo;
       continue;
@@ -262,11 +326,27 @@ function findMatchingBrace(source: string, openingBrace: number, scanEnd: number
 }
 
 /** Return `offset` unchanged when ordinary code starts there. */
-function skipNonStructural(source: string, offset: number, limit: number): number {
+function skipNonStructural(source: string, offset: number, limit: number, isGo = false): number {
   const ch = source[offset];
   const next = source[offset + 1];
-  if (ch === '/' && next === '/') return skipLineComment(source, offset + 2, limit);
+  if (ch === '/' && next === '/') {
+    if (isGo) {
+      const nl = source.indexOf('\n', offset + 2);
+      return nl < 0 || nl >= limit ? limit : nl + 1;
+    }
+    return skipLineComment(source, offset + 2, limit);
+  }
   if (ch === '/' && next === '*') return skipBlockComment(source, offset + 2, limit);
+  if (isGo) {
+    if (ch === '`') {
+      const end = source.indexOf('`', offset + 1);
+      return end < 0 || end >= limit ? limit : end + 1;
+    }
+    if (ch === '"') return skipQuotedLiteral(source, offset + 1, '"', limit);
+    if (ch === "'") return skipQuotedLiteral(source, offset + 1, "'", limit);
+    return offset;
+  }
+
   if (ch === '#' && isDirectiveStart(source, offset)) return skipDirective(source, offset + 1, limit);
 
   if (ch === 'R' && next === '"') {
