@@ -420,5 +420,25 @@ describe('polyglot SQL-pushed MCP tool filters', () => {
       compact: true,
     });
     expect(pyGraph.edges.map((e) => e.target_name)).toEqual(['loadUser']);
+
+    // When an ambiguous symbol has zero matches in the requested unit/language,
+    // report the scope mismatch explicitly instead of asking the caller to pass unit again.
+    expect(() =>
+      dependentsHandler(db, {
+        kind: 'symbol',
+        query: 'handleRequest',
+        branch: 'main',
+        unit: 'go:services/worker',
+      }),
+    ).toThrow(/none in unit "go:services\/worker"/u);
+
+    await expect(
+      graphHandler(db, {
+        kind: 'call',
+        source_name: 'handleRequest',
+        branch: 'main',
+        language: 'rust',
+      }),
+    ).rejects.toThrow(/none in language "rust"/u);
   });
 });

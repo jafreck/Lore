@@ -50,8 +50,14 @@ const inputSchema = {
     .optional()
     .describe('Maximum transitive hop depth for callers, importers, and subclasses (1 = direct only, default 5, max 5).'),
   branch: z.string().optional().describe('Optional branch name to filter results.'),
-  language: z.string().optional().describe('Optional source language filter for returned dependents.'),
-  unit: z.string().optional().describe('Optional project unit filter (unit_key or repo-relative root_path) for returned dependents.'),
+  language: z
+    .string()
+    .optional()
+    .describe('Optional source language filter for returned dependents (also narrows ambiguous symbol lookup; use `path` or `symbol_id` to preserve cross-language dependents).'),
+  unit: z
+    .string()
+    .optional()
+    .describe('Optional project unit filter (unit_key or repo-relative root_path) for returned dependents (also narrows ambiguous symbol lookup; use `path` or `symbol_id` to preserve cross-unit dependents).'),
   compact: z
     .boolean()
     .optional()
@@ -589,7 +595,9 @@ function handleSymbolDependents(
       unit: args.unit,
       notFoundMessage: `No symbol found matching name "${args.query}"${pathHint}`,
       ambiguousMessage: (count, candidates) =>
-        `Ambiguous: ${count} symbols match "${args.query}". Pass \`path\`, \`unit\`, \`language\`, or \`symbol_id\` to disambiguate. Candidates: ${JSON.stringify(candidates)}`,
+        `Ambiguous: ${count} symbols match "${args.query}". Pass \`path\` or \`symbol_id\` to disambiguate. Candidates: ${JSON.stringify(candidates)}`,
+      ambiguousScopeMismatchMessage: (count, scopeDescription, candidates) =>
+        `Ambiguous: ${count} symbols match "${args.query}", none in ${scopeDescription}. Pass \`path\` or \`symbol_id\` to disambiguate. Candidates: ${JSON.stringify(candidates)}`,
     });
   }
 

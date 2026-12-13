@@ -125,6 +125,12 @@ export interface ResolveUniqueSymbolOptions {
   notFoundMessage?: string;
   /** Custom error message formatter when multiple symbols match. */
   ambiguousMessage?: (count: number, candidates: SymbolDisambiguationCandidate[]) => string;
+  /** Custom error message formatter when multiple symbols match globally, but none match the requested language/unit. */
+  ambiguousScopeMismatchMessage?: (
+    count: number,
+    scopeDescription: string,
+    candidates: SymbolDisambiguationCandidate[],
+  ) => string;
 }
 
 /**
@@ -148,8 +154,27 @@ export function resolveUniqueSymbol(
     if (path?.trim()) {
       narrowed = resolvedFile ? narrowed.filter((s) => s.file_id === resolvedFile.id) : [];
     }
-    if (narrowed.length > 0) {
+    if (narrowed.length === 1) {
+      return narrowed[0]!;
+    }
+    if (narrowed.length > 1) {
       symbols = narrowed;
+    } else {
+      const candidates: SymbolDisambiguationCandidate[] = symbols.slice(0, 10).map((s) => ({
+        id: s.id,
+        name: s.name,
+        kind: s.kind,
+        file: s.file_path ?? getFileById(db, s.file_id, branch)?.path ?? '',
+      }));
+      const scopeDescription = [
+        ...(unit !== undefined ? [`unit "${unit}"`] : []),
+        ...(language !== undefined ? [`language "${language}"`] : []),
+      ].join(' / ');
+      throw new Error(
+        options.ambiguousScopeMismatchMessage
+          ? options.ambiguousScopeMismatchMessage(symbols.length, scopeDescription, candidates)
+          : `Ambiguous symbol "${name}" (${symbols.length} matches, none in ${scopeDescription}). Provide a file path or symbol ID to disambiguate. Candidates: ${JSON.stringify(candidates)}`,
+      );
     }
   }
   if (symbols.length === 0) {

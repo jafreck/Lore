@@ -338,9 +338,15 @@ export function createLoreScipTsconfig(
 
 function createFallbackScipTsconfig(
   unitFiles: readonly string[],
+  canonicalRepoRoot: string,
   outputDirectory: string,
 ): string | null {
-  const jsTsFiles = unitFiles.filter((filePath) => /\.[cm]?[jt]sx?$/iu.test(filePath));
+  const jsTsFiles = [...new Set(
+    unitFiles
+      .filter((filePath) => /\.[cm]?[jt]sx?$/iu.test(filePath))
+      .map((filePath) => safeRealpath(filePath))
+      .filter((canonicalPath) => isContainedPath(canonicalRepoRoot, canonicalPath)),
+  )];
   if (jsTsFiles.length === 0) return null;
   const outPath = join(outputDirectory, `lore-tsconfig-fallback-${crypto.randomUUID()}.json`);
   const fallbackConfig = {
@@ -359,7 +365,9 @@ function createFallbackScipTsconfig(
 
 function isInferTsconfigBrokenSymlinkError(error: unknown): boolean {
   const message = error instanceof Error ? error.message : String(error);
-  return message.includes('ENOENT') && message.includes('inferTsconfig');
+  const stderr = processOutputFromError(error).stderr;
+  const combined = `${message}\n${stderr}`;
+  return /\b(?:ENOENT|ELOOP)\b/u.test(combined) && combined.includes('inferTsconfig');
 }
 
 function isContainedPath(root: string, candidate: string): boolean {
@@ -842,8 +850,10 @@ export async function loadScipIndexes(
           );
           if (tempTsconfigPath) {
             args.push(tempTsconfigPath);
-          } else if (isScipTypescriptCommand(indexer.command) && !args.includes('--infer-tsconfig')) {
-            args.push('--infer-tsconfig');
+          } else if (isScipTypescriptCommand(indexer.command)) {
+            if (!args.includes('--infer-tsconfig')) {
+              args.push('--infer-tsconfig');
+            }
             usedInferTsconfig = true;
           }
         }
@@ -860,10 +870,14 @@ export async function loadScipIndexes(
             });
           } catch (execError) {
             // scip-typescript's --infer-tsconfig calls statSync recursively and
-            // crashes with ENOENT on dangling symlinks in unbuilt checkouts.
+            // crashes with ENOENT/ELOOP on dangling or circular symlinks in unbuilt checkouts.
             // Fall back to a synthesized tsconfig scoped to the walked unit files.
             if (usedInferTsconfig && isInferTsconfigBrokenSymlinkError(execError)) {
-              const fallbackPath = createFallbackScipTsconfig(unit.files, outputDirectory);
+              const fallbackPath = createFallbackScipTsconfig(
+                unit.files,
+                canonicalRepoRoot,
+                outputDirectory,
+              );
               if (fallbackPath) {
                 tempTsconfigPath = fallbackPath;
                 const retryArgs = args.filter((arg) => arg !== '--infer-tsconfig');

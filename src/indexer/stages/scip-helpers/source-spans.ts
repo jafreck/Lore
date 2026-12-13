@@ -155,7 +155,7 @@ export class CSourceSpanResolver {
 
   private findBodyStart(startOffset: number, scanEnd: number, kind: string): number | null {
     const isConstructor = !this.isGo && kind === 'constructor';
-    const isGoCallable = this.isGo && (kind === 'function' || kind === 'method');
+    const isGoCallable = this.isGo && (kind === 'function' || kind === 'method' || kind === 'constructor');
     let parenDepth = 0;
     let bracketDepth = 0;
     let sawParameterList = false;
@@ -168,10 +168,14 @@ export class CSourceSpanResolver {
     for (let i = startOffset; i < scanEnd;) {
       const skippedTo = skipNonStructural(this.source, i, scanEnd, this.isGo);
       if (skippedTo !== i) {
-        // In Go, a line comment at top level ends the line and triggers ASI.
-        if (this.isGo && parenDepth === 0 && bracketDepth === 0
-          && this.source[i] === '/' && this.source[i + 1] === '/') {
-          return null;
+        // In Go, a line comment or a block comment containing a newline triggers ASI at top level.
+        if (this.isGo && parenDepth === 0 && bracketDepth === 0) {
+          const isLineComment = this.source[i] === '/' && this.source[i + 1] === '/';
+          const isMultilineBlockComment = this.source[i] === '/' && this.source[i + 1] === '*'
+            && this.source.slice(i, skippedTo).includes('\n');
+          if ((isLineComment || isMultilineBlockComment) && !isGoContinuationChar(lastNonWsChar)) {
+            return null;
+          }
         }
         i = skippedTo;
         continue;
@@ -181,7 +185,7 @@ export class CSourceSpanResolver {
       const atTopLevel = parenDepth === 0 && bracketDepth === 0;
 
       if (this.isGo && atTopLevel && ch === '\n') {
-        if (lastNonWsChar !== ',' && lastNonWsChar !== '*' && lastNonWsChar !== '=') {
+        if (!isGoContinuationChar(lastNonWsChar)) {
           return null;
         }
         i++;
@@ -255,9 +259,9 @@ export class CSourceSpanResolver {
         if (isConstructor && inConstructorInitializers && atTopLevel) {
           initializerDesignatorSeen = true;
         }
-        if (isGoCallable && atTopLevel && /[A-Za-z0-9_]/u.test(ch)) {
+        if (isGoCallable && atTopLevel && isGoIdentifierChar(ch)) {
           let wordEnd = i + 1;
-          while (wordEnd < scanEnd && /[A-Za-z0-9_]/u.test(this.source[wordEnd]!)) wordEnd++;
+          while (wordEnd < scanEnd && isGoIdentifierChar(this.source[wordEnd]!)) wordEnd++;
           lastWord = this.source.slice(i, wordEnd);
           lastNonWsChar = this.source[wordEnd - 1]!;
           i = wordEnd;
@@ -271,6 +275,14 @@ export class CSourceSpanResolver {
     }
     return null;
   }
+}
+
+function isGoContinuationChar(ch: string): boolean {
+  return ch === ',' || ch === '*' || ch === '=';
+}
+
+function isGoIdentifierChar(ch: string): boolean {
+  return /[\p{L}\p{N}_]/u.test(ch);
 }
 
 function offsetToLine(

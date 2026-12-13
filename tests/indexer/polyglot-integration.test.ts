@@ -5,7 +5,8 @@
  * unit tiers/excludes, `--scip-scope-unit`, live multi-unit overlay refresh,
  * and MCP tool queries against a synthetic multi-language monorepo.
  *
- * Enable with `LORE_POLYGLOT_INTEGRATION=1` (or `npm run test:polyglot:integration`).
+ * Enable with `LORE_POLYGLOT_INTEGRATION=1` (e.g.
+ * `LORE_POLYGLOT_INTEGRATION=1 npm run test:polyglot:integration`).
  * Skipped by default so CI remains fast and independent of local toolchains.
  */
 
@@ -36,18 +37,38 @@ function writeFile(root: string, relPath: string, content: string): string {
 }
 
 describe.runIf(ENABLED)('real-binary polyglot integration', () => {
-  const scipRegistry = resolveScipIndexerRegistry(DEFAULT_SCIP_INDEXER_REGISTRY);
-  const lspRegistry = resolveLspServerRegistry(getDefaultLspServerRegistry());
+  const scipRegistry = ENABLED ? resolveScipIndexerRegistry(DEFAULT_SCIP_INDEXER_REGISTRY) : {};
+  const lspRegistry = ENABLED ? resolveLspServerRegistry(getDefaultLspServerRegistry()) : {};
   const hasTsScip = Boolean(scipRegistry['typescript']?.available);
   const hasPyScip = Boolean(scipRegistry['python']?.available);
   const hasGoScip = Boolean(scipRegistry['go']?.available);
   const hasRustScip = Boolean(scipRegistry['rust']?.available);
   const hasPyLsp = Boolean(lspRegistry['python']?.available);
+  const activeEcosystemCount = [hasTsScip, hasPyScip, hasGoScip, hasRustScip].filter(Boolean).length;
 
   let workDir: string;
   let dbPath: string;
   let scopedDbPath: string;
+  let baselineBuilt = false;
   const activeRequiredUnits: string[] = [];
+
+  async function ensureBaselineBuilt(): Promise<void> {
+    if (baselineBuilt) return;
+    const builder = new IndexBuilder(
+      dbPath,
+      { rootDir: workDir, branch: 'main' },
+      undefined,
+      {
+        scip: true,
+        lsp: true,
+        embeddings: false,
+        execution: { allowSubprocessExecution: true },
+        validation: 'strict',
+      },
+    );
+    await builder.build();
+    baselineBuilt = true;
+  }
 
   beforeAll(() => {
     resetLogger();
@@ -262,21 +283,8 @@ describe.runIf(ENABLED)('real-binary polyglot integration', () => {
   });
 
   it('indexes multiple real-binary units under strict validation with zero cross-unit call leakage', async () => {
-    expect(activeRequiredUnits.length).toBeGreaterThanOrEqual(2);
-
-    const builder = new IndexBuilder(
-      dbPath,
-      { rootDir: workDir, branch: 'main' },
-      undefined,
-      {
-        scip: true,
-        lsp: true,
-        embeddings: false,
-        execution: { allowSubprocessExecution: true },
-        validation: 'strict',
-      },
-    );
-    await builder.build();
+    expect(activeEcosystemCount).toBeGreaterThanOrEqual(2);
+    await ensureBaselineBuilt();
 
     const db = openDb(dbPath);
     try {
@@ -383,6 +391,8 @@ describe.runIf(ENABLED)('real-binary polyglot integration', () => {
   }, 120_000);
 
   it.runIf(hasTsScip)('applies live multi-unit overlay refresh using real pooled LSP servers', async () => {
+    await ensureBaselineBuilt();
+
     fs.appendFileSync(
       path.join(workDir, 'packages/web/src/ui/handler.ts'),
       '\nexport function liveOverlayWeb(raw: string): string { return handleRequest(raw); }\n',
