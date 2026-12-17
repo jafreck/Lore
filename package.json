@@ -90,6 +90,9 @@
   "overrides": {
     "@huggingface/transformers": {
       "onnxruntime-web": "1.31.1"
+    },
+    "@sourcegraph/scip-python": {
+      "glob": "^14.0.6"
     }
   },
   "engines": {
