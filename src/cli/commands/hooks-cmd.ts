@@ -9,6 +9,7 @@ import {
   usage,
   explicitLspEnabled,
   explicitScipEnabled,
+  explicitLspSupplementation,
   executionOptionsFromArgs,
 } from '../args.js';
 import { resolve } from 'node:path';
@@ -30,6 +31,7 @@ export async function runHooksCommand(args: string[], _log: LoreLogger): Promise
   const historyAll = parsedArgs.has('--history-all');
   const historyDepth = parsedArgs.int('--history-depth');
   const lspEnabled = explicitLspEnabled(parsedArgs);
+  const lspSupplementationEnabled = explicitLspSupplementation(parsedArgs);
   const scipEnabled = explicitScipEnabled(parsedArgs);
 
   const { installGitHooks } = await import('../../git/hooks.js');
@@ -44,6 +46,7 @@ export async function runHooksCommand(args: string[], _log: LoreLogger): Promise
     historyDepth,
     historyAll,
     lspEnabled,
+    lspSupplementationEnabled,
     scipEnabled,
     execution: executionOptionsFromArgs(parsedArgs),
     loreCommand: [process.execPath, pinnedCliEntry],

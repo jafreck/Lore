@@ -11,12 +11,16 @@
       "default": "./dist/index.js"
     },
     "./mcp": {
-      "types": "./dist/server/server.d.ts",
-      "default": "./dist/server/server.js"
+      "types": "./dist/server/mcp.d.ts",
+      "default": "./dist/server/mcp.js"
     },
     "./db/read-only": {
       "types": "./dist/db/read-only.d.ts",
       "default": "./dist/db/read-only.js"
+    },
+    "./queries": {
+      "types": "./dist/queries/index.d.ts",
+      "default": "./dist/queries/index.js"
     },
     "./server/tools/*": {
       "types": "./dist/server/tools/*.d.ts",

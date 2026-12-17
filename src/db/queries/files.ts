@@ -19,6 +19,29 @@ export interface FileRow {
   indexed_at: number;
 }
 
+export interface OverlayStructuralGaps {
+  total: number;
+  paths: string[];
+}
+
+/** Count overlay snapshots without symbols; deletion selectors are not snapshots. */
+export function readOverlayStructuralGaps(
+  db: Database.Database,
+  branch?: string,
+  sampleLimit = 10,
+): OverlayStructuralGaps {
+  const where = `f.layer = 'overlay'${branch !== undefined ? ' AND f.branch = ?' : ''}
+    AND NOT EXISTS (SELECT 1 FROM effective_symbols s WHERE s.file_id = f.id)`;
+  const params = branch !== undefined ? [branch] : [];
+  const total = (db.prepare(`SELECT COUNT(*) AS count FROM effective_files f WHERE ${where}`)
+    .get(...params) as { count: number }).count;
+  if (sampleLimit <= 0) return { total, paths: [] };
+  const rows = db.prepare(
+    `SELECT f.path FROM effective_files f WHERE ${where} ORDER BY f.path LIMIT ?`,
+  ).all(...params, clampLimit(sampleLimit, 10, 100)) as Array<{ path: string }>;
+  return { total, paths: rows.map((row) => row.path) };
+}
+
 // ─── Private helpers ──────────────────────────────────────────────────────────
 
 function branchCondition(branch: string | undefined): { clause: string; params: string[] } {

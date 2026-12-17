@@ -28,6 +28,10 @@ import { LORE_VERSION } from '../validation/fingerprint.js';
 import type { SearchObserver } from './tools/search.js';
 import { buildToolModules, registerTools } from './tool-registry.js';
 
+export { registerTools } from './tool-registry.js';
+export type { ToolModule, ToolDefinition } from './tool-registry.js';
+export type { SearchObservation, SearchObserver } from '../queries/search.js';
+
 const LORE_MCP_INSTRUCTIONS =
   'Lore provides compiler/LSP-derived structural code intelligence over a persisted SQLite knowledge base. ' +
   'All tools accept either repo-relative or absolute paths. Recommended workflow: ' +

@@ -121,12 +121,15 @@ async function embedStructural(
 
   let symbols: SymbolRow[];
 
-  if (fileIds && fileIds.length > 0) {
-    symbols = db
-      .prepare(
-        `${baseQuery} AND file_id IN (${fileIds.map(() => '?').join(', ')})`,
-      )
-      .all(...fileIds) as SymbolRow[];
+  if (fileIds !== undefined) {
+    symbols = [];
+    const batchSize = 400;
+    for (let offset = 0; offset < fileIds.length; offset += batchSize) {
+      const batch = fileIds.slice(offset, offset + batchSize);
+      symbols.push(...db
+        .prepare(`${baseQuery} AND file_id IN (${batch.map(() => '?').join(', ')})`)
+        .all(...batch) as SymbolRow[]);
+    }
   } else {
     symbols = db.prepare(baseQuery).all() as SymbolRow[];
   }

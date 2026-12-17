@@ -108,6 +108,23 @@ export class LspExtractionStage implements PipelineStage {
           indexer: 'lsp',
           status: 'disabled',
           attempted: false,
+          ...(context.layer === 'overlay' && {
+            files: context.files.length,
+            message: 'LSP disabled; changed overlay snapshots may have no structural facts',
+          }),
+        });
+      }
+      return;
+    }
+    if (context.layer === 'baseline' && lspSettings.supplementation.enabled === false) {
+      if (context.runId) {
+        recordIndexerRun(context.db, {
+          runId: context.runId,
+          provider: 'lsp',
+          indexer: 'lsp',
+          status: 'skipped',
+          attempted: false,
+          message: 'baseline LSP supplementation disabled; live overlays remain independent',
         });
       }
       return;

@@ -5,9 +5,7 @@
  * Lore session needs: embedding providers and file-change refreshers
  * (watcher / poller).
  *
- * Both the CLI sub-commands and the MCP server dispatch through a single
- * runtime instance so that startup, shutdown, and resource ownership are
- * handled in one place.
+ * Hosts own process signals; this runtime owns only the resources it starts.
  */
 
 import * as fs from 'node:fs';
@@ -18,7 +16,6 @@ import type { IndexExecutionOptions } from './execution-policy.js';
 import type { WalkerConfig } from './discovery/walker.js';
 import type { ResponseFileLimits } from './scip/compdb.js';
 import { getLogger, type LoreLogger } from './logger.js';
-import { killAllTracked } from './process-tracker.js';
 
 // ─── RuntimeConfig ────────────────────────────────────────────────────────────
 
@@ -243,44 +240,4 @@ export class LoreRuntime {
     }
   }
 
-  /**
-   * Register process-level signal handlers (`SIGINT`, `SIGTERM`) that
-   * gracefully tear down all managed resources before exiting.
-   *
-   * A second signal while shutdown is in progress forces an immediate exit.
-   * As a safety net, `killAllTracked()` runs synchronously on the `exit`
-   * event to SIGTERM any child processes that slipped past the async path
-   * (e.g. LSP servers spawned by an in-flight pipeline stage).
-   */
-  private _signalHandlersInstalled = false;
-
-  installSignalHandlers(): void {
-    if (this._signalHandlersInstalled) return;
-    this._signalHandlersInstalled = true;
-
-    let shuttingDown = false;
-
-    const handler = () => {
-      if (shuttingDown) {
-        // Second signal — force-kill children and bail.
-        killAllTracked();
-        process.exit(1);
-      }
-      shuttingDown = true;
-
-      this.shutdown()
-        .catch(() => { /* best-effort */ })
-        .finally(() => {
-          killAllTracked();
-          process.exit(0);
-        });
-    };
-
-    process.on('SIGINT', handler);
-    process.on('SIGTERM', handler);
-
-    // Last-resort: kill any children that are still alive when the
-    // process is about to exit (covers unexpected exits / unhandled errors).
-    process.once('exit', () => killAllTracked());
-  }
 }

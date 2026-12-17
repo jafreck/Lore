@@ -114,6 +114,13 @@ describe('installGitHooks', () => {
     expect(content).toContain('--no-lsp');
   });
 
+  it('preserves baseline supplementation independently of live LSP', () => {
+    createGitDir();
+    installGitHooks(defaultOptions({ lspEnabled: true, lspSupplementationEnabled: false }));
+    const content = fs.readFileSync(path.join(tmpDir, '.git', 'hooks', 'post-commit'), 'utf8');
+    expect(content).toMatch(/--lsp\s+--no-lsp-supplementation/u);
+  });
+
   it('includes --no-scip when scipEnabled is false', () => {
     createGitDir();
     installGitHooks(defaultOptions({ scipEnabled: false }));

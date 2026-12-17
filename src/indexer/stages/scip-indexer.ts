@@ -591,6 +591,7 @@ interface SymbolRowRecord {
   character: number;
   name: string;
   isForward: boolean;
+  unitId: number | null;
 }
 
 interface DocumentDefinitionLoc {
@@ -606,6 +607,7 @@ interface DocumentDefinitionLoc {
 
 interface ScipIngestionState {
   fileIdMap: Map<string, number>;
+  fileUnitMap: Map<string, number | null>;
   coveredFiles: Set<string>;
   scipToLoreId: Map<string, number>;
   scipToLoreName: Map<string, string>;
@@ -915,6 +917,7 @@ function ingestFilesSymbolsAndImports(
 
   const state: ScipIngestionState = {
     fileIdMap: new Map(),
+    fileUnitMap: new Map(),
     coveredFiles: new Set(),
     scipToLoreId: new Map(),
     scipToLoreName: new Map(),
@@ -960,6 +963,7 @@ function ingestFilesSymbolsAndImports(
       const fileInfo = insertFile.run(absPath, branch, loreLang, sizeBytes, hash, source, layer, generation, unitId) as { lastInsertRowid: number | bigint };
       const fileId = Number(fileInfo.lastInsertRowid);
       state.fileIdMap.set(absPath, fileId);
+      state.fileUnitMap.set(absPath, unitId);
       state.coveredFiles.add(absPath);
 
       const localSymbolIds = new Map<string, number>();
@@ -1061,6 +1065,7 @@ function ingestFilesSymbolsAndImports(
           character: defLoc.character,
           name,
           isForward: isForwardDef,
+          unitId,
         });
 
         const canonical = symbolDefinitions.get(symInfo.symbol);
@@ -1168,6 +1173,7 @@ function insertScipRelationships(
       const absPath = resolve(rootDir, doc.relativePath);
       const fileId = state.fileIdMap.get(absPath);
       if (!fileId) continue;
+      const referencingUnitId = state.fileUnitMap.get(absPath) ?? null;
       for (const symInfo of doc.symbols) {
         if (!symInfo.symbol || symInfo.relationships.length === 0) continue;
         const localSourceId = state.documentSymbolIds.get(documentSymbolKey(absPath, symInfo.symbol));
@@ -1196,11 +1202,21 @@ function insertScipRelationships(
           }
           if (!relType) continue;
 
-          const targetId = state.scipToLoreId.get(rel.symbol) ?? null;
-          const targetName = state.scipToLoreName.get(rel.symbol)
+          const canonicalTargetId = state.scipToLoreId.get(rel.symbol) ?? null;
+          const resolvedTarget = resolveScipReferenceTarget(
+            absPath,
+            state.symbolRows.get(rel.symbol),
+            canonicalTargetId,
+            referencingUnitId,
+          );
+          const targetId = resolvedTarget?.id ?? canonicalTargetId;
+          const targetName = resolvedTarget?.name
+            ?? state.scipToLoreName.get(rel.symbol)
             ?? extractNameFromScipSymbol(rel.symbol);
           const sourceDef = symbolDefinitions.get(symInfo.symbol);
-          const targetDef = symbolDefinitions.get(rel.symbol);
+          const targetDef = resolvedTarget
+            ? { filePath: resolvedTarget.filePath, line: resolvedTarget.line, character: resolvedTarget.character }
+            : symbolDefinitions.get(rel.symbol);
           const relDefUri = targetDef ? pathToFileURL(targetDef.filePath).toString() : null;
 
           insertRelationship.run(
@@ -1278,6 +1294,7 @@ function ingestDocumentReferences(
       const absPath = resolve(rootDir, doc.relativePath);
       const fileId = state.fileIdMap.get(absPath);
       if (!fileId) continue;
+      const referencingUnitId = state.fileUnitMap.get(absPath) ?? null;
 
       for (const occ of doc.occurrences) {
         if ((occ.symbolRoles & SymbolRole.Definition) !== 0 || !occ.symbol) continue;
@@ -1305,6 +1322,7 @@ function ingestDocumentReferences(
           absPath,
           state.symbolRows.get(occ.symbol),
           canonicalId,
+          referencingUnitId,
         );
         const calleeId = resolvedTarget?.id ?? canonicalId;
         const calleeName = resolvedTarget?.name ?? state.scipToLoreName.get(occ.symbol) ?? extractNameFromScipSymbol(occ.symbol);

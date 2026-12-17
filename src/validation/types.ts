@@ -224,6 +224,8 @@ export interface IndexHealthReport {
     dirtyFiles: number;
     overlayFiles: number;
     overlaySymbols: number;
+    overlaySymbolLessFiles: number;
+    overlaySymbolLessPaths: string[];
     oldestDirtyAt: number | null;
     pendingGeneration: number | null;
     baselineHeadSha: string | null;

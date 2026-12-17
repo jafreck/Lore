@@ -125,6 +125,20 @@ describe('EmbeddingStage', () => {
     expect(hashAfter.content_hash).toBe(hashBefore.content_hash);
   });
 
+  it('does not scan unrelated effective symbols for an empty overlay selection', async () => {
+    const fileId = insertFile('src/untouched.ts');
+    const symbolId = insertSymbol(fileId, 'untouched');
+    const embedded: string[] = [];
+    const embedder = createMockEmbedder();
+    embedder.embed = async (texts) => {
+      embedded.push(...texts);
+      return texts.map(() => [1, 0, 0, 0]);
+    };
+    await new EmbeddingStage().execute(makeCtx({ embedder, layer: 'overlay', generation: 0 }), 'update');
+    expect(embedded).toEqual([]);
+    expect(db.prepare('SELECT rowid FROM symbol_embeddings WHERE rowid = ?').get(symbolId)).toBeUndefined();
+  });
+
   it('preserves stale symbol embeddings when no provider can recreate them', async () => {
     const embedder = createMockEmbedder(4);
     const fileId = insertFile('src/a.ts');

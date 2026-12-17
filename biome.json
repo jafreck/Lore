@@ -132,7 +132,8 @@
                       "**/discovery/**",
                       "**/validation/**",
                       "**/git/**",
-                      "**/resolution/**"
+                      "**/resolution/**",
+                      "../../queries/**"
                     ],
                     "message": "src/db/** is a foundational storage layer and must not depend on higher-level subsystems."
                   }
@@ -148,7 +149,8 @@
         "src/config/**/*.ts",
         "src/embeddings/**/*.ts",
         "src/git/**/*.ts",
-        "src/resolution/**/*.ts"
+        "src/resolution/**/*.ts",
+        "src/queries/**/*.ts"
       ],
       "linter": {
         "rules": {
@@ -167,7 +169,7 @@
                       "**/discovery/**",
                       "**/validation/**"
                     ],
-                    "message": "Core domain layers (config, embeddings, git, resolution) must not depend on server, CLI, indexer, LSP, SCIP, discovery, or validation."
+                    "message": "Core domain layers (config, embeddings, git, resolution, queries) must not depend on server, CLI, indexer, LSP, SCIP, discovery, or validation."
                   }
                 ]
               }

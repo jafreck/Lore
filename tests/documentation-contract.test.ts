@@ -208,4 +208,14 @@ describe('documentation contracts', () => {
     expect(readme).toMatch(/exported_only: false/iu);
     expect(executionTrust).toMatch(/not a universal Git, network, or\s+filesystem-read sandbox/iu);
   });
+
+  it('documents the package boundary and optional baseline LSP', () => {
+    expect(readme).toContain('@jafreck/lore/mcp');
+    expect(readme).toContain('@jafreck/lore/queries');
+    expect(readme).toContain('--no-lsp-supplementation');
+    expect(readme).toContain('overlay_symbol_less_files');
+    expect(architecture).toContain('src/queries');
+    expect(architecture).toContain('lsp.supplementation.enabled');
+    expect(executionTrust).toContain('@jafreck/lore/mcp');
+  });
 });

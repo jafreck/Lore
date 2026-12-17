@@ -116,6 +116,20 @@ describe('LspExtractionStage', () => {
     expect(count).toBe(0);
   });
 
+  it('disables baseline supplementation without disabling overlay extraction', async () => {
+    mockStart.mockClear();
+    const stage = new LspExtractionStage();
+    const lsp = effectiveLspSettings({ supplementation: { enabled: false, maxFiles: 10, fileConcurrency: 2, strict: false } });
+    const baseline = makeContext(db, { layer: 'baseline', lsp, files: [{ path: '/tmp/a.ts', language: 'typescript' }] });
+    await stage.execute(baseline, 'build');
+    expect(mockStart).not.toHaveBeenCalled();
+
+    const overlay = makeContext(db, { lsp, files: [{ path: '/tmp/a.ts', language: 'typescript' }], sourceCache: new Map([['/tmp/a.ts', 'const x = 1;']]) });
+    db.prepare("INSERT INTO files (path, branch, language, layer, generation) VALUES ('/tmp/a.ts', 'main', 'typescript', 'overlay', 0)").run();
+    await stage.execute(overlay, 'update');
+    expect(mockStart).toHaveBeenCalled();
+  });
+
   it('skips execution when no changed files', async () => {
     const stage = new LspExtractionStage();
     const ctx = makeContext(db, { changedFiles: [] });

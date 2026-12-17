@@ -33,6 +33,7 @@ describe('resolveEffectiveLspSettings', () => {
     expect(typeof settings.servers).toBe('object');
     expect(settings.servers).toHaveProperty('typescript');
     expect(settings.supplementation).toEqual({
+      enabled: true,
       maxFiles: DEFAULT_LSP_SUPPLEMENTATION_MAX_FILES,
       fileConcurrency: DEFAULT_LSP_SUPPLEMENTATION_FILE_CONCURRENCY,
       strict: false,
@@ -83,10 +84,21 @@ describe('resolveEffectiveLspSettings', () => {
       { supplementation: { fileConcurrency: 8, strict: true } },
     );
     expect(settings.supplementation).toEqual({
+      enabled: true,
       maxFiles: 20,
       fileConcurrency: 8,
       strict: true,
     });
+  });
+
+  it('can disable baseline supplementation independently of live LSP', () => {
+    const settings = resolveEffectiveLspSettings(
+      { supplementation: { enabled: true } },
+      { supplementation: { enabled: false } },
+    );
+    expect(settings.enabled).toBe(true);
+    expect(settings.supplementation.enabled).toBe(false);
+    expect(resolveEffectiveLspSettings({ supplementation: { enabled: false } }, { supplementation: { enabled: true } }).supplementation.enabled).toBe(true);
   });
 
   it('ignores custom repository servers unless the host trusts them', () => {

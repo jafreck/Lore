@@ -3,7 +3,8 @@ import http from 'node:http';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { IndexBuilder, LoreHttpServer } from '../../src/index.js';
+import { IndexBuilder } from '../../src/index.js';
+import { LoreHttpServer } from '../../src/server/mcp.js';
 
 let tempDir: string;
 let dbPath: string;

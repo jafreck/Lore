@@ -68,6 +68,7 @@ const ALLOWED_CROSS_LAYER_DEPS: Readonly<Record<string, ReadonlySet<string>>> = 
   embeddings: new Set(['root', 'languages']),
   git: new Set(['root', 'db', 'languages']),
   resolution: new Set(['root', 'db', 'languages']),
+  queries: new Set(['root', 'db', 'embeddings', 'git', 'languages', 'resolution']),
   // Extraction & validation layers
   lsp: new Set(['root', 'config', 'languages']),
   scip: new Set(['root', 'config', 'discovery', 'languages']),
@@ -75,10 +76,10 @@ const ALLOWED_CROSS_LAYER_DEPS: Readonly<Record<string, ReadonlySet<string>>> = 
   discovery: new Set(['root', 'db', 'embeddings', 'indexer', 'languages', 'lsp', 'scip']),
   indexer: new Set(['root', 'config', 'db', 'discovery', 'embeddings', 'git', 'languages', 'lsp', 'resolution', 'scip', 'validation']),
   // Read-only serving layer (must NEVER depend on writers, indexers, LSP, SCIP, discovery, CLI)
-  server: new Set(['root', 'db', 'embeddings', 'git', 'languages', 'resolution', 'validation']),
+  server: new Set(['root', 'db', 'embeddings', 'git', 'languages', 'queries', 'resolution', 'validation']),
   // Outer composition layers
-  cli: new Set(['root', 'config', 'db', 'discovery', 'embeddings', 'git', 'indexer', 'languages', 'lsp', 'resolution', 'scip', 'server', 'validation']),
-  root: new Set(['cli', 'config', 'db', 'discovery', 'embeddings', 'git', 'indexer', 'languages', 'lsp', 'resolution', 'scip', 'server', 'validation']),
+  cli: new Set(['root', 'config', 'db', 'discovery', 'embeddings', 'git', 'indexer', 'languages', 'lsp', 'queries', 'resolution', 'scip', 'server', 'validation']),
+  root: new Set(['cli', 'config', 'db', 'discovery', 'embeddings', 'git', 'indexer', 'languages', 'lsp', 'queries', 'resolution', 'scip', 'validation']),
 };
 
 describe('architectural boundaries', () => {
@@ -156,5 +157,13 @@ describe('architectural boundaries', () => {
       }
     }
     expect(violations).toEqual([]);
+  });
+
+  it('keeps core queries and the package root independent of MCP and Zod', () => {
+    expect(graph.get('src/index.ts')?.filter((target) => target.startsWith('src/server/'))).toEqual([]);
+    for (const file of srcFiles.filter((entry) => relSrc(entry).startsWith('src/queries/'))) {
+      const content = fs.readFileSync(file, 'utf8');
+      expect(content, file).not.toMatch(/from ['"](?:zod|[^'"]*\/server\/)/u);
+    }
   });
 });

@@ -491,7 +491,8 @@ function incompatibleSchemaReport(
     },
     freshness: {
       source: 'empty', baselineAgeSeconds: null, latestIndexedAt: null, dirtyFiles: 0,
-      overlayFiles: 0, overlaySymbols: 0, oldestDirtyAt: null, pendingGeneration: null,
+      overlayFiles: 0, overlaySymbols: 0, overlaySymbolLessFiles: 0, overlaySymbolLessPaths: [],
+      oldestDirtyAt: null, pendingGeneration: null,
       baselineHeadSha: null, overlayHeadSha: null,
     },
     warnings: [],
@@ -529,6 +530,9 @@ export function formatIndexHealthReport(report: IndexHealthReport): string {
     `Spans ${report.spans.invalid}/${report.spans.total} invalid | symbol-less ${report.symbolLessFiles.total} | internal unresolved ${report.unresolvedInternal.total}`,
     `Freshness ${report.freshness.source} | dirty ${report.freshness.dirtyFiles} | baseline age ${report.freshness.baselineAgeSeconds === null ? 'n/a' : `${report.freshness.baselineAgeSeconds}s`}`,
   ];
+  if (report.freshness.overlaySymbolLessFiles > 0) {
+    lines.push(`Overlay snapshots without symbols ${report.freshness.overlaySymbolLessFiles}: ${report.freshness.overlaySymbolLessPaths.join(', ')}`);
+  }
   for (const [language, coverage] of Object.entries(report.coverage.byLanguage)) {
     lines.push(
       `  ${language}: ${coverage.files} files, ${coverage.symbols} symbols, ${formatPercent(coverage.symbolCoverage)} symbol coverage`,

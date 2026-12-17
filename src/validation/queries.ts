@@ -8,6 +8,7 @@
 
 import type Database from 'better-sqlite3';
 import { getLoreMeta } from '../db/meta.js';
+import { readOverlayStructuralGaps } from '../db/queries/files.js';
 import type {
   CoverageMetrics,
   DuplicateSymbolRow,
@@ -549,6 +550,7 @@ export function readFreshness(
   ).get(...queryArgs) as { count: number; oldest: number | null };
   const now = Math.floor(Date.now() / 1000);
   const pendingRaw = getLoreMeta(db, 'generation_pending');
+  const overlayGaps = readOverlayStructuralGaps(db, branch);
   return {
     source: latest.latest === null ? 'empty' : dirty.count > 0 ? 'mixed' : 'baseline',
     baselineAgeSeconds: baseline.latest === null ? null : Math.max(0, now - baseline.latest),
@@ -556,6 +558,8 @@ export function readFreshness(
     dirtyFiles: dirty.count,
     overlayFiles: overlays.files,
     overlaySymbols: overlays.symbols,
+    overlaySymbolLessFiles: overlayGaps.total,
+    overlaySymbolLessPaths: overlayGaps.paths,
     oldestDirtyAt: dirty.oldest,
     pendingGeneration: pendingRaw !== undefined && Number.isFinite(Number(pendingRaw))
       ? Number(pendingRaw)

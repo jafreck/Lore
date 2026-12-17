@@ -8,6 +8,7 @@
 import Database from 'better-sqlite3';
 import { createRequire } from 'node:module';
 import { assertLoreSchemaCompatible } from './schema-info.js';
+import { readOverlayStructuralGaps } from './queries/files.js';
 
 const esmRequire = createRequire(import.meta.url);
 
@@ -64,6 +65,10 @@ export interface FreshnessInfo {
   baseline_age_s: number;
   /** Number of dirty files in the index. */
   dirty_file_count: number;
+  /** Effective overlay snapshots that have no structural symbols. */
+  overlay_symbol_less_files: number;
+  /** Bounded sample of symbol-less overlay paths; not deletion selectors. */
+  overlay_symbol_less_paths: string[];
 }
 
 /**
@@ -82,5 +87,12 @@ export function getFreshness(db: Database.Database): FreshnessInfo {
     : 0;
 
   const source: FreshnessInfo['source'] = dirtyCount === 0 ? 'baseline' : 'mixed';
-  return { source, baseline_age_s: baselineAgeS, dirty_file_count: dirtyCount };
+  const gaps = readOverlayStructuralGaps(db);
+  return {
+    source,
+    baseline_age_s: baselineAgeS,
+    dirty_file_count: dirtyCount,
+    overlay_symbol_less_files: gaps.total,
+    overlay_symbol_less_paths: gaps.paths,
+  };
 }

@@ -49,7 +49,8 @@ export class LspEnrichmentStage implements PipelineStage {
   private coordinator: LspEnrichmentCoordinator | null = null;
 
   async execute(context: PipelineContext, _mode: 'build' | 'update'): Promise<void> {
-    if (!context.lsp?.enabled || context.files.length === 0 || context.layer === 'overlay') {
+    if (!context.lsp?.enabled || context.files.length === 0 || context.layer === 'overlay'
+      || context.lsp.supplementation.enabled === false) {
       context.sourceCache.clear();
       return;
     }
