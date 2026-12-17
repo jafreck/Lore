@@ -81,7 +81,10 @@ Option groups:
   `index`, `doctor`, and `validate`. At least one language or unit is required;
   scope intersects walker selection and grants no execution permissions.
 - **Providers**: `--lsp`/`--no-lsp` and `--scip`/`--no-scip` on `index`,
-  `refresh`, and `hooks`.
+  `refresh`, `hooks`, and `mcp` when `--root` is supplied. `--no-lsp`
+  disables all index-time LSP; `--no-lsp-supplementation` disables only
+  baseline fallback/repair while retaining live overlays. The corresponding
+  programmatic setting is `lsp: { supplementation: { enabled: false } }`.
 - **MCP transport**: `--http` (Streamable HTTP on `127.0.0.1`) and `--port <n>`
   (default `0` for an ephemeral port) on `mcp`.
 - **Optional data**: `--embeddings`, `--no-embeddings`, and `--embedding-model`
@@ -261,16 +264,29 @@ Additional package entry points and helpers:
 
 - **MCP serving**: `createLoreMcpServer(db, embedder?, options?)` for
   stdio/custom transports, and `LoreHttpServer` for multi-session Streamable
-  HTTP on `127.0.0.1` backed by a shared read-only DB connection.
+  HTTP on `127.0.0.1` backed by a shared read-only DB connection. Import these
+  from `@jafreck/lore/mcp`, not the package root.
 - **Read-only queries**: `@jafreck/lore/db/read-only` (`openReadOnly`,
   `getFreshness`) and query helpers from `@jafreck/lore` (`listFiles`,
   `listSymbols`, `listResolvedEdges`, `listTypeRefs`,
   `listSymbolRelationships`).
+- **Transport-independent operations**: `@jafreck/lore` and
+  `@jafreck/lore/queries` export `getArchitecture`, `getBlame`, `getCohesion`,
+  `getDependents`, `diffSymbols`, `queryGraph`, `getHistory`, `lookup`,
+  `getMetrics`, `searchSymbols`, `getSnippet`, `getStructure`, and `traceCalls`.
+  These accept an already-open read-only database; they do not start MCP or
+  any indexer. The CLI owns process signals and auto-indexing; library callers
+  own their own lifecycle.
 - **Validation & fingerprinting**: `validateIndex()`,
   `formatIndexHealthReport()`, `computeIndexFingerprints()`,
   `hasPersistedEmbeddings()`.
 - **Graph analysis**: `detectSymbolCycles()`, `findConnectedComponents()`,
   `clusterSymbols()`, `buildCodebaseSummary()`.
+- **Custom indexing stages**: `IndexRun`, `IndexScope`, `ProviderCoverage`,
+  `OverlayDelta`, and `IndexWriter` expose explicit run state and shared
+  provider-independent fact writes. The built-in SCIP and LSP stages use the
+  same writer for symbols and calls; each provider retains its interpretation
+  and transaction boundaries.
 
 ### Host-owned SCIP scope
 
@@ -346,7 +362,7 @@ The MCP server exposes 13 read-only tools:
 | `lore_snippet` | Persisted source lines for an indexed path (repo-relative or absolute) or `symbol_id`, using an optional line range or unambiguous symbol name |
 | `lore_blame` | Live Git blame, line history, or ownership, optionally targeted by an indexed symbol |
 | `lore_history` | Indexed commits by file, SHA, author, ref, semantic message, or recency |
-| `lore_trace` | Forward DFS (bounded by `max_nodes`) or shortest point-to-point resolved call paths with stored-source snippets |
+| `lore_trace` | Forward DFS (bounded by `max_nodes`) or shortest point-to-point resolved call paths with stored-source snippets, `language` ecosystem scoping, and `from_unit`/`to_unit` endpoint disambiguation |
 | `lore_diff` | Added, removed, and signature-changed symbols between indexed branches (`exported_only` defaults to `true`; supports `language` and `unit` filters) |
 | `lore_cohesion` | Repo-relative directory cohesion and instability ranking with optional branch, path-prefix, `language`, and `unit` filters |
 | `lore_structure` | Repo-relative directory import cycles, DFS back edges, and weak-link outliers with optional branch, `language`, and `unit` filters |
@@ -354,8 +370,11 @@ The MCP server exposes 13 read-only tools:
 | `lore_metrics` | Complexity ranking (`cyclomatic`, `line_count`, `max_nesting`, `param_count`) for callable symbols with branch, path-prefix, `language`, and `unit` filters |
 
 Every tool returns one MCP text item containing JSON; object responses include
-a `freshness` object (`source`, `baseline_age_s`, `dirty_file_count`) when
-available.
+a `freshness` object (`source`, `baseline_age_s`, `dirty_file_count`,
+`overlay_symbol_less_files`, `overlay_symbol_less_paths`) when available. The
+last two report snapshots in the effective overlay with no structural symbols;
+deleted paths are not snapshots. `lore doctor` reports the same branch-scoped
+coverage as `freshness.overlaySymbolLessFiles` and `overlaySymbolLessPaths`.
 
 Key behavior and limits:
 
@@ -431,6 +450,14 @@ SCIP is enabled—schedule a full baseline reconciliation after 10 quiet seconds
 Failed overlay or reconciliation batches retain their dirty path sets for retry.
 Walker scope and history options are preserved across refresh modes and
 installed Git hooks.
+
+LSP is an index-time adapter: it supplies structural facts for changed files
+and optional fallback/repair for baselines that SCIP did not cover. It does
+not create general type references, imports, or annotations. For reproducible
+baseline-only workflows, use `--no-lsp` (or `lsp: false`); to retain live
+overlays but skip baseline fallback/repair, use `--no-lsp-supplementation`.
+`lore mcp --db` never starts LSP; provider flags apply only when `--root` is
+supplied for auto-indexing or live refresh.
 
 ## Build, test, and contribute
 

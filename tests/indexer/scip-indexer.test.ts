@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import type { TestPipelineOverrides } from '../helpers/pipeline-context.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
@@ -41,7 +42,7 @@ import type { DocumentInit } from '../helpers/scipFixture.js';
 let tmpDir: string;
 const openDbs: Array<{ close(): void }> = [];
 
-function makeMinimalContext(overrides: Partial<PipelineContext> = {}): PipelineContext {
+function makeMinimalContext(overrides: TestPipelineOverrides = {}): PipelineContext {
   const ctx = createTestPipelineContext(tmpDir, overrides);
   openDbs.push(ctx.db);
   return ctx;
@@ -54,7 +55,7 @@ function writeSource(relativePath: string, content: string, cache: Map<string, s
 async function runScipBuild(
   sources: Record<string, string>,
   docs: DocumentInit[],
-  overrides: Partial<PipelineContext> = {},
+  overrides: TestPipelineOverrides = {},
 ): Promise<PipelineContext> {
   const sourceCache = new Map<string, string>();
   for (const [relPath, content] of Object.entries(sources)) {
@@ -298,10 +299,10 @@ describe('ScipIndexerStage', () => {
     expect(symbols[0].definition_path).toContain('src/main.ts');
 
     // Verify context was updated
-    expect(ctx.scipSourcedLanguages).toBeDefined();
-    expect(ctx.scipSourcedLanguages!.has('typescript')).toBe(true);
-    expect(ctx.scipSourcedFiles).toBeDefined();
-    expect(ctx.files.length).toBe(1);
+    expect(ctx.run.coverage.coveredLanguages).toBeDefined();
+    expect(ctx.run.coverage.coveredLanguages!.has('typescript')).toBe(true);
+    expect(ctx.run.coverage.sourcedFiles).toBeDefined();
+    expect(ctx.run.scope.files.length).toBe(1);
 
     // Verify refs are inserted inline (no deferred ScipRefStage)
     expect((ctx as any).scipRefData).toBeUndefined();
@@ -454,7 +455,7 @@ describe('ScipIndexerStage', () => {
     expect(fileCount).toBe(2);
     const symCount = (ctx.db.prepare('SELECT count(*) as c FROM symbols').get() as any).c;
     expect(symCount).toBe(2);
-    expect(ctx.files.length).toBe(2);
+    expect(ctx.run.scope.files.length).toBe(2);
 
     ctx.db.close();
   });
@@ -1041,7 +1042,7 @@ describe('ScipIndexerStage - additional branches', () => {
       occurrences: [{ range: [0, 6, 7], symbol: 'scip-typescript npm test-pkg 1.0.0 src/existing.ts/x.', symbolRoles: SymbolRole.Definition }],
       symbols: [{ symbol: 'scip-typescript npm test-pkg 1.0.0 src/existing.ts/x.', displayName: 'x' }],
     }])]);
-    installStagingEffectiveViews(ctx.db, ctx.branch, ctx.generation);
+    installStagingEffectiveViews(ctx.db, ctx.run.branch, ctx.run.generation);
     await new ScipIndexerStage().execute(ctx, 'build');
 
     const syms = ctx.db.prepare('SELECT name FROM symbols').all() as Array<{ name: string }>;

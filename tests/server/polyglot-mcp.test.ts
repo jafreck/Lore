@@ -11,6 +11,7 @@ import { handler as searchHandler, clearQueryEmbeddingCache as clearSearchCache 
 import { handler as lookupHandler, clearQueryEmbeddingCache as clearLookupCache } from '../../src/server/tools/lookup.js';
 import { handler as graphHandler } from '../../src/server/tools/graph.js';
 import { handler as dependentsHandler } from '../../src/server/tools/dependents.js';
+import { handler as traceHandler } from '../../src/server/tools/trace.js';
 
 function hasVecSupport(db: Database.Database): boolean {
   try {
@@ -440,5 +441,102 @@ describe('polyglot SQL-pushed MCP tool filters', () => {
         language: 'rust',
       }),
     ).rejects.toThrow(/none in language "rust"/u);
+  });
+
+  it('lore_trace supports language ecosystem scoping, same-language multi-unit endpoint disambiguation, and cross-unit tracing', () => {
+    // Add two independent TypeScript compilation units (src/project-a and src/project-b)
+    // plus a shared JS helper in packages/core to verify:
+    //  1) cross-language disambiguation via `language`
+    //  2) same-language multi-unit disambiguation via `from_unit` / `to_unit`
+    //  3) cross-unit and intra-ecosystem (TS -> JS) traversal without clipping
+    db.prepare(
+      `INSERT INTO project_units (id, unit_key, branch, root_path, ecosystem, manifest_path, tier, generation)
+       VALUES (10, 'js-ts:src/project-a', 'main', 'src/project-a', 'js-ts', 'src/project-a/tsconfig.json', 'required', 0),
+              (11, 'js-ts:src/project-b', 'main', 'src/project-b', 'js-ts', 'src/project-b/tsconfig.json', 'required', 0),
+              (12, 'js-ts:packages/core', 'main', 'packages/core', 'js-ts', 'packages/core/package.json', 'required', 0)`,
+    ).run();
+
+    const insFile = db.prepare(
+      `INSERT INTO files (id, path, branch, language, source, unit_id) VALUES (?, ?, 'main', ?, ?, ?)`,
+    );
+    insFile.run(10, '/repo/src/project-a/handler.ts', 'typescript', 'export function handleRequest() { return sharedCore(); }\n', 10);
+    insFile.run(11, '/repo/src/project-b/handler.ts', 'typescript', 'export function handleRequest() { return helperB(); }\nexport function helperB() {}\n', 11);
+    insFile.run(12, '/repo/packages/core/shared.js', 'javascript', 'export function sharedCore() { return 42; }\n', 12);
+
+    const insSym = db.prepare(
+      `INSERT INTO symbols (id, file_id, name, kind, start_line, end_line, signature, is_exported)
+       VALUES (?, ?, ?, 'function', ?, ?, ?, 1)`,
+    );
+    insSym.run(30, 10, 'handleRequest', 0, 0, '(): number');
+    insSym.run(31, 11, 'handleRequest', 0, 0, '(): void');
+    insSym.run(32, 11, 'helperB', 1, 1, '(): void');
+    insSym.run(33, 12, 'sharedCore', 0, 0, '()');
+    insSym.run(34, 3, 'handleRequest', 0, 0, 'def handleRequest()');
+
+    db.prepare(
+      `INSERT INTO symbol_refs (caller_id, file_id, callee_id, callee_name, call_line, call_kind, resolution_method)
+       VALUES (30, 10, 33, 'sharedCore', 0, 'direct', 'scip_definition'),
+              (31, 11, 32, 'helperB', 0, 'direct', 'scip_definition'),
+              (34, 3, 6, 'loadUser', 0, 'direct', 'scip_definition')`,
+    ).run();
+
+    // 1) Cross-language: `language: "python"` uniquely selects Python's handleRequest
+    const pyTrace = traceHandler(db, {
+      from_name: 'handleRequest',
+      branch: 'main',
+      language: 'python',
+    });
+    expect(pyTrace.steps.map((s) => s.name)).toEqual(['handleRequest', 'loadUser']);
+    expect(pyTrace.steps.every((s) => s.language === 'python' && s.unit === 'python:services/api')).toBe(true);
+
+    // 2) Same-language multi-unit: `language: "typescript"` alone is still ambiguous between project-a and project-b
+    expect(() =>
+      traceHandler(db, {
+        from_name: 'handleRequest',
+        branch: 'main',
+        language: 'typescript',
+      }),
+    ).toThrow(/Ambiguous symbol name "handleRequest" \(2 matches\)/u);
+
+    // 3) `from_unit` disambiguates project-a AND still traverses cross-unit + TS -> JS into packages/core!
+    const projATrace = traceHandler(db, {
+      from_name: 'handleRequest',
+      from_unit: 'src/project-a',
+      branch: 'main',
+      language: 'typescript',
+    });
+    expect(projATrace.steps.map((s) => ({ name: s.name, language: s.language, unit: s.unit }))).toEqual([
+      { name: 'handleRequest', language: 'typescript', unit: 'js-ts:src/project-a' },
+      { name: 'sharedCore', language: 'javascript', unit: 'js-ts:packages/core' },
+    ]);
+
+    // 4) Point-to-point trace across units (`src/project-a` -> `packages/core`) works with `from_unit` + `to_unit`
+    const crossUnitP2p = traceHandler(db, {
+      from_name: 'handleRequest',
+      from_unit: 'js-ts:src/project-a',
+      to_name: 'sharedCore',
+      to_unit: 'packages/core',
+      branch: 'main',
+      language: 'typescript',
+    });
+    expect(crossUnitP2p.steps.map((s) => s.name)).toEqual(['handleRequest', 'sharedCore']);
+
+    // 5) `from_unit` for project-b traces only project-b's call chain
+    const projBTrace = traceHandler(db, {
+      from_name: 'handleRequest',
+      from_unit: 'src/project-b',
+      branch: 'main',
+      language: 'typescript',
+    });
+    expect(projBTrace.steps.map((s) => s.name)).toEqual(['handleRequest', 'helperB']);
+
+    // 6) Scope mismatch reports clearly when no candidate lives in the requested language/unit
+    expect(() =>
+      traceHandler(db, {
+        from_name: 'handleRequest',
+        branch: 'main',
+        language: 'rust',
+      }),
+    ).toThrow(/none in language "rust"/u);
   });
 });

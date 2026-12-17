@@ -17,6 +17,7 @@ export interface InstallGitHooksOptions {
   historyDepth?: number;
   historyAll?: boolean;
   lspEnabled?: boolean;
+  lspSupplementationEnabled?: boolean;
   scipEnabled?: boolean;
   /** Host trust flags to persist in the generated refresh command. */
   execution?: IndexExecutionOptions;
@@ -37,6 +38,7 @@ function makeHookScript(
   historyDepth: number | undefined,
   historyAll: boolean,
   lspEnabled: boolean | undefined,
+  lspSupplementationEnabled: boolean | undefined,
   scipEnabled: boolean | undefined,
   execution: IndexExecutionOptions | undefined,
   loreCommand: readonly string[],
@@ -58,6 +60,8 @@ function makeHookScript(
     ...(historyDepth !== undefined ? ['--history-depth', String(historyDepth)] : []),
     ...(historyAll ? ['--history-all'] : []),
     ...(lspEnabled === true ? ['--lsp'] : lspEnabled === false ? ['--no-lsp'] : []),
+    ...(lspSupplementationEnabled === true ? ['--lsp-supplementation']
+      : lspSupplementationEnabled === false ? ['--no-lsp-supplementation'] : []),
     ...(scipEnabled === true ? ['--scip'] : scipEnabled === false ? ['--no-scip'] : []),
     ...(execution?.allowSubprocessExecution === true ? ['--allow-subprocess-execution'] : []),
     ...(execution?.allowBuildExecution === true ? ['--allow-build-execution'] : []),
@@ -121,6 +125,7 @@ export function installGitHooks(options: InstallGitHooksOptions): { installed: s
       options.historyDepth,
       options.historyAll ?? false,
       options.lspEnabled,
+      options.lspSupplementationEnabled,
       options.scipEnabled,
       options.execution,
       options.loreCommand ?? defaultLoreCommand(),

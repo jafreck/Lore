@@ -25,6 +25,8 @@ export const DEFAULT_LSP_SUPPLEMENTATION_MAX_FILES = 500;
 export const DEFAULT_LSP_SUPPLEMENTATION_FILE_CONCURRENCY = 4;
 
 export interface LspSupplementationSettings {
+  /** Baseline fallback/repair only; live overlays remain independent. Defaults to true. */
+  enabled?: boolean;
   maxFiles: number;
   fileConcurrency: number;
   /** Require a complete plan; in particular, fail instead of truncating at maxFiles. */
@@ -58,6 +60,7 @@ const LspSchema = z
     maxConcurrentServers: z.number().int().min(1).max(16).optional(),
     servers: z.record(z.string(), CommandOverrideSchema).optional(),
     supplementation: z.object({
+      enabled: z.boolean().optional(),
       maxFiles: z.number().int().positive().optional(),
       fileConcurrency: z.number().int().min(1).max(64).optional(),
       strict: z.boolean().optional(),
@@ -104,6 +107,9 @@ export function resolveEffectiveLspSettings(
   );
   const mergedServers = mergeLspServerRegistry(mergedServerOverrides);
   const supplementation: LspSupplementationSettings = {
+    enabled: explicitOverrides.supplementation?.enabled
+      ?? configSettings.supplementation?.enabled
+      ?? true,
     maxFiles:
       explicitOverrides.supplementation?.maxFiles
       ?? configSettings.supplementation?.maxFiles

@@ -7,19 +7,41 @@ indexing, and serving internals.
 ## System boundaries
 
 - `src/cli.ts` parses one of eight commands and dispatches to command handlers.
+- `@jafreck/lore` is the MCP-free library entry point; `@jafreck/lore/queries`
+    exposes transport-independent query operations and `@jafreck/lore/mcp`
+    exports MCP serving, HTTP hosting, and registration. The 13 `src/server/tools`
+    modules are adapters containing Zod schemas and forwarding to `src/queries`.
+    The CLI owns process signals and auto-indexing; `LoreRuntime` owns only
+    resources it starts and exposes `start()`/`shutdown()`.
 - `IndexBuilder` owns configuration resolution, writer serialization, database
     lifetime, pipeline construction, validation, and baseline promotion.
 - `IndexPipeline` executes ordered `PipelineStage` entries. An array entry runs
     concurrently with `Promise.allSettled`; every stage is disposed after success
     or failure.
+- `IndexRun` separates baseline/overlay state, selected files and project units
+    (`IndexScope`), and SCIP/LSP coverage (`ProviderCoverage`). `OverlayDelta`
+    owns changed snapshots, affected paths (including deletions), and stale
+    symbol IDs; discovery writes it and derived stages consume it. It is the
+    sole stage state contract: `PipelineContext.run` is required, and legacy
+    branch/layer/generation/file/coverage mirrors are removed.
+- `IndexWriter` is the prepared, provider-independent fact writer. SCIP and
+    LSP share file replacement and symbol/call persistence; SCIP type,
+    relationship, import, and bulk virtual-dispatch writes also use it.
+    Provider interpretation and transaction boundaries remain with their stages.
+- `GraphStore` (`src/queries/graph-store.ts`) owns effective edge adjacency and
+    typed callers, importers, subclasses, type references, and file symbol
+    lookup; dependents supplies presentation only. `graph-traversal.ts` supplies frontier, DFS, and shortest-path
+    strategies. Shared file scope and bounded ID batching live in
+    `src/db/queries/helpers.ts`; symbol and file anchors live in `src/paths.ts`.
 - `LoreRuntime` owns long-lived embedding and watch/poll resources. Index-time
     LSP coordinators remain stage-owned.
 - `createLoreMcpServer()` opens no writers. It requires a schema-compatible
     read-only database, reports `LORE_VERSION` and agent usage `instructions`,
     and registers a fixed list of 13 tool modules.
-- `src/server/path-resolution.ts` bridges canonical absolute `files.path`
+- `src/paths.ts` bridges canonical absolute `files.path`
     entries, repo-relative `commit_files.file_path` entries, and caller-supplied
     repo-relative paths using recorded `index_runs.root_dir`.
+    `src/server/path-resolution.ts` forwards to it for compatibility.
 - `LoreHttpServer` hosts `createLoreMcpServer()` over multi-session Streamable
     HTTP (`127.0.0.1`) backed by a single shared read-only SQLite connection and
     optional embedder, enforcing `Host` validation, payload limits, session caps,
@@ -188,6 +210,12 @@ in the active builder pipeline.
 | `MetricsStage` | Compute deterministic `line_count`, `param_count`, `cyclomatic`, and `max_nesting` for callable symbols from persisted source snapshots, spans, and signatures. |
 | `EmbeddingStage` | When a provider exists, embed eligible effective symbols (kind, name, signature, type, and doc comment) and optional commit messages; overlay work deletes hidden IDs and hashes inputs to skip unchanged text. |
 | `FtsRefreshStage` | Insert candidate FTS rows (including `doc_comment` and camelCase/snake_case split identifier tokens) for a baseline or replace only stale/changed overlay symbol rows. |
+
+The LSP extraction and enrichment stages use `lsp.supplementation.enabled`
+(default `true`) for baseline fallback/repair only. Disabling it leaves live
+overlay extraction active; `lsp: false` disables both. The baseline-only
+switch is exposed as `--no-lsp-supplementation` on `index`, `refresh`,
+`hooks`, and `mcp` with `--root`.
 
 ## Data-source roles
 
@@ -369,6 +397,12 @@ pass. Unavailable or failed servers are recorded; affected snapshots can remain
 symbol-less.
 
 LSP is index-time only. MCP query handlers never start a language server.
+An effective overlay snapshot without symbols is reported separately from
+deletion selectors: `getFreshness()` returns `overlay_symbol_less_files` and
+`overlay_symbol_less_paths`; doctor reports `overlaySymbolLessFiles` and
+`overlaySymbolLessPaths`. Both use the shared effective-file query and cap
+path samples at 10; gaps do not imply that a file necessarily should have
+symbols, and no database schema change is required.
 
 ## Overlay replacement and target repair
 
@@ -488,7 +522,7 @@ for user-facing descriptions and usage limits.
 | `lore_snippet` | `effective_files.source` and `effective_symbols` spans (1-based presentation coordinates) |
 | `lore_blame` | Live `git` execution against checkout, optionally resolved via `effective_symbols` |
 | `lore_history` | `commits`, `commit_files`, `commit_refs`, optional `commit_embeddings` (limit default 20, max 200) |
-| `lore_trace` | Branch-filtered `effective_symbol_refs` + `effective_files.source`; forward DFS capped by `max_nodes` (default 50, max 200) or shortest path |
+| `lore_trace` | Branch- and language-ecosystem-filtered `effective_symbol_refs` + `effective_files.source` (cross-unit traversal with optional `from_unit`/`to_unit` endpoint disambiguation); forward DFS capped by `max_nodes` (default 50, max 200) or shortest path |
 | `lore_diff` | Branch-to-branch `effective_symbols` comparison (`is_exported = 1` by default, or all symbols when `exported_only: false`) |
 | `lore_cohesion` | Repo-relative directory grouping via `path-resolution.ts` over up to 10,000 resolved `effective_symbol_refs` |
 | `lore_structure` | Repo-relative directory grouping via `path-resolution.ts` over up to 10,000 `effective_file_imports` |

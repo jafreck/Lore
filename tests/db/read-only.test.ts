@@ -53,6 +53,21 @@ describe('read-only', () => {
       expect(info.source).toBe('mixed');
     });
 
+    it('reports only overlay snapshots without symbols, not deletion selectors or baseline gaps', () => {
+      db.prepare("INSERT INTO files (id, path, branch, language, layer, generation) VALUES (1, 'base.ts', '', 'typescript', 'baseline', 0), (2, 'overlay.ts', '', 'typescript', 'overlay', 0), (3, 'structured.ts', '', 'typescript', 'overlay', 0)").run();
+      db.prepare("INSERT INTO symbols (file_id, name, kind, start_line, end_line, layer, generation) VALUES (3, 'present', 'function', 0, 1, 'overlay', 0)").run();
+      db.prepare("INSERT INTO dirty_files (path, branch, dirty_since, overlay_gen) VALUES ('overlay.ts', '', 1, 0), ('structured.ts', '', 1, 0), ('deleted.ts', '', 1, 0)").run();
+      expect(getFreshness(db)).toMatchObject({
+        dirty_file_count: 3,
+        overlay_symbol_less_files: 1,
+        overlay_symbol_less_paths: ['overlay.ts'],
+      });
+      expect(validateIndex(db).freshness).toMatchObject({
+        overlaySymbolLessFiles: 1,
+        overlaySymbolLessPaths: ['overlay.ts'],
+      });
+    });
+
     it('computes baseline_age_s from baseline file indexed_at', () => {
       const now = Math.floor(Date.now() / 1000);
       db.prepare(

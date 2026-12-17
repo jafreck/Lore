@@ -7,8 +7,7 @@
 import type Database from 'better-sqlite3';
 import {
   escapeLikeWildcards,
-  normalizeUnitFilter,
-  unitFileExistsClause,
+  appendFileScope,
 } from './helpers.js';
 import { presentSymbolSpan } from '../../source-coordinates.js';
 
@@ -118,26 +117,10 @@ function buildNameMatch(name: string, mode: SymbolMatchMode): { clause: string; 
 }
 
 function applySymbolFilters(where: string[], params: Array<string | number>, options: SymbolLookupOptions): void {
-  if (options.branch !== undefined) {
-    where.push('f.branch = ?');
-    params.push(options.branch);
-  }
+  appendFileScope(where, params, 'f', options);
   if (options.kind !== undefined) {
     where.push('s.kind = ?');
     params.push(options.kind);
-  }
-  if (options.pathPrefix !== undefined) {
-    where.push(`f.path LIKE ? ESCAPE '\\'`);
-    params.push(`${escapeLikeWildcards(options.pathPrefix)}%`);
-  }
-  if (options.language !== undefined) {
-    where.push('f.language = ?');
-    params.push(options.language);
-  }
-  if (options.unit !== undefined) {
-    const normalizedUnit = normalizeUnitFilter(options.unit);
-    where.push(unitFileExistsClause('f'));
-    params.push(normalizedUnit, normalizedUnit);
   }
 }
 

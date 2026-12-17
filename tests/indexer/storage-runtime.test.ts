@@ -188,7 +188,7 @@ describe('atomic baseline storage', () => {
     let staleGeneration = 0;
     vi.spyOn(IndexPipeline.prototype, 'run').mockImplementationOnce(async function (this: IndexPipeline, context, mode) {
       await originalRun.call(this, context, mode);
-      staleGeneration = context.generation;
+      staleGeneration = context.run.generation;
       staged();
       await releasePromise;
     });

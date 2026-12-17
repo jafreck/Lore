@@ -5,13 +5,9 @@
  */
 
 import type { Database } from '../../db/schema.js';
+import { SQLITE_PARAMETER_BATCH, uniqueIds } from '../../db/queries/helpers.js';
 
-export const SQLITE_PARAMETER_BATCH = 400;
-
-/** Deduplicate and retain only positive safe integer IDs. */
-export function uniqueIds(ids: readonly number[]): number[] {
-  return [...new Set(ids.filter((id) => Number.isSafeInteger(id) && id > 0))];
-}
+export { SQLITE_PARAMETER_BATCH, uniqueIds };
 
 /** Delete rows matching `ids` in bounded SQLite parameter chunks. */
 export function deleteRowsByIds(
@@ -34,7 +30,7 @@ export interface FileDeleterOptions {
   /** Also mark cleared target edges as `resolution_method = 'unresolved'` and clear relationship target IDs. */
   requeueTargets?: boolean;
   /** Optional sink collecting symbol IDs deleted from the removed file. */
-  staleSymbolIds?: number[];
+  staleSymbolIds?: (id: number) => void;
 }
 
 /**
@@ -74,7 +70,7 @@ export function createFileDeleter(
   return (fileId: number): void => {
     if (selectSymbolsForFile && options.staleSymbolIds) {
       const staleSymbols = selectSymbolsForFile.all(fileId) as Array<{ id: number }>;
-      for (const symbol of staleSymbols) options.staleSymbolIds.push(symbol.id);
+      for (const symbol of staleSymbols) options.staleSymbolIds(symbol.id);
     }
     deleteRelationshipsForFile.run(fileId);
     deleteTypeRefsForFile.run(fileId);

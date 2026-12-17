@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { testPipelineContext, type TestPipelineOverrides } from '../helpers/pipeline-context.js';
 import { openDb, type Database } from '../../src/db/schema.js';
 import { FtsRefreshStage } from '../../src/indexer/stages/fts-refresh.js';
 import type { PipelineContext } from '../../src/indexer/pipeline.js';
@@ -6,8 +7,8 @@ import { initLogger, LogLevel, resetLogger } from '../../src/logger.js';
 
 let db: Database.Database;
 
-function context(overrides: Partial<PipelineContext> = {}): PipelineContext {
-  return {
+function context(overrides: TestPipelineOverrides = {}): PipelineContext {
+  return testPipelineContext({
     db,
     dbPath: ':memory:',
     walkerConfig: { rootDir: '/repo' },
@@ -24,7 +25,7 @@ function context(overrides: Partial<PipelineContext> = {}): PipelineContext {
     layer: 'baseline',
     generation: 1,
     ...overrides,
-  };
+  });
 }
 
 function insertFile(path: string, layer: 'baseline' | 'overlay', generation: number): number {

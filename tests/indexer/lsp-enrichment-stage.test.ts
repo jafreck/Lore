@@ -283,7 +283,7 @@ describe('LspEnrichmentStage', () => {
     const sourceCache = new Map([['a', 'b']]);
     const ctx = {
       lsp: { enabled: true },
-      files: [],
+      run: { kind: 'baseline', scope: { files: [] } },
       sourceCache,
     } as any;
     await stage.execute(ctx, 'build');

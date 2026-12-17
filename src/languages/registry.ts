@@ -236,3 +236,18 @@ export function getLanguageDescriptor(language: string): LanguageDescriptor | un
 export function getLanguageEcosystem(language: string): string {
   return LANGUAGE_BY_ID.get(language)?.ecosystem ?? language;
 }
+
+const LANGUAGES_BY_ECOSYSTEM: ReadonlyMap<string, readonly string[]> = (() => {
+  const grouped = new Map<string, string[]>();
+  for (const descriptor of LANGUAGE_REGISTRY) {
+    const list = grouped.get(descriptor.ecosystem) ?? [];
+    list.push(descriptor.id);
+    grouped.set(descriptor.ecosystem, list);
+  }
+  return new Map([...grouped.entries()].map(([eco, langs]) => [eco, Object.freeze(langs.sort())]));
+})();
+
+export function getLanguagesInEcosystem(language: string): readonly string[] {
+  const ecosystem = getLanguageEcosystem(language);
+  return LANGUAGES_BY_ECOSYSTEM.get(ecosystem) ?? [language];
+}

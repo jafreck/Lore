@@ -23,6 +23,7 @@ import type { EmbeddingProvider } from '../../embeddings/embedder.js';
 import { createVec0Tables } from '../../db/vec.js';
 import { getLoreMeta } from '../../db/meta.js';
 import { hasTable } from '../../db/queries/helpers.js';
+import { getOverlayDelta } from '../run-state.js';
 import { buildStructuralEmbeddingText, hashEmbeddingText, tokenAwareBatch, estimateTokens, MAX_BATCH_TOKENS, MAX_BATCH_ITEMS } from '../../embeddings/embedder.js';
 
 /**
@@ -45,12 +46,12 @@ export class EmbeddingStage implements PipelineStage {
     await embedder.init();
     assertCompatibleEmbeddingMetadata(db, embedder);
     if (mode === 'update') {
-      deleteSymbolEmbeddings(context.db, context.staleSymbolIds);
+      deleteSymbolEmbeddings(context.db, [...getOverlayDelta(context).staleSymbolIds]);
     }
 
     if (mode === 'update') {
       // Resolve scoped file IDs for incremental symbol embedding.
-      const changedFileIds = resolveFileIds(db, context.changedSourcePaths, context.branch);
+      const changedFileIds = resolveFileIds(db, [...getOverlayDelta(context).changedPaths], context.run.branch);
 
       await embedStructural(db, embedder, changedFileIds, /* skipUnchanged */ true);
     } else {
@@ -121,12 +122,15 @@ async function embedStructural(
 
   let symbols: SymbolRow[];
 
-  if (fileIds && fileIds.length > 0) {
-    symbols = db
-      .prepare(
-        `${baseQuery} AND file_id IN (${fileIds.map(() => '?').join(', ')})`,
-      )
-      .all(...fileIds) as SymbolRow[];
+  if (fileIds !== undefined) {
+    symbols = [];
+    const batchSize = 400;
+    for (let offset = 0; offset < fileIds.length; offset += batchSize) {
+      const batch = fileIds.slice(offset, offset + batchSize);
+      symbols.push(...db
+        .prepare(`${baseQuery} AND file_id IN (${batch.map(() => '?').join(', ')})`)
+        .all(...batch) as SymbolRow[]);
+    }
   } else {
     symbols = db.prepare(baseQuery).all() as SymbolRow[];
   }

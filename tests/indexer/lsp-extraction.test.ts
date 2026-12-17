@@ -2,6 +2,7 @@
  * Tests for LspExtractionStage — overlay-mode LSP-driven extraction.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { testPipelineContext, type TestPipelineOverrides } from '../helpers/pipeline-context.js';
 import { openDb, type Database } from '../../src/db/schema.js';
 import {
   mapLspSymbolKind,
@@ -45,8 +46,8 @@ vi.mock('../../src/indexer/stages/lsp-enrichment.js', () => ({
 // Must import the stage AFTER the mocks are set up
 const { LspExtractionStage } = await import('../../src/indexer/stages/lsp-extraction.js');
 
-function makeContext(db: Database.Database, overrides: Partial<PipelineContext> = {}): PipelineContext {
-  return {
+function makeContext(db: Database.Database, overrides: TestPipelineOverrides = {}): PipelineContext {
+  return testPipelineContext({
     db,
     dbPath: ':memory:',
     walkerConfig: { rootDir: '/tmp', extensions: ['.ts'], includeGlobs: ['**/*'], excludeGlobs: [] },
@@ -70,7 +71,7 @@ function makeContext(db: Database.Database, overrides: Partial<PipelineContext> 
     layer: 'overlay',
     generation: 0,
     ...overrides,
-  };
+  });
 }
 
 describe('LspExtractionStage', () => {
@@ -114,6 +115,20 @@ describe('LspExtractionStage', () => {
     await stage.execute(ctx, 'update');
     const count = (db.prepare('SELECT COUNT(*) as cnt FROM symbols').get() as { cnt: number }).cnt;
     expect(count).toBe(0);
+  });
+
+  it('disables baseline supplementation without disabling overlay extraction', async () => {
+    mockStart.mockClear();
+    const stage = new LspExtractionStage();
+    const lsp = effectiveLspSettings({ supplementation: { enabled: false, maxFiles: 10, fileConcurrency: 2, strict: false } });
+    const baseline = makeContext(db, { layer: 'baseline', lsp, files: [{ path: '/tmp/a.ts', language: 'typescript' }] });
+    await stage.execute(baseline, 'build');
+    expect(mockStart).not.toHaveBeenCalled();
+
+    const overlay = makeContext(db, { lsp, files: [{ path: '/tmp/a.ts', language: 'typescript' }], sourceCache: new Map([['/tmp/a.ts', 'const x = 1;']]) });
+    db.prepare("INSERT INTO files (path, branch, language, layer, generation) VALUES ('/tmp/a.ts', 'main', 'typescript', 'overlay', 0)").run();
+    await stage.execute(overlay, 'update');
+    expect(mockStart).toHaveBeenCalled();
   });
 
   it('skips execution when no changed files', async () => {

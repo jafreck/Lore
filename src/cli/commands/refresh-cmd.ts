@@ -11,6 +11,7 @@ import {
   walkerConfigFromArgs,
 } from '../args.js';
 import type { LoreLogger } from '../../logger.js';
+import { installRuntimeSignalHandlers } from '../signals.js';
 
 export async function runRefreshCommand(args: string[], log: LoreLogger): Promise<void> {
   const parsedArgs = parseCliArgs(args, 'refresh');
@@ -55,7 +56,7 @@ export async function runRefreshCommand(args: string[], log: LoreLogger): Promis
     }, log);
 
     await runtime.start();
-    runtime.installSignalHandlers();
+    installRuntimeSignalHandlers(runtime);
   } else {
     // Manual refresh: hash persisted effective files and update only actual
     // creations, content changes, and deletions. An uninitialized database is

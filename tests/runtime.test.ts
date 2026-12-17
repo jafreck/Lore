@@ -3,6 +3,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { LoreRuntime, type RuntimeConfig } from '../src/runtime.js';
+import { installRuntimeSignalHandlers } from '../src/cli/signals.js';
 import { initLogger, LogLevel, resetLogger } from '../src/logger.js';
 import { openDb } from '../src/db/schema.js';
 
@@ -183,13 +184,14 @@ describe('LoreRuntime', () => {
   describe('installSignalHandlers', () => {
     it('installs without throwing', () => {
       const runtime = new LoreRuntime(makeConfig());
-      expect(() => runtime.installSignalHandlers()).not.toThrow();
+      expect(() => installRuntimeSignalHandlers(runtime)()).not.toThrow();
     });
 
     it('is idempotent (calling twice does not throw)', () => {
       const runtime = new LoreRuntime(makeConfig());
-      runtime.installSignalHandlers();
-      expect(() => runtime.installSignalHandlers()).not.toThrow();
+      const cleanup = installRuntimeSignalHandlers(runtime);
+      expect(installRuntimeSignalHandlers(runtime)).toBe(cleanup);
+      cleanup();
     });
   });
 
@@ -360,7 +362,7 @@ describe('LoreRuntime', () => {
       const onceSpy = vi.spyOn(process, 'once').mockImplementation((() => process) as any);
       const exitSpy = vi.spyOn(process, 'exit').mockImplementation((() => {}) as any);
 
-      runtime.installSignalHandlers();
+      installRuntimeSignalHandlers(runtime);
 
       const sigintHandler = registeredHandlers['SIGINT'] as (() => void) | undefined;
       expect(sigintHandler).toBeDefined();

@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { testPipelineContext, type TestPipelineOverrides } from '../helpers/pipeline-context.js';
 import { openDb } from '../../src/db/schema.js';
 import type { Database } from '../../src/db/schema.js';
 import {
@@ -16,8 +17,8 @@ import { EmbeddingStage } from '../../src/indexer/stages/embedding.js';
 import type { PipelineContext } from '../../src/indexer/pipeline.js';
 import { initLogger, LogLevel, resetLogger } from '../../src/logger.js';
 
-function makeCtx(db: Database.Database, overrides?: Partial<PipelineContext>): PipelineContext {
-  return {
+function makeCtx(db: Database.Database, overrides?: TestPipelineOverrides): PipelineContext {
+  return testPipelineContext({
     db,
     dbPath: ':memory:',
     walkerConfig: { rootDir: '/tmp/test' } as any,
@@ -34,7 +35,7 @@ function makeCtx(db: Database.Database, overrides?: Partial<PipelineContext>): P
     layer: 'baseline',
     generation: 1,
     ...overrides,
-  };
+  });
 }
 
 describe('ImportResolutionStage', () => {
@@ -331,7 +332,7 @@ describe('ReverseDepsStage', () => {
 
   it('handles update mode with no changed files', async () => {
     const stage = new ReverseDepsStage();
-    const ctx = makeCtx(db, { changedFiles: [] });
+    const ctx = makeCtx(db, { layer: 'overlay', changedFiles: [] });
     await expect(stage.execute(ctx, 'update')).resolves.not.toThrow();
   });
 });

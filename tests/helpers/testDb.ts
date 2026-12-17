@@ -9,6 +9,7 @@ import type { Database } from '../../src/db/schema.js';
 import { openDb } from '../../src/db/schema.js';
 import type { PipelineContext } from '../../src/indexer/pipeline.js';
 import { getLogger } from '../../src/logger.js';
+import { testPipelineContext } from './pipeline-context.js';
 
 export interface InsertFileOpts {
   path: string;
@@ -141,10 +142,10 @@ export function writeTestSource(
 
 export function createTestPipelineContext(
   rootDir: string,
-  overrides: Partial<PipelineContext> = {},
+  overrides: Parameters<typeof testPipelineContext>[1] = {},
 ): PipelineContext {
   const db = overrides.db ?? openDb(':memory:');
-  return {
+  return testPipelineContext({
     db,
     dbPath: ':memory:',
     walkerConfig: {
@@ -165,5 +166,5 @@ export function createTestPipelineContext(
     layer: 'baseline',
     generation: 1,
     ...overrides,
-  };
+  });
 }

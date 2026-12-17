@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { testPipelineContext, type TestPipelineOverrides } from '../helpers/pipeline-context.js';
 import { openDb } from '../../src/db/schema.js';
 import type { Database } from '../../src/db/schema.js';
 import { EmbeddingStage } from '../../src/indexer/stages/embedding.js';
@@ -21,8 +22,8 @@ function createMockEmbedder(dims = 4): EmbeddingProvider {
   };
 }
 
-function makeCtx(overrides?: Partial<PipelineContext>): PipelineContext {
-  return {
+function makeCtx(overrides?: TestPipelineOverrides): PipelineContext {
+  return testPipelineContext({
     db,
     dbPath: ':memory:',
     walkerConfig: { rootDir: '/tmp/test' } as any,
@@ -39,7 +40,7 @@ function makeCtx(overrides?: Partial<PipelineContext>): PipelineContext {
     layer: 'baseline',
     generation: 1,
     ...overrides,
-  };
+  });
 }
 
 function insertFile(filePath: string): number {
@@ -117,12 +118,28 @@ describe('EmbeddingStage', () => {
     // Update with the same file — should skip since hash matches
     const updateCtx = makeCtx({
       embedder,
+      layer: 'overlay',
+      generation: 0,
       changedSourcePaths: ['src/a.ts'],
     });
     await stage.execute(updateCtx, 'update');
 
     const hashAfter = db.prepare('SELECT content_hash FROM symbol_embeddings_hashes WHERE rowid = ?').get(symId) as { content_hash: string };
     expect(hashAfter.content_hash).toBe(hashBefore.content_hash);
+  });
+
+  it('does not scan unrelated effective symbols for an empty overlay selection', async () => {
+    const fileId = insertFile('src/untouched.ts');
+    const symbolId = insertSymbol(fileId, 'untouched');
+    const embedded: string[] = [];
+    const embedder = createMockEmbedder();
+    embedder.embed = async (texts) => {
+      embedded.push(...texts);
+      return texts.map(() => [1, 0, 0, 0]);
+    };
+    await new EmbeddingStage().execute(makeCtx({ embedder, layer: 'overlay', generation: 0 }), 'update');
+    expect(embedded).toEqual([]);
+    expect(db.prepare('SELECT rowid FROM symbol_embeddings WHERE rowid = ?').get(symbolId)).toBeUndefined();
   });
 
   it('preserves stale symbol embeddings when no provider can recreate them', async () => {

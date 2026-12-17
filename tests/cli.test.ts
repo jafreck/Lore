@@ -2,6 +2,8 @@ import { describe, it, expect, vi } from 'vitest';
 import {
   CliArgumentError,
   explicitLspEnabled,
+  explicitLspSupplementation,
+  lspOptionsFromArgs,
   explicitScipEnabled,
   executionOptionsFromArgs,
   parseCliArgs,
@@ -12,6 +14,14 @@ import {
 } from '../src/cli/args.js';
 
 describe('CLI args', () => {
+  it.each(['index', 'refresh', 'mcp', 'hooks'])('separates baseline LSP supplementation from live overlays for %s', (command) => {
+    expect(lspOptionsFromArgs(parseCliArgs([command, '--no-lsp-supplementation']))).toEqual({
+      supplementation: { enabled: false },
+    });
+    expect(explicitLspSupplementation(parseCliArgs([command, '--lsp-supplementation']))).toBe(true);
+    expect(() => parseCliArgs([command, '--no-lsp', '--lsp-supplementation'])).toThrow('cannot be used together');
+  });
+
   describe('scipScopeFromArgs()', () => {
     it.each(['index', 'doctor', 'validate'])('parses explicit host scope for %s independently of permissions', (command) => {
       const parsed = parseCliArgs([

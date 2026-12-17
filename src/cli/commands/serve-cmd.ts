@@ -10,10 +10,13 @@ import {
   parseCliArgs,
   usage,
   executionOptionsFromArgs,
+  lspOptionsFromArgs,
+  explicitScipEnabled,
   walkerConfigFromArgs,
 } from '../args.js';
 import type { ResolvedIndexBuilderConfiguration } from '../../indexer/index.js';
 import type { LoreLogger } from '../../logger.js';
+import { installRuntimeSignalHandlers } from '../signals.js';
 
 export async function runServeCommand(args: string[], log: LoreLogger): Promise<void> {
   const parsedArgs = parseCliArgs(args, 'mcp');
@@ -39,13 +42,22 @@ export async function runServeCommand(args: string[], log: LoreLogger): Promise<
   }
 
   const execution = executionOptionsFromArgs(parsedArgs);
+  const lsp = lspOptionsFromArgs(parsedArgs);
+  const scip = explicitScipEnabled(parsedArgs);
+  if (!rootDir && (lsp !== undefined || scip !== undefined)) {
+    throw new CliArgumentError('--root <dir> is required when configuring indexing providers for mcp');
+  }
   const walkerConfig = walkerConfigFromArgs(parsedArgs, rootDir ?? '.');
   let configuration: ResolvedIndexBuilderConfiguration | null = null;
   let indexBuilder: import('../../indexer/index.js').IndexBuilder | null = null;
   if (rootDir) {
     try {
       const { IndexBuilder } = await import('../../indexer/index.js');
-      indexBuilder = new IndexBuilder(dbPath, walkerConfig, undefined, { execution });
+      indexBuilder = new IndexBuilder(dbPath, walkerConfig, undefined, {
+        execution,
+        ...(lsp !== undefined && { lsp }),
+        ...(scip !== undefined && { scip }),
+      });
       configuration = await indexBuilder.resolveConfiguration();
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -150,13 +162,7 @@ export async function runServeCommand(args: string[], log: LoreLogger): Promise<
     process.stdout.write(JSON.stringify(httpServer.mcpConfig, null, 2) + '\n');
     process.stderr.write('READY\n');
 
-    const shutdown = () => {
-      void httpServer.stop().finally(() => {
-        void runtime.shutdown().finally(() => process.exit(0));
-      });
-    };
-    process.once('SIGINT', shutdown);
-    process.once('SIGTERM', shutdown);
+    installRuntimeSignalHandlers(runtime, () => httpServer.stop());
     return;
   }
 
@@ -170,5 +176,5 @@ export async function runServeCommand(args: string[], log: LoreLogger): Promise<
   // Signal readiness on stderr so parent processes can detect it.
   process.stderr.write('READY\n');
 
-  runtime.installSignalHandlers();
+  installRuntimeSignalHandlers(runtime);
 }

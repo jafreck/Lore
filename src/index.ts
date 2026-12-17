@@ -7,7 +7,7 @@
  * `normalizeTypeName`, etc., are not exposed. `buildCallGraph` has been
  * removed — use `resolveSymbolEdges` instead.
  *
- * Layering: runtime → domain services → storage → shared types
+ * Layering: domain queries → storage → shared types; MCP is a separate entry point.
  */
 
 // ── Indexing API ──────────────────────────────────────────────────────────────
@@ -202,6 +202,10 @@ export type {
 // ── Pipeline (composable indexing stages) ─────────────────────────────────────
 export { IndexPipeline } from './indexer/pipeline.js';
 export type { PipelineContext, PipelineStage } from './indexer/pipeline.js';
+export { OverlayDelta, createIndexRun } from './indexer/run-state.js';
+export type { IndexRun, IndexScope, ProviderCoverage } from './indexer/run-state.js';
+export { IndexWriter } from './indexer/fact-writer.js';
+export type { FileFact, SymbolFact, CallFact, TypeFact, RelationshipFact, ImportFact } from './indexer/fact-writer.js';
 export {
   ScipIndexerStage,
   FileDiscoveryStage,
@@ -224,19 +228,10 @@ export type { PollerOptions } from './discovery/poller.js';
 export { LiveRefresher } from './discovery/live-refresher.js';
 export type { LiveRefresherOptions, ChangeSource } from './discovery/live-refresher.js';
 
-// ── MCP server ────────────────────────────────────────────────────────────────
-export { createLoreMcpServer } from './server/server.js';
-export type { LoreServerOptions } from './server/server.js';
-export { LoreHttpServer } from './server/http-server.js';
-export type { LoreHttpServerOptions, LoreHttpMcpConfig } from './server/http-server.js';
-export type { SearchObservation, SearchObserver } from './server/tools/search.js';
-export { registerTools } from './server/tool-registry.js';
-export type { ToolModule, ToolDefinition } from './server/tool-registry.js';
-export type { CohesionArgs, CohesionResult } from './server/tools/cohesion.js';
-export type { ArchitectureArgs, ArchitectureResult } from './server/tools/architecture.js';
-export type { MetricsArgs, MetricsResult, ComplexitySymbolRow } from './server/tools/metrics.js';
-export { openReadOnly } from './db/read-only.js';
-export type { OpenReadOnlyOptions } from './db/read-only.js';
+// ── Read-only queries (transport independent) ─────────────────────────────────
+export * from './queries/index.js';
+export { openReadOnly, getFreshness } from './db/read-only.js';
+export type { OpenReadOnlyOptions, FreshnessInfo } from './db/read-only.js';
 export {
   getSymbolById,
   getSymbolsByName,
@@ -262,6 +257,12 @@ export type {
   SymbolRelationshipEdge,
   ListSymbolRelationshipsOptions,
 } from './db/queries/edges.js';
+export {
+  getIndexRootDir, resolveEffectiveRootDir, resolveIndexedFile, resolveUniqueSymbol,
+  resolveSymbolAnchor, resolveSymbolRangeAnchor, toIndexedPathPrefix, toRepoRelativePath, resolveDirectorySegment,
+} from './paths.js';
+export type { ResolveUniqueSymbolOptions, SymbolAnchorOptions, SymbolDisambiguationCandidate } from './paths.js';
+export { clearQueryEmbeddingCache } from './embeddings/query-cache.js';
 
 // ── Logging ───────────────────────────────────────────────────────────────────
 export { LoreLogger, LogLevel, LOG_LEVEL_NAMES, initLogger, getLogger, resetLogger } from './logger.js';

@@ -17,9 +17,9 @@ import { tmpdir } from 'node:os';
 import {
   IndexBuilder,
   LORE_VERSION,
-  LoreHttpServer,
   validateIndex,
 } from '../../src/index.js';
+import { LoreHttpServer } from '../../src/server/mcp.js';
 import { buildScipIndexBuffer, SymbolRole } from '../helpers/scipFixture.js';
 
 const MCP_HEADERS = {

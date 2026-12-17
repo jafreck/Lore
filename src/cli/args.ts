@@ -51,6 +51,7 @@ Options:
   --http                   Serve MCP over Streamable HTTP instead of stdio (mcp subcommand)
   --port <n>               TCP port for --http mode (default: 0 for ephemeral port)
   --lsp / --no-lsp         Force-enable/disable index-time LSP support (enabled by default)
+  --lsp-supplementation / --no-lsp-supplementation  Enable/disable baseline LSP fallback only (live overlays are independent)
   --scip / --no-scip       Force-enable/disable index-time SCIP indexing (enabled by default)
   --scip-scope-language <lang>  Host SCIP scope language (repeatable; index/doctor/validate)
   --scip-scope-unit <unit>  Host SCIP scope project unit (repeatable; index/doctor/validate)
@@ -166,6 +167,11 @@ const PROVIDER_OPTIONS = {
   '--no-scip': booleanOption,
 } satisfies Record<string, CliOptionSchema>;
 
+const LSP_SUPPLEMENTATION_OPTIONS = {
+  '--lsp-supplementation': booleanOption,
+  '--no-lsp-supplementation': booleanOption,
+} satisfies Record<string, CliOptionSchema>;
+
 const SCIP_SCOPE_OPTIONS = {
   '--scip-scope-language': repeatableValueOption,
   '--scip-scope-unit': repeatableValueOption,
@@ -236,6 +242,8 @@ const DOCTOR_VALIDATE_SCHEMA: CliCommandSchema = {
 const PROVIDER_CONFLICTS = [
   ['--lsp', '--no-lsp'],
   ['--scip', '--no-scip'],
+  ['--lsp-supplementation', '--no-lsp-supplementation'],
+  ['--no-lsp', '--lsp-supplementation'],
 ] as const;
 
 const COMMAND_SCHEMAS: Readonly<Record<CliSubcommand, CliCommandSchema>> = {
@@ -246,6 +254,7 @@ const COMMAND_SCHEMAS: Readonly<Record<CliSubcommand, CliCommandSchema>> = {
       ...WALKER_OPTIONS,
       ...SCIP_SCOPE_OPTIONS,
       ...PROVIDER_OPTIONS,
+      ...LSP_SUPPLEMENTATION_OPTIONS,
       ...HISTORY_OPTIONS,
       ...VALIDATION_OPTIONS,
       '--root': valueOption,
@@ -266,6 +275,7 @@ const COMMAND_SCHEMAS: Readonly<Record<CliSubcommand, CliCommandSchema>> = {
       ...EXECUTION_OPTIONS,
       ...WALKER_OPTIONS,
       ...PROVIDER_OPTIONS,
+      ...LSP_SUPPLEMENTATION_OPTIONS,
       ...HISTORY_OPTIONS,
       '--root': valueOption,
       '--db': valueOption,
@@ -287,6 +297,8 @@ const COMMAND_SCHEMAS: Readonly<Record<CliSubcommand, CliCommandSchema>> = {
       ...COMMON_OPTIONS,
       ...EXECUTION_OPTIONS,
       ...WALKER_OPTIONS,
+      ...PROVIDER_OPTIONS,
+      ...LSP_SUPPLEMENTATION_OPTIONS,
       '--root': valueOption,
       '--db': valueOption,
       '--watch': booleanOption,
@@ -294,13 +306,14 @@ const COMMAND_SCHEMAS: Readonly<Record<CliSubcommand, CliCommandSchema>> = {
       '--http': booleanOption,
       '--port': { kind: 'value', validate: nonNegativeInteger },
     },
-    conflicts: [['--watch', '--poll']],
+    conflicts: [...PROVIDER_CONFLICTS, ['--watch', '--poll']],
   },
   hooks: {
     options: {
       ...COMMON_OPTIONS,
       ...EXECUTION_OPTIONS,
       ...PROVIDER_OPTIONS,
+      ...LSP_SUPPLEMENTATION_OPTIONS,
       ...HISTORY_OPTIONS,
       '--root': valueOption,
       '--db': valueOption,
@@ -481,15 +494,27 @@ export function explicitScipEnabled(args: CliArgSource): boolean | undefined {
   return explicitToggle(args, '--scip', '--no-scip');
 }
 
+export function explicitLspSupplementation(args: CliArgSource): boolean | undefined {
+  return explicitToggle(args, '--lsp-supplementation', '--no-lsp-supplementation');
+}
+
+export function lspOptionsFromArgs(args: CliArgSource): boolean | { enabled?: boolean; supplementation: { enabled: boolean } } | undefined {
+  const enabled = explicitLspEnabled(args);
+  const supplementation = explicitLspSupplementation(args);
+  if (supplementation === undefined) return enabled;
+  if (enabled === false) return false;
+  return { ...(enabled !== undefined && { enabled }), supplementation: { enabled: supplementation } };
+}
+
 /** Shared execution/provider/history/embedding options used by index and refresh commands. */
 export function commonIndexOptionsFromArgs(args: ParsedCliArgs): {
   execution: IndexExecutionOptions;
-  lsp?: boolean;
+  lsp?: ReturnType<typeof lspOptionsFromArgs>;
   scip?: boolean;
   history?: { depth?: number; all?: boolean };
   embeddingModel?: string;
 } {
-  const lsp = explicitLspEnabled(args);
+  const lsp = lspOptionsFromArgs(args);
   const scip = explicitScipEnabled(args);
   const history = historyOptionFromArgs(args);
   const embeddingModel = args.value('--embedding-model');

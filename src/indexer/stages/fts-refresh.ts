@@ -8,6 +8,7 @@
 
 import type { Database } from '../../db/schema.js';
 import type { PipelineContext, PipelineStage } from '../pipeline.js';
+import { getOverlayDelta } from '../run-state.js';
 import {
   deleteRowsByIds,
   SQLITE_PARAMETER_BATCH,
@@ -69,7 +70,7 @@ export class FtsRefreshStage implements PipelineStage {
   readonly name = 'fts-refresh';
 
   async execute(context: PipelineContext, mode: 'build' | 'update'): Promise<void> {
-    if (mode === 'build' || context.layer === 'baseline') {
+    if (mode === 'build' || context.run.kind === 'baseline') {
       rebuildFts(context.db);
       return;
     }
@@ -101,8 +102,9 @@ function rebuildFts(db: Database.Database): void {
 }
 
 function refreshOverlayFts(context: PipelineContext): void {
-  const staleIds = uniqueIds(context.staleSymbolIds);
-  const changedPaths = [...new Set(context.changedSourcePaths)];
+  const delta = getOverlayDelta(context);
+  const staleIds = uniqueIds([...delta.staleSymbolIds]);
+  const changedPaths = [...delta.changedPaths];
   const rows: FtsSourceRow[] = [];
 
   for (let offset = 0; offset < changedPaths.length; offset += SQLITE_PARAMETER_BATCH) {
@@ -120,7 +122,7 @@ function refreshOverlayFts(context: PipelineContext): void {
          JOIN effective_files f ON f.id = s.file_id
         WHERE f.branch = ? AND f.path IN (${placeholders})
         ORDER BY s.id`,
-    ).all(context.branch, ...batch) as FtsSourceRow[]);
+    ).all(context.run.branch, ...batch) as FtsSourceRow[]);
   }
 
   const currentIds = uniqueIds(rows.map((row) => row.id));

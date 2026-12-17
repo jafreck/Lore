@@ -236,6 +236,7 @@ export interface ScipReferenceCandidate {
   character: number;
   name: string;
   isForward: boolean;
+  unitId?: number | null;
 }
 
 const C_FAMILY_HEADER_RE = /\.(?:h|hh|hpp|hxx|h\+\+|inl)$/i;
@@ -261,12 +262,15 @@ function sharedDirectoryDepth(leftPath: string, rightPath: string): number {
 /**
  * Resolve a SCIP reference occurrence to the best matching Lore symbol row.
  * Prefers real definitions over forward declarations, same-file definitions,
+ * same-unit definitions (isolating independent same-language builds with
+ * duplicate SCIP symbols while preserving cross-unit shared-package edges),
  * shared C/C++ headers, longest shared directory prefix, and canonical order.
  */
 export function resolveScipReferenceTarget(
   referencingFilePath: string,
   candidates: readonly ScipReferenceCandidate[] | undefined,
   canonicalId: number | null,
+  referencingUnitId?: number | null,
 ): ScipReferenceCandidate | null {
   if (!candidates || candidates.length === 0) return null;
   if (candidates.length === 1) return candidates[0]!;
@@ -282,7 +286,12 @@ export function resolveScipReferenceTarget(
     )[0]!;
   }
 
-  return [...pool].sort((left, right) =>
+  const sameUnit = referencingUnitId !== undefined && referencingUnitId !== null
+    ? pool.filter(candidate => candidate.unitId === referencingUnitId)
+    : [];
+  const rankedPool = sameUnit.length > 0 ? sameUnit : pool;
+
+  return [...rankedPool].sort((left, right) =>
     cFamilyDefinitionPriority(left.filePath) - cFamilyDefinitionPriority(right.filePath)
       || sharedDirectoryDepth(referencingFilePath, right.filePath)
          - sharedDirectoryDepth(referencingFilePath, left.filePath)

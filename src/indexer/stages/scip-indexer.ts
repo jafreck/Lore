@@ -38,14 +38,12 @@
  * ## Pipeline ordering
  *
  * This stage runs **before** `FileDiscoveryStage`.  It stores which
- * languages and files it handled in `context.scipSourcedLanguages`,
- * `context.scipSourcedFiles`, and `context.scipCoveredLanguages` so
+ * languages and files it handled in `context.run.coverage` so
  * `FileDiscoveryStage` can skip those files and `LspEnrichmentStage`
  * knows not to re-enrich these languages.
  */
 
 import * as fs from 'node:fs';
-import * as crypto from 'node:crypto';
 import { basename, isAbsolute, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { fromBinary } from '@bufbuild/protobuf';
@@ -65,7 +63,6 @@ import {
   type PipelineStage,
 } from '../pipeline.js';
 import { normalizeTypeName } from '../../resolution/call-graph.js';
-import { extractReturnType } from '../../enrichment-types.js';
 import {
   buildCFamilyLanguageEvidence,
   type CFamilyLanguageEvidence,
@@ -126,9 +123,10 @@ import {
   mergeScipDocumentsDetailed,
   type ScipDocumentMergeStats,
 } from './scip-helpers/documents.js';
-import { createFileDeleter } from './stage-helpers.js';
+import { IndexWriter } from '../fact-writer.js';
 import { LORE_META_SCIP_C_CPP_REPRODUCIBILITY } from '../../db/meta.js';
 import { recordIndexerRun } from '../../db/index-runs.js';
+import { getIndexRun, setIndexUnits, setScipCoverage } from '../run-state.js';
 
 interface PositionConversionDiagnostics {
   documents: number;
@@ -411,7 +409,7 @@ export class ScipIndexerStage implements PipelineStage {
       return;
     }
     // SCIP only runs during baseline builds — never during overlay updates.
-    if (context.layer === 'overlay') {
+    if (context.run.kind === 'overlay') {
       if (context.runId) {
         recordIndexerRun(context.db, {
           runId: context.runId,
@@ -427,16 +425,10 @@ export class ScipIndexerStage implements PipelineStage {
 
     const log = context.log;
     const rootDir = context.walkerConfig.rootDir;
-    const selectedFiles = context.walkedFiles ?? await walkFiles(context.walkerConfig);
-    context.projectUnits ??= discoverProjectUnits(rootDir, selectedFiles, {
-      config: context.unitsConfig,
-    });
-    context.unitRowIds ??= persistProjectUnits(
-      context.db,
-      context.branch,
-      context.generation,
-      context.projectUnits.units,
-    );
+    const scope = getIndexRun(context).scope;
+    const selectedFiles = scope.selectedFiles ?? await walkFiles(context.walkerConfig);
+    if (!scope.units) setIndexUnits(context, discoverProjectUnits(rootDir, selectedFiles, { config: context.unitsConfig }));
+    if (!scope.unitRowIds) setIndexUnits(context, scope.units!, persistProjectUnits(context.db, context.run.branch, context.run.generation, scope.units!.units));
 
     // Load SCIP indexes (one per unit/indexer invocation that succeeds)
     const loadDiagnostics: ScipIndexLoadDiagnostics = {};
@@ -450,7 +442,7 @@ export class ScipIndexerStage implements PipelineStage {
       {
         files: selectedFiles,
         scope: context.scipScope,
-        units: context.projectUnits.units,
+        units: scope.units!.units,
       },
     );
     if (loadDiagnostics.cCppByUnit) {
@@ -552,21 +544,19 @@ export class ScipIndexerStage implements PipelineStage {
       ingested.scipToLoreId,
       symbolInfoMap,
       symbolDefinitions,
-      context.layer,
-      context.generation,
+      context.run.kind,
+      context.run.generation,
       log,
     );
 
     // Communicate coverage to downstream stages
-    context.scipSourcedLanguages = coveredLanguages;
-    context.scipSourcedFiles = ingested.coveredFiles;
-    context.scipCoveredLanguages = coveredLanguages;
+    setScipCoverage(context, ingested.coveredFiles, coveredLanguages);
 
     for (const doc of allDocuments) {
       const absPath = resolve(rootDir, doc.relativePath);
       const loreLang = inferLoreLanguage(doc.language, doc.relativePath, cFamilyEvidence);
       if (loreLang && ingested.fileIdMap.has(absPath)) {
-        context.files.push({ path: absPath, language: loreLang });
+        context.run.scope.files.push({ path: absPath, language: loreLang });
       }
     }
   }
@@ -591,6 +581,7 @@ interface SymbolRowRecord {
   character: number;
   name: string;
   isForward: boolean;
+  unitId: number | null;
 }
 
 interface DocumentDefinitionLoc {
@@ -606,6 +597,7 @@ interface DocumentDefinitionLoc {
 
 interface ScipIngestionState {
   fileIdMap: Map<string, number>;
+  fileUnitMap: Map<string, number | null>;
   coveredFiles: Set<string>;
   scipToLoreId: Map<string, number>;
   scipToLoreName: Map<string, string>;
@@ -887,34 +879,15 @@ function ingestFilesSymbolsAndImports(
   cFamilyEvidence: CFamilyLanguageEvidence,
   symbolDefinitions: ReadonlyMap<string, ScipDefinitionLocation>,
 ): ScipIngestionState {
-  const { db, branch, layer, generation } = context;
+  const { db } = context;
+  const { branch, kind: layer, generation } = context.run;
   const rootDir = context.walkerConfig.rootDir;
 
-  const insertFile = db.prepare(
-    `INSERT INTO files (path, branch, language, size_bytes, last_hash, source, layer, generation, unit_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  );
-  const insertSymbol = db.prepare(
-    `INSERT INTO symbols (file_id, name, kind, start_line, start_character, end_line, end_character, selection_line, selection_character, signature, doc_comment, resolved_type_signature, resolved_return_type, definition_uri, definition_path, is_exported, parent_symbol_id, layer, generation)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  );
-  const insertImport = db.prepare(
-    `INSERT INTO file_imports
-       (file_id, raw_import, resolved_id, resolution_method, layer, generation)
-     VALUES (?, ?, ?, ?, ?, ?)`,
-  );
-  const selectExistingFile = db.prepare(
-    'SELECT id FROM files WHERE path = ? AND branch = ? AND layer = ? AND generation = ?',
-  );
-  const deleteExistingFile = createFileDeleter(db);
-  const updateDuplicateImport = db.prepare(
-    `UPDATE file_imports
-     SET resolved_id = ?, resolution_method = 'scip_definition'
-     WHERE file_id = ? AND raw_import = ?`,
-  );
+  const writer = new IndexWriter(db, layer, generation);
 
   const state: ScipIngestionState = {
     fileIdMap: new Map(),
+    fileUnitMap: new Map(),
     coveredFiles: new Set(),
     scipToLoreId: new Map(),
     scipToLoreName: new Map(),
@@ -933,8 +906,6 @@ function ingestFilesSymbolsAndImports(
       const source = readCachedSource(context, absPath, doc.text);
       if (source === undefined) continue;
 
-      const sizeBytes = Buffer.byteLength(source, 'utf8');
-      const hash = crypto.createHash('sha256').update(source).digest('hex');
       let sourceSpanResolver: CSourceSpanResolver | null = null;
       const getSourceSpanResolver = (): CSourceSpanResolver | null => {
         if (loreLang !== 'c' && loreLang !== 'cpp' && loreLang !== 'go') return null;
@@ -942,24 +913,18 @@ function ingestFilesSymbolsAndImports(
         return sourceSpanResolver;
       };
 
-      const existing = selectExistingFile.get(absPath, branch, layer, generation) as
-        | { id: number } | undefined;
-      if (existing) {
-        deleteExistingFile(existing.id);
-      }
-
-      const fileUnit = context.projectUnits?.fileToUnit.get(absPath)
+      const fileUnit = getIndexRun(context).scope.units?.fileToUnit.get(absPath)
         ?? (() => {
           try {
-            return context.projectUnits?.fileToUnit.get(fs.realpathSync(absPath));
+            return getIndexRun(context).scope.units?.fileToUnit.get(fs.realpathSync(absPath));
           } catch {
             return undefined;
           }
         })();
-      const unitId = fileUnit ? (context.unitRowIds?.get(fileUnit.id) ?? null) : null;
-      const fileInfo = insertFile.run(absPath, branch, loreLang, sizeBytes, hash, source, layer, generation, unitId) as { lastInsertRowid: number | bigint };
-      const fileId = Number(fileInfo.lastInsertRowid);
+      const unitId = fileUnit ? (context.run.scope.unitRowIds?.get(fileUnit.id) ?? null) : null;
+      const fileId = writer.replaceFile({ path: absPath, branch, language: loreLang, source, unitId });
       state.fileIdMap.set(absPath, fileId);
+      state.fileUnitMap.set(absPath, unitId);
       state.coveredFiles.add(absPath);
 
       const localSymbolIds = new Map<string, number>();
@@ -1010,7 +975,6 @@ function ingestFilesSymbolsAndImports(
         const signature = extractSignatureFromDoc(firstDoc);
         const docComment = symInfo.documentation.slice(1).join('\n').trim() || null;
         const resolvedTypeSig = signature || null;
-        const resolvedReturnType = extractReturnType(resolvedTypeSig);
 
         const isForwardDef = (defLoc.symbolRoles & SymbolRole.ForwardDefinition) !== 0;
         let defPath = absPath;
@@ -1035,18 +999,13 @@ function ingestFilesSymbolsAndImports(
           explicitExports,
         });
 
-        const info = insertSymbol.run(
-          fileId, name, kind,
-          symbolStartLine, defLoc.startCharacter,
-          symbolEndLine, defLoc.spanEndCharacter,
-          defLoc.line, defLoc.character,
-          signature || null, docComment,
-          resolvedTypeSig, resolvedReturnType, definitionUri, defPath,
-          isExported,
-          parentLoreId,
-          layer, generation,
-        ) as { lastInsertRowid: number | bigint };
-        const loreId = Number(info.lastInsertRowid);
+        const loreId = writer.symbol(fileId, {
+          name, kind, startLine: symbolStartLine, startCharacter: defLoc.startCharacter,
+          endLine: symbolEndLine, endCharacter: defLoc.spanEndCharacter,
+          selectionLine: defLoc.line, selectionCharacter: defLoc.character,
+          signature: signature || null, docComment, resolvedTypeSignature: resolvedTypeSig,
+          definitionUri, definitionPath: defPath, isExported, parentSymbolId: parentLoreId,
+        });
         localSymbolIds.set(symInfo.symbol, loreId);
         state.documentSymbolIds.set(documentSymbolKey(absPath, symInfo.symbol), loreId);
         let rows = state.symbolRows.get(symInfo.symbol);
@@ -1061,6 +1020,7 @@ function ingestFilesSymbolsAndImports(
           character: defLoc.character,
           name,
           isForward: isForwardDef,
+          unitId,
         });
 
         const canonical = symbolDefinitions.get(symInfo.symbol);
@@ -1087,18 +1047,12 @@ function ingestFilesSymbolsAndImports(
         if (seenImports.has(rawImport)) {
           if (resolvedFileId && !seenImports.get(rawImport)) {
             seenImports.set(rawImport, resolvedFileId);
-            updateDuplicateImport.run(resolvedFileId, fileId, rawImport);
+            writer.resolveScipImport(fileId, rawImport, resolvedFileId);
           }
         } else {
           seenImports.set(rawImport, resolvedFileId);
-          insertImport.run(
-            fileId,
-            rawImport,
-            resolvedFileId,
-            resolvedFileId ? 'scip_definition' : 'unresolved',
-            layer,
-            generation,
-          );
+          writer.import(fileId, { raw: rawImport, targetId: resolvedFileId,
+            method: resolvedFileId ? 'scip_definition' : 'unresolved' });
         }
       }
 
@@ -1151,23 +1105,16 @@ function insertScipRelationships(
   symbolInfoMap: ReadonlyMap<string, ScipSymbolInformation>,
   symbolDefinitions: ReadonlyMap<string, ScipDefinitionLocation>,
 ): void {
-  const { db, layer, generation } = context;
+  const { db } = context; const { kind: layer, generation } = context.run;
   const rootDir = context.walkerConfig.rootDir;
-  const insertRelationship = db.prepare(
-    `INSERT INTO symbol_relationships (file_id, source_symbol_id, target_symbol_name, relationship_type, line, character, resolution_method, definition_uri, definition_path, definition_line, definition_character, layer, generation)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  );
-  const updateRelationshipTarget = db.prepare(
-    `UPDATE symbol_relationships SET target_symbol_id = ?
-     WHERE file_id = ? AND source_symbol_id = ?
-       AND target_symbol_name = ? AND relationship_type = ?`,
-  );
+  const writer = new IndexWriter(db, layer, generation);
 
   const run = db.transaction((documents: readonly ScipDocument[]) => {
     for (const doc of documents) {
       const absPath = resolve(rootDir, doc.relativePath);
       const fileId = state.fileIdMap.get(absPath);
       if (!fileId) continue;
+      const referencingUnitId = state.fileUnitMap.get(absPath) ?? null;
       for (const symInfo of doc.symbols) {
         if (!symInfo.symbol || symInfo.relationships.length === 0) continue;
         const localSourceId = state.documentSymbolIds.get(documentSymbolKey(absPath, symInfo.symbol));
@@ -1196,31 +1143,29 @@ function insertScipRelationships(
           }
           if (!relType) continue;
 
-          const targetId = state.scipToLoreId.get(rel.symbol) ?? null;
-          const targetName = state.scipToLoreName.get(rel.symbol)
+          const canonicalTargetId = state.scipToLoreId.get(rel.symbol) ?? null;
+          const resolvedTarget = resolveScipReferenceTarget(
+            absPath,
+            state.symbolRows.get(rel.symbol),
+            canonicalTargetId,
+            referencingUnitId,
+          );
+          const targetId = resolvedTarget?.id ?? canonicalTargetId;
+          const targetName = resolvedTarget?.name
+            ?? state.scipToLoreName.get(rel.symbol)
             ?? extractNameFromScipSymbol(rel.symbol);
           const sourceDef = symbolDefinitions.get(symInfo.symbol);
-          const targetDef = symbolDefinitions.get(rel.symbol);
+          const targetDef = resolvedTarget
+            ? { filePath: resolvedTarget.filePath, line: resolvedTarget.line, character: resolvedTarget.character }
+            : symbolDefinitions.get(rel.symbol);
           const relDefUri = targetDef ? pathToFileURL(targetDef.filePath).toString() : null;
 
-          insertRelationship.run(
-            fileId,
-            sourceId,
-            targetName,
-            relType,
-            sourceRow?.line ?? sourceDef?.line ?? null,
-            sourceRow?.character ?? sourceDef?.character ?? null,
-            targetId ? 'scip_definition' : 'unresolved',
-            relDefUri,
-            targetDef?.filePath ?? null,
-            targetDef?.line ?? null,
-            targetDef?.character ?? null,
-            layer,
-            generation,
-          );
-          if (targetId) {
-            updateRelationshipTarget.run(targetId, fileId, sourceId, targetName, relType);
-          }
+          writer.relationship(fileId, {
+            sourceId, targetId, targetName, kind: relType,
+            line: sourceRow?.line ?? sourceDef?.line, character: sourceRow?.character ?? sourceDef?.character,
+            method: targetId ? 'scip_definition' : 'unresolved', definitionUri: relDefUri,
+            definitionPath: targetDef?.filePath, definitionLine: targetDef?.line, definitionCharacter: targetDef?.character,
+          });
         }
       }
     }
@@ -1236,17 +1181,11 @@ function ingestDocumentReferences(
   symbolDefinitions: ReadonlyMap<string, ScipDefinitionLocation>,
   internalPrefixes: ReadonlySet<string>,
 ): void {
-  const { db, branch, layer, generation, log } = context;
+  const { db, log } = context;
+  const { branch, kind: layer, generation } = context.run;
   const rootDir = context.walkerConfig.rootDir;
 
-  const insertCallRef = db.prepare(
-    `INSERT INTO symbol_refs (caller_id, file_id, callee_id, callee_name, call_line, call_character, call_kind, resolution_method, resolved_type_signature, resolved_return_type, definition_uri, definition_path, definition_line, definition_character, layer, generation)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  );
-  const insertTypeRef = db.prepare(
-    `INSERT INTO type_refs (file_id, symbol_id, type_id, type_name, type_name_bare, ref_kind, ref_line, ref_character, resolution_method, resolved_type_signature, definition_uri, definition_path, definition_line, definition_character, layer, generation)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  );
+  const writer = new IndexWriter(db, layer, generation);
 
   const fileSymbolSpans = buildContainmentIndex(
     db.prepare(
@@ -1278,6 +1217,7 @@ function ingestDocumentReferences(
       const absPath = resolve(rootDir, doc.relativePath);
       const fileId = state.fileIdMap.get(absPath);
       if (!fileId) continue;
+      const referencingUnitId = state.fileUnitMap.get(absPath) ?? null;
 
       for (const occ of doc.occurrences) {
         if ((occ.symbolRoles & SymbolRole.Definition) !== 0 || !occ.symbol) continue;
@@ -1305,6 +1245,7 @@ function ingestDocumentReferences(
           absPath,
           state.symbolRows.get(occ.symbol),
           canonicalId,
+          referencingUnitId,
         );
         const calleeId = resolvedTarget?.id ?? canonicalId;
         const calleeName = resolvedTarget?.name ?? state.scipToLoreName.get(occ.symbol) ?? extractNameFromScipSymbol(occ.symbol);
@@ -1318,21 +1259,15 @@ function ingestDocumentReferences(
         const refDefUri = refDef ? pathToFileURL(refDef.filePath).toString() : null;
 
         if (refKind === 'type') {
-          insertTypeRef.run(
-            fileId, callerId, calleeId ?? null,
-            calleeName, normalizeTypeName(calleeName), 'other',
-            line, character, method, refSig,
-            refDefUri, refDef?.filePath ?? null, refDef?.line ?? null, refDef?.character ?? null,
-            layer, generation,
-          );
+          writer.type(fileId, { symbolId: callerId, targetId: calleeId, name: calleeName,
+            bareName: normalizeTypeName(calleeName), kind: 'other', line, character, method,
+            resolvedTypeSignature: refSig, definitionUri: refDefUri, definitionPath: refDef?.filePath,
+            definitionLine: refDef?.line, definitionCharacter: refDef?.character });
           typeRefsInserted++;
         } else {
-          insertCallRef.run(
-            callerId, fileId, calleeId ?? null, calleeName,
-            line, character, 'direct', method, refSig, extractReturnType(refSig),
-            refDefUri, refDef?.filePath ?? null, refDef?.line ?? null, refDef?.character ?? null,
-            layer, generation,
-          );
+          writer.call(fileId, { callerId, targetId: calleeId, targetName: calleeName, line, character,
+            kind: 'direct', method, resolvedTypeSignature: refSig, definitionUri: refDefUri,
+            definitionPath: refDef?.filePath, definitionLine: refDef?.line, definitionCharacter: refDef?.character });
           refsInserted++;
           if (isExternal) refsExternal++;
         }
