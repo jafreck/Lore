@@ -33,14 +33,7 @@ export async function runDoctorCommand(
     : {};
   const explicit = validationPolicyFromArgs(parsedArgs, { always: true, includeScope: true }) ?? {};
   const policy = resolveIndexValidationPolicy(configured, explicit);
-  const maxSamplesRaw = parsedArgs.value('--max-samples');
-  let maxSamples: number | undefined;
-  if (maxSamplesRaw !== undefined) {
-    maxSamples = Number(maxSamplesRaw);
-    if (!Number.isInteger(maxSamples) || maxSamples < 0) {
-      throw new Error('--max-samples must be a non-negative integer');
-    }
-  }
+  const maxSamples = parsedArgs.int('--max-samples');
 
   const report = validateIndex(dbPath!, {
     ...(rootDir && { rootDir }),

@@ -1,99 +1,26 @@
-/**
- * @module lore-server/tools/metrics
- *
- * Unregistered tool module: return a global ranking of the most complex
- * symbols. Used directly by tests/benchmark helpers, but not included in the
- * production MCP registry.
- */
+/** MCP adapter for the metrics query operation. */
+import { z } from 'zod';
 
-import type { Database } from '../../db/read-only.js';
-import {
-  nullableStorageCharacterToPresentation,
-  nullableStorageLineToPresentation,
-  storageLineToPresentation,
-} from '../../source-coordinates.js';
-
-// ─── Tool definition ──────────────────────────────────────────────────────────
+const inputSchema = {
+  limit: z.number().optional().describe('Max symbols to return (default 20, max 200).'),
+  min_cyclomatic: z.number().optional().describe('Minimum cyclomatic complexity filter (default 0).'),
+  sort_by: z
+    .enum(['cyclomatic', 'line_count', 'max_nesting', 'param_count'])
+    .optional()
+    .describe('Metric to rank by descending (default "cyclomatic").'),
+  branch: z.string().optional().describe('Optional branch filter.'),
+  path_prefix: z.string().optional().describe('Optional file-path prefix filter (repo-relative or absolute).'),
+  language: z.string().optional().describe('Optional source language filter (e.g. "typescript", "python").'),
+  unit: z.string().optional().describe('Optional project unit filter (unit_key or repo-relative root_path).'),
+};
 
 export const toolDef = {
   name: 'lore_metrics',
   description:
-    'Return a global ranking of the most complex symbols across the entire codebase, ' +
-    'ranked by cyclomatic complexity. Use limit and min_cyclomatic to filter.',
-  inputSchema: {
-    type: 'object',
-    properties: {
-      limit: {
-        type: 'number',
-        description: 'Max symbols to return (default 20, max 200).',
-      },
-      min_cyclomatic: {
-        type: 'number',
-        description: 'Minimum cyclomatic score filter (default 0).',
-      },
-    },
-    required: [],
-  },
+    'Return callable symbols ranked by complexity metrics (cyclomatic complexity, line count, nesting depth, or parameter count). ' +
+    'Supports optional `branch`, `path_prefix` (repo-relative or absolute), `min_cyclomatic`, `sort_by`, and `limit` filters.',
+  inputSchema,
 } as const;
 
-// ─── Handler ──────────────────────────────────────────────────────────────────
-
-export interface MetricsArgs {
-  limit?: number;
-  min_cyclomatic?: number;
-}
-
-export interface ComplexitySymbolRow {
-  id: number;
-  file_id: number;
-  name: string;
-  kind: string;
-  start_line: number;
-  start_character: number | null;
-  end_line: number;
-  end_character: number | null;
-  selection_line: number | null;
-  selection_character: number | null;
-  signature: string | null;
-  doc_comment: string | null;
-  line_count: number;
-  param_count: number;
-  cyclomatic: number;
-  max_nesting: number;
-}
-
-export interface MetricsResult {
-  symbols: ComplexitySymbolRow[];
-}
-
-/** Return symbols ranked by cyclomatic complexity. */
-export function handler(db: Database.Database, args: MetricsArgs): MetricsResult {
-  const minCyclomatic = Math.max(0, args.min_cyclomatic ?? 0);
-  const limit = Math.min(Math.max(1, args.limit ?? 20), 200);
-  const storedSymbols = db
-    .prepare(
-      `SELECT s.*,
-              sm.line_count,
-              sm.param_count,
-              sm.cyclomatic,
-              sm.max_nesting
-         FROM effective_symbol_metrics sm
-         JOIN effective_symbols s ON s.id = sm.symbol_id
-        WHERE sm.cyclomatic >= ?
-        ORDER BY sm.cyclomatic DESC, s.id ASC
-        LIMIT ?`,
-    )
-    .all(minCyclomatic, limit) as ComplexitySymbolRow[];
-
-  const symbols = storedSymbols.map((symbol) => ({
-    ...symbol,
-    start_line: storageLineToPresentation(symbol.start_line),
-    start_character: nullableStorageCharacterToPresentation(symbol.start_character),
-    end_line: storageLineToPresentation(symbol.end_line),
-    end_character: nullableStorageCharacterToPresentation(symbol.end_character),
-    selection_line: nullableStorageLineToPresentation(symbol.selection_line),
-    selection_character: nullableStorageCharacterToPresentation(symbol.selection_character),
-  }));
-
-  return { symbols };
-}
+export { getMetrics as handler } from '../../queries/metrics.js';
+export type { MetricsArgs, MetricsSortBy, ComplexitySymbolRow, MetricsResult } from '../../queries/metrics.js';

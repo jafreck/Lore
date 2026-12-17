@@ -82,4 +82,45 @@ describe('database writer lease', () => {
     await Promise.all([first, second]);
     expect(order).toEqual(['first-start', 'first-end', 'second']);
   });
+
+  it('bypasses filesystem leasing for :memory: databases and hashes file: URI lease paths', async () => {
+    expect(dbWriterLeasePath(':memory:')).toBeNull();
+    expect(dbWriterLeasePath('file:memdb1?mode=memory')).toMatch(/\.writer\.lock$/);
+    let leaseSeen: unknown = 'unset';
+    await withDbWriter(':memory:', async (lease) => { leaseSeen = lease; });
+    expect(leaseSeen).toBeNull();
+  });
+
+  it('times out on active live lease, refreshes heartbeat, and detects writer fence loss', async () => {
+    const dbPath = tempDbPath();
+    const leasePath = dbWriterLeasePath(dbPath)!;
+
+    // Live PID lease blocks acquisition until acquireTimeoutMs expires
+    fs.mkdirSync(leasePath);
+    fs.writeFileSync(path.join(leasePath, 'owner.json'), JSON.stringify({
+      token: 'live-owner',
+      pid: process.pid,
+      acquiredAt: Date.now(),
+      dbPath: canonicalDbPath(dbPath),
+    }));
+    await expect(
+      withDbWriter(dbPath, async () => {}, { acquireTimeoutMs: 40, retryMs: 10, staleMs: 60_000 }),
+    ).rejects.toThrow(/Timed out|lease/i);
+    fs.rmSync(leasePath, { recursive: true, force: true });
+
+    // Heartbeat runs and assertCurrent catches a newer writer_generation in SQLite
+    const { openDb } = await import('../../src/db/schema.js');
+    const { setLoreMeta, LORE_META_WRITER_GENERATION } = await import('../../src/db/meta.js');
+    await expect(withDbWriter(dbPath, async (lease) => {
+      const db = openDb(dbPath);
+      try {
+        await new Promise((r) => setTimeout(r, 30));
+        expect(() => lease!.assertCurrent(db)).not.toThrow();
+        setLoreMeta(db, LORE_META_WRITER_GENERATION, String(lease!.generation + 5));
+        expect(() => lease!.assertCurrent(db)).toThrow(/fenced|generation/i);
+      } finally {
+        db.close();
+      }
+    }, { heartbeatMs: 10 })).rejects.toThrow(/fenced|generation/i);
+  });
 });

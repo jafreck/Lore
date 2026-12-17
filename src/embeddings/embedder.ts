@@ -35,16 +35,20 @@ export interface EmbeddingProvider {
 
 export interface StructuralEmbeddingInput {
   name: string;
+  kind?: string | null;
   signature: string | null;
+  docComment?: string | null;
   resolvedTypeSignature?: string | null;
   resolvedReturnType?: string | null;
 }
 
 export function buildStructuralEmbeddingText(input: StructuralEmbeddingInput): string {
   const parts = [
+    input.kind?.trim() ? `${input.kind.trim()} ${input.name.trim()}`.trim() : '',
     input.signature?.trim() ?? '',
     input.resolvedTypeSignature?.trim() ?? '',
     input.resolvedReturnType?.trim() ?? '',
+    input.docComment?.trim() ?? '',
     input.name.trim(),
   ].filter((part) => part.length > 0);
   const uniqueParts = [...new Set(parts)];

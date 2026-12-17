@@ -33,7 +33,7 @@ describe('lore_history toolDef', () => {
   it('has required fields', () => {
     expect(toolDef.name).toBe('lore_history');
     expect(toolDef.description).toBeTruthy();
-    expect(toolDef.inputSchema.required).toContain('mode');
+    expect(toolDef.inputSchema.mode.safeParse(undefined).success).toBe(false);
   });
 });
 

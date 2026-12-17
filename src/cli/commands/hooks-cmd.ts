@@ -9,6 +9,7 @@ import {
   usage,
   explicitLspEnabled,
   explicitScipEnabled,
+  explicitLspSupplementation,
   executionOptionsFromArgs,
 } from '../args.js';
 import { resolve } from 'node:path';
@@ -28,20 +29,10 @@ export async function runHooksCommand(args: string[], _log: LoreLogger): Promise
 
   const historyEnabled = parsedArgs.has('--history');
   const historyAll = parsedArgs.has('--history-all');
-  const historyDepthRaw = parsedArgs.value('--history-depth');
-  const historyDepth = historyDepthRaw === undefined ? undefined : Number(historyDepthRaw);
-
-  let lspEnabled: boolean | undefined;
-  let scipEnabled: boolean | undefined;
-  try {
-    lspEnabled = explicitLspEnabled(parsedArgs);
-    scipEnabled = explicitScipEnabled(parsedArgs);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    console.error(`Error: ${message}.\n`);
-    usage();
-    return;
-  }
+  const historyDepth = parsedArgs.int('--history-depth');
+  const lspEnabled = explicitLspEnabled(parsedArgs);
+  const lspSupplementationEnabled = explicitLspSupplementation(parsedArgs);
+  const scipEnabled = explicitScipEnabled(parsedArgs);
 
   const { installGitHooks } = await import('../../git/hooks.js');
   const cliEntry = process.argv[1];
@@ -55,6 +46,7 @@ export async function runHooksCommand(args: string[], _log: LoreLogger): Promise
     historyDepth,
     historyAll,
     lspEnabled,
+    lspSupplementationEnabled,
     scipEnabled,
     execution: executionOptionsFromArgs(parsedArgs),
     loreCommand: [process.execPath, pinnedCliEntry],

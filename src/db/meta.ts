@@ -49,15 +49,6 @@ export function getGeneration(db: Database.Database): number {
   return val ? parseInt(val, 10) : 0;
 }
 
-/** Increment and return the next generation counter (atomic via IMMEDIATE txn). */
-export function incrementGeneration(db: Database.Database): number {
-  return db.transaction(() => {
-    const next = getGeneration(db) + 1;
-    setLoreMeta(db, LORE_META_GENERATION, String(next));
-    return next;
-  }).immediate();
-}
-
 /** Error raised when a reclaimed writer attempts to mutate protected state. */
 export class WriterLeaseFenceError extends Error {
   readonly expectedGeneration: number;

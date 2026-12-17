@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
@@ -112,6 +112,13 @@ describe('installGitHooks', () => {
 
     const content = fs.readFileSync(path.join(tmpDir, '.git', 'hooks', 'post-commit'), 'utf8');
     expect(content).toContain('--no-lsp');
+  });
+
+  it('preserves baseline supplementation independently of live LSP', () => {
+    createGitDir();
+    installGitHooks(defaultOptions({ lspEnabled: true, lspSupplementationEnabled: false }));
+    const content = fs.readFileSync(path.join(tmpDir, '.git', 'hooks', 'post-commit'), 'utf8');
+    expect(content).toMatch(/--lsp\s+--no-lsp-supplementation/u);
   });
 
   it('includes --no-scip when scipEnabled is false', () => {

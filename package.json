@@ -1,6 +1,6 @@
 {
   "name": "@jafreck/lore",
-  "version": "0.4.2",
+  "version": "0.8.1",
   "description": "Code intelligence tool — SCIP+LSP indexing, symbol extraction, call-graph construction, and optional embeddings for semantic search",
   "type": "module",
   "main": "./dist/index.js",
@@ -11,11 +11,16 @@
       "default": "./dist/index.js"
     },
     "./mcp": {
-      "default": "./dist/server/server.js"
+      "types": "./dist/server/mcp.d.ts",
+      "default": "./dist/server/mcp.js"
     },
     "./db/read-only": {
       "types": "./dist/db/read-only.d.ts",
       "default": "./dist/db/read-only.js"
+    },
+    "./queries": {
+      "types": "./dist/queries/index.d.ts",
+      "default": "./dist/queries/index.js"
     },
     "./server/tools/*": {
       "types": "./dist/server/tools/*.d.ts",
@@ -31,7 +36,8 @@
   "scripts": {
     "build": "tsc",
     "clean": "rm -rf dist",
-    "lint": "tsc --noEmit",
+    "lint": "biome lint src && tsc --noEmit",
+    "lint:biome": "biome lint src",
     "typecheck": "npm run lint && npm run typecheck:tests",
     "typecheck:tests": "tsc -p tsconfig.tests.json",
     "prepare": "npm run build",
@@ -39,6 +45,7 @@
     "test": "vitest run",
     "test:lsp-smoke": "vitest run tests/lsp/smoke.test.ts",
     "test:c-cpp:integration": "vitest run tests/scip/c-cpp-integration.test.ts --reporter=verbose",
+    "test:polyglot:integration": "vitest run tests/indexer/polyglot-integration.test.ts --reporter=verbose",
     "test:benchmark": "vitest run tests/benchmark/",
     "test:benchmark:integration": "vitest run tests/benchmark/integration.test.ts",
     "coverage": "vitest run --coverage"
@@ -63,28 +70,36 @@
     "access": "public"
   },
   "dependencies": {
-    "@bufbuild/protobuf": "^2.14.1",
-    "@huggingface/transformers": "^4.2.0",
-    "@modelcontextprotocol/sdk": "^1.30.0",
-    "@sourcegraph/scip-python": "^0.6.6",
-    "@sourcegraph/scip-typescript": "^0.4.0",
-    "better-sqlite3": "^13.0.3",
+    "@bufbuild/protobuf": "^2.17.0",
+    "@huggingface/transformers": "^4.3.2",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "@sourcegraph/scip-python": "^0.6.8",
+    "@sourcegraph/scip-typescript": "^0.6.2",
+    "better-sqlite3": "^13.2.0",
     "fast-glob": "^3.3.3",
-    "simple-git": "^3.36.0",
+    "simple-git": "^4.3.0",
     "sqlite-vec": "^0.1.9",
-    "zod": "^4.5.4"
+    "typescript": "^7.0.2",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@biomejs/biome": "^2.6.11",
     "@types/better-sqlite3": "^9.6.0",
-    "@types/node": "^26.4.1",
-    "@vitest/coverage-v8": "^5.0.0",
-    "pyright": "^1.1.413",
-    "typescript": "^6.0.3",
-    "typescript-language-server": "^5.3.0",
-    "vite": "^8.2.2",
-    "vitest": "^5.0.0"
+    "@types/node": "^26.6.12",
+    "@vitest/coverage-v8": "^5.1.2",
+    "pyright": "^1.1.414",
+    "vite": "^8.4.2",
+    "vitest": "^5.1.2"
+  },
+  "overrides": {
+    "@huggingface/transformers": {
+      "onnxruntime-web": "1.31.1"
+    },
+    "@sourcegraph/scip-python": {
+      "glob": "^14.0.6"
+    }
   },
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=22.23.4"
   }
 }

@@ -6,7 +6,6 @@ import {
   getLoreMeta,
   deleteLoreMeta,
   getGeneration,
-  incrementGeneration,
   assertWriterGeneration,
   claimWriterGeneration,
   getWriterGeneration,
@@ -113,33 +112,6 @@ describe('meta', () => {
     it('parses integer values correctly', () => {
       setLoreMeta(db, LORE_META_GENERATION, '999');
       expect(getGeneration(db)).toBe(999);
-    });
-  });
-
-  describe('incrementGeneration', () => {
-    it('increments from 0 to 1 on first call', () => {
-      const next = incrementGeneration(db);
-      expect(next).toBe(1);
-      expect(getGeneration(db)).toBe(1);
-    });
-
-    it('increments sequentially', () => {
-      expect(incrementGeneration(db)).toBe(1);
-      expect(incrementGeneration(db)).toBe(2);
-      expect(incrementGeneration(db)).toBe(3);
-      expect(getGeneration(db)).toBe(3);
-    });
-
-    it('increments from a manually set value', () => {
-      setLoreMeta(db, LORE_META_GENERATION, '10');
-      const next = incrementGeneration(db);
-      expect(next).toBe(11);
-    });
-
-    it('persists the incremented value', () => {
-      incrementGeneration(db);
-      incrementGeneration(db);
-      expect(getLoreMeta(db, LORE_META_GENERATION)).toBe('2');
     });
   });
 

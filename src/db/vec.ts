@@ -10,9 +10,8 @@ import { createRequire } from 'node:module';
 const esmRequire = createRequire(import.meta.url);
 
 /**
- * Loads the sqlite-vec extension and creates the `symbol_embeddings`,
- * `symbol_semantic_embeddings`, and `commit_embeddings` vec0 virtual tables
- * with the given dimension.
+ * Loads the sqlite-vec extension and creates the `symbol_embeddings` and
+ * `commit_embeddings` vec0 virtual tables with the given dimension.
  * This function is idempotent: it is safe to call multiple times with the
  * same `dims` value.
  *
@@ -31,9 +30,6 @@ export function createVec0Tables(db: Database.Database, dims: number): void {
 
   db.exec(`
     CREATE VIRTUAL TABLE IF NOT EXISTS symbol_embeddings USING vec0(
-      embedding FLOAT[${dims}]
-    );
-    CREATE VIRTUAL TABLE IF NOT EXISTS symbol_semantic_embeddings USING vec0(
       embedding FLOAT[${dims}]
     );
     CREATE VIRTUAL TABLE IF NOT EXISTS commit_embeddings USING vec0(

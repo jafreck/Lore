@@ -10,10 +10,10 @@
  * updates when a language server is available.
  */
 
-import { accessSync, constants, existsSync } from 'node:fs';
-import { delimiter, dirname, isAbsolute, join } from 'node:path';
-import { homedir } from 'node:os';
+import { realpathSync, statSync } from 'node:fs';
+import { basename, dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { getLoreBinDir, resolveExecutableOnPath } from '../executable-resolution.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -45,7 +45,7 @@ export type ScipIndexerRegistryOverrides = Partial<Record<string, Partial<ScipIn
  *
  * | Language group          | Indexer             |
  * |-------------------------|---------------------|
- * | TypeScript              | scip-typescript     |
+ * | TypeScript, JavaScript  | scip-typescript     |
  * | Python                  | scip-python         |
  * | Java, Scala, Kotlin     | scip-java           |
  * | Rust                    | rust-analyzer scip  |
@@ -58,6 +58,7 @@ export type ScipIndexerRegistryOverrides = Partial<Record<string, Partial<ScipIn
  */
 export const DEFAULT_SCIP_INDEXER_REGISTRY: ScipIndexerRegistry = {
   typescript: { command: 'scip-typescript', args: ['index', '--output', '{output}'] },
+  javascript: { command: 'scip-typescript', args: ['index', '--output', '{output}'] },
   python:     { command: 'scip-python',     args: ['index', '.', '--project-name', 'project', '--output', '{output}'] },
   java:       { command: 'scip-java',       args: ['index', '--output', '{output}'] },
   scala:      { command: 'scip-java',       args: ['index', '--output', '{output}'] },
@@ -117,7 +118,7 @@ export function resolveScipIndexerRegistry(
   for (const [lang, cmd] of Object.entries(registry)) {
     let resolvedPath = resolveCache.get(cmd.command);
     if (resolvedPath === undefined) {
-      resolvedPath = resolveExecutableOnPath(cmd.command, env);
+      resolvedPath = resolveScipExecutablePath(cmd.command, env);
       resolveCache.set(cmd.command, resolvedPath);
     }
     resolved[lang] = {
@@ -132,66 +133,88 @@ export function resolveScipIndexerRegistry(
   return resolved;
 }
 
-// ─── PATH resolution (shared with LSP registry pattern) ──────────────────────
+// ─── PATH resolution ─────────────────────────────────────────────────────────
 
-/** Directory where Lore stores managed SCIP indexer binaries. */
-function getLoreBinDir(): string {
-  return join(homedir(), '.lore', 'bin');
+export interface CollectHoistedBinDirsOptions {
+  /** Starting directories to walk upward from. Defaults to Lore package root and process.cwd(). */
+  startDirs?: readonly string[];
+  /** When true (default), only return `node_modules/.bin` directories that exist on disk. */
+  existingOnly?: boolean;
 }
 
-/**
- * Resolve an npm-bundled binary (e.g. scip-typescript shipped as an npm dep).
- * Checks node_modules/.bin relative to the Lore package root.
- */
-function resolveNpmBundledBinary(command: string): string | null {
-  // Lore package root is two levels up from dist/scip/
-  const candidates = [
-    join(dirname(fileURLToPath(import.meta.url)), '..', '..', 'node_modules', '.bin', command),
-  ];
-  for (const candidate of candidates) {
-    if (isExecutable(candidate)) return candidate;
-  }
-  return null;
-}
-
-function resolveExecutableOnPath(command: string, env: NodeJS.ProcessEnv = process.env): string | null {
-  if (!command.trim()) return null;
-
-  if (command.includes('/') || command.includes('\\') || isAbsolute(command)) {
-    return isExecutable(command) ? command : null;
-  }
-
-  // 1. Check Lore managed bin directory (~/.lore/bin/)
-  const loreBin = join(getLoreBinDir(), command);
-  if (isExecutable(loreBin)) return loreBin;
-
-  // 2. Check npm-bundled binaries (node_modules/.bin/)
-  const npmBin = resolveNpmBundledBinary(command);
-  if (npmBin) return npmBin;
-
-  // 3. Check system PATH
-  const pathValue = env.PATH ?? '';
-  if (!pathValue) return null;
-
-  const pathEntries = pathValue.split(delimiter).filter((e) => e.length > 0);
-  const extensions = process.platform === 'win32'
-    ? (env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';').filter((e) => e.length > 0)
-    : [''];
-
-  for (const entry of pathEntries) {
-    for (const ext of extensions) {
-      const candidate = join(entry, process.platform === 'win32' ? `${command}${ext}` : command);
-      if (isExecutable(candidate)) return candidate;
-    }
-  }
-  return null;
-}
-
-function isExecutable(filePath: string): boolean {
+function isExistingDirectory(candidate: string): boolean {
   try {
-    accessSync(filePath, process.platform === 'win32' ? constants.F_OK : constants.X_OK);
-    return true;
+    return statSync(candidate).isDirectory();
   } catch {
     return false;
   }
+}
+
+function canonicalDirKey(dir: string): string {
+  try {
+    return realpathSync(dir);
+  } catch {
+    return resolve(dir);
+  }
+}
+
+function defaultHoistedBinStartDirs(): string[] {
+  // Both src/scip/registry.ts and dist/scip/registry.js sit two levels below Lore's package root.
+  const lorePackageRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+  return [lorePackageRoot, process.cwd()];
+}
+
+/**
+ * Walk upward from each starting directory and collect every ancestor
+ * `<dir>/node_modules/.bin` directory in priority order, deduplicated by
+ * canonical path.
+ */
+export function collectHoistedBinDirs(options: CollectHoistedBinDirsOptions = {}): string[] {
+  const startDirs = options.startDirs ?? defaultHoistedBinStartDirs();
+  const existingOnly = options.existingOnly ?? true;
+  const result: string[] = [];
+  const seen = new Set<string>();
+
+  const walkUpward = (start: string): void => {
+    let current = resolve(start);
+    while (true) {
+      if (basename(current) !== 'node_modules') {
+        const candidate = resolve(current, 'node_modules', '.bin');
+        if (!existingOnly || isExistingDirectory(candidate)) {
+          const key = canonicalDirKey(candidate);
+          if (!seen.has(key)) {
+            seen.add(key);
+            result.push(candidate);
+          }
+        }
+      }
+      const parent = dirname(current);
+      if (parent === current) break;
+      current = parent;
+    }
+  };
+
+  for (const startDir of startDirs) {
+    const resolvedStart = resolve(startDir);
+    walkUpward(resolvedStart);
+    const canonicalStart = canonicalDirKey(resolvedStart);
+    if (canonicalStart !== resolvedStart) {
+      walkUpward(canonicalStart);
+    }
+  }
+
+  return result;
+}
+
+/**
+ * Resolve a SCIP indexer executable across `~/.lore/bin`, hoisted
+ * `node_modules/.bin` directories, and `env.PATH`.
+ */
+export function resolveScipExecutablePath(
+  command: string,
+  env: NodeJS.ProcessEnv = process.env,
+  hoistedBinDirs?: readonly string[],
+): string | null {
+  const extraDirs = [getLoreBinDir(), ...(hoistedBinDirs ?? collectHoistedBinDirs())];
+  return resolveExecutableOnPath(command, env, extraDirs);
 }

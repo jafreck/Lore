@@ -22,7 +22,10 @@ import * as os from 'node:os';
 import { openDb } from '../../src/db/schema.js';
 import { IndexBuilder } from '../../src/indexer/index.js';
 import { initLogger, LogLevel, resetLogger } from '../../src/logger.js';
-import type { EffectiveScipSettings } from '../../src/scip/config.js';
+import {
+  DEFAULT_SCIP_CONCURRENCY,
+  type EffectiveScipSettings,
+} from '../../src/scip/config.js';
 import { fromBinary } from '@bufbuild/protobuf';
 import { IndexSchema } from '../../src/scip/scip_pb.js';
 
@@ -38,6 +41,7 @@ function makeScipSettings(indexDir: string): EffectiveScipSettings {
   return {
     enabled: true,
     timeoutMs: 5000,
+    concurrency: DEFAULT_SCIP_CONCURRENCY,
     allowIndexerExecution: false,
     allowBuildExecution: false,
     allowAutoInstall: false,
@@ -99,7 +103,6 @@ describe('SCIP pipeline smoke', () => {
         const builder = new IndexBuilder(dbPath, { rootDir: projectDir } as any, undefined, {
           scip: makeScipSettings(isolatedIndexDir(lang, projectDir, tmpDir)),
           execution: { allowedCwdRoots: [tmpDir] },
-          maxWorkers: 0,
         });
 
         await builder.build();
@@ -128,7 +131,6 @@ describe('SCIP pipeline smoke', () => {
         const builder = new IndexBuilder(dbPath, { rootDir: projectDir } as any, undefined, {
           scip: makeScipSettings(isolatedIndexDir(lang, projectDir, tmpDir)),
           execution: { allowedCwdRoots: [tmpDir] },
-          maxWorkers: 0,
         });
 
         await builder.build();
@@ -153,7 +155,6 @@ describe('SCIP pipeline smoke', () => {
         const builder = new IndexBuilder(dbPath, { rootDir: projectDir } as any, undefined, {
           scip: makeScipSettings(isolatedIndexDir(lang, projectDir, tmpDir)),
           execution: { allowedCwdRoots: [tmpDir] },
-          maxWorkers: 0,
         });
 
         await builder.build();
@@ -174,7 +175,6 @@ describe('SCIP pipeline smoke', () => {
         const builder = new IndexBuilder(dbPath, { rootDir: projectDir } as any, undefined, {
           scip: makeScipSettings(isolatedIndexDir(lang, projectDir, tmpDir)),
           execution: { allowedCwdRoots: [tmpDir] },
-          maxWorkers: 0,
         });
 
         await builder.build();

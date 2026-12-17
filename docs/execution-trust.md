@@ -1,5 +1,12 @@
 # Execution trust
 
+The library's query entry point (`@jafreck/lore/queries`) opens no writers
+and starts no providers. MCP serving is explicitly imported from
+`@jafreck/lore/mcp`; it never starts indexers or language servers. The CLI
+alone owns process signals and may auto-index when `--root` is provided.
+The public `IndexWriter` and `OverlayDelta` are indexing contracts, not
+execution grants; provider commands still require the host capabilities below.
+
 Lore indexes checkouts that may be untrusted. A checked-in `.lore.config` can
 request indexing work, but only the process owner can grant permission to run
 code. Provider enablement and execution authority are separate decisions.
@@ -17,7 +24,8 @@ Lore may:
 - read precomputed SCIP files selected by `scip.indexDir` when their canonical
   targets remain inside the indexed root or a host-approved root;
 - discover, parse, validate, and use an existing `compile_commands.json`;
-- perform SQLite-only import, edge, FTS, validation, and promotion work; and
+- perform SQLite-only import, edge, reverse-dependency, complexity-metric, FTS,
+  validation, and promotion work; and
 - read Git data when the process owner explicitly selected history ingestion.
 
 Lore does not:
@@ -57,14 +65,18 @@ custom-command grant is present.
 
 `IndexBuilderOptions.scipScope` is a separate host-owned coverage boundary.
 Only programmatic options or explicit `--scip-scope-language`,
-`--scip-scope-include`, and `--scip-scope-exclude` flags supply it. Repository
-fields cannot broaden, narrow, or supply this scope, and repository validation
-policies are ignored for explicitly scoped certification. Scope intersects
-`WalkerConfig` after canonical root/symlink checks. It grants none of the
-capabilities in the table: `lsp: false` still disables LSP, and missing execution
-permission still produces skipped providers and failed migration-grade coverage.
-Repository provider settings can still prevent execution, but cannot turn
-missing required scoped coverage into a successful certification.
+`--scip-scope-unit`, `--scip-scope-include`, and `--scip-scope-exclude` flags
+supply it. Repository fields cannot broaden, narrow, or supply this scope, and
+repository validation policies are ignored for explicitly scoped certification.
+`.lore.config` `units` only accepts root-relative `exclude` globs and `tiers`
+(`required` / `best-effort`); unit roots are always auto-discovered strictly
+inside the canonical project root and can never redirect subprocess `cwd` to
+external roots or grant execution permissions. Scope intersects `WalkerConfig`
+after canonical root/symlink checks. It grants none of the capabilities in the
+table: `lsp: false` still disables LSP, and missing execution permission still
+produces skipped providers and failed migration-grade coverage. Repository
+provider settings can still prevent execution, but cannot turn missing required
+scoped coverage into a successful certification.
 
 Scoped C/C++ indexers receive a private filtered compdb containing only selected
 translation units. Authorized compilers may still read headers or other inputs
@@ -188,6 +200,14 @@ await builder.build();
 Constructing `IndexBuilder` does not parse repository configuration or open the
 database. `resolveConfiguration()` validates and returns effective settings;
 `build()`, `refresh()`, and `baselineRebuild()` resolve them on first use.
+
+## HTTP MCP serving boundary
+
+`LoreHttpServer` (exposed by `lore mcp --http`) binds only to `127.0.0.1`,
+validates the `Host` header against loopback addresses, enforces request body
+limits (default 4 MiB), caps concurrent sessions (default 64), evicts idle
+sessions (default 30 minutes), and opens the database read-only. MCP query
+handlers never start language servers or SCIP indexers.
 
 ## Installer command
 

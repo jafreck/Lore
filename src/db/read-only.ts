@@ -1,90 +1,19 @@
 /**
  * @module lore-server/db
  *
- * Read-only SQLite connection wrapper for the Lore MCP server.
- * All MCP tool files use `openReadOnly()` to open the knowledge-base database.
- *
- * Query functions are organized into domain-focused modules under `./queries/`.
- * This file re-exports everything for backward compatibility.
+ * Read-only SQLite connection wrapper and freshness metadata for Lore consumers.
+ * Query functions live in domain-focused modules under `./queries/`.
  */
 
 import Database from 'better-sqlite3';
 import { createRequire } from 'node:module';
 import { assertLoreSchemaCompatible } from './schema-info.js';
+import { readOverlayStructuralGaps } from './queries/files.js';
 
 const esmRequire = createRequire(import.meta.url);
 
 // Re-export the Database type so callers don't need to import better-sqlite3 directly.
 export type { Database };
-
-// ─── Re-export all query modules for backward compatibility ───────────────────
-
-export { resetEffectiveViewsCache } from './queries/helpers.js';
-export type {
-  SymbolRow,
-  SymbolRangeLookupOptions,
-  SymbolRangeMatch,
-  SymbolRangeResolution,
-  SymbolMatchMode,
-  SymbolLookupOptions,
-  ListSymbolsOptions,
-  ExternalSymbolRow,
-} from './queries/symbols.js';
-export {
-  getSymbolById,
-  listSymbolRangesByName,
-  resolveSymbolRangeByName,
-  getSymbolsByName,
-  listSymbols,
-  getExternalSymbolsByName,
-  searchExternalSymbolsByName,
-} from './queries/symbols.js';
-export type { FileRow } from './queries/files.js';
-export { getFileById, getFileByPath, listFiles, listFilesByPathPrefix } from './queries/files.js';
-export type {
-  ResolvedEdge,
-  ListResolvedEdgesOptions,
-  TypeRefEdge,
-  ListTypeRefsOptions,
-  SymbolRelationshipEdge,
-  ListSymbolRelationshipsOptions,
-} from './queries/edges.js';
-export { listResolvedEdges, listTypeRefs, listSymbolRelationships } from './queries/edges.js';
-export type { AnnotationRow } from './queries/annotations.js';
-export { listAnnotations } from './queries/annotations.js';
-export type {
-  CommitRow,
-  CommitFileRow,
-  CommitRefRow,
-  CommitStatsFilters,
-  CommitCadenceRow,
-  CommitSizeRow,
-  CommitChurnFileRow,
-  CommitAuthorStatsRow,
-  CommitMessagePrefixRow,
-  CommitScheduleRow,
-  CommitBranchActivityRow,
-} from './queries/commits.js';
-export {
-  getCommitBySha,
-  listRecentCommits,
-  listCommitsByFile,
-  listCommitsByAuthor,
-  listCommitFiles,
-  listCommitRefs,
-  listCommitsByRef,
-  hasCommitEmbeddings,
-  listCommitsBySemanticQuery,
-  listCommitCadence,
-  listCommitSizes,
-  listCommitChurnByFile,
-  listCommitAuthorStats,
-  listCommitMessagePrefixes,
-  listCommitSchedule,
-  listCommitBranchActivity,
-} from './queries/commits.js';
-export type { SemanticSearchSymbolsArgs, SemanticSymbolRow } from './queries/semantic.js';
-export { semanticSearchSymbols } from './queries/semantic.js';
 
 // ─── Connection helpers ───────────────────────────────────────────────────────
 
@@ -136,6 +65,10 @@ export interface FreshnessInfo {
   baseline_age_s: number;
   /** Number of dirty files in the index. */
   dirty_file_count: number;
+  /** Effective overlay snapshots that have no structural symbols. */
+  overlay_symbol_less_files: number;
+  /** Bounded sample of symbol-less overlay paths; not deletion selectors. */
+  overlay_symbol_less_paths: string[];
 }
 
 /**
@@ -143,36 +76,23 @@ export interface FreshnessInfo {
  * Call this to include with MCP tool responses.
  */
 export function getFreshness(db: Database.Database): FreshnessInfo {
-  let dirtyCount = 0;
-  try {
-    const row = db.prepare('SELECT COUNT(*) AS cnt FROM dirty_files').get() as { cnt: number } | undefined;
-    dirtyCount = row?.cnt ?? 0;
-  } catch (e: unknown) {
-    // dirty_files table may not exist in old databases
-    if (e instanceof Error && e.message.includes('no such table')) {
-      dirtyCount = 0;
-    } else {
-      throw e;
-    }
-  }
+  const dirtyRow = db.prepare('SELECT COUNT(*) AS cnt FROM dirty_files').get() as { cnt: number } | undefined;
+  const dirtyCount = dirtyRow?.cnt ?? 0;
 
-  let baselineAgeS = 0;
-  try {
-    const row = db.prepare(
-      "SELECT MAX(indexed_at) AS latest FROM effective_files WHERE layer = 'baseline'",
-    ).get() as { latest: number | null } | undefined;
-    if (row?.latest) {
-      baselineAgeS = Math.max(0, Math.floor(Date.now() / 1000) - row.latest);
-    }
-  } catch (e: unknown) {
-    // layer column may not exist in old databases
-    if (e instanceof Error && (e.message.includes('no such table') || e.message.includes('no such column'))) {
-      baselineAgeS = 0;
-    } else {
-      throw e;
-    }
-  }
+  const baselineRow = db.prepare(
+    "SELECT MAX(indexed_at) AS latest FROM effective_files WHERE layer = 'baseline'",
+  ).get() as { latest: number | null } | undefined;
+  const baselineAgeS = baselineRow?.latest
+    ? Math.max(0, Math.floor(Date.now() / 1000) - baselineRow.latest)
+    : 0;
 
   const source: FreshnessInfo['source'] = dirtyCount === 0 ? 'baseline' : 'mixed';
-  return { source, baseline_age_s: baselineAgeS, dirty_file_count: dirtyCount };
+  const gaps = readOverlayStructuralGaps(db);
+  return {
+    source,
+    baseline_age_s: baselineAgeS,
+    dirty_file_count: dirtyCount,
+    overlay_symbol_less_files: gaps.total,
+    overlay_symbol_less_paths: gaps.paths,
+  };
 }

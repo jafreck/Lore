@@ -6,69 +6,102 @@ indexing, and serving internals.
 
 ## System boundaries
 
-- `src/cli.ts` parses one of nine commands and dispatches to command handlers.
+- `src/cli.ts` parses one of eight commands and dispatches to command handlers.
+- `@jafreck/lore` is the MCP-free library entry point; `@jafreck/lore/queries`
+    exposes transport-independent query operations and `@jafreck/lore/mcp`
+    exports MCP serving, HTTP hosting, and registration. The 13 `src/server/tools`
+    modules are adapters containing Zod schemas and forwarding to `src/queries`.
+    The CLI owns process signals and auto-indexing; `LoreRuntime` owns only
+    resources it starts and exposes `start()`/`shutdown()`.
 - `IndexBuilder` owns configuration resolution, writer serialization, database
     lifetime, pipeline construction, validation, and baseline promotion.
 - `IndexPipeline` executes ordered `PipelineStage` entries. An array entry runs
     concurrently with `Promise.allSettled`; every stage is disposed after success
     or failure.
+- `IndexRun` separates baseline/overlay state, selected files and project units
+    (`IndexScope`), and SCIP/LSP coverage (`ProviderCoverage`). `OverlayDelta`
+    owns changed snapshots, affected paths (including deletions), and stale
+    symbol IDs; discovery writes it and derived stages consume it. It is the
+    sole stage state contract: `PipelineContext.run` is required, and legacy
+    branch/layer/generation/file/coverage mirrors are removed.
+- `IndexWriter` is the prepared, provider-independent fact writer. SCIP and
+    LSP share file replacement and symbol/call persistence; SCIP type,
+    relationship, import, and bulk virtual-dispatch writes also use it.
+    Provider interpretation and transaction boundaries remain with their stages.
+- `GraphStore` (`src/queries/graph-store.ts`) owns effective edge adjacency and
+    typed callers, importers, subclasses, type references, and file symbol
+    lookup; dependents supplies presentation only. `graph-traversal.ts` supplies frontier, DFS, and shortest-path
+    strategies. Shared file scope and bounded ID batching live in
+    `src/db/queries/helpers.ts`; symbol and file anchors live in `src/paths.ts`.
 - `LoreRuntime` owns long-lived embedding and watch/poll resources. Index-time
     LSP coordinators remain stage-owned.
 - `createLoreMcpServer()` opens no writers. It requires a schema-compatible
-    read-only database and registers a fixed list of 11 tool modules.
+    read-only database, reports `LORE_VERSION` and agent usage `instructions`,
+    and registers a fixed list of 13 tool modules.
+- `src/paths.ts` bridges canonical absolute `files.path`
+    entries, repo-relative `commit_files.file_path` entries, and caller-supplied
+    repo-relative paths using recorded `index_runs.root_dir`.
+    `src/server/path-resolution.ts` forwards to it for compatibility.
+- `LoreHttpServer` hosts `createLoreMcpServer()` over multi-session Streamable
+    HTTP (`127.0.0.1`) backed by a single shared read-only SQLite connection and
+    optional embedder, enforcing `Host` validation, payload limits, session caps,
+    idle eviction, and bounded shutdown. `lore mcp --http` exposes this mode on
+    the CLI.
+- `src/validation/fingerprint.ts` computes deterministic input fingerprints
+    (`computeIndexFingerprints`) and checks persisted embeddings
+    (`hasPersistedEmbeddings`).
+- `src/scip/registry.ts` resolves SCIP indexers across `PATH`, `~/.lore/bin`,
+    and hoisted ancestor `node_modules/.bin` directories
+    (`collectHoistedBinDirs` / `resolveScipExecutablePath`).
+- `IndexBuilder.build()`, `update()`, `baselineRebuild()`, and `refresh()`
+    accept per-call `{ signal?: AbortSignal }` combined with constructor
+    `signal` and `pipelineTimeoutMs`. `validateIndex()` supports
+    `expectedHeadSha` (`SOURCE_REVISION_MISMATCH`) and
+    `requireExecutedCompilerDiagnostics` for strict C/C++ certification.
 
-The source index consists of persisted snapshots plus SCIP and LSP facts. There
-is no tree-sitter source extractor, documentation index, dependency-declaration
-crawler, or active complexity-metrics extractor.
+The source index stores recognized file snapshots alongside SCIP- and
+LSP-derived structural facts.
 
-## SQLite schema v3
+## SQLite schema v1
 
-The on-disk version is `3`. It is recorded independently in
-`lore_meta.schema_version` and SQLite `user_version`; both markers must be
-present and agree. A database claiming v3 with either marker missing or
-disagreeing is incompatible rather than a repair candidate. A marker newer
-than this build is rejected before WAL mode or another mutating pragma is
+The on-disk version is `1` (single alpha schema, no legacy migrations). It is
+recorded independently in `lore_meta.schema_version` and SQLite `user_version`;
+both markers must be present and agree. Any non-empty database with missing or
+disagreeing markers, non-Lore tables, incomplete tables/columns, or a different
+schema version is rejected before WAL mode or another mutating pragma is
 applied.
 
-The 0.4.2 release keeps this schema and migration sequence unchanged. Scoped
-file manifests, filtered-compdb identities, compiler diagnostics, and required
-semantic facts use existing run-provenance JSON columns. Schema compatibility
-does not certify those facts: native baselines written before diagnostic
-capture need rebuilding to pass strict or migration-grade validation in 0.4.2.
+Scoped file manifests, filtered-compdb identities, compiler diagnostics, and
+required semantic facts are stored in run-provenance JSON columns. Schema
+compatibility does not certify those facts: strict and migration-grade
+validation independently require complete persisted diagnostic evidence for
+executed native C/C++ baselines.
 
-Writable `openDb()` calls apply the ordered migration sequence `[1, 2, 3]` and
-then run capability inspection. The sequence is contiguous:
+Writable `openDb()` calls initialize empty databases directly at schema v1 in
+one transaction—creating relational tables (including `project_units`),
+indexes, triggers, and `effective_*` views—and then run capability inspection.
 
-1. create or complete the relational schema;
-2. add generation-aware incremental storage; and
-3. install the current effective-view and target-reconciliation semantics
-     without guessing that an unpromoted generation is valid.
-
-`lore migrate` is the dedicated in-place migration command and runs under the
-same writer lock as indexing. `lore doctor` and its `lore validate` alias open
-the database read-only. They return a structured `SCHEMA_MISSING`,
-`SCHEMA_OUTDATED`, or `SCHEMA_NEWER` issue rather than changing it. The MCP
-server also uses the read-only compatibility gate and does not migrate at
-startup.
+`lore doctor` and its `lore validate` alias open the database read-only. They
+return a structured `SCHEMA_MISSING`, `SCHEMA_OUTDATED`, or `SCHEMA_NEWER`
+issue rather than changing it; incompatible databases must be rebuilt with
+`lore index`. The MCP server also uses the read-only compatibility gate.
 
 ### Table groups
 
 | Group | Tables | Role |
 |---|---|---|
-| Source | `files`, `symbols` | Absolute source paths, branches, snapshots, hashes, spans, signatures, and enrichment metadata |
+| Source | `project_units`, `files`, `symbols` | Manifest-anchored indexing units, absolute source paths, branches, snapshots, hashes, spans, signatures, and enrichment metadata |
 | Edges | `symbol_refs`, `type_refs`, `symbol_relationships` | Calls, type use, inheritance/implementation, target IDs, coordinates, and resolution provenance |
 | Imports | `file_imports`, `external_deps` | Raw imports/includes, internal file targets, and external package classification |
 | Visibility | `baseline_generations`, `dirty_files` | Branch promotion pointers and path-level overlay selectors |
-| Derived | `symbols_fts`, `reverse_deps` | FTS5 symbol retrieval and file-level reverse dependencies |
+| Derived | `symbols_fts`, `reverse_deps`, `symbol_metrics` | FTS5 symbol retrieval (with doc comments and split identifier tokens), file-level reverse dependencies, and per-symbol complexity metrics |
 | Provenance | `index_runs`, `indexer_runs`, `lore_meta` | Run status, provider attempts, configuration, generation, model, and compdb details |
 | Git | `commits`, `commit_files`, `commit_refs` | Commit metadata, touched-file statistics, and branch/tag refs |
-| Optional vectors | `symbol_embeddings`, `symbol_semantic_embeddings`, `commit_embeddings` | `sqlite-vec` tables created after an embedding provider reports dimensions |
-| Other public storage | `symbol_summaries`, `modules`, `file_modules` | Caller-ingested summaries and optional module mappings |
+| Optional vectors | `symbol_embeddings`, `commit_embeddings` | `sqlite-vec` tables created after an embedding provider reports dimensions |
 
-`annotations`, `symbol_metrics`, and `external_symbols` remain schema/query
-surfaces, but the active pipeline does not populate them. Exact symbol lookup
-can read existing `external_symbols` rows. `IndexBuilder.ingestSummary()` writes
-`symbol_summaries` and, when configured, `symbol_semantic_embeddings`.
+`annotations` remains a schema/query surface, but the active pipeline does not
+populate it. `MetricsStage` populates `symbol_metrics` from persisted source
+snapshots, spans, and signatures.
 
 ## Effective and staging views
 
@@ -79,6 +112,7 @@ keyed by `(path, branch)`.
 
 Persistent views provide current state:
 
+- `effective_project_units`
 - `effective_files`
 - `effective_symbols`
 - `effective_symbol_refs`
@@ -152,28 +186,36 @@ ScipIndexerStage
     → [LspEnrichmentStage + git-history]
     → symbol-resolution
     → ReverseDepsStage
+    → MetricsStage
     → EmbeddingStage
     → FtsRefreshStage
     → optional validation
     → baseline promotion (baseline runs only)
 ```
 
-Promotion is managed by `IndexBuilder` after the pipeline. The exported
-`OverlayCleanupStage` wraps promotion helpers for direct composition but is not
-an entry in the active builder pipeline.
+Promotion and post-promotion garbage collection are managed by `IndexBuilder`
+after the pipeline via `src/indexer/baseline-promotion.ts` and are not entries
+in the active builder pipeline.
 
 | Stage | Current responsibility |
 |---|---|
-| `ScipIndexerStage` | Baseline only. Read precomputed indexes or run authorized available indexers; normalize coordinates; write files, symbols, imports, calls, type refs, relationships, enrichment metadata, and virtual-dispatch calls. |
-| `FileDiscoveryStage` | Walk the configured source scope, store snapshots and SHA-256 hashes for files not already inserted by SCIP, populate the byte-budget source cache, handle overlay replacements/deletions, and reconcile hidden targets. It performs no AST extraction. |
-| `LspExtractionStage` | For baseline supplementation or changed overlay files, use `documentSymbol`, outgoing call hierarchy, hover, and definition requests to write symbols, call refs, and metadata. It does not create general type refs, imports, or annotations. |
-| `ImportResolutionStage` | Extract literal C/C++ includes missing from SCIP, resolve effective imports to effective files or external dependencies, and use validated compdb include paths before bounded path heuristics. |
-| `LspEnrichmentStage` | Enrich remaining eligible symbols and edges with hover/definition metadata in three-file batches. Overlay extraction already enriches ordinary changed files. |
+| `ScipIndexerStage` | Baseline only. Discover/persist `project_units`, read per-unit or repo precomputed indexes or run authorized indexers per unit with bounded concurrency (`scip.concurrency`); normalize coordinates; infer `symbols.is_exported` via `export-detection.ts`; write files (with `unit_id`), symbols, imports, calls, type refs, relationships, enrichment metadata, and virtual-dispatch calls. |
+| `FileDiscoveryStage` | Canonicalize symlinked roots, walk the configured source scope, ensure/persist `project_units`, store snapshots and SHA-256 hashes (with `unit_id`) for files not already inserted by SCIP, populate the byte-budget source cache, handle overlay replacements/deletions, and reconcile hidden targets. |
+| `LspExtractionStage` | For baseline supplementation (tier-ordered round-robin across `(unit, language)` buckets) or changed overlay files, run unit-rooted language servers in a bounded pool (`lsp.maxConcurrentServers`) using `documentSymbol`, outgoing call hierarchy, hover, and definition requests to write symbols (with `is_exported` inference), call refs, and metadata. It does not create general type refs, imports, or annotations. |
+| `ImportResolutionStage` | Extract literal C/C++ includes missing from SCIP, resolve effective imports relative to each file's owning `project_unit` against the indexed file set, and use per-unit validated compdb include paths before bounded path heuristics. |
+| `LspEnrichmentStage` | Enrich remaining eligible non-SCIP symbols and edges with hover/definition metadata using pooled unit-rooted language servers. Overlay extraction already enriches ordinary changed files. |
 | Git history | When requested, upsert commits, per-file change statistics, refs, and the ingestion watermark concurrently with LSP enrichment. |
 | Symbol resolution | Reconcile effective targets, then resolve still-unresolved call, type, and relationship edges. |
 | `ReverseDepsStage` | Build candidate reverse dependencies for baselines or refresh outgoing and inbound rows for affected overlay paths. |
-| `EmbeddingStage` | When a provider exists, embed eligible effective symbols and optional commit messages; overlay work deletes hidden IDs and hashes inputs to skip unchanged text. |
-| `FtsRefreshStage` | Insert candidate FTS rows for a baseline or replace only stale/changed overlay symbol rows. |
+| `MetricsStage` | Compute deterministic `line_count`, `param_count`, `cyclomatic`, and `max_nesting` for callable symbols from persisted source snapshots, spans, and signatures. |
+| `EmbeddingStage` | When a provider exists, embed eligible effective symbols (kind, name, signature, type, and doc comment) and optional commit messages; overlay work deletes hidden IDs and hashes inputs to skip unchanged text. |
+| `FtsRefreshStage` | Insert candidate FTS rows (including `doc_comment` and camelCase/snake_case split identifier tokens) for a baseline or replace only stale/changed overlay symbol rows. |
+
+The LSP extraction and enrichment stages use `lsp.supplementation.enabled`
+(default `true`) for baseline fallback/repair only. Disabling it leaves live
+overlay extraction active; `lsp: false` disables both. The baseline-only
+switch is exposed as `--no-lsp-supplementation` on `index`, `refresh`,
+`hooks`, and `mcp` with `--root`.
 
 ## Data-source roles
 
@@ -185,16 +227,20 @@ path, rejects links that leave the indexed root, and de-duplicates physical
 files. Discovery guarantees a snapshot for recognized in-scope files; it does
 not guarantee structural symbols.
 
-The walker and default LSP registry share 23 language names: Bash, C, C++, C#,
-Elixir, Elm, Go, Haskell, Java, JavaScript, Julia, Kotlin, Lua, Objective-C,
-OCaml, PHP, Python, Ruby, Rust, Scala, Swift, TypeScript, and Zig.
+The walker and default LSP registry share 24 language names (driven from
+`src/languages/registry.ts`): Bash, C, C++, C#, Dart, Elixir, Elm, Go, Haskell,
+Java, JavaScript, Julia, Kotlin, Lua, Objective-C, OCaml, PHP, Python, Ruby,
+Rust, Scala, Swift, TypeScript, and Zig. `src/discovery/units.ts` groups walked
+files into manifest-anchored `project_units` per language ecosystem (with
+workspace consolidation for Cargo/Gradle/Maven workspaces, nearest-enclosing
+ownership, root fallbacks, and optional `.lore.config` `units` tier/exclude
+settings). Validation reports per-unit coverage (`byUnit`) and treats
+`best-effort` units as warning-only when structural symbols are absent.
 
 ### SCIP baseline
 
-The default SCIP registry has entries for TypeScript, Python, Java, Scala,
-Kotlin, Rust, C, C++, C#, Ruby, PHP, Go, and Dart. Dart is not in the walker or
-default LSP registry, so the registry entry alone does not make `.dart` files
-part of a normal discovery pass.
+The default SCIP registry has entries for TypeScript, JavaScript, Python, Java,
+Scala, Kotlin, Rust, C, C++, C#, Ruby, PHP, Go, and Dart.
 
 SCIP is baseline-only and compiler/indexer output is authoritative when
 present. Lore converts each document's SCIP position encoding to zero-based
@@ -205,23 +251,17 @@ walker-selected file set, not repository-wide indicator-file detection. A
 language with no selected files launches no indexer. Multiple available
 indexers may contribute to one baseline.
 
-Some scip-clang versions emit C header function declarations as references,
-without header-local symbol information. For explicit scopes, Lore preserves
-those declarations
-only when a known SCIP function identity and metadata match a bounded,
-source-verified prototype outside a function body. They are marked as forward
-declarations and still point to the canonical implementation. Per-indexer
-`details_json.declarationRecovery` records the recovered declaration/file counts;
-this does not invent symbols for files absent from SCIP.
+When `scip-clang` emits C header function declarations as references without
+header-local symbol information in an explicit scope, Lore recovers those
+declarations only when a known SCIP function identity and metadata match a
+bounded, source-verified prototype outside a function body. Recovered entries
+are marked as forward declarations pointing to the canonical implementation,
+and per-indexer `details_json.declarationRecovery` records recovered
+declaration/file counts; this never invents symbols for files absent from SCIP.
 
-Precomputed `index.scip` or per-language files under `scip.indexDir` are read
-without process permission, but the configured directory and each canonical
-file target must remain under the indexed project root or an explicit
-host-approved root. Ungranted lexical `..` escapes and symlinks to unapproved
-files are rejected. Executed indexers require an explicit host grant, must
-declare an `{output}` argument, and write to a securely verified private
-temporary output. See
-[execution-trust.md](execution-trust.md) for the complete boundary.
+Precomputed `.scip` files under `scip.indexDir` and executed indexers follow
+the containment, grant, and private temporary output rules defined in
+[execution-trust.md](execution-trust.md).
 
 ### Compilation databases and C/C++
 
@@ -260,8 +300,8 @@ and nearest-directory evidence.
 
 ### Scope provenance
 
-No schema migration is needed: scope records use the existing schema v3 JSON
-provenance columns. `index_runs.config_json.scipScope` contains schema version 1,
+Scope records live in schema v1 run-provenance JSON columns.
+`index_runs.config_json.scipScope` contains schema version 1,
 the canonical root, normalized requested languages/include/exclude globs,
 normalized walker selection, sorted canonical root-relative `effectiveFiles`
 with language, `languageCounts` (including requested zero-count languages), and
@@ -357,6 +397,12 @@ pass. Unavailable or failed servers are recorded; affected snapshots can remain
 symbol-less.
 
 LSP is index-time only. MCP query handlers never start a language server.
+An effective overlay snapshot without symbols is reported separately from
+deletion selectors: `getFreshness()` returns `overlay_symbol_less_files` and
+`overlay_symbol_less_paths`; doctor reports `overlaySymbolLessFiles` and
+`overlaySymbolLessPaths`. Both use the shared effective-file query and cap
+path samples at 10; gaps do not imply that a file necessarily should have
+symbols, and no database schema change is required.
 
 ## Overlay replacement and target repair
 
@@ -365,7 +411,7 @@ Changing a path creates or replaces a generation-0 overlay row and inserts its
 selector without an overlay file row, hiding the baseline path.
 
 Replacing a file changes both file and symbol row IDs. Current-state edges in
-unchanged files may still point at the hidden IDs, so schema v3 repairs targets
+unchanged files may still point at the hidden IDs, so schema v1 repairs targets
 at three points: the dirty-file insertion trigger, file discovery after all
 changes, and symbol resolution before it counts unresolved work.
 
@@ -390,12 +436,15 @@ use these passes:
 1. map an LSP definition path and UTF-16 position to an exact selection/start
      or the uniquely narrowest containing symbol (`lsp_definition`);
 2. accept a unique same-file name (`name_same_file`);
-3. accept a globally unique name (`name_unique`), excluding macro, constant,
-     and enum-member kinds from cross-file matching; and
-4. when all eligible overloads reside in one target file, select the first
-    candidate (`name_single_file`).
+3. within compatible language ecosystems, accept a unique name inside the
+     caller's own project unit (`name_unit_unique`), or single-file overloads
+     inside the caller's unit (`name_single_file`), excluding macro, constant,
+     and enum-member kinds;
+4. accept a unique compatible-ecosystem name (`name_unique`); and
+5. when all eligible compatible-ecosystem overloads reside in one target file,
+    select the first candidate (`name_single_file`).
 
-`RESOLVED_METHODS` contains those five methods. Null-target states are
+`RESOLVED_METHODS` contains those six methods. Null-target states are
 `external_definition`, `ambiguous_definition`, `overlay_stale`, and
 `unresolved`. Every edge retains its method so consumers can distinguish
 compiler/LSP evidence from name matching.
@@ -407,71 +456,75 @@ Imports have a separate taxonomy: `filesystem_exact`,
 `unresolved`. Validation reports exact internal, external, heuristic internal,
 and unresolved coverage separately.
 
+## Graph analysis and clustering
+
+`src/resolution/graph-analysis.ts` operates over branch-scoped `effective_*`
+views to expose both reusable graph primitives (`computeNonOverlappingLines`,
+`findStronglyConnectedComponents`, `findUndirectedConnectedComponents`) and
+SQLite-backed analysis (`detectSymbolCycles`, `findConnectedComponents`,
+`clusterSymbols`, `buildCodebaseSummary`).
+
+`clusterSymbols()` contracts symbol SCCs, performs same-file and greedy
+edge-weight merging, and folds undersized clusters (`minClusterLines`, default
+`30`). Line budgets use merged non-overlapping per-file ranges rather than raw
+symbol sums so nested symbols (such as methods inside classes) are not
+double-counted. By default (`preserveAcyclicity: true`), merges that would
+introduce a cycle in the condensed cluster graph are skipped. Resulting
+`SymbolCluster` rows receive deterministic sequential IDs (`0..N-1`) and carry
+their outbound `dependsOn` cluster IDs. `buildCodebaseSummary()` builds on
+`clusterSymbols()` to report `totalLines`, per-file 1-based `fileMetrics`,
+representative module `symbols`, connected components, and any remaining
+cyclic module groups.
+
 ## FTS, vectors, and Git data
 
-`symbols_fts` indexes symbol name, kind, signature, resolved type, and resolved
-return type. A hidden baseline inserts rows under globally unique candidate
-symbol IDs without deleting active rows. Queries join FTS row IDs through
-`effective_symbols`; post-promotion cleanup removes inactive IDs. Overlay
-refresh deletes stale IDs and rewrites only changed-file symbols.
+`symbols_fts` indexes `name`, `kind`, and a composite `signature` column built
+from `resolved_type_signature`, `resolved_return_type`, `signature`,
+`doc_comment`, `name`, and `splitIdentifierTokens(name)` (splitting camelCase,
+PascalCase, snake_case, kebab-case, and qualified identifiers). Multi-term FTS5
+queries attempt `AND` first and fall back to `OR`. A hidden baseline inserts
+rows under globally unique candidate symbol IDs without deleting active rows.
+Queries join FTS row IDs through `effective_symbols`; post-promotion cleanup
+removes inactive IDs. Overlay refresh deletes stale IDs and rewrites only
+changed-file symbols.
 
 Embeddings are optional. The default provider is Transformers.js using
 `onnx-community/Qwen3-Embedding-0.6B-ONNX`, CPU, and `q8`; dimensions are
-detected at initialization and recorded with the model. Structural embedding
-text combines signature, resolved type, resolved return type, and name. Batches
-are bounded by estimated tokens and item count, and overlay hashes skip
-unchanged input. Semantic and fused query modes fall back to structural search
-when a compatible query provider or vector table is unavailable. An explicit
-disabled policy prevents both provider use and reuse of the model recorded in
-`lore_meta`.
+detected at initialization and recorded with the model.
+`buildStructuralEmbeddingText()` combines `kind + name`, `signature`,
+`resolved_type_signature`, `resolved_return_type`, `doc_comment`, and `name`
+(deduplicated). Batches are bounded by estimated tokens (32,768) and item count
+(512), and overlay SHA-256 hashes skip unchanged input. Semantic and fused query
+modes fall back to structural search when a compatible query provider or vector
+table is unavailable. An explicit disabled policy prevents both provider use and
+reuse of the model recorded in `lore_meta`.
 
 Git ingestion is optional and traverses all refs unless configured otherwise.
 It stores commit headers, parents, touched paths and line statistics, and refs.
 When both history and embeddings are enabled, commit messages receive vectors;
 semantic history falls back to recent commits without them.
 
-## MCP registry and limits
+## MCP registry and serving architecture
 
-`buildToolModules()` dynamically imports a fixed source list; it does not scan a
-directory. Every handler returns one MCP text item containing JSON. The wrapper
-logs the call and adds `{source, baseline_age_s, dirty_file_count}` freshness to
-object results when available.
+`buildToolModules()` registers a fixed list of 13 statically imported tool
+modules with direct Zod input schemas; it does not scan a directory. Every
+handler returns one MCP text item containing
+JSON, wrapped with structured logging and `{source, baseline_age_s, dirty_file_count}`
+freshness injection on object results. See [README.md](../README.md#mcp-tools)
+for user-facing descriptions and usage limits.
 
-| Tool | Current behavior |
+| Tool | Primary data sources and caps |
 |---|---|
-| `lore_lookup` | File lookup or exact/semantic/fused symbol lookup with branch, name, kind, path, language, and browse controls |
-| `lore_search` | Symbol-only FTS5 BM25, vector, or reciprocal-rank-fused search |
-| `lore_graph` | Call, import, inheritance, or type-dependency edges; anchored traversal is fixed at five hops and 1,000 edges |
-| `lore_snippet` | Lines from persisted source snapshots for a required indexed path, with an optional range or unambiguous symbol in that file |
-| `lore_blame` | Live Git blame, line history, or ownership, optionally targeted by an indexed symbol |
-| `lore_history` | Indexed commits by file, SHA, author, ref, semantic message, or recency |
-| `lore_trace` | Forward DFS or shortest point-to-point paths over resolved calls with bounded stored-source snippets |
-| `lore_diff` | Added, removed, and signature-changed exported symbols between two indexed branches |
-| `lore_cohesion` | Global directory cohesion/instability over at most 10,000 resolved call edges |
-| `lore_structure` | Branch-filterable directory import cycles, DFS back edges, and weak-link outliers over at most 10,000 imports |
-| `lore_dependents` | Callers, importers, and subclasses with fixed five-hop traversal, plus direct target type references; each category has a 1,000-row query cap |
-
-Current serving limits:
-
-- `lore_search` has no file-content or documentation result type.
-- Exact `lore_lookup` can return pre-existing `external_symbols`; indexing does
-    not create them. `--index-deps` does not activate a crawler; it only adds
-    TypeScript to active LSP-enrichment server selection.
-- `lore_metrics` is not registered and the pipeline does not populate
-    `symbol_metrics`.
-- `lore_diff` depends on `is_exported = 1` data and requires two indexed
-    branches. Active SCIP/LSP ingestion does not populate `is_exported`, so
-    ordinary indexes can return no rows unless another producer supplies that
-    metadata.
-- `lore_dependents` traverses callers, importers, and subclasses. Type-reference
-    results are direct references to the requested symbol or symbols in the
-    requested file; they are not recursively expanded.
-- `lore_history` requires prior history ingestion. Its semantic mode requires
-    commit vectors and otherwise returns recent commits.
-- `lore_blame` invokes Git against the live checkout, so it requires the path to
-    remain in a repository and can describe a newer working state than the stored
-    source snapshot.
-- `lore_cohesion` has no branch or path filter and ranks all effective branches
-    together.
-- Query tools expose persisted facts; they do not repair missing structural
-    coverage at request time.
+| `lore_architecture` | `graph-analysis.ts` over `effective_files`, `effective_symbols`, `effective_symbol_refs`, `effective_type_refs`, `effective_file_imports` |
+| `lore_lookup` | `effective_files`, `effective_symbols`, optional `symbol_embeddings` |
+| `lore_search` | `symbols_fts` joined through `effective_symbols`, optional `symbol_embeddings` (RRF `k=60`) |
+| `lore_graph` | `effective_symbol_refs`, `effective_file_imports`, `effective_symbol_relationships`, `effective_type_refs`; 1–5 hops, 1,000-edge cap, optional semantic query |
+| `lore_snippet` | `effective_files.source` and `effective_symbols` spans (1-based presentation coordinates) |
+| `lore_blame` | Live `git` execution against checkout, optionally resolved via `effective_symbols` |
+| `lore_history` | `commits`, `commit_files`, `commit_refs`, optional `commit_embeddings` (limit default 20, max 200) |
+| `lore_trace` | Branch- and language-ecosystem-filtered `effective_symbol_refs` + `effective_files.source` (cross-unit traversal with optional `from_unit`/`to_unit` endpoint disambiguation); forward DFS capped by `max_nodes` (default 50, max 200) or shortest path |
+| `lore_diff` | Branch-to-branch `effective_symbols` comparison (`is_exported = 1` by default, or all symbols when `exported_only: false`) |
+| `lore_cohesion` | Repo-relative directory grouping via `path-resolution.ts` over up to 10,000 resolved `effective_symbol_refs` |
+| `lore_structure` | Repo-relative directory grouping via `path-resolution.ts` over up to 10,000 `effective_file_imports` |
+| `lore_dependents` | Transitive callers, importers, and subclasses (1–5 hops, 1,000-row cap per category) plus direct `effective_type_refs` |
+| `lore_metrics` | `effective_symbol_metrics` joined to callable `effective_symbols` (`function`, `method`, `constructor`) |

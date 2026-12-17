@@ -8,114 +8,73 @@
 // ─── SymbolInformation.kind → Lore kind mapping ──────────────────────────────
 
 /**
- * Map SCIP `SymbolInformation.kind` (87 enum values) to a Lore kind string.
- * Returns `null` when `kind` is 0 (UnspecifiedKind), signalling fallback to
- * descriptor-suffix inference.
- *
- * Values from the `SymbolInformation_Kind` enum in scip_pb.ts.
+ * Lookup table mapping SCIP `SymbolInformation.kind` enum values (from
+ * `scip_pb.ts`) to Lore symbol kinds. Omitted values (including 0 =
+ * UnspecifiedKind) fall back to descriptor-suffix inference.
  */
+const SCIP_KIND_TO_LORE: Readonly<Record<number, string>> = {
+  // Method family (including getters, setters, accessors)
+  18: 'method', // Getter
+  26: 'method', // Method
+  45: 'method', // Setter
+  66: 'method', // AbstractMethod
+  67: 'method', // MethodSpecification
+  68: 'method', // ProtocolMethod
+  69: 'method', // PureVirtualMethod
+  70: 'method', // TraitMethod
+  71: 'method', // TypeClassMethod
+  72: 'method', // Accessor
+  74: 'method', // MethodAlias
+  76: 'method', // SingletonMethod
+  80: 'method', // StaticMethod
+  // Function / Constructor
+  17: 'function', // Function
+  9: 'constructor', // Constructor
+  // Class / Struct family
+  7: 'class', // Class
+  49: 'class', // Struct
+  75: 'class', // SingletonClass
+  // Interface / Protocol / Trait family
+  21: 'interface', // Interface
+  42: 'interface', // Protocol
+  53: 'interface', // Trait
+  // Enum / Enum member
+  11: 'enum', // Enum
+  12: 'enum_member', // EnumMember
+  // Type alias family
+  54: 'type_alias', // Type
+  55: 'type_alias', // TypeAlias
+  56: 'type_alias', // TypeClass
+  57: 'type_alias', // TypeFamily
+  // Constant / Property / Variable
+  8: 'constant', // Constant
+  15: 'property', // Field
+  41: 'property', // Property
+  79: 'property', // StaticField
+  81: 'property', // StaticProperty
+  60: 'variable', // Value
+  61: 'variable', // Variable
+  77: 'variable', // StaticDataMember
+  82: 'variable', // StaticVariable
+  // Module / Namespace / Package family
+  29: 'module', // Module
+  30: 'module', // Namespace
+  35: 'module', // Package
+  36: 'module', // PackageObject
+  64: 'module', // Library
+  // Parameter / TypeParameter
+  27: 'parameter', // MethodReceiver
+  37: 'parameter', // Parameter
+  38: 'parameter', // ParameterLabel
+  44: 'parameter', // SelfParameter
+  52: 'parameter', // ThisParameter
+  58: 'parameter', // TypeParameter
+  // Macro
+  25: 'macro', // Macro
+};
+
 function mapScipKindToLore(kind: number): string | null {
-  switch (kind) {
-    // Method family
-    case 26: // Method
-    case 66: // AbstractMethod
-    case 67: // MethodSpecification
-    case 68: // ProtocolMethod
-    case 69: // PureVirtualMethod
-    case 70: // TraitMethod
-    case 71: // TypeClassMethod
-    case 74: // MethodAlias
-    case 76: // SingletonMethod
-    case 80: // StaticMethod
-      return 'method';
-
-    // Function family
-    case 17: // Function
-      return 'function';
-
-    // Constructor
-    case 9:  // Constructor
-      return 'constructor';
-
-    // Class / Struct family
-    case 7:  // Class
-    case 49: // Struct
-    case 75: // SingletonClass
-      return 'class';
-
-    // Interface / Protocol / Trait family
-    case 21: // Interface
-    case 42: // Protocol
-    case 53: // Trait
-      return 'interface';
-
-    // Enum
-    case 11: // Enum
-      return 'enum';
-
-    // Enum member
-    case 12: // EnumMember
-      return 'enum_member';
-
-    // Type alias family
-    case 54: // Type
-    case 55: // TypeAlias
-    case 56: // TypeClass
-    case 57: // TypeFamily
-      return 'type_alias';
-
-    // Constant / static value
-    case 8:  // Constant
-      return 'constant';
-
-    // Property / field family
-    case 15: // Field
-    case 41: // Property
-    case 79: // StaticField
-    case 81: // StaticProperty
-      return 'property';
-
-    // Variable
-    case 61: // Variable
-    case 82: // StaticVariable
-    case 77: // StaticDataMember
-    case 60: // Value
-      return 'variable';
-
-    // Module / namespace / package family
-    case 29: // Module
-    case 30: // Namespace
-    case 35: // Package
-    case 36: // PackageObject
-    case 64: // Library
-      return 'module';
-
-    // Parameter
-    case 37: // Parameter
-    case 38: // ParameterLabel
-    case 44: // SelfParameter
-    case 52: // ThisParameter
-    case 27: // MethodReceiver
-      return 'parameter';
-
-    // Getter / setter / accessor
-    case 18: // Getter
-    case 45: // Setter
-    case 72: // Accessor
-      return 'method';
-
-    // Macro
-    case 25: // Macro
-      return 'macro';
-
-    // Type parameter
-    case 58: // TypeParameter
-      return 'parameter';
-
-    // 0 = UnspecifiedKind → fall through to suffix-based inference
-    default:
-      return null;
-  }
+  return SCIP_KIND_TO_LORE[kind] ?? null;
 }
 
 // ─── SCIP symbol string → Lore kind mapping ──────────────────────────────────

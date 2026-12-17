@@ -2,10 +2,12 @@
  * Tests for FileDiscoveryStage — the file-walker-only stage.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { testPipelineContext, type TestPipelineOverrides } from '../helpers/pipeline-context.js';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
-import { openDb, type Database, getLoreMeta, LORE_META_INDEX_CHECKPOINT } from '../../src/db/schema.js';
+import { openDb, type Database } from '../../src/db/schema.js';
+import { getLoreMeta, LORE_META_INDEX_CHECKPOINT } from '../../src/db/meta.js';
 import { FileDiscoveryStage } from '../../src/indexer/stages/source-index.js';
 import { ImportResolutionStage } from '../../src/indexer/stages/import-resolution.js';
 import { ReverseDepsStage } from '../../src/indexer/stages/reverse-deps.js';
@@ -16,8 +18,8 @@ import { initLogger, LogLevel, resetLogger } from '../../src/logger.js';
 let tmpDir: string;
 let db: Database.Database;
 
-function makeContext(overrides: Partial<PipelineContext> = {}): PipelineContext {
-  return {
+function makeContext(overrides: TestPipelineOverrides = {}): PipelineContext {
+  return testPipelineContext({
     db,
     dbPath: ':memory:',
     walkerConfig: {
@@ -39,7 +41,6 @@ function makeContext(overrides: Partial<PipelineContext> = {}): PipelineContext 
       toolCall: vi.fn(),
     } as any,
     files: [],
-    indexDependencies: false,
     history: false,
     staleSymbolIds: [],
     changedSourcePaths: [],
@@ -47,7 +48,7 @@ function makeContext(overrides: Partial<PipelineContext> = {}): PipelineContext 
     layer: 'baseline',
     generation: 1,
     ...overrides,
-  };
+  });
 }
 
 beforeEach(() => {
@@ -79,7 +80,7 @@ describe('FileDiscoveryStage', () => {
       expect(files.every(f => f.language === 'typescript')).toBe(true);
       expect(files.every(f => f.layer === 'baseline')).toBe(true);
       expect(files.every(f => f.generation === 1)).toBe(true);
-      expect(ctx.files.length).toBe(2);
+      expect(ctx.run.scope.files.length).toBe(2);
     });
 
     it('populates sourceCache with file contents', async () => {
@@ -152,8 +153,8 @@ describe('FileDiscoveryStage', () => {
       await new FileDiscoveryStage().execute(ctx, 'build');
 
       // Only the readable file should be indexed
-      expect(ctx.files.length).toBe(1);
-      expect(ctx.files[0]!.path).toContain('ok.ts');
+      expect(ctx.run.scope.files.length).toBe(1);
+      expect(ctx.run.scope.files[0]!.path).toContain('ok.ts');
     });
   });
 
@@ -171,8 +172,8 @@ describe('FileDiscoveryStage', () => {
 
       const files = db.prepare('SELECT path FROM files').all() as Array<{ path: string }>;
       expect(files.length).toBe(1);
-      expect(ctx.files.length).toBe(1);
-      expect(ctx.changedSourcePaths.length).toBe(1);
+      expect(ctx.run.scope.files.length).toBe(1);
+      expect(ctx.run.kind === 'overlay' && ctx.run.delta.changedPaths.size).toBe(1);
     });
 
     it('inserts dirty_files sentinel', async () => {
@@ -239,7 +240,7 @@ describe('FileDiscoveryStage', () => {
       });
       await new FileDiscoveryStage().execute(ctx, 'update');
 
-      expect(ctx.staleSymbolIds).toContain(symbolId);
+      expect(ctx.run.kind === 'overlay' && [...ctx.run.delta.staleSymbolIds]).toContain(symbolId);
       expect(db.prepare('SELECT id FROM effective_symbols WHERE id = ?').get(symbolId))
         .toBeUndefined();
       expect(db.prepare('SELECT id FROM symbols WHERE id = ?').get(symbolId)).toBeDefined();
@@ -484,7 +485,7 @@ describe('FileDiscoveryStage', () => {
       });
       await new FileDiscoveryStage().execute(ctx, 'update');
 
-      expect(ctx.files.length).toBe(0);
+      expect(ctx.run.scope.files.length).toBe(0);
     });
 
     it('skips files with no detectable language', async () => {
@@ -498,7 +499,7 @@ describe('FileDiscoveryStage', () => {
       });
       await new FileDiscoveryStage().execute(ctx, 'update');
 
-      expect(ctx.files.length).toBe(0);
+      expect(ctx.run.scope.files.length).toBe(0);
     });
   });
 

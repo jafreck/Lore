@@ -26,7 +26,7 @@ describe('MCP schema compatibility gate', () => {
 
     const db = openReadOnly(dbPath, { allowIncompatibleSchema: true });
     try {
-      await expect(createLoreMcpServer(db, dbPath)).rejects.toThrow(
+      await expect(createLoreMcpServer(db)).rejects.toThrow(
         /MCP server cannot use this database.*newer than supported/u,
       );
     } finally {

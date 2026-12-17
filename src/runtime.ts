@@ -5,9 +5,7 @@
  * Lore session needs: embedding providers and file-change refreshers
  * (watcher / poller).
  *
- * Both the CLI sub-commands and the MCP server dispatch through a single
- * runtime instance so that startup, shutdown, and resource ownership are
- * handled in one place.
+ * Hosts own process signals; this runtime owns only the resources it starts.
  */
 
 import * as fs from 'node:fs';
@@ -18,7 +16,6 @@ import type { IndexExecutionOptions } from './execution-policy.js';
 import type { WalkerConfig } from './discovery/walker.js';
 import type { ResponseFileLimits } from './scip/compdb.js';
 import { getLogger, type LoreLogger } from './logger.js';
-import { killAllTracked } from './process-tracker.js';
 
 // ─── RuntimeConfig ────────────────────────────────────────────────────────────
 
@@ -46,8 +43,6 @@ export interface RuntimeConfig {
   execution?: IndexExecutionOptions;
   /** Git history ingestion policy. */
   history: boolean | { depth?: number; all?: boolean };
-  /** Legacy dependency-indexing option; the active pipeline has no crawler. */
-  indexDependencies: boolean;
   /** Compilation response-file budgets retained across live refresh cycles. */
   responseFileLimits?: Partial<ResponseFileLimits>;
   /** Refresh mode: `'none'` (one-shot), `'watch'`, or `'poll'`. */
@@ -142,24 +137,26 @@ export class LoreRuntime {
       }
     }
 
+    const sharedOptions = {
+      history: this.config.history,
+      ...(this.config.embeddings !== undefined && { embeddings: this.config.embeddings }),
+      execution: this.config.execution,
+      responseFileLimits: this.config.responseFileLimits,
+    };
+
     // A live refresher must never begin by applying overlays to an
     // uninitialized database. Refresh performs a full hidden-generation build
     // when no promoted baseline exists and propagates a clear startup failure.
     if (this.config.refreshMode !== 'none') {
       const { IndexBuilder } = await import('./indexer/index.js');
-      const cfg = this.config;
       const initialBuilder = new IndexBuilder(
-        cfg.dbPath,
-        cfg.walkerConfig,
+        this.config.dbPath,
+        this.config.walkerConfig,
         this._embedder ?? undefined,
         {
-          history: cfg.history,
-          ...(cfg.indexDependencies && { indexDependencies: true }),
-          ...(cfg.embeddings !== undefined && { embeddings: cfg.embeddings }),
-          lsp: cfg.lsp ?? false,
-          scip: cfg.scip ?? false,
-          execution: cfg.execution,
-          responseFileLimits: cfg.responseFileLimits,
+          ...sharedOptions,
+          lsp: this.config.lsp ?? false,
+          scip: this.config.scip ?? false,
         },
       );
       try {
@@ -178,106 +175,25 @@ export class LoreRuntime {
     }
 
     // ── Refresher (watch / poll) ─────────────────────────────────────────────
-    if (this.config.refreshMode === 'watch') {
-      const { FileWatcher } = await import('./discovery/watcher.js');
-      const { IndexBuilder } = await import('./indexer/index.js');
-      const cfg = this.config;
-      const embedder = this._embedder ?? undefined;
-      const scip = cfg.scip?.enabled ? cfg.scip : undefined;
-      const watcher = new FileWatcher(cfg.dbPath, cfg.walkerConfig, {
-        history: cfg.history,
-        indexDependencies: cfg.indexDependencies,
-        lsp: cfg.lsp ?? undefined,
-        execution: cfg.execution,
-        ...(cfg.embeddings !== undefined && { embeddings: cfg.embeddings }),
-        embedder,
-        onUpdate: async (changedFiles) => {
-          const builder = new IndexBuilder(cfg.dbPath, cfg.walkerConfig, embedder, {
-            history: cfg.history,
-            ...(cfg.indexDependencies && { indexDependencies: true }),
-            ...(cfg.embeddings !== undefined && { embeddings: cfg.embeddings }),
-            lsp: cfg.lsp ?? false,
-            scip: false,
-            execution: cfg.execution,
-            responseFileLimits: cfg.responseFileLimits,
-          });
-          await builder.update(changedFiles);
-        },
-        ...(scip && {
-          scip,
-          onBaselineRebuild: async () => {
-            const builder = new IndexBuilder(cfg.dbPath, cfg.walkerConfig, embedder, {
-              history: cfg.history,
-              ...(cfg.indexDependencies && { indexDependencies: true }),
-              ...(cfg.embeddings !== undefined && { embeddings: cfg.embeddings }),
-              ...(cfg.lsp && { lsp: cfg.lsp }),
-              scip,
-              execution: cfg.execution,
-              responseFileLimits: cfg.responseFileLimits,
-            });
-            await builder.baselineRebuild();
-          },
-        }),
+    const refreshMode = this.config.refreshMode;
+    if (refreshMode === 'watch' || refreshMode === 'poll') {
+      const { LiveRefresher } = await import('./discovery/live-refresher.js');
+      const refresher = new LiveRefresher({
+        ...sharedOptions,
+        mode: refreshMode,
+        dbPath: this.config.dbPath,
+        walkerConfig: this.config.walkerConfig,
+        embedder: this._embedder ?? undefined,
+        lsp: this.config.lsp,
+        scip: this.config.scip,
+        logger: this.log,
       });
-      watcher.start();
-      this._refresher = watcher;
-      this.log.startup('watch mode started', {
+      refresher.start();
+      this._refresher = refresher;
+      this.log.startup(`${refreshMode} mode started`, {
         rootDir: this.config.rootDir,
         embeddingEnabled: !!this._embedder,
       });
-      process.stderr.write(
-        JSON.stringify({ level: 'info', source: 'cli', message: 'watch mode started', rootDir: this.config.rootDir, embeddingEnabled: !!this._embedder }) + '\n',
-      );
-    } else if (this.config.refreshMode === 'poll') {
-      const { FilePoller } = await import('./discovery/poller.js');
-      const { IndexBuilder } = await import('./indexer/index.js');
-      const cfg = this.config;
-      const embedder = this._embedder ?? undefined;
-      const scip = cfg.scip?.enabled ? cfg.scip : undefined;
-      const poller = new FilePoller(cfg.dbPath, cfg.walkerConfig, {
-        history: cfg.history,
-        indexDependencies: cfg.indexDependencies,
-        lsp: cfg.lsp ?? undefined,
-        execution: cfg.execution,
-        ...(cfg.embeddings !== undefined && { embeddings: cfg.embeddings }),
-        embedder,
-        onUpdate: async (changedFiles) => {
-          const builder = new IndexBuilder(cfg.dbPath, cfg.walkerConfig, embedder, {
-            history: cfg.history,
-            ...(cfg.indexDependencies && { indexDependencies: true }),
-            ...(cfg.embeddings !== undefined && { embeddings: cfg.embeddings }),
-            lsp: cfg.lsp ?? false,
-            scip: false,
-            execution: cfg.execution,
-            responseFileLimits: cfg.responseFileLimits,
-          });
-          await builder.update(changedFiles);
-        },
-        ...(scip && {
-          scip,
-          onBaselineRebuild: async () => {
-            const builder = new IndexBuilder(cfg.dbPath, cfg.walkerConfig, embedder, {
-              history: cfg.history,
-              ...(cfg.indexDependencies && { indexDependencies: true }),
-              ...(cfg.embeddings !== undefined && { embeddings: cfg.embeddings }),
-              ...(cfg.lsp && { lsp: cfg.lsp }),
-              scip,
-              execution: cfg.execution,
-              responseFileLimits: cfg.responseFileLimits,
-            });
-            await builder.baselineRebuild();
-          },
-        }),
-      });
-      poller.start();
-      this._refresher = poller;
-      this.log.startup('poll mode started', {
-        rootDir: this.config.rootDir,
-        embeddingEnabled: !!this._embedder,
-      });
-      process.stderr.write(
-        JSON.stringify({ level: 'info', source: 'cli', message: 'poll mode started', rootDir: this.config.rootDir, embeddingEnabled: !!this._embedder }) + '\n',
-      );
     }
   }
 
@@ -324,44 +240,4 @@ export class LoreRuntime {
     }
   }
 
-  /**
-   * Register process-level signal handlers (`SIGINT`, `SIGTERM`) that
-   * gracefully tear down all managed resources before exiting.
-   *
-   * A second signal while shutdown is in progress forces an immediate exit.
-   * As a safety net, `killAllTracked()` runs synchronously on the `exit`
-   * event to SIGTERM any child processes that slipped past the async path
-   * (e.g. LSP servers spawned by an in-flight pipeline stage).
-   */
-  private _signalHandlersInstalled = false;
-
-  installSignalHandlers(): void {
-    if (this._signalHandlersInstalled) return;
-    this._signalHandlersInstalled = true;
-
-    let shuttingDown = false;
-
-    const handler = () => {
-      if (shuttingDown) {
-        // Second signal — force-kill children and bail.
-        killAllTracked();
-        process.exit(1);
-      }
-      shuttingDown = true;
-
-      this.shutdown()
-        .catch(() => { /* best-effort */ })
-        .finally(() => {
-          killAllTracked();
-          process.exit(0);
-        });
-    };
-
-    process.on('SIGINT', handler);
-    process.on('SIGTERM', handler);
-
-    // Last-resort: kill any children that are still alive when the
-    // process is about to exit (covers unexpected exits / unhandled errors).
-    process.once('exit', () => killAllTracked());
-  }
 }

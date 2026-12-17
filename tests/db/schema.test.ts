@@ -3,13 +3,42 @@ import RawDatabase from 'better-sqlite3';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { openDb } from '../../src/db/schema.js';
 import {
   CURRENT_LORE_SCHEMA_VERSION,
   inspectLoreSchema,
-  LORE_SCHEMA_MIGRATION_VERSIONS,
-  openDb,
-} from '../../src/db/schema.js';
+  LoreSchemaCompatibilityError,
+} from '../../src/db/schema-info.js';
 import type { Database } from '../../src/db/schema.js';
+import {
+  beginIndexRun,
+  recordIndexerRun,
+} from '../../src/db/index-runs.js';
+import {
+  claimWriterGeneration,
+  getLoreMeta,
+  LORE_META_GENERATION_PENDING,
+  reserveBaselineGeneration,
+  WriterLeaseFenceError,
+} from '../../src/db/meta.js';
+import {
+  normalizeUnitFilter,
+  unitFileExistsClause,
+} from '../../src/db/queries/helpers.js';
+import {
+  getSymbolsByName,
+  listSymbols,
+} from '../../src/db/queries/symbols.js';
+import { semanticSearchSymbols } from '../../src/db/queries/semantic.js';
+import { createVec0Tables } from '../../src/db/vec.js';
+import {
+  cleanupFailedBaselineGeneration,
+  cleanupSupersededBaselineRows,
+} from '../../src/indexer/baseline-promotion.js';
+import {
+  dropStagingEffectiveViews,
+  installStagingEffectiveViews,
+} from '../../src/indexer/staging-views.js';
 
 describe('openDb', () => {
   let db: Database.Database;
@@ -31,6 +60,7 @@ describe('openDb', () => {
       .all() as Array<{ name: string }>;
     const names = tables.map((t) => t.name);
 
+    expect(names).toContain('project_units');
     expect(names).toContain('files');
     expect(names).toContain('symbols');
     expect(names).toContain('annotations');
@@ -39,10 +69,6 @@ describe('openDb', () => {
     expect(names).toContain('symbol_relationships');
     expect(names).toContain('type_refs');
     expect(names).toContain('external_deps');
-    expect(names).toContain('external_symbols');
-    expect(names).toContain('modules');
-    expect(names).toContain('file_modules');
-    expect(names).toContain('symbol_summaries');
     expect(names).toContain('symbol_metrics');
     expect(names).toContain('lore_meta');
     expect(names).toContain('baseline_generations');
@@ -53,10 +79,16 @@ describe('openDb', () => {
     expect(names).toContain('commit_refs');
     expect(names).toContain('dirty_files');
     expect(names).toContain('reverse_deps');
+    expect(names).not.toContain('external_symbols');
+    expect(names).not.toContain('modules');
+    expect(names).not.toContain('file_modules');
+    expect(names).not.toContain('symbol_summaries');
+    expect(names).not.toContain('symbol_semantic_embeddings');
   });
 
-  it('records and reports the current schema version', () => {
+  it('records and reports the current schema version (v1)', () => {
     db = openDb(':memory:');
+    expect(CURRENT_LORE_SCHEMA_VERSION).toBe(1);
     expect(inspectLoreSchema(db)).toMatchObject({
       status: 'current',
       version: CURRENT_LORE_SCHEMA_VERSION,
@@ -65,10 +97,30 @@ describe('openDb', () => {
     });
   });
 
-  it('declares a contiguous ordered migration chain', () => {
-    expect(LORE_SCHEMA_MIGRATION_VERSIONS).toEqual(
-      Array.from({ length: CURRENT_LORE_SCHEMA_VERSION }, (_, index) => index + 1),
-    );
+  it('rejects a non-empty non-Lore database before changing journal mode (B1)', () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'lore-non-lore-db-'));
+    tempDirs.push(directory);
+    const dbPath = path.join(directory, 'other.db');
+    const raw = new RawDatabase(dbPath);
+    raw.exec('CREATE TABLE other (x TEXT)');
+    expect((raw.pragma('journal_mode') as Array<{ journal_mode: string }>)[0]?.journal_mode)
+      .toBe('delete');
+    raw.close();
+
+    expect(() => openDb(dbPath)).toThrow(LoreSchemaCompatibilityError);
+
+    const unchanged = new RawDatabase(dbPath, { readonly: true });
+    try {
+      expect((unchanged.pragma('journal_mode') as Array<{ journal_mode: string }>)[0]?.journal_mode)
+        .toBe('delete');
+      expect(unchanged.prepare("SELECT name FROM sqlite_master WHERE name = 'other'").get())
+        .toBeDefined();
+      expect(unchanged.prepare("SELECT name FROM sqlite_master WHERE name = 'files'").get())
+        .toBeUndefined();
+    } finally {
+      unchanged.close();
+    }
+    expect(fs.existsSync(`${dbPath}-wal`)).toBe(false);
   });
 
   it.each([
@@ -162,6 +214,7 @@ describe('openDb', () => {
       .all() as Array<{ name: string }>;
     const names = views.map((v) => v.name);
 
+    expect(names).toContain('effective_project_units');
     expect(names).toContain('effective_files');
     expect(names).toContain('effective_symbols');
     expect(names).toContain('effective_symbol_refs');
@@ -172,30 +225,54 @@ describe('openDb', () => {
     expect(names).toContain('effective_symbol_metrics');
   });
 
-  it('selects only the promoted baseline generation in effective_files', () => {
+  it('allows multiple baseline generations to coexist and selects only the promoted generation', () => {
     db = openDb(':memory:');
+    const u1 = Number(db.prepare(
+      `INSERT INTO project_units (unit_key, branch, root_path, ecosystem, manifest_path, tier, generation)
+       VALUES ('packages/a', 'main', 'packages/a', 'js-ts', 'packages/a/package.json', 'required', 1)`,
+    ).run().lastInsertRowid);
+    const u2 = Number(db.prepare(
+      `INSERT INTO project_units (unit_key, branch, root_path, ecosystem, manifest_path, tier, generation)
+       VALUES ('packages/a', 'main', 'packages/a', 'js-ts', 'packages/a/package.json', 'required', 2)`,
+    ).run().lastInsertRowid);
+
     db.prepare(
-      `INSERT INTO files (path, branch, language, source, layer, generation)
-       VALUES ('src/a.ts', 'main', 'typescript', 'generation one', 'baseline', 1)`,
-    ).run();
+      `INSERT INTO files (path, branch, language, source, layer, generation, unit_id)
+       VALUES ('src/a.ts', 'main', 'typescript', 'generation one', 'baseline', 1, ?)`,
+    ).run(u1);
     db.prepare(
-      `INSERT INTO files (path, branch, language, source, layer, generation)
-       VALUES ('src/a.ts', 'main', 'typescript', 'generation two', 'baseline', 2)`,
-    ).run();
+      `INSERT INTO files (path, branch, language, source, layer, generation, unit_id)
+       VALUES ('src/a.ts', 'main', 'typescript', 'generation two', 'baseline', 2, ?)`,
+    ).run(u2);
     db.prepare(
       "INSERT INTO baseline_generations (branch, generation) VALUES ('main', 1)",
     ).run();
 
     expect(db.prepare(
-      "SELECT source, generation FROM effective_files WHERE branch = 'main'",
-    ).get()).toEqual({ source: 'generation one', generation: 1 });
+      "SELECT source, generation, unit_id FROM effective_files WHERE branch = 'main'",
+    ).get()).toEqual({ source: 'generation one', generation: 1, unit_id: u1 });
+    expect(db.prepare(
+      "SELECT id, unit_key, generation FROM effective_project_units WHERE branch = 'main'",
+    ).all()).toEqual([{ id: u1, unit_key: 'packages/a', generation: 1 }]);
+
+    // Staging views shadow effective_project_units & effective_files for candidate generation 2
+    installStagingEffectiveViews(db, 'main', 2);
+    expect(db.prepare('SELECT id, generation FROM effective_project_units').all())
+      .toEqual([{ id: u2, generation: 2 }]);
+    expect(db.prepare('SELECT source, generation FROM effective_files').all())
+      .toEqual([{ source: 'generation two', generation: 2 }]);
+    dropStagingEffectiveViews(db);
 
     db.prepare(
       "UPDATE baseline_generations SET generation = 2 WHERE branch = 'main'",
     ).run();
     expect(db.prepare(
-      "SELECT source, generation FROM effective_files WHERE branch = 'main'",
-    ).get()).toEqual({ source: 'generation two', generation: 2 });
+      "SELECT source, generation, unit_id FROM effective_files WHERE branch = 'main'",
+    ).get()).toEqual({ source: 'generation two', generation: 2, unit_id: u2 });
+    expect(db.prepare(
+      "SELECT id, unit_key, generation FROM effective_project_units WHERE branch = 'main'",
+    ).all()).toEqual([{ id: u2, unit_key: 'packages/a', generation: 2 }]);
+    expect(db.prepare('PRAGMA foreign_key_check').all()).toEqual([]);
   });
 
   it('does not expose an initial candidate generation to an independent reader', () => {
@@ -296,6 +373,11 @@ describe('openDb', () => {
       .all() as Array<{ name: string }>;
     const names = indexes.map((i) => i.name);
 
+    expect(names).toContain('idx_project_units_branch_gen');
+    expect(names).toContain('idx_project_units_ecosystem');
+    expect(names).toContain('idx_files_unit_id');
+    expect(names).toContain('idx_files_branch_language');
+    expect(names).toContain('idx_indexer_runs_unit_key');
     expect(names).toContain('idx_symbols_file_id');
     expect(names).toContain('idx_symbols_name');
     expect(names).toContain('idx_files_layer');
@@ -316,5 +398,114 @@ describe('openDb', () => {
     };
     expect(row.path).toBe('test.ts');
     expect(row.language).toBe('typescript');
+  });
+
+  it('persists unit_key and unit_root on indexer_runs', () => {
+    db = openDb(':memory:');
+    const runId = beginIndexRun(db, {
+      mode: 'build',
+      rootDir: '/repo',
+      branch: 'main',
+      layer: 'baseline',
+      generation: 1,
+    });
+    recordIndexerRun(db, {
+      runId,
+      provider: 'scip',
+      indexer: 'scip-typescript',
+      languages: ['typescript'],
+      status: 'succeeded',
+      attempted: true,
+      unitKey: 'packages/web',
+      unitRoot: 'packages/web',
+    });
+    const row = db.prepare(
+      'SELECT unit_key, unit_root FROM indexer_runs WHERE run_id = ?',
+    ).get(runId) as { unit_key: string | null; unit_root: string | null };
+    expect(row).toEqual({ unit_key: 'packages/web', unit_root: 'packages/web' });
+  });
+
+  it('reclaims superseded and failed project_units rows and fences stale writers (NB3)', () => {
+    db = openDb(':memory:');
+    const writer1 = claimWriterGeneration(db);
+    db.prepare(
+      `INSERT INTO project_units (unit_key, branch, root_path, ecosystem, generation) VALUES
+         ('web', 'main', 'packages/web', 'js-ts', 1),
+         ('web', 'main', 'packages/web', 'js-ts', 2)`,
+    ).run();
+    db.prepare("INSERT INTO baseline_generations (branch, generation) VALUES ('main', 2)").run();
+
+    cleanupSupersededBaselineRows(db, 'main', 2, writer1);
+    expect(db.prepare("SELECT generation FROM project_units WHERE branch = 'main'").all())
+      .toEqual([{ generation: 2 }]);
+
+    const failedGen = reserveBaselineGeneration(db, 'main', writer1);
+    db.prepare(
+      `INSERT INTO project_units (unit_key, branch, root_path, ecosystem, generation)
+       VALUES ('api', 'main', 'services/api', 'go', ?)`,
+    ).run(failedGen);
+
+    const writer2 = claimWriterGeneration(db);
+    expect(() => cleanupFailedBaselineGeneration(db, 'main', failedGen, writer1))
+      .toThrow(WriterLeaseFenceError);
+    expect(getLoreMeta(db, LORE_META_GENERATION_PENDING)).toBe(String(failedGen));
+    expect(db.prepare('SELECT unit_key FROM project_units WHERE generation = ?').all(failedGen))
+      .toEqual([{ unit_key: 'api' }]);
+
+    cleanupFailedBaselineGeneration(db, 'main', failedGen, writer2);
+    expect(getLoreMeta(db, LORE_META_GENERATION_PENDING)).toBeUndefined();
+    expect(db.prepare('SELECT unit_key FROM project_units WHERE generation = ?').all(failedGen))
+      .toEqual([]);
+  });
+
+  it('filters symbol and semantic queries by unit key or root path', () => {
+    db = openDb(':memory:');
+    expect(normalizeUnitFilter('  ./packages/web/  ')).toBe('packages/web');
+    expect(normalizeUnitFilter('services\\api\\')).toBe('services/api');
+    expect(normalizeUnitFilter('./')).toBe('.');
+    expect(unitFileExistsClause('f')).toContain('effective_project_units');
+
+    db.prepare("INSERT INTO baseline_generations (branch, generation) VALUES ('main', 1)").run();
+    const uWeb = Number(db.prepare(
+      `INSERT INTO project_units (unit_key, branch, root_path, ecosystem, generation)
+       VALUES ('web-unit', 'main', 'packages/web', 'js-ts', 1)`,
+    ).run().lastInsertRowid);
+    const uApi = Number(db.prepare(
+      `INSERT INTO project_units (unit_key, branch, root_path, ecosystem, generation)
+       VALUES ('api-unit', 'main', 'services/api', 'go', 1)`,
+    ).run().lastInsertRowid);
+
+    const fWeb = Number(db.prepare(
+      `INSERT INTO files (path, branch, language, source, layer, generation, unit_id)
+       VALUES ('packages/web/app.ts', 'main', 'typescript', '', 'baseline', 1, ?)`,
+    ).run(uWeb).lastInsertRowid);
+    const fApi = Number(db.prepare(
+      `INSERT INTO files (path, branch, language, source, layer, generation, unit_id)
+       VALUES ('services/api/main.go', 'main', 'go', '', 'baseline', 1, ?)`,
+    ).run(uApi).lastInsertRowid);
+
+    const sWeb = Number(db.prepare(
+      `INSERT INTO symbols (file_id, name, kind, start_line, end_line, layer, generation)
+       VALUES (?, 'handle', 'function', 0, 5, 'baseline', 1)`,
+    ).run(fWeb).lastInsertRowid);
+    const sApi = Number(db.prepare(
+      `INSERT INTO symbols (file_id, name, kind, start_line, end_line, layer, generation)
+       VALUES (?, 'handle', 'function', 0, 5, 'baseline', 1)`,
+    ).run(fApi).lastInsertRowid);
+
+    expect(getSymbolsByName(db, 'handle', { unit: 'web-unit' }).map((s) => s.id)).toEqual([sWeb]);
+    expect(getSymbolsByName(db, 'handle', { unit: './services/api/' }).map((s) => s.id)).toEqual([sApi]);
+    expect(listSymbols(db, { unit: 'packages/web' }).map((s) => s.id)).toEqual([sWeb]);
+
+    createVec0Tables(db, 4);
+    db.prepare('INSERT INTO symbol_embeddings (rowid, embedding) VALUES (?, ?)').run(BigInt(sWeb), '[1, 0, 0, 0]');
+    db.prepare('INSERT INTO symbol_embeddings (rowid, embedding) VALUES (?, ?)').run(BigInt(sApi), '[0.9, 0.1, 0, 0]');
+
+    const sem = semanticSearchSymbols(db, {
+      queryVector: [1, 0, 0, 0],
+      unit: 'api-unit',
+      limit: 1,
+    });
+    expect(sem.map((r) => r.id)).toEqual([sApi]);
   });
 });

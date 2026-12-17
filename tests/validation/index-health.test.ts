@@ -3,13 +3,13 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import Database from 'better-sqlite3';
+import { openDb } from '../../src/db/schema.js';
+import { CURRENT_LORE_SCHEMA_VERSION } from '../../src/db/schema-info.js';
 import {
   beginIndexRun,
-  CURRENT_LORE_SCHEMA_VERSION,
   finishIndexRun,
-  openDb,
   recordIndexerRun,
-} from '../../src/db/schema.js';
+} from '../../src/db/index-runs.js';
 import { IndexBuilder } from '../../src/indexer/index.js';
 import { resolveEffectiveLspSettings } from '../../src/lsp/config.js';
 import { resolveEffectiveScipSettings } from '../../src/scip/config.js';
@@ -18,7 +18,6 @@ import {
   validateIndex,
 } from '../../src/validation/index-health.js';
 import { runDoctorCommand } from '../../src/cli/commands/doctor-cmd.js';
-import { runMigrateCommand } from '../../src/cli/commands/migrate-cmd.js';
 import { runIndexCommand } from '../../src/cli/commands/index-cmd.js';
 import { getLogger } from '../../src/logger.js';
 import { parseCompilerDiagnostics, type CompilerDiagnosticEvidence } from '../../src/scip/diagnostics.js';
@@ -362,6 +361,92 @@ describe('validateIndex', () => {
     }
   });
 
+  it('does not flag external C stdlib refs whose names collide only by case or non-type symbol kind', () => {
+    const db = openDb(':memory:');
+    try {
+      const headerId = db.prepare(
+        `INSERT INTO files (path, branch, language, size_bytes, last_hash, source, layer, generation)
+         VALUES ('/repo/programs/util.h', 'main', 'c', 64, 'h1', '#define STRDUP(s) strdup(s)\nFILE* file;\n', 'baseline', 1)`,
+      ).run().lastInsertRowid as number;
+      const sourceId = db.prepare(
+        `INSERT INTO files (path, branch, language, size_bytes, last_hash, source, layer, generation)
+         VALUES ('/repo/programs/util.c', 'main', 'c', 64, 'h2', 'void run(FILE* f) { strdup("x"); }\n', 'baseline', 1)`,
+      ).run().lastInsertRowid as number;
+
+      const insertSym = db.prepare(
+        `INSERT INTO symbols (file_id, name, kind, start_line, end_line, layer, generation)
+         VALUES (?, ?, ?, ?, ?, 'baseline', 1)`,
+      );
+      insertSym.run(headerId, 'STRDUP', 'macro', 0, 0);
+      insertSym.run(headerId, 'file', 'variable', 1, 1);
+      insertSym.run(headerId, 'FILE', 'variable', 1, 1);
+      const runId = insertSym.run(sourceId, 'run', 'function', 0, 0).lastInsertRowid as number;
+
+      db.prepare(
+        `INSERT INTO symbol_refs
+           (caller_id, file_id, callee_name, call_line, call_character, resolution_method, layer, generation)
+         VALUES (?, ?, 'strdup', 0, 20, 'unresolved', 'baseline', 1)`,
+      ).run(runId, sourceId);
+      db.prepare(
+        `INSERT INTO type_refs
+           (file_id, symbol_id, type_name, type_name_bare, ref_kind, ref_line, ref_character, resolution_method, layer, generation)
+         VALUES (?, ?, 'FILE', 'FILE', 'other', 0, 9, 'unresolved', 'baseline', 1)`,
+      ).run(sourceId, runId);
+      addSuccessfulRun(db);
+
+      const report = validateIndex(db, { rootDir: '/repo' });
+      expect(report.ok).toBe(true);
+      expect(report.status).toBe('healthy');
+      expect(report.unresolvedInternal.total).toBe(0);
+      expect(report.warnings.map((w) => w.code)).not.toContain('UNRESOLVED_INTERNAL_REFS');
+    } finally {
+      db.close();
+    }
+  });
+
+  it('still flags unresolved internal type refs when an exact-case type symbol exists or for case-insensitive languages', () => {
+    const db = openDb(':memory:');
+    try {
+      const cFileId = db.prepare(
+        `INSERT INTO files (path, branch, language, size_bytes, last_hash, source, layer, generation)
+         VALUES ('/repo/src/lib.c', 'main', 'c', 64, 'h1', 'typedef struct Foo Foo;\nvoid use(Foo* x);\n', 'baseline', 1)`,
+      ).run().lastInsertRowid as number;
+      const sqlFileId = db.prepare(
+        `INSERT INTO files (path, branch, language, size_bytes, last_hash, source, layer, generation)
+         VALUES ('/repo/sql/query.sql', 'main', 'sql', 64, 'h2', 'CREATE FUNCTION Calc() AS SELECT calc();\n', 'baseline', 1)`,
+      ).run().lastInsertRowid as number;
+
+      const insertSym = db.prepare(
+        `INSERT INTO symbols (file_id, name, kind, start_line, end_line, layer, generation)
+         VALUES (?, ?, ?, ?, ?, 'baseline', 1)`,
+      );
+      insertSym.run(cFileId, 'Foo', 'typedef', 0, 0);
+      const useId = insertSym.run(cFileId, 'use', 'function', 1, 1).lastInsertRowid as number;
+      const calcId = insertSym.run(sqlFileId, 'Calc', 'function', 0, 0).lastInsertRowid as number;
+
+      db.prepare(
+        `INSERT INTO type_refs
+           (file_id, symbol_id, type_name, type_name_bare, ref_kind, ref_line, ref_character, resolution_method, layer, generation)
+         VALUES (?, ?, 'Foo', 'Foo', 'other', 1, 9, 'unresolved', 'baseline', 1)`,
+      ).run(cFileId, useId);
+      db.prepare(
+        `INSERT INTO symbol_refs
+           (caller_id, file_id, callee_name, call_line, call_character, resolution_method, layer, generation)
+         VALUES (?, ?, 'calc', 0, 33, 'unresolved', 'baseline', 1)`,
+      ).run(calcId, sqlFileId);
+      addSuccessfulRun(db);
+
+      const report = validateIndex(db, { rootDir: '/repo' });
+      expect(report.unresolvedInternal.total).toBe(2);
+      expect(report.unresolvedInternal.samples).toEqual(expect.arrayContaining([
+        expect.objectContaining({ entity: 'type', target: 'Foo', reason: 'indexed-symbol-name' }),
+        expect.objectContaining({ entity: 'call', target: 'calc', reason: 'indexed-symbol-name' }),
+      ]));
+    } finally {
+      db.close();
+    }
+  });
+
   it('validates start, end, and selection characters against UTF-16 line lengths and span containment', () => {
     const db = openDb(':memory:');
     try {
@@ -681,8 +766,9 @@ describe('validateIndex', () => {
     expect(direct.databaseSchema.status).toBe('outdated');
     expect(direct.errors).toContainEqual(expect.objectContaining({
       code: 'SCHEMA_OUTDATED',
-      guidance: expect.stringContaining('lore migrate'),
+      guidance: 'Rebuild the index into a new database with `lore index --root <dir> --db <path>`.',
     }));
+    expect(direct.errors[0]?.guidance).not.toContain('lore migrate');
 
     let output = '';
     vi.spyOn(process.stdout, 'write').mockImplementation(((chunk: string | Uint8Array) => {
@@ -691,12 +777,9 @@ describe('validateIndex', () => {
     }) as typeof process.stdout.write);
     const cli = await runDoctorCommand(['doctor', '--db', dbPath, '--json'], getLogger());
     expect(cli.errors[0]?.code).toBe('SCHEMA_OUTDATED');
-    expect(JSON.parse(output).errors[0].guidance).toContain('lore migrate');
+    expect(JSON.parse(output).errors[0].guidance).toContain('lore index --root <dir> --db <path>');
+    expect(JSON.parse(output).errors[0].guidance).not.toContain('lore migrate');
     expect(fs.readFileSync(dbPath)).toEqual(before);
-
-    const migrated = await runMigrateCommand(['migrate', '--db', dbPath, '--json'], getLogger());
-    expect(migrated.status).toBe('current');
-    expect(validateIndex(dbPath, { rootDir: '/repo' }).databaseSchema.status).toBe('current');
   });
 
   it('rejects a newer schema read-only without suggesting a downgrade migration', () => {

@@ -7,18 +7,19 @@ import {
   type CliSubcommand,
 } from '../src/cli/args.js';
 import { buildToolModules } from '../src/server/tool-registry.js';
-import {
-  CURRENT_LORE_SCHEMA_VERSION,
-  LORE_SCHEMA_MIGRATION_VERSIONS,
-} from '../src/db/schema.js';
+import { CURRENT_LORE_SCHEMA_VERSION } from '../src/db/schema-info.js';
 
 const rootDir = fileURLToPath(new URL('../', import.meta.url));
 const readmePath = resolve(rootDir, 'README.md');
+const claudePath = resolve(rootDir, 'CLAUDE.md');
 const architecturePath = resolve(rootDir, 'docs/architecture.md');
 const executionTrustPath = resolve(rootDir, 'docs/execution-trust.md');
+const fixturesDocPath = resolve(rootDir, 'tests/FIXTURES.md');
 const readme = readFileSync(readmePath, 'utf8');
+const claude = readFileSync(claudePath, 'utf8');
 const architecture = readFileSync(architecturePath, 'utf8');
 const executionTrust = readFileSync(executionTrustPath, 'utf8');
+const fixturesDoc = readFileSync(fixturesDocPath, 'utf8');
 
 const CLI_COMMANDS: ReadonlyArray<{
   command: CliSubcommand;
@@ -29,7 +30,6 @@ const CLI_COMMANDS: ReadonlyArray<{
   { command: 'mcp', requiredArgs: ['--db', '/tmp/lore.db'] },
   { command: 'doctor', requiredArgs: ['--db', '/tmp/lore.db'] },
   { command: 'validate', requiredArgs: ['--db', '/tmp/lore.db'] },
-  { command: 'migrate', requiredArgs: ['--db', '/tmp/lore.db'] },
   { command: 'hooks', requiredArgs: ['--root', '/repo', '--db', '/tmp/lore.db'] },
   { command: 'analyze', requiredArgs: ['--db', '/tmp/lore.db'] },
   { command: 'install-scip', requiredArgs: [] },
@@ -53,6 +53,7 @@ const IMPORTANT_OPTIONS: ReadonlyArray<{
   { command: 'index', option: '--no-lsp' },
   { command: 'index', option: '--scip' },
   { command: 'index', option: '--scip-scope-language', value: 'c' },
+  { command: 'index', option: '--scip-scope-unit', value: 'services/api' },
   { command: 'index', option: '--scip-scope-include', value: 'lib/**/*.{c,h}' },
   { command: 'index', option: '--scip-scope-exclude', value: '**/generated/**' },
   { command: 'index', option: '--no-scip' },
@@ -65,8 +66,6 @@ const IMPORTANT_OPTIONS: ReadonlyArray<{
   { command: 'index', option: '--allow-external-build-root', value: '/trusted/build' },
   { command: 'index', option: '--validation-profile', value: 'strict' },
   { command: 'index', option: '--required', value: 'src/core/**' },
-  { command: 'index', option: '--index-deps' },
-  { command: 'index', option: '--max-workers', value: '2' },
   { command: 'refresh', option: '--watch' },
   { command: 'refresh', option: '--poll' },
   { command: 'refresh', option: '--embeddings' },
@@ -74,7 +73,6 @@ const IMPORTANT_OPTIONS: ReadonlyArray<{
   { command: 'refresh', option: '--embedding-model', value: 'model' },
   { command: 'refresh', option: '--history-depth', value: '100' },
   { command: 'refresh', option: '--history-all' },
-  { command: 'refresh', option: '--index-deps' },
   { command: 'hooks', option: '--history' },
   { command: 'hooks', option: '--history-depth', value: '100' },
   { command: 'hooks', option: '--history-all' },
@@ -85,12 +83,14 @@ const IMPORTANT_OPTIONS: ReadonlyArray<{
   { command: 'analyze', option: '--mode', value: 'summary' },
   { command: 'analyze', option: '--edge-kinds', value: 'both' },
   { command: 'install-scip', option: '--list' },
-  { command: 'migrate', option: '--json' },
+  { command: 'mcp', option: '--http' },
+  { command: 'mcp', option: '--port', value: '4321' },
   { command: 'index', option: '--log-level', value: 'info' },
   { command: 'index', option: '--log-file', value: '/tmp/lore.log' },
 ];
 
 const MCP_TOOL_NAMES = [
+  'lore_architecture',
   'lore_lookup',
   'lore_graph',
   'lore_search',
@@ -102,6 +102,7 @@ const MCP_TOOL_NAMES = [
   'lore_cohesion',
   'lore_structure',
   'lore_dependents',
+  'lore_metrics',
 ] as const;
 
 describe('documentation contracts', () => {
@@ -129,8 +130,10 @@ describe('documentation contracts', () => {
 
   it.each([
     ['README.md', readmePath, readme],
+    ['CLAUDE.md', claudePath, claude],
     ['docs/architecture.md', architecturePath, architecture],
     ['docs/execution-trust.md', executionTrustPath, executionTrust],
+    ['tests/FIXTURES.md', fixturesDocPath, fixturesDoc],
   ])('keeps every local Markdown link in %s valid', (_name, documentPath, content) => {
     const targets = [...content.matchAll(/\[[^\]]*\]\(([^)]+)\)/gu)]
       .map((match) => match[1]!)
@@ -140,6 +143,10 @@ describe('documentation contracts', () => {
       const pathOnly = decodeURIComponent(target.split('#', 1)[0]!);
       expect(existsSync(resolve(dirname(documentPath), pathOnly)), target).toBe(true);
     }
+  });
+
+  it('keeps README free of version-specific upgrade or release-history sections', () => {
+    expect(readme).not.toMatch(/^##\s+Upgrading to\s+/imu);
   });
 
   it.each(CLI_COMMANDS)('documents the accepted $command command', ({ command, requiredArgs }) => {
@@ -156,8 +163,8 @@ describe('documentation contracts', () => {
     },
   );
 
-  it('keeps the README and architecture aligned with the production MCP registry', async () => {
-    const registered = (await buildToolModules()).map((module) => module.def.name);
+  it('keeps the README and architecture aligned with the production MCP registry', () => {
+    const registered = buildToolModules().map((module) => module.def.name);
 
     expect(registered).toHaveLength(MCP_TOOL_NAMES.length);
     expect(new Set(registered)).toEqual(new Set(MCP_TOOL_NAMES));
@@ -165,38 +172,54 @@ describe('documentation contracts', () => {
       expect(readme).toContain(`| \`${name}\` |`);
       expect(architecture).toContain(`| \`${name}\` |`);
     }
-    expect(registered).not.toContain('lore_metrics');
   });
 
-  it('documents the current schema markers and complete migration chain', () => {
-    expect(CURRENT_LORE_SCHEMA_VERSION).toBe(3);
-    expect(LORE_SCHEMA_MIGRATION_VERSIONS).toEqual([1, 2, 3]);
+  it('documents the current schema markers', () => {
+    expect(CURRENT_LORE_SCHEMA_VERSION).toBe(1);
     for (const content of [readme, architecture]) {
-      expect(content).toContain('schema v3');
+      expect(content).toContain('schema v1');
       expect(content).toContain('`lore_meta.schema_version`');
       expect(content).toContain('`user_version`');
-      expect(content).toContain('[1, 2, 3]');
       expect(content).toMatch(/both[\s\S]{0,60}present[\s\S]{0,30}agree/iu);
     }
   });
 
-  it('keeps key MCP input and limitation docs aligned with tool definitions', async () => {
-    const modules = await buildToolModules();
+  it('keeps key MCP input and limitation docs aligned with tool definitions', () => {
+    const modules = buildToolModules();
     const definitions = new Map(modules.map((module) => [module.def.name, module.def]));
     const snippet = definitions.get('lore_snippet')!;
     const lookup = definitions.get('lore_lookup')!;
     const dependents = definitions.get('lore_dependents')!;
     const diff = definitions.get('lore_diff')!;
+    const architectureTool = definitions.get('lore_architecture')!;
 
-    expect(snippet.inputSchema.required).toEqual(['path']);
-    expect(Object.keys(lookup.inputSchema.properties)).toEqual(expect.arrayContaining([
-      'mode', 'symbol_kind', 'path_prefix', 'language',
+    expect(snippet.inputSchema).toHaveProperty('path');
+    expect(snippet.inputSchema).toHaveProperty('symbol_id');
+    expect(Object.keys(lookup.inputSchema)).toEqual(expect.arrayContaining([
+      'mode', 'symbol_kind', 'path_prefix', 'language', 'unit',
+    ]));
+    expect(Object.keys(architectureTool.inputSchema)).toEqual(expect.arrayContaining([
+      'language', 'unit',
     ]));
     expect(dependents.description).toMatch(/type references are direct/iu);
     expect(diff.description).toContain('is_exported = 1');
-    expect(readme).toMatch(/required indexed path/iu);
+    expect(readme).toMatch(/indexed path \(repo-relative or absolute\) or `symbol_id`/iu);
     expect(readme).toMatch(/direct type references/iu);
-    expect(readme).toMatch(/do not currently populate that flag/iu);
+    expect(readme).toMatch(/exported_only: false/iu);
     expect(executionTrust).toMatch(/not a universal Git, network, or\s+filesystem-read sandbox/iu);
+  });
+
+  it('documents the package boundary and optional baseline LSP', () => {
+    expect(readme).toContain('@jafreck/lore/mcp');
+    expect(readme).toContain('@jafreck/lore/queries');
+    expect(readme).toContain('--no-lsp-supplementation');
+    expect(readme).toContain('overlay_symbol_less_files');
+    expect(architecture).toContain('src/queries');
+    expect(architecture).toContain('lsp.supplementation.enabled');
+    expect(architecture).toContain('IndexRun');
+    expect(architecture).toContain('IndexWriter');
+    expect(architecture).toContain('GraphStore');
+    expect(architecture).toContain('sole stage state contract');
+    expect(executionTrust).toContain('@jafreck/lore/mcp');
   });
 });

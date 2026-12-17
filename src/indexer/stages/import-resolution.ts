@@ -12,6 +12,9 @@ import {
   type PipelineStage,
 } from '../pipeline.js';
 import { ImportResolver } from '../../resolution/resolver.js';
+import type { ProjectUnit } from '../../discovery/units.js';
+import { IndexWriter } from '../fact-writer.js';
+import { getIndexRun } from '../run-state.js';
 import { realpathSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import {
@@ -19,6 +22,13 @@ import {
   discoverCompilationDatabase,
   type CompilationIncludePaths,
 } from '../../scip/compdb.js';
+import {
+  addDirectoryConsensus,
+  createDirectoryConsensusNode,
+  lookupDirectoryConsensus,
+  portablePathComponents,
+  type DirectoryConsensusNode,
+} from '../../path-trie.js';
 
 const SOURCE_BATCH_SIZE = 128;
 const IMPORT_BATCH_SIZE = 512;
@@ -119,13 +129,7 @@ interface SuffixNode {
 
 interface CandidateBucket {
   ids: number[];
-  directoryIndex?: CandidateDirectoryNode;
-}
-
-interface CandidateDirectoryNode {
-  children: Map<string, CandidateDirectoryNode>;
-  candidateCount: number;
-  soleCandidateId: number | null;
+  directoryIndex?: DirectoryConsensusNode<number>;
 }
 
 export interface IncludeFallbackMatch {
@@ -153,7 +157,7 @@ export class IncludePathIndex {
   private nodes = 1;
 
   add(id: number, filePath: string): void {
-    const components = portableComponents(filePath);
+    const components = portablePathComponents(filePath);
     const name = components.at(-1);
     if (!name || this.candidates.has(id)) return;
 
@@ -180,7 +184,7 @@ export class IncludePathIndex {
   }
 
   resolve(fromFile: string, includeName: string): IncludeFallbackMatch | null {
-    const components = portableComponents(includeName);
+    const components = portablePathComponents(includeName);
     if (components.length === 0 || components.includes('..')) return null;
 
     const isSuffix = components.length > 1;
@@ -220,23 +224,19 @@ export class IncludePathIndex {
     if (bucket.ids.length === 1) return this.candidates.get(bucket.ids[0]!) ?? null;
 
     if (!bucket.directoryIndex) {
-      const root = createCandidateDirectoryNode();
+      const root = createDirectoryConsensusNode<number>();
       for (const id of bucket.ids) {
         const candidate = this.candidates.get(id);
-        if (candidate) addDirectoryCandidate(root, candidate.directorySegments, id);
+        if (candidate) addDirectoryConsensus(root, candidate.directorySegments, id);
       }
       bucket.directoryIndex = root;
     }
 
-    let node = bucket.directoryIndex;
-    for (const segment of portableComponents(dirname(fromFile))) {
-      const child = node.children.get(segment);
-      if (!child) break;
-      node = child;
-    }
-    return node.candidateCount === 1 && node.soleCandidateId !== null
-      ? (this.candidates.get(node.soleCandidateId) ?? null)
-      : null;
+    const soleId = lookupDirectoryConsensus(
+      bucket.directoryIndex,
+      portablePathComponents(dirname(fromFile)),
+    );
+    return soleId !== null ? (this.candidates.get(soleId) ?? null) : null;
   }
 }
 
@@ -249,41 +249,6 @@ function appendCandidate(index: Map<string, CandidateBucket>, key: string, id: n
   else index.set(key, { ids: [id] });
 }
 
-function createCandidateDirectoryNode(): CandidateDirectoryNode {
-  return {
-    children: new Map(),
-    candidateCount: 0,
-    soleCandidateId: null,
-  };
-}
-
-function addDirectoryCandidate(
-  root: CandidateDirectoryNode,
-  segments: readonly string[],
-  id: number,
-): void {
-  let node = root;
-  recordDirectoryCandidate(node, id);
-  for (const segment of segments) {
-    let child = node.children.get(segment);
-    if (!child) {
-      child = createCandidateDirectoryNode();
-      node.children.set(segment, child);
-    }
-    node = child;
-    recordDirectoryCandidate(node, id);
-  }
-}
-
-function recordDirectoryCandidate(node: CandidateDirectoryNode, id: number): void {
-  node.candidateCount++;
-  node.soleCandidateId = node.candidateCount === 1 ? id : null;
-}
-
-function portableComponents(filePath: string): string[] {
-  return filePath.replace(/\\/gu, '/').split('/').filter(component => component && component !== '.');
-}
-
 // ─── Stage ────────────────────────────────────────────────────────────────────
 
 /**
@@ -294,7 +259,8 @@ export class ImportResolutionStage implements PipelineStage {
   readonly name = 'import-resolution';
 
   async execute(context: PipelineContext, _mode: 'build' | 'update'): Promise<void> {
-    const { db, branch, walkerConfig } = context;
+    const { db, walkerConfig } = context;
+    const branch = context.run.branch;
     const rootDir = walkerConfig.rootDir;
     const resolver = new ImportResolver();
 
@@ -319,9 +285,7 @@ export class ImportResolutionStage implements PipelineStage {
        FROM effective_file_imports
        WHERE file_id IN (${idPlaceholders})`,
     );
-    const insertImport = db.prepare(
-      'INSERT INTO file_imports (file_id, raw_import, layer, generation) VALUES (?, ?, ?, ?)',
-    );
+    const writer = new IndexWriter(db, context.run.kind, context.run.generation);
     const insertIncludes = db.transaction((sourceFiles: readonly CSourceRow[]) => {
       const ids = sourceFiles.map(file => file.id);
       const paddedIds = padParameters(ids, SOURCE_BATCH_SIZE, -1);
@@ -334,7 +298,7 @@ export class ImportResolutionStage implements PipelineStage {
         for (const rawImport of extractCIncludes(file.source)) {
           const key = `${file.id}\0${rawImport}`;
           if (existingImports.has(key)) continue;
-          insertImport.run(file.id, rawImport, context.layer, context.generation);
+          writer.import(file.id, { raw: rawImport });
           existingImports.add(key);
           inserted++;
         }
@@ -346,7 +310,7 @@ export class ImportResolutionStage implements PipelineStage {
     // include directives from stored source snapshots before resolution. Blob
     // reads are bounded and overlay runs query only files in the current run.
     let includesExtracted = 0;
-    if (context.layer === 'overlay') {
+    if (context.run.kind === 'overlay') {
       const overlayPaths = scopedPaths(context);
       for (let offset = 0; offset < overlayPaths.length; offset += PATH_SCOPE_BATCH_SIZE) {
         throwIfPipelineCancelled(context);
@@ -387,28 +351,59 @@ export class ImportResolutionStage implements PipelineStage {
       if ((++indexedPathCount & 1023) === 0) throwIfPipelineCancelled(context);
     }
 
+    const indexedFileSet = new Set(fileIdByPath.keys());
+
     let compdbLogged = false;
-    const compilationPathsBySource = new Map<string, readonly string[] | null>();
+    const compilationPathsBySource = new WeakMap<CompilationIncludePaths, Map<string, readonly string[] | null>>();
     const canonicalPathCache = new Map<string, string | null>();
-    const getCompilationIncludePaths = (): CompilationIncludePaths | null => {
-      const discovery = context.compilationDatabase
-        ?? (context.compilationDatabase = discoverCompilationDatabase(rootDir, undefined, {
+    const lookupUnit = (filePath: string): ProjectUnit | undefined => {
+      const fileToUnit = getIndexRun(context).scope.units?.fileToUnit;
+      if (!fileToUnit) return undefined;
+      const direct = fileToUnit.get(filePath);
+      if (direct) return direct;
+      const canonical = canonicalPath(filePath, canonicalPathCache);
+      return canonical ? fileToUnit.get(canonical) : undefined;
+    };
+    const getCompilationIncludePathsForUnit = (unit?: ProjectUnit): CompilationIncludePaths[] => {
+      if (!context.compilationDatabasesByUnit) {
+        const discovery = discoverCompilationDatabase(rootDir, undefined, {
           approvedExternalRoots: context.approvedExternalBuildRoots
             ?? context.scip?.allowedCwdRoots
             ?? [],
           responseFileLimits: context.responseFileLimits,
-        }));
+        });
+        context.compilationDatabasesByUnit = new Map([['c-family:.', discovery]]);
+      }
       if (!compdbLogged) {
-        for (const candidate of discovery.candidates) {
-          if (candidate.path === discovery.database?.path) continue;
-          context.log.indexing('compdb: import resolution ignored unusable candidate', {
-            path: candidate.path,
-            ...candidate.validation,
-          });
+        for (const discovery of context.compilationDatabasesByUnit.values()) {
+          for (const candidate of discovery.candidates) {
+            if (candidate.path === discovery.database?.path) continue;
+            context.log.indexing('compdb: import resolution ignored unusable candidate', {
+              path: candidate.path,
+              ...candidate.validation,
+            });
+          }
         }
         compdbLogged = true;
       }
-      return discovery.database?.includePaths ?? null;
+
+      const ordered: CompilationIncludePaths[] = [];
+      const seen = new Set<CompilationIncludePaths>();
+      const pushIfPresent = (includePaths: CompilationIncludePaths | undefined): void => {
+        if (includePaths && !seen.has(includePaths)) {
+          seen.add(includePaths);
+          ordered.push(includePaths);
+        }
+      };
+
+      if (unit) {
+        pushIfPresent(context.compilationDatabasesByUnit.get(unit.id)?.database?.includePaths);
+      }
+      pushIfPresent(context.compilationDatabasesByUnit.get('c-family:.')?.database?.includePaths);
+      for (const discovery of context.compilationDatabasesByUnit.values()) {
+        pushIfPresent(discovery.database?.includePaths);
+      }
+      return ordered;
     };
 
     const updateResolved = db.prepare(
@@ -427,11 +422,17 @@ export class ImportResolutionStage implements PipelineStage {
     let heuristicResolved = 0;
     const processImports = db.transaction((rows: readonly UnresolvedImportRow[]) => {
       for (const row of rows) {
+        const unit = lookupUnit(row.path);
         const resolved = resolver.resolve(
           { source: row.raw_import, importedNames: [] },
           row.path,
           rootDir,
           row.language,
+          {
+            unit,
+            allUnits: getIndexRun(context).scope.units?.units,
+            indexedFiles: indexedFileSet,
+          },
         );
 
         if (resolved.resolvedPath) {
@@ -448,15 +449,23 @@ export class ImportResolutionStage implements PipelineStage {
         } else if (row.language === 'c' || row.language === 'cpp') {
           // Build-system include paths are not represented in the source text.
           const includeName = row.raw_import.replace(/^<|>$/g, '').replace(/\\/g, '/');
-          const compilationIncludePaths = getCompilationIncludePaths();
-          const compileResolved = compilationIncludePaths && resolveFromCompilationIncludes(
-            row.path,
-            includeName,
-            compilationIncludePaths,
-            fileIdByPath,
-            compilationPathsBySource,
-            canonicalPathCache,
-          );
+          let compileResolved: { id: number; path: string } | null = null;
+          for (const compilationIncludePaths of getCompilationIncludePathsForUnit(unit)) {
+            let pathsBySource = compilationPathsBySource.get(compilationIncludePaths);
+            if (!pathsBySource) {
+              pathsBySource = new Map();
+              compilationPathsBySource.set(compilationIncludePaths, pathsBySource);
+            }
+            compileResolved = resolveFromCompilationIncludes(
+              row.path,
+              includeName,
+              compilationIncludePaths,
+              fileIdByPath,
+              pathsBySource,
+              canonicalPathCache,
+            );
+            if (compileResolved) break;
+          }
           if (compileResolved) {
             updateResolved.run(compileResolved.id, 'compilation_database', row.id);
             internalResolved++;
@@ -474,8 +483,8 @@ export class ImportResolutionStage implements PipelineStage {
             insertExternalDep.run(
               row.file_id,
               resolved.externalName,
-              context.layer,
-              context.generation,
+              context.run.kind,
+              context.run.generation,
             );
             markExternal.run(row.id);
             externalResolved++;
@@ -484,8 +493,8 @@ export class ImportResolutionStage implements PipelineStage {
           insertExternalDep.run(
             row.file_id,
             resolved.externalName,
-            context.layer,
-            context.generation,
+            context.run.kind,
+            context.run.generation,
           );
           markExternal.run(row.id);
           externalResolved++;
@@ -506,7 +515,7 @@ export class ImportResolutionStage implements PipelineStage {
       `${unresolvedSelect} AND fi.id > ? ORDER BY fi.id LIMIT ?`,
     );
     let totalUnresolved = 0;
-    if (context.layer === 'overlay') {
+    if (context.run.kind === 'overlay') {
       let afterId = 0;
       for (;;) {
         throwIfPipelineCancelled(context);
@@ -576,7 +585,7 @@ interface UnresolvedImportRow {
 }
 
 function scopedPaths(context: PipelineContext): string[] {
-  return [...new Set(context.files.map(file => file.path))].sort();
+  return [...new Set(context.run.scope.files.map(file => file.path))].sort();
 }
 
 function padParameters<T>(values: readonly T[], size: number, padding: T): T[] {

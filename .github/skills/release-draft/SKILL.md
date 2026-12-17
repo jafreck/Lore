@@ -40,9 +40,9 @@ When the user asks to draft, prepare, cut, or publish a release:
 
 3. **Refresh documentation from the release delta**
    - Review the changes since the last release and update any docs that no longer match reality.
-   - Check at least `README.md` and `docs/architecture.md`, plus any other documentation affected by the changed behavior.
-   - Do not treat docs as optional for a release PR.
-   - The release PR should include doc refreshes when the delta changes behavior, APIs, workflows, architecture, or supported capabilities.
+   - Check `README.md`, `docs/architecture.md`, `docs/execution-trust.md`, `CLAUDE.md`, `tests/FIXTURES.md`, `.github/skills/`, and `tests/documentation-contract.test.ts`.
+   - Keep repository docs as a current-state snapshot without adding version upgrade notes or development history; release notes belong in the GitHub release body.
+   - Do not treat docs as optional for a release PR when the delta changes behavior, APIs, workflows, architecture, or supported capabilities.
 
 4. **Create a release branch**
    - Create a branch for the release work, for example `release/vX.Y.Z`.
@@ -54,8 +54,7 @@ When the user asks to draft, prepare, cut, or publish a release:
    - Verify both files match before opening the PR.
 
 6. **Validate the release branch**
-   - Run the project's relevant verification steps after the docs and version updates.
-   - Prefer at least the normal build and test flow used by the repo.
+   - Switch to Node.js 22 (`nvm use 22`) and run `npm run build`, `npm run typecheck`, and `npm test` (plus `LORE_RUN_LSP_SMOKE=1 npm run test:lsp-smoke` if LSP behavior changed).
    - If validation fails, fix the issue or stop and report the blocker before opening the PR.
 
 7. **Prepare a clear release summary**
@@ -115,5 +114,5 @@ The GitHub release changelog should:
 - "draft a release"
 - "cut the next Lore release"
 - "prepare an npm release"
-- "bump Lore to 0.3.3 and publish it"
+- "bump Lore to X.Y.Z and publish it"
 - "make a release PR and ship it"

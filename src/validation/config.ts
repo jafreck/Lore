@@ -1,8 +1,8 @@
 /** Configuration and profile resolution for index-health validation. */
 
-import { existsSync, readFileSync } from 'node:fs';
-import { isAbsolute, join } from 'node:path';
+import { isAbsolute } from 'node:path';
 import { z } from 'zod';
+import { parseLoreConfigSection, type RawLoreConfig } from '../config/lore-config.js';
 import { RESOLUTION_METHODS, RESOLVED_METHODS, type ResolutionMethod } from '../resolution/resolution-method.js';
 
 export const VALIDATION_PROFILES = ['standard', 'strict', 'migration-grade'] as const;
@@ -54,6 +54,8 @@ export interface IndexValidationPolicy {
   requireValidSpans?: boolean;
   requireIndexerSuccess?: boolean;
   requireProvenance?: boolean;
+  /** Require executed C/C++ SCIP compiler diagnostics (rejecting precomputed-only or unverified native baselines). */
+  requireExecutedCompilerDiagnostics?: boolean;
   failOnWarnings?: boolean;
   maxBaselineAgeSeconds?: number;
   maxDirtyFiles?: number;
@@ -70,6 +72,7 @@ export interface ResolvedIndexValidationPolicy extends IndexValidationPolicy {
   requireValidSpans: boolean;
   requireIndexerSuccess: boolean;
   requireProvenance: boolean;
+  requireExecutedCompilerDiagnostics: boolean;
   failOnWarnings: boolean;
 }
 
@@ -117,6 +120,7 @@ const ValidationSchema = z.object({
   requireValidSpans: z.boolean().optional(),
   requireIndexerSuccess: z.boolean().optional(),
   requireProvenance: z.boolean().optional(),
+  requireExecutedCompilerDiagnostics: z.boolean().optional(),
   failOnWarnings: z.boolean().optional(),
   maxBaselineAgeSeconds: CountSchema.optional(),
   maxDirtyFiles: CountSchema.optional(),
@@ -125,30 +129,9 @@ const ValidationSchema = z.object({
 /** Load the optional `validation` section from a repository `.lore.config`. */
 export function loadValidationPolicyFromLoreConfig(
   rootDir: string,
+  rawConfig?: RawLoreConfig | null,
 ): IndexValidationPolicy | undefined {
-  const configPath = join(rootDir, '.lore.config');
-  if (!existsSync(configPath)) return undefined;
-
-  let parsedConfig: unknown;
-  try {
-    parsedConfig = JSON.parse(readFileSync(configPath, 'utf8')) as unknown;
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    throw new Error(`Invalid .lore.config: ${message}`);
-  }
-  if (!isRecord(parsedConfig)) {
-    throw new Error('Invalid .lore.config: root must be a JSON object');
-  }
-  if (!Object.prototype.hasOwnProperty.call(parsedConfig, 'validation')) return undefined;
-
-  const parsed = ValidationSchema.safeParse(parsedConfig.validation);
-  if (!parsed.success) {
-    const issue = parsed.error.issues[0];
-    throw new Error(
-      `Invalid .lore.config validation settings: ${issue?.path.join('.') ?? 'validation'} ${issue?.message ?? 'invalid value'}`,
-    );
-  }
-  return parsed.data;
+  return parseLoreConfigSection(rootDir, 'validation', ValidationSchema, rawConfig);
 }
 
 /**
@@ -205,6 +188,10 @@ export function resolveIndexValidationPolicy(
       explicit.requireProvenance
       ?? configured.requireProvenance
       ?? migrationGrade,
+    requireExecutedCompilerDiagnostics:
+      explicit.requireExecutedCompilerDiagnostics
+      ?? configured.requireExecutedCompilerDiagnostics
+      ?? false,
     failOnWarnings:
       explicit.failOnWarnings
       ?? configured.failOnWarnings
@@ -230,8 +217,4 @@ export function parseValidationProfile(value: string | undefined): ValidationPro
   throw new Error(
     `unknown validation profile "${value}"; expected ${VALIDATION_PROFILES.join(', ')}`,
   );
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }

@@ -161,22 +161,22 @@ describe('registered graph-facing tools use effective overlay state', () => {
     db.close();
   });
 
-  it('serves replacement call, import, inheritance, and type targets', () => {
-    expect(graph(db, { kind: 'call', source_id: 20 }).edges)
+  it('serves replacement call, import, inheritance, and type targets', async () => {
+    expect((await graph(db, { kind: 'call', source_id: 20 })).edges)
       .toEqual(expect.arrayContaining([expect.objectContaining({ target_id: 101, target_name: 'targetFn' })]));
-    expect(graph(db, { kind: 'import', source_id: 2 }).edges)
+    expect((await graph(db, { kind: 'import', source_id: 2 })).edges)
       .toEqual([expect.objectContaining({ target_id: 11, target_name: TARGET_PATH })]);
-    expect(graph(db, { kind: 'inheritance', source_id: 21 }).edges)
+    expect((await graph(db, { kind: 'inheritance', source_id: 21 })).edges)
       .toEqual([expect.objectContaining({ target_id: 102, target_name: 'Base' })]);
-    expect(graph(db, { kind: 'type_dependency', source_id: 20 }).edges)
+    expect((await graph(db, { kind: 'type_dependency', source_id: 20 })).edges)
       .toEqual([expect.objectContaining({ target_id: 103, target_name: 'Model' })]);
-    expect(graph(db, { kind: 'call', source_id: 40 }).edges)
+    expect((await graph(db, { kind: 'call', source_id: 40 })).edges)
       .toEqual(expect.arrayContaining([expect.objectContaining({ target_id: 101 })]));
-    expect(graph(db, { kind: 'import', source_id: 4 }).edges)
+    expect((await graph(db, { kind: 'import', source_id: 4 })).edges)
       .toEqual([expect.objectContaining({ target_id: 11 })]);
-    expect(graph(db, { kind: 'inheritance', source_id: 41 }).edges)
+    expect((await graph(db, { kind: 'inheritance', source_id: 41 })).edges)
       .toEqual([expect.objectContaining({ target_id: 102 })]);
-    expect(graph(db, { kind: 'type_dependency', source_id: 40 }).edges)
+    expect((await graph(db, { kind: 'type_dependency', source_id: 40 })).edges)
       .toEqual([expect.objectContaining({ target_id: 103 })]);
     expect(danglingEffectiveTargetCounts(db)).toEqual({
       calls: 0,
@@ -207,7 +207,7 @@ describe('registered graph-facing tools use effective overlay state', () => {
     expect(structure(db, { analysis: 'cycles', depth: 2 }).cycles).toEqual([]);
   });
 
-  it('invalidates all targets and excludes deleted effective files', () => {
+  it('invalidates all targets and excludes deleted effective files', async () => {
     db.prepare('DELETE FROM files WHERE id = 11').run();
     reconcileEffectiveTargets(db, 'main');
     resolveSymbolEdges(db, { overlayOnly: true, branch: 'main' });
@@ -231,13 +231,13 @@ describe('registered graph-facing tools use effective overlay state', () => {
       imports: 0,
     });
 
-    expect(graph(db, { kind: 'call', source_id: 20 }).edges)
+    expect((await graph(db, { kind: 'call', source_id: 20 })).edges)
       .toEqual([expect.objectContaining({ target_id: null, target_name: 'targetFn' })]);
-    expect(graph(db, { kind: 'import', source_id: 2 }).edges)
+    expect((await graph(db, { kind: 'import', source_id: 2 })).edges)
       .toEqual([expect.objectContaining({ target_id: null })]);
-    expect(graph(db, { kind: 'inheritance', source_id: 21 }).edges)
+    expect((await graph(db, { kind: 'inheritance', source_id: 21 })).edges)
       .toEqual([expect.objectContaining({ target_id: null })]);
-    expect(graph(db, { kind: 'type_dependency', source_id: 20 }).edges)
+    expect((await graph(db, { kind: 'type_dependency', source_id: 20 })).edges)
       .toEqual([expect.objectContaining({ target_id: null })]);
     expect(() => dependents(db, { query: 'targetFn', kind: 'symbol' })).toThrow(/No symbol found/);
     expect(() => dependents(db, { query: TARGET_PATH, kind: 'file' })).toThrow(/No file found/);

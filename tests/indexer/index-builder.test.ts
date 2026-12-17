@@ -1,10 +1,12 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import Database from 'better-sqlite3';
 import { openDb } from '../../src/db/schema.js';
+import { getLoreMeta, LORE_META_GENERATION_PENDING } from '../../src/db/meta.js';
 import { IndexBuilder } from '../../src/indexer/index.js';
+import { runIndexPipeline } from '../../src/indexer/run-pipeline.js';
 import type { EmbeddingProvider } from '../../src/embeddings/embedder.js';
 import { IndexValidationError } from '../../src/validation/index-health.js';
 import { initLogger, LogLevel, resetLogger } from '../../src/logger.js';
@@ -334,55 +336,102 @@ describe('IndexBuilder', () => {
     }
   });
 
-  it('ingestSummary stores a symbol summary', async () => {
-    const srcDir = path.join(tmpDir, 'src');
-    fs.mkdirSync(srcDir);
-    fs.writeFileSync(path.join(srcDir, 'sum.ts'), `export function summarize(): void {}\n`);
-
-    try {
-      const { execFileSync } = await import('node:child_process');
-      execFileSync('git', ['init'], { cwd: tmpDir, stdio: 'ignore' });
-      execFileSync('git', ['add', '.'], { cwd: tmpDir, stdio: 'ignore' });
-      execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@test.com', 'commit', '-m', 'init'], { cwd: tmpDir, stdio: 'ignore' });
-    } catch {
-      // git not available
-    }
-
-    const builder = new IndexBuilder(dbPath, { rootDir: tmpDir }, undefined, {
+  it('clears pending generation and disposes owned embedder on pre-pipeline failure', async () => {
+    const configBuilder = new IndexBuilder(dbPath, { rootDir: tmpDir, branch: 'main' }, undefined, {
       lsp: false,
       scip: false,
       validation: false,
     });
+    const configuration = await configBuilder.resolveConfiguration();
 
-    await builder.build();
+    // 1. Non-existent rootDir fails realpathSync before opening or reserving a generation.
+    const missingRoot = path.join(tmpDir, 'does-not-exist');
+    const missingDbPath = path.join(tmpDir, 'never-created.db');
+    await expect(
+      runIndexPipeline({
+        dbPath: missingDbPath,
+        walkerConfig: { rootDir: missingRoot, branch: 'main' },
+        branch: 'main',
+        mode: { kind: 'build' },
+        configuration,
+        scipScope: undefined,
+        history: false,
+        responseFileLimits: undefined,
+        pipelineTimeoutMs: undefined,
+        runSignal: undefined,
+        writerLease: null,
+        resolveRunEmbedder: () => ({ provider: null, owned: false }),
+        onValidationReport: () => {},
+      }),
+    ).rejects.toThrow();
+    expect(fs.existsSync(missingDbPath)).toBe(false);
 
-    // Insert a first-party symbol row; source-only fallback intentionally does
-    // not manufacture symbols in the SCIP/LSP architecture.
-    const db = openDb(dbPath);
-    let symId: number;
+    // Via IndexBuilder.build(), the DB may exist from writer-lease acquisition,
+    // but no generation_pending or index_runs row is leaked.
+    const missingBuilderDbPath = path.join(tmpDir, 'missing-root-builder.db');
+    const missingBuilder = new IndexBuilder(
+      missingBuilderDbPath,
+      { rootDir: missingRoot, branch: 'main' },
+      undefined,
+      { lsp: false, scip: false, validation: false },
+    );
+    await expect(missingBuilder.build()).rejects.toThrow();
+    const missingChecked = openDb(missingBuilderDbPath);
     try {
-      const file = db.prepare('SELECT id FROM effective_files WHERE path = ?').get(
-        fs.realpathSync(path.join(srcDir, 'sum.ts')),
-      ) as { id: number };
-      const result = db.prepare(
-        `INSERT INTO symbols (file_id, name, kind, start_line, end_line, layer, generation)
-         VALUES (?, 'summarize', 'function', 0, 0, 'baseline', 1)`,
-      ).run(file.id) as { lastInsertRowid: number | bigint };
-      symId = Number(result.lastInsertRowid);
+      expect(getLoreMeta(missingChecked, LORE_META_GENERATION_PENDING)).toBeUndefined();
+      expect(missingChecked.prepare('SELECT COUNT(*) AS count FROM index_runs').get()).toEqual({ count: 0 });
     } finally {
-      db.close();
+      missingChecked.close();
     }
 
-    // Ingest a summary
-    await builder.ingestSummary(symId, 'This function summarizes stuff', 'gpt-4');
-
-    const db2 = openDb(dbPath);
+    // 2. Failure in beginIndexRun (after reserveBaselineGeneration) clears generation_pending
+    //    and disposes owned embedder cleanly.
+    const seeded = openDb(dbPath);
     try {
-      const summary = db2.prepare('SELECT summary, model FROM symbol_summaries WHERE symbol_id = ?').get(symId) as { summary: string; model: string };
-      expect(summary.summary).toBe('This function summarizes stuff');
-      expect(summary.model).toBe('gpt-4');
+      seeded.exec(`
+        CREATE TRIGGER fail_index_runs_insert
+        BEFORE INSERT ON index_runs
+        BEGIN
+          SELECT RAISE(ABORT, 'simulated beginIndexRun failure');
+        END;
+      `);
     } finally {
-      db2.close();
+      seeded.close();
+    }
+
+    const dispose = vi.fn(async () => {});
+    const ownedProvider: EmbeddingProvider = {
+      modelName: 'test-model',
+      dims: 4,
+      init: async () => {},
+      dispose,
+      embed: async () => [],
+    };
+
+    await expect(
+      runIndexPipeline({
+        dbPath,
+        walkerConfig: { rootDir: tmpDir, branch: 'main' },
+        branch: 'main',
+        mode: { kind: 'build' },
+        configuration,
+        scipScope: undefined,
+        history: false,
+        responseFileLimits: undefined,
+        pipelineTimeoutMs: undefined,
+        runSignal: undefined,
+        writerLease: null,
+        resolveRunEmbedder: () => ({ provider: ownedProvider, owned: true }),
+        onValidationReport: () => {},
+      }),
+    ).rejects.toThrow(/simulated beginIndexRun failure/u);
+
+    expect(dispose).toHaveBeenCalledOnce();
+    const inspected = openDb(dbPath);
+    try {
+      expect(getLoreMeta(inspected, LORE_META_GENERATION_PENDING)).toBeUndefined();
+    } finally {
+      inspected.close();
     }
   });
 });

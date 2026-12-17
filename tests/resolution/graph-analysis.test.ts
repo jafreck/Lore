@@ -2,6 +2,9 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { openDb } from '../../src/db/schema.js';
 import type { Database } from '../../src/db/schema.js';
 import {
+  computeNonOverlappingLines,
+  findStronglyConnectedComponents,
+  findUndirectedConnectedComponents,
   detectSymbolCycles,
   findConnectedComponents,
   clusterSymbols,
@@ -160,7 +163,7 @@ describe('findConnectedComponents', () => {
     const fid = insertFile(db, { path: 'a.ts' });
     const a = insertSymbol(db, { fileId: fid, name: 'a' });
     const b = insertSymbol(db, { fileId: fid, name: 'b' });
-    const c = insertSymbol(db, { fileId: fid, name: 'c' });
+    insertSymbol(db, { fileId: fid, name: 'c' });
 
     // a→b, c is isolated
     insertResolvedSymbolRef(db, { callerId: a, fileId: fid, calleeId: b, calleeName: 'b' });
@@ -174,9 +177,9 @@ describe('findConnectedComponents', () => {
   it('finds file-level connected components', () => {
     const f1 = insertFile(db, { path: 'a.ts' });
     const f2 = insertFile(db, { path: 'b.ts' });
-    const f3 = insertFile(db, { path: 'c.ts' });
+    insertFile(db, { path: 'c.ts' });
     insertFileImport(db, f1, './b', f2);
-    // f3 is isolated
+    // c.ts is isolated
 
     const comps = findConnectedComponents(db, { scope: 'file' });
     expect(comps).toHaveLength(1);
@@ -186,7 +189,7 @@ describe('findConnectedComponents', () => {
   it('filters by branch at file scope', () => {
     const f1 = insertFile(db, { path: 'a.ts', branch: 'main' });
     const f2 = insertFile(db, { path: 'b.ts', branch: 'main' });
-    const f3 = insertFile(db, { path: 'a.ts', branch: 'feature' });
+    insertFile(db, { path: 'a.ts', branch: 'feature' });
     insertFileImport(db, f1, './b', f2);
 
     const comps = findConnectedComponents(db, { scope: 'file', branch: 'main' });
@@ -215,9 +218,36 @@ describe('clusterSymbols', () => {
     const clusters = clusterSymbols(db);
     // Same-file symbols get merged into one cluster (step 2)
     expect(clusters.length).toBe(1);
+    expect(clusters[0]!.fileIds).toEqual([fid]);
     // Total lines should be the sum
     const totalLines = clusters.reduce((s, c) => s + c.totalLines, 0);
     expect(totalLines).toBe(21); // (10-1+1) + (30-20+1) = 10 + 11 = 21
+  });
+
+  it('keeps unconnected symbols in separate files in distinct clusters with populated fileIds', () => {
+    const fid1 = insertFile(db, { path: 'a.ts' });
+    const fid2 = insertFile(db, { path: 'b.ts' });
+    const a = insertSymbol(db, { fileId: fid1, name: 'fnA', startLine: 1, endLine: 40 });
+    const b = insertSymbol(db, { fileId: fid2, name: 'fnB', startLine: 1, endLine: 40 });
+
+    const clusters = clusterSymbols(db);
+    expect(clusters).toHaveLength(2);
+    const clusterA = clusters.find(c => c.symbolIds.includes(a));
+    const clusterB = clusters.find(c => c.symbolIds.includes(b));
+    expect(clusterA?.fileIds).toEqual([fid1]);
+    expect(clusterB?.fileIds).toEqual([fid2]);
+  });
+
+  it('populates fileIds when filtering by branch', () => {
+    const fidMain = insertFile(db, { path: 'a.ts', branch: 'main' });
+    const fidFeat = insertFile(db, { path: 'b.ts', branch: 'feature' });
+    const a = insertSymbol(db, { fileId: fidMain, name: 'mainFn', startLine: 1, endLine: 40 });
+    insertSymbol(db, { fileId: fidFeat, name: 'featFn', startLine: 1, endLine: 40 });
+
+    const clusters = clusterSymbols(db, { branch: 'main' });
+    expect(clusters).toHaveLength(1);
+    expect(clusters[0]!.symbolIds).toEqual([a]);
+    expect(clusters[0]!.fileIds).toEqual([fidMain]);
   });
 
   it('merges SCC members into the same cluster', () => {
@@ -313,6 +343,7 @@ describe('buildCodebaseSummary', () => {
     const mod = summary.modules[0]!;
     expect(mod.symbolCount).toBe(1);
     expect(mod.totalLines).toBe(10);
+    expect(mod.files).toEqual(['src/util.ts']);
   });
 
   it('filters by branch when provided', () => {
@@ -521,9 +552,9 @@ describe('buildCodebaseSummary — module-level cycles', () => {
   beforeEach(() => { db = openDb(':memory:'); });
   afterEach(() => { db?.close(); });
 
-  it('detects cyclic module dependencies', () => {
-    // Create 4 symbols: s1→s2 (merge into module A), s3→s4 (merge into module B).
-    // Cross-module edges: s1→s3 (A→B), s4→s2 (B→A) — creates a module-level cycle
+  it('prevents artificial module-level cycles by default and detects them when preserveAcyclicity is false', () => {
+    // Create 4 symbols: s1→s2 (file A), s3→s4 (file B).
+    // Cross-file edges: s1→s3, s4→s2 — merging both files creates a module-level cycle
     // without any symbol-level SCC (no mutual recursion between any pair).
     const fid1 = insertFile(db, { path: 'a.ts' });
     const fid2 = insertFile(db, { path: 'b.ts' });
@@ -533,17 +564,19 @@ describe('buildCodebaseSummary — module-level cycles', () => {
     const s3 = insertSymbol(db, { fileId: fid2, name: 's3', startLine: 1, endLine: 50 });
     const s4 = insertSymbol(db, { fileId: fid2, name: 's4', startLine: 51, endLine: 100 });
 
-    // Intra-module edges (ensure same-module grouping)
     insertResolvedSymbolRef(db, { callerId: s1, fileId: fid1, calleeId: s2, calleeName: 's2' });
     insertResolvedSymbolRef(db, { callerId: s3, fileId: fid2, calleeId: s4, calleeName: 's4' });
-    // Cross-module edges (create cycle between modules)
     insertResolvedSymbolRef(db, { callerId: s1, fileId: fid1, calleeId: s3, calleeName: 's3' });
     insertResolvedSymbolRef(db, { callerId: s4, fileId: fid2, calleeId: s2, calleeName: 's2' });
 
-    const summary = buildCodebaseSummary(db, { maxLinesPerModule: 120 });
-    // Two modules that can't merge (100+100=200 > 120)
-    expect(summary.modules.length).toBe(2);
-    expect(summary.cyclicGroups.length).toBeGreaterThanOrEqual(1);
+    // Default preserveAcyclicity: true blocks the cycle-introducing merge
+    const acyclicSummary = buildCodebaseSummary(db, { maxLinesPerModule: 120 });
+    expect(acyclicSummary.cyclicGroups).toEqual([]);
+
+    // Opting out allows both files to merge into 2 mutually dependent modules
+    const cyclicSummary = buildCodebaseSummary(db, { maxLinesPerModule: 120, preserveAcyclicity: false });
+    expect(cyclicSummary.modules.length).toBe(2);
+    expect(cyclicSummary.cyclicGroups.length).toBeGreaterThanOrEqual(1);
   });
 
   it('handles disconnected modules (tarjanScc visits unvisited nodes)', () => {
@@ -779,5 +812,213 @@ describe('buildCodebaseSummary — module-level self-loop in tarjanScc', () => {
     expect(summary.modules.length).toBe(1);
     // No module-level cycles since there's only one module
     expect(summary.cyclicGroups).toEqual([]);
+  });
+});
+
+// ─── Overlap-aware lines, cycle-safe merging, generic primitives, fileMetrics ─
+
+describe('graph-analysis v0.5.0 primitives and invariants', () => {
+  let db: Database.Database;
+
+  beforeEach(() => { db = openDb(':memory:'); });
+  afterEach(() => { db?.close(); });
+
+  it('merges overlapping/nested symbol line ranges without double counting', () => {
+    expect(computeNonOverlappingLines([
+      { fileId: 1, startLine: 0, endLine: 199 },
+      { fileId: 1, startLine: 10, endLine: 49 },
+      { fileId: 1, startLine: 50, endLine: 99 },
+      { fileId: 2, startLine: 0, endLine: 29 },
+    ])).toBe(230);
+
+    const fid = insertFile(db, { path: 'src/cls.ts' });
+    // Class covers lines 0..199 (200 lines); methods nested inside 10..49 and 60..99
+    insertSymbol(db, { fileId: fid, name: 'BigClass', kind: 'class', startLine: 0, endLine: 199 });
+    insertSymbol(db, { fileId: fid, name: 'methodA', kind: 'method', startLine: 10, endLine: 49 });
+    insertSymbol(db, { fileId: fid, name: 'methodB', kind: 'method', startLine: 60, endLine: 99 });
+
+    const clusters = clusterSymbols(db, { maxLinesPerCluster: 200 });
+    expect(clusters).toHaveLength(1);
+    expect(clusters[0]!.totalLines).toBe(200);
+  });
+
+  it('populates sequential cluster IDs and dependsOn edges on SymbolCluster', () => {
+    const f1 = insertFile(db, { path: 'src/a.ts' });
+    const f2 = insertFile(db, { path: 'src/b.ts' });
+    const a = insertSymbol(db, { fileId: f1, name: 'caller', startLine: 0, endLine: 199 });
+    const b = insertSymbol(db, { fileId: f2, name: 'callee', startLine: 0, endLine: 99 });
+    insertResolvedSymbolRef(db, { callerId: a, fileId: f1, calleeId: b, calleeName: 'callee' });
+
+    const clusters = clusterSymbols(db, { maxLinesPerCluster: 250 });
+    expect(clusters).toHaveLength(2);
+    expect(clusters.map(c => c.id)).toEqual([0, 1]);
+    // Cluster 0 has 200 lines (caller), cluster 1 has 100 lines (callee)
+    expect(clusters[0]!.dependsOn).toEqual([1]);
+    expect(clusters[1]!.dependsOn).toEqual([]);
+  });
+
+  it('prevents indirect-path greedy merge cycles (A -> B -> C with heavy A-C edge)', () => {
+    const fA = insertFile(db, { path: 'a.ts' });
+    const fB = insertFile(db, { path: 'b.ts' });
+    const fC = insertFile(db, { path: 'c.ts' });
+
+    // B is 180 lines so it cannot merge with A (60) or C (60) under maxLines=200,
+    // while A + C = 120 <= 200. Merging A and C would create cycle {A,C} -> B -> {A,C}.
+    const a = insertSymbol(db, { fileId: fA, name: 'a', startLine: 0, endLine: 59 });
+    const b = insertSymbol(db, { fileId: fB, name: 'b', startLine: 0, endLine: 179 });
+    const c = insertSymbol(db, { fileId: fC, name: 'c', startLine: 0, endLine: 59 });
+
+    insertResolvedSymbolRef(db, { callerId: a, fileId: fA, calleeId: b, calleeName: 'b' });
+    insertResolvedSymbolRef(db, { callerId: b, fileId: fB, calleeId: c, calleeName: 'c' });
+    insertResolvedSymbolRef(db, { callerId: a, fileId: fA, calleeId: c, calleeName: 'c' });
+    insertResolvedSymbolRef(db, { callerId: a, fileId: fA, calleeId: c, calleeName: 'c' });
+
+    const clusters = clusterSymbols(db, { maxLinesPerCluster: 200 });
+    expect(clusters).toHaveLength(3);
+    const adj = new Map(clusters.map(cl => [cl.id, cl.dependsOn]));
+    expect(findStronglyConnectedComponents(clusters.map(cl => cl.id), adj)).toEqual([]);
+  });
+
+  it('populates totalLines, fileMetrics, and module symbols on buildCodebaseSummary', () => {
+    const f1 = insertFile(db, { path: 'src/a.ts' });
+    const f2 = insertFile(db, { path: 'src/b.ts' });
+    // Storage lines 0..49 -> presentation max line 50; 0..199 -> 200
+    insertSymbol(db, { fileId: f1, name: 'fnA', startLine: 0, endLine: 49 });
+    insertSymbol(db, { fileId: f2, name: 'fnB', startLine: 0, endLine: 199 });
+
+    const summary = buildCodebaseSummary(db);
+    expect(summary.totalLines).toBe(250);
+    expect(summary.fileMetrics).toEqual({
+      'src/a.ts': { lines: 50, symbolCount: 1 },
+      'src/b.ts': { lines: 200, symbolCount: 1 },
+    });
+    expect(summary.modules.flatMap(m => m.symbols).sort()).toEqual(['fnA', 'fnB']);
+  });
+
+  it('exports generic findStronglyConnectedComponents and findUndirectedConnectedComponents', () => {
+    const adj = new Map<string, string[]>([
+      ['a', ['b']],
+      ['b', ['a']],
+      ['c', ['c']],
+      ['d', []],
+    ]);
+    expect(findStronglyConnectedComponents(['a', 'b', 'c', 'd'], adj)).toEqual([['b', 'a']]);
+    expect(findStronglyConnectedComponents(['a', 'b', 'c', 'd'], adj, { includeSelfLoops: true })).toHaveLength(2);
+
+    const ccs = findUndirectedConnectedComponents(['a', 'b', 'c', 'd'], adj, { minSize: 1 });
+    expect(ccs).toHaveLength(3);
+    const nonSingleton = findUndirectedConnectedComponents(['a', 'b', 'c', 'd'], adj, { minSize: 2 });
+    expect(nonSingleton).toHaveLength(1);
+    expect(new Set(nonSingleton[0])).toEqual(new Set(['a', 'b']));
+  });
+
+  it('detects self-loops with single-use MapIterator and generator adjacency iterables', () => {
+    const targetMap = new Map<string, number>([['self', 1]]);
+    const mapIterAdj = new Map<string, Iterable<string>>([
+      ['self', targetMap.keys()],
+      ['other', new Map<string, number>().keys()],
+    ]);
+    expect(
+      findStronglyConnectedComponents(['self', 'other'], mapIterAdj, { includeSelfLoops: true }),
+    ).toEqual([['self']]);
+
+    function* singleUseNeighbors(): Generator<string> {
+      yield 'gen';
+    }
+    const genAdj = new Map<string, Iterable<string>>([['gen', singleUseNeighbors()]]);
+    expect(
+      findStronglyConnectedComponents(['gen'], genAdj, { includeSelfLoops: true }),
+    ).toEqual([['gen']]);
+  });
+});
+
+// ─── Polyglot language and unit scoping ───────────────────────────────────────
+
+describe('graph-analysis language and unit scoping', () => {
+  let db: Database.Database;
+
+  beforeEach(() => { db = openDb(':memory:'); });
+  afterEach(() => { db?.close(); });
+
+  it('scopes cycles, components, clusters, and summary by language and unit', () => {
+    db.prepare("INSERT OR IGNORE INTO baseline_generations (branch, generation) VALUES ('main', 1)").run();
+    const webUnit = db.prepare(
+      `INSERT INTO project_units (unit_key, branch, root_path, ecosystem, tier, generation)
+       VALUES ('js-ts:apps/web', 'main', 'apps/web', 'js-ts', 'required', 1)`,
+    ).run().lastInsertRowid as number;
+    const pyUnit = db.prepare(
+      `INSERT INTO project_units (unit_key, branch, root_path, ecosystem, tier, generation)
+       VALUES ('python:services/ml', 'main', 'services/ml', 'python', 'required', 1)`,
+    ).run().lastInsertRowid as number;
+
+    const webA = db.prepare(
+      `INSERT INTO files (path, language, branch, layer, generation, unit_id)
+       VALUES ('apps/web/a.ts', 'typescript', 'main', 'baseline', 1, ?)`,
+    ).run(webUnit).lastInsertRowid as number;
+    const webB = db.prepare(
+      `INSERT INTO files (path, language, branch, layer, generation, unit_id)
+       VALUES ('apps/web/b.ts', 'typescript', 'main', 'baseline', 1, ?)`,
+    ).run(webUnit).lastInsertRowid as number;
+    const pyA = db.prepare(
+      `INSERT INTO files (path, language, branch, layer, generation, unit_id)
+       VALUES ('services/ml/a.py', 'python', 'main', 'baseline', 1, ?)`,
+    ).run(pyUnit).lastInsertRowid as number;
+    const pyB = db.prepare(
+      `INSERT INTO files (path, language, branch, layer, generation, unit_id)
+       VALUES ('services/ml/b.py', 'python', 'main', 'baseline', 1, ?)`,
+    ).run(pyUnit).lastInsertRowid as number;
+
+    const sWebA = db.prepare(
+      `INSERT INTO symbols (file_id, name, kind, start_line, end_line, layer, generation)
+       VALUES (?, 'webA', 'function', 0, 39, 'baseline', 1)`,
+    ).run(webA).lastInsertRowid as number;
+    const sWebB = db.prepare(
+      `INSERT INTO symbols (file_id, name, kind, start_line, end_line, layer, generation)
+       VALUES (?, 'webB', 'function', 0, 39, 'baseline', 1)`,
+    ).run(webB).lastInsertRowid as number;
+    const sPyA = db.prepare(
+      `INSERT INTO symbols (file_id, name, kind, start_line, end_line, layer, generation)
+       VALUES (?, 'pyA', 'function', 0, 39, 'baseline', 1)`,
+    ).run(pyA).lastInsertRowid as number;
+    const sPyB = db.prepare(
+      `INSERT INTO symbols (file_id, name, kind, start_line, end_line, layer, generation)
+       VALUES (?, 'pyB', 'function', 0, 39, 'baseline', 1)`,
+    ).run(pyB).lastInsertRowid as number;
+
+    // Cycle in TypeScript unit + cycle in Python unit
+    db.prepare(
+      `INSERT INTO symbol_refs (caller_id, file_id, callee_id, callee_name, call_line, resolution_method, layer, generation)
+       VALUES (?, ?, ?, 'webB', 1, 'name_unit_unique', 'baseline', 1),
+              (?, ?, ?, 'webA', 1, 'name_unit_unique', 'baseline', 1),
+              (?, ?, ?, 'pyB', 1, 'name_unit_unique', 'baseline', 1),
+              (?, ?, ?, 'pyA', 1, 'name_unit_unique', 'baseline', 1)`,
+    ).run(sWebA, webA, sWebB, sWebB, webB, sWebA, sPyA, pyA, sPyB, sPyB, pyB, sPyA);
+
+    // File imports within each unit
+    db.prepare(
+      `INSERT INTO file_imports (file_id, raw_import, resolved_id, layer, generation)
+       VALUES (?, './b', ?, 'baseline', 1),
+              (?, '.b', ?, 'baseline', 1)`,
+    ).run(webA, webB, pyA, pyB);
+
+    // Language filter: python only
+    const pyCycles = detectSymbolCycles(db, { branch: 'main', language: 'python' });
+    expect(pyCycles).toHaveLength(1);
+    expect(new Set(pyCycles[0])).toEqual(new Set([sPyA, sPyB]));
+
+    const pyFileComps = findConnectedComponents(db, { branch: 'main', scope: 'file', language: 'python' });
+    expect(pyFileComps).toHaveLength(1);
+    expect(new Set(pyFileComps[0])).toEqual(new Set([pyA, pyB]));
+
+    // Unit filter by root_path (with trailing slash normalization) and by unit_key
+    const webClusters = clusterSymbols(db, { branch: 'main', unit: './apps/web/' });
+    expect(webClusters).toHaveLength(1);
+    expect(new Set(webClusters[0]!.symbolIds)).toEqual(new Set([sWebA, sWebB]));
+
+    const webSummary = buildCodebaseSummary(db, { branch: 'main', unit: 'js-ts:apps/web' });
+    expect(webSummary.totalFiles).toBe(2);
+    expect(webSummary.totalSymbols).toBe(2);
+    expect(webSummary.totalEdges).toBe(2);
+    expect(Object.keys(webSummary.fileMetrics).sort()).toEqual(['apps/web/a.ts', 'apps/web/b.ts']);
   });
 });

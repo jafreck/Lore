@@ -217,7 +217,7 @@ describe('scoped baseline validation', () => {
     const index = builder();
     await index.build();
     expect(index.lastValidationReport!.ok).toBe(true);
-    expect(index.lastValidationReport!.provenance.scipScope!.requested).toEqual({ ...scope, excludeGlobs: [] });
+    expect(index.lastValidationReport!.provenance.scipScope!.requested).toEqual({ ...scope, units: [], excludeGlobs: [] });
     writeFileSync(join(rootDir, 'lib/uncovered.c'), 'int uncovered(void);\n');
     await expect(builder().build()).rejects.toBeInstanceOf(IndexValidationError);
   });

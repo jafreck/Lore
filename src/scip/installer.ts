@@ -10,13 +10,16 @@
 
 import { existsSync, mkdirSync, chmodSync, createWriteStream, unlinkSync } from 'node:fs';
 import { join, dirname } from 'node:path';
-import { homedir, platform, arch } from 'node:os';
+import { platform, arch } from 'node:os';
 import { pipeline } from 'node:stream/promises';
 import { execFile } from 'node:child_process';
 import * as childProcess from 'node:child_process';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
+import { getLoreBinDir } from '../executable-resolution.js';
 import { getLogger } from '../logger.js';
+
+export { getLoreBinDir };
 
 const execFileAsync = promisify(execFile);
 
@@ -55,10 +58,6 @@ export interface InstallerIO {
 }
 
 // ─── Default I/O ──────────────────────────────────────────────────────────────
-
-export function getLoreBinDir(): string {
-  return join(homedir(), '.lore', 'bin');
-}
 
 async function defaultDownloadFile(url: string, destPath: string): Promise<void> {
   const response = await fetch(url, {
@@ -129,7 +128,7 @@ export function createDefaultIO(): InstallerIO {
 
 export function buildInstallSpecs(io: Pick<InstallerIO, 'getPlatformArch'> = { getPlatformArch: () => ({ os: platform(), cpu: arch() }) }): ScipInstallSpec[] {
   return [
-    { command: 'scip-typescript', languages: ['typescript'], method: 'npm-bundled', manualInstructions: 'npm install -g @sourcegraph/scip-typescript' },
+    { command: 'scip-typescript', languages: ['typescript', 'javascript'], method: 'npm-bundled', manualInstructions: 'npm install -g @sourcegraph/scip-typescript' },
     {
       command: 'scip-clang', languages: ['c', 'cpp'], method: 'github-binary', repo: 'sourcegraph/scip-clang',
       assetName: () => {
@@ -173,18 +172,69 @@ export const SCIP_INSTALL_SPECS: ScipInstallSpec[] = buildInstallSpecs();
 
 // ─── Core install logic ───────────────────────────────────────────────────────
 
+function installOk(command: string, path: string): ScipInstallResult {
+  return { command, installed: true, path };
+}
+
+function installFail(command: string, error: unknown): ScipInstallResult {
+  return {
+    command,
+    installed: false,
+    path: null,
+    error: error instanceof Error ? error.message : String(error),
+  };
+}
+
+interface PackageManagerInstallConfig {
+  candidates: readonly string[];
+  missingCommandError: string;
+  missingPackageError?: string;
+  buildArgs: (spec: ScipInstallSpec) => string[];
+}
+
+const PACKAGE_MANAGER_INSTALLERS: Readonly<
+  Record<'pip' | 'gem' | 'dotnet-tool' | 'coursier', PackageManagerInstallConfig>
+> = {
+  pip: {
+    candidates: ['pip3', 'pip'],
+    missingCommandError: 'pip not found',
+    missingPackageError: 'Missing pip package name',
+    buildArgs: (spec) => ['install', '--user', spec.packageName!],
+  },
+  gem: {
+    candidates: ['gem'],
+    missingCommandError: 'gem not found',
+    missingPackageError: 'Missing gem package name',
+    buildArgs: (spec) => ['install', spec.packageName!, '--user-install'],
+  },
+  'dotnet-tool': {
+    candidates: ['dotnet'],
+    missingCommandError: 'dotnet not found',
+    missingPackageError: 'Missing dotnet package name',
+    buildArgs: (spec) => ['tool', 'install', '--global', spec.packageName!],
+  },
+  coursier: {
+    candidates: ['cs', 'coursier'],
+    missingCommandError: 'Coursier not found',
+    buildArgs: (spec) => ['install', spec.command],
+  },
+};
+
 export async function installScipIndexer(spec: ScipInstallSpec, io: InstallerIO = createDefaultIO()): Promise<ScipInstallResult> {
   const binDir = io.getLoreBinDir();
   switch (spec.method) {
-    case 'npm-bundled':   return installNpmBundled(spec, io);
-    case 'github-binary': return installGitHubBinary(spec, binDir, io);
-    case 'github-tarball':return installGitHubTarball(spec, binDir, io);
-    case 'pip':           return installViaPip(spec, io);
-    case 'gem':           return installViaGem(spec, io);
-    case 'dotnet-tool':   return installViaDotnetTool(spec, io);
-    case 'coursier':      return installViaCoursier(spec, io);
-    case 'manual':        return { command: spec.command, installed: false, path: null, error: `Manual install required: ${spec.manualInstructions}` };
-    default:              return { command: spec.command, installed: false, path: null, error: `Unknown install method: ${spec.method}` };
+    case 'npm-bundled':    return installNpmBundled(spec, io);
+    case 'github-binary':  return installFromGitHubRelease(spec, binDir, io, false);
+    case 'github-tarball': return installFromGitHubRelease(spec, binDir, io, true);
+    case 'pip':
+    case 'gem':
+    case 'dotnet-tool':
+    case 'coursier':
+      return installViaPackageManager(spec, io, PACKAGE_MANAGER_INSTALLERS[spec.method]);
+    case 'manual':
+      return installFail(spec.command, `Manual install required: ${spec.manualInstructions}`);
+    default:
+      return installFail(spec.command, `Unknown install method: ${spec.method}`);
   }
 }
 
@@ -199,7 +249,7 @@ export async function installAllMissing(options: { languages?: string[]; quiet?:
     if (options.languages && !spec.languages.some((l) => options.languages!.includes(l))) continue;
     if (io.isCommandAvailable(spec.command)) {
       if (!options.quiet) log.indexing(`scip-install: ${spec.command} already available`);
-      results.push({ command: spec.command, installed: true, path: spec.command });
+      results.push(installOk(spec.command, spec.command));
       continue;
     }
     if (!options.quiet) log.indexing(`scip-install: installing ${spec.command}...`);
@@ -213,10 +263,6 @@ export async function installAllMissing(options: { languages?: string[]; quiet?:
   return results;
 }
 
-export function getSpecForCommand(command: string): ScipInstallSpec | undefined {
-  return SCIP_INSTALL_SPECS.find((s) => s.command === command);
-}
-
 export function getSpecsForLanguage(language: string): ScipInstallSpec[] {
   return SCIP_INSTALL_SPECS.filter((s) => s.languages.includes(language));
 }
@@ -226,85 +272,63 @@ export function getSpecsForLanguage(language: string): ScipInstallSpec[] {
 async function installNpmBundled(spec: ScipInstallSpec, io: InstallerIO): Promise<ScipInstallResult> {
   try {
     const binPath = io.findNpmBinPath(spec.command);
-    if (binPath) return { command: spec.command, installed: true, path: binPath };
-    return { command: spec.command, installed: false, path: null, error: `${spec.command} not found in node_modules` };
+    return binPath
+      ? installOk(spec.command, binPath)
+      : installFail(spec.command, `${spec.command} not found in node_modules`);
   } catch {
-    return { command: spec.command, installed: false, path: null, error: `Failed to resolve npm-bundled ${spec.command}` };
+    return installFail(spec.command, `Failed to resolve npm-bundled ${spec.command}`);
   }
 }
 
-async function installGitHubBinary(spec: ScipInstallSpec, binDir: string, io: InstallerIO): Promise<ScipInstallResult> {
-  if (!spec.repo || !spec.assetName) return { command: spec.command, installed: false, path: null, error: 'Missing repo or assetName config' };
+async function installFromGitHubRelease(
+  spec: ScipInstallSpec,
+  binDir: string,
+  io: InstallerIO,
+  isTarball: boolean,
+): Promise<ScipInstallResult> {
+  if (!spec.repo || !spec.assetName) return installFail(spec.command, 'Missing repo or assetName config');
   try {
     const tag = await io.getLatestGitHubReleaseTag(spec.repo);
-    if (!tag) return { command: spec.command, installed: false, path: null, error: `No releases found for ${spec.repo}` };
+    if (!tag) return installFail(spec.command, `No releases found for ${spec.repo}`);
     const assetName = spec.assetName(tag);
-    if (!assetName) { const { os, cpu } = io.getPlatformArch(); return { command: spec.command, installed: false, path: null, error: `No binary available for ${os}-${cpu}` }; }
+    if (!assetName) {
+      const { os, cpu } = io.getPlatformArch();
+      return installFail(spec.command, `No binary available for ${os}-${cpu}`);
+    }
     const url = `https://github.com/${spec.repo}/releases/download/${tag}/${assetName}`;
     const destPath = join(binDir, spec.command);
     io.mkdirSync(binDir, { recursive: true });
+    if (isTarball) {
+      const tmpPath = join(binDir, `${spec.command}.tar.gz`);
+      await io.downloadFile(url, tmpPath);
+      await io.execFileAsync('tar', ['xzf', tmpPath, '-C', binDir]);
+      try { io.unlinkSync(tmpPath); } catch { /* ignore */ }
+      const extracted = io.existsSync(destPath);
+      if (extracted) io.chmodSync(destPath, 0o755);
+      return { command: spec.command, installed: extracted, path: extracted ? destPath : null };
+    }
     await io.downloadFile(url, destPath);
     io.chmodSync(destPath, 0o755);
-    return { command: spec.command, installed: true, path: destPath };
+    return installOk(spec.command, destPath);
   } catch (error) {
-    return { command: spec.command, installed: false, path: null, error: error instanceof Error ? error.message : String(error) };
+    return installFail(spec.command, error);
   }
 }
 
-async function installGitHubTarball(spec: ScipInstallSpec, binDir: string, io: InstallerIO): Promise<ScipInstallResult> {
-  if (!spec.repo || !spec.assetName) return { command: spec.command, installed: false, path: null, error: 'Missing repo or assetName config' };
-  try {
-    const tag = await io.getLatestGitHubReleaseTag(spec.repo);
-    if (!tag) return { command: spec.command, installed: false, path: null, error: `No releases found for ${spec.repo}` };
-    const assetName = spec.assetName(tag);
-    if (!assetName) { const { os, cpu } = io.getPlatformArch(); return { command: spec.command, installed: false, path: null, error: `No binary available for ${os}-${cpu}` }; }
-    const url = `https://github.com/${spec.repo}/releases/download/${tag}/${assetName}`;
-    const tmpPath = join(binDir, `${spec.command}.tar.gz`);
-    const destPath = join(binDir, spec.command);
-    io.mkdirSync(binDir, { recursive: true });
-    await io.downloadFile(url, tmpPath);
-    await io.execFileAsync('tar', ['xzf', tmpPath, '-C', binDir]);
-    try { io.unlinkSync(tmpPath); } catch { /* ignore */ }
-    if (io.existsSync(destPath)) io.chmodSync(destPath, 0o755);
-    return { command: spec.command, installed: io.existsSync(destPath), path: io.existsSync(destPath) ? destPath : null };
-  } catch (error) {
-    return { command: spec.command, installed: false, path: null, error: error instanceof Error ? error.message : String(error) };
+async function installViaPackageManager(
+  spec: ScipInstallSpec,
+  io: InstallerIO,
+  config: PackageManagerInstallConfig,
+): Promise<ScipInstallResult> {
+  if (config.missingPackageError && !spec.packageName) {
+    return installFail(spec.command, config.missingPackageError);
   }
-}
-
-async function installViaPip(spec: ScipInstallSpec, io: InstallerIO): Promise<ScipInstallResult> {
-  if (!spec.packageName) return { command: spec.command, installed: false, path: null, error: 'Missing pip package name' };
-  const pipCmd = io.isCommandAvailable('pip3') ? 'pip3' : io.isCommandAvailable('pip') ? 'pip' : null;
-  if (!pipCmd) return { command: spec.command, installed: false, path: null, error: `pip not found` };
+  const cmd = config.candidates.find((candidate) => io.isCommandAvailable(candidate));
+  if (!cmd) return installFail(spec.command, config.missingCommandError);
   try {
-    await io.execFileAsync(pipCmd, ['install', '--user', spec.packageName], { timeout: 120_000 });
-    return { command: spec.command, installed: true, path: spec.command };
-  } catch (error) { return { command: spec.command, installed: false, path: null, error: error instanceof Error ? error.message : String(error) }; }
-}
-
-async function installViaGem(spec: ScipInstallSpec, io: InstallerIO): Promise<ScipInstallResult> {
-  if (!spec.packageName) return { command: spec.command, installed: false, path: null, error: 'Missing gem package name' };
-  if (!io.isCommandAvailable('gem')) return { command: spec.command, installed: false, path: null, error: 'gem not found' };
-  try {
-    await io.execFileAsync('gem', ['install', spec.packageName, '--user-install'], { timeout: 120_000 });
-    return { command: spec.command, installed: true, path: spec.command };
-  } catch (error) { return { command: spec.command, installed: false, path: null, error: error instanceof Error ? error.message : String(error) }; }
-}
-
-async function installViaDotnetTool(spec: ScipInstallSpec, io: InstallerIO): Promise<ScipInstallResult> {
-  if (!spec.packageName) return { command: spec.command, installed: false, path: null, error: 'Missing dotnet package name' };
-  if (!io.isCommandAvailable('dotnet')) return { command: spec.command, installed: false, path: null, error: 'dotnet not found' };
-  try {
-    await io.execFileAsync('dotnet', ['tool', 'install', '--global', spec.packageName], { timeout: 120_000 });
-    return { command: spec.command, installed: true, path: spec.command };
-  } catch (error) { return { command: spec.command, installed: false, path: null, error: error instanceof Error ? error.message : String(error) }; }
-}
-
-async function installViaCoursier(spec: ScipInstallSpec, io: InstallerIO): Promise<ScipInstallResult> {
-  const csCmd = io.isCommandAvailable('cs') ? 'cs' : io.isCommandAvailable('coursier') ? 'coursier' : null;
-  if (!csCmd) return { command: spec.command, installed: false, path: null, error: 'Coursier not found' };
-  try {
-    await io.execFileAsync(csCmd, ['install', spec.command], { timeout: 120_000 });
-    return { command: spec.command, installed: true, path: spec.command };
-  } catch (error) { return { command: spec.command, installed: false, path: null, error: error instanceof Error ? error.message : String(error) }; }
+    await io.execFileAsync(cmd, config.buildArgs(spec), { timeout: 120_000 });
+    return installOk(spec.command, spec.command);
+  } catch (error) {
+    return installFail(spec.command, error);
+  }
 }

@@ -7,6 +7,7 @@ import {
   loadScipSettingsFromLoreConfig,
   DEFAULT_SCIP_ENABLED,
   DEFAULT_SCIP_TIMEOUT_MS,
+  DEFAULT_SCIP_CONCURRENCY,
   type ScipSettingsOverrides,
 } from '../../src/scip/config.js';
 
@@ -25,6 +26,7 @@ describe('resolveEffectiveScipSettings', () => {
     const settings = resolveEffectiveScipSettings();
     expect(settings.enabled).toBe(DEFAULT_SCIP_ENABLED);
     expect(settings.timeoutMs).toBe(DEFAULT_SCIP_TIMEOUT_MS);
+    expect(settings.concurrency).toBe(DEFAULT_SCIP_CONCURRENCY);
     expect(settings.allowIndexerExecution).toBe(false);
     expect(settings.allowBuildExecution).toBe(false);
     expect(settings.allowAutoInstall).toBe(false);
@@ -33,19 +35,21 @@ describe('resolveEffectiveScipSettings', () => {
   });
 
   it('applies config settings', () => {
-    const settings = resolveEffectiveScipSettings({ enabled: false, timeoutMs: 60_000 });
+    const settings = resolveEffectiveScipSettings({ enabled: false, timeoutMs: 60_000, concurrency: 4 });
     expect(settings.enabled).toBe(false);
     expect(settings.timeoutMs).toBe(60_000);
+    expect(settings.concurrency).toBe(4);
   });
 
   it('explicit overrides take precedence over config', () => {
     const settings = resolveEffectiveScipSettings(
-      { enabled: false, timeoutMs: 60_000, allowBuildExecution: false },
-      { enabled: true, timeoutMs: 30_000, allowBuildExecution: true },
+      { enabled: false, timeoutMs: 60_000, concurrency: 4, allowBuildExecution: false },
+      { enabled: true, timeoutMs: 30_000, concurrency: 6, allowBuildExecution: true },
       { allowBuildExecution: true },
     );
     expect(settings.enabled).toBe(true);
     expect(settings.timeoutMs).toBe(30_000);
+    expect(settings.concurrency).toBe(6);
     expect(settings.allowBuildExecution).toBe(true);
   });
 
@@ -125,6 +129,7 @@ describe('loadScipSettingsFromLoreConfig', () => {
         scip: {
           enabled: false,
           timeoutMs: 30000,
+          concurrency: 4,
           allowBuildExecution: true,
           autoInstall: true,
         },
@@ -134,8 +139,20 @@ describe('loadScipSettingsFromLoreConfig', () => {
     const result = loadScipSettingsFromLoreConfig(tmpDir);
     expect(result.enabled).toBe(false);
     expect(result.timeoutMs).toBe(30000);
+    expect(result.concurrency).toBe(4);
     expect(result.allowBuildExecution).toBe(true);
     expect(result.autoInstall).toBe(true);
+  });
+
+  it('validates concurrency bounds in .lore.config', () => {
+    fs.writeFileSync(path.join(tmpDir, '.lore.config'), JSON.stringify({ scip: { concurrency: 0 } }));
+    expect(() => loadScipSettingsFromLoreConfig(tmpDir)).toThrow('concurrency');
+
+    fs.writeFileSync(path.join(tmpDir, '.lore.config'), JSON.stringify({ scip: { concurrency: 17 } }));
+    expect(() => loadScipSettingsFromLoreConfig(tmpDir)).toThrow('concurrency');
+
+    fs.writeFileSync(path.join(tmpDir, '.lore.config'), JSON.stringify({ scip: { concurrency: 2.5 } }));
+    expect(() => loadScipSettingsFromLoreConfig(tmpDir)).toThrow('concurrency');
   });
 
   it('throws on invalid JSON', () => {
@@ -204,5 +221,9 @@ describe('default constants', () => {
 
   it('DEFAULT_SCIP_TIMEOUT_MS is 120000', () => {
     expect(DEFAULT_SCIP_TIMEOUT_MS).toBe(120_000);
+  });
+
+  it('DEFAULT_SCIP_CONCURRENCY is 2', () => {
+    expect(DEFAULT_SCIP_CONCURRENCY).toBe(2);
   });
 });

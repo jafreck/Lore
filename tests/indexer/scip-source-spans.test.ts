@@ -147,4 +147,91 @@ describe('CSourceSpanResolver', () => {
     const resolver = new CSourceSpanResolver(source);
     expect(resolver.findMacroSpan(0)).toEqual({ startLine: 0, endLine: 3, endCharacter: 13 });
   });
+
+  it('recovers Go function, method, and struct spans while ignoring raw backtick strings and interface declarations', () => {
+    const source = [
+      'package demo',
+      '',
+      'type Reader interface {',
+      '\tRead(p []byte) (int, error)',
+      '\tClose() error',
+      '}',
+      '',
+      'type Config struct {',
+      '\tEndpoint string',
+      '}',
+      '',
+      'func (c *Config) Render(',
+      '\tname string,',
+      ') struct{ ok bool } {',
+      '\ttmpl := `raw } brace { literal`',
+      '\t_ = tmpl',
+      '\treturn struct{ ok bool }{ok: true}',
+      '}',
+    ].join('\n');
+
+    const resolver = new CSourceSpanResolver(
+      source,
+      PositionEncoding.UTF8CodeUnitOffsetFromLineStart,
+      {},
+      'go',
+    );
+    // Interface methods have no body and must not swallow subsequent blocks
+    expect(resolver.findBraceDelimitedSpan(3, 1, 'method')).toBeNull();
+    expect(resolver.findBraceDelimitedSpan(4, 1, 'method')).toBeNull();
+    // Struct / interface type_alias definitions recover their block
+    expect(resolver.findBraceDelimitedSpan(2, 5, 'type_alias')).toEqual({ startLine: 2, endLine: 5, endCharacter: 1 });
+    expect(resolver.findBraceDelimitedSpan(7, 5, 'type_alias')).toEqual({ startLine: 7, endLine: 9, endCharacter: 1 });
+    // Multiline method with inline struct{} return type and raw backtick string with braces
+    expect(resolver.findBraceDelimitedSpan(11, 17, 'method')).toEqual({ startLine: 11, endLine: 17, endCharacter: 1 });
+  });
+
+  it('handles Go constructor-classified callables, continuation comments, multiline block-comment ASI, and Unicode type names', () => {
+    // 1. Go function classified as `constructor` with inline struct{} return type
+    const ctorSrc = [
+      'func NewConstructor() struct{ ok bool } {',
+      '\treturn struct{ ok bool }{ok: true}',
+      '}',
+    ].join('\n');
+    expect(new CSourceSpanResolver(ctorSrc, PositionEncoding.UTF8CodeUnitOffsetFromLineStart, {}, 'go')
+      .findBraceDelimitedSpan(0, 5, 'constructor')).toEqual({ startLine: 0, endLine: 2, endCharacter: 1 });
+
+    // 2. Line comments after Go continuation tokens (`=`, `*`) must not abort recovery
+    const aliasCommentSrc = [
+      'type Config = // alias comment',
+      '\tstruct {',
+      '\t\tEndpoint string',
+      '\t}',
+    ].join('\n');
+    expect(new CSourceSpanResolver(aliasCommentSrc, PositionEncoding.UTF8CodeUnitOffsetFromLineStart, {}, 'go')
+      .findBraceDelimitedSpan(0, 5, 'type_alias')).toEqual({ startLine: 0, endLine: 3, endCharacter: 2 });
+
+    const ptrCommentSrc = [
+      'func Build() * // ptr return',
+      '\tConfig {',
+      '\treturn nil',
+      '}',
+    ].join('\n');
+    expect(new CSourceSpanResolver(ptrCommentSrc, PositionEncoding.UTF8CodeUnitOffsetFromLineStart, {}, 'go')
+      .findBraceDelimitedSpan(0, 5, 'function')).toEqual({ startLine: 0, endLine: 3, endCharacter: 1 });
+
+    // 3. Multiline block comment triggers ASI in Go so non-brace alias does not swallow next type
+    const blockAsiSrc = [
+      'type MyInt int /* line 1',
+      'line 2 */ type Config struct {',
+      '\tA int',
+      '}',
+    ].join('\n');
+    expect(new CSourceSpanResolver(blockAsiSrc, PositionEncoding.UTF8CodeUnitOffsetFromLineStart, {}, 'go')
+      .findBraceDelimitedSpan(0, 5, 'type_alias')).toBeNull();
+
+    // 4. Unicode identifier ending in `struct` must not be mistaken for inline `struct{...}`
+    const unicodeSrc = [
+      'func Make() αstruct {',
+      '\treturn αstruct{}',
+      '}',
+    ].join('\n');
+    expect(new CSourceSpanResolver(unicodeSrc, PositionEncoding.UTF8CodeUnitOffsetFromLineStart, {}, 'go')
+      .findBraceDelimitedSpan(0, 5, 'function')).toEqual({ startLine: 0, endLine: 2, endCharacter: 1 });
+  });
 });

@@ -20,7 +20,10 @@ import {
 } from '../pipeline.js';
 import type { Database } from '../../db/schema.js';
 import type { EmbeddingProvider } from '../../embeddings/embedder.js';
-import { createVec0Tables, getLoreMeta } from '../../db/schema.js';
+import { createVec0Tables } from '../../db/vec.js';
+import { getLoreMeta } from '../../db/meta.js';
+import { hasTable } from '../../db/queries/helpers.js';
+import { getOverlayDelta } from '../run-state.js';
 import { buildStructuralEmbeddingText, hashEmbeddingText, tokenAwareBatch, estimateTokens, MAX_BATCH_TOKENS, MAX_BATCH_ITEMS } from '../../embeddings/embedder.js';
 
 /**
@@ -43,12 +46,12 @@ export class EmbeddingStage implements PipelineStage {
     await embedder.init();
     assertCompatibleEmbeddingMetadata(db, embedder);
     if (mode === 'update') {
-      deleteSymbolEmbeddings(context.db, context.staleSymbolIds);
+      deleteSymbolEmbeddings(context.db, [...getOverlayDelta(context).staleSymbolIds]);
     }
 
     if (mode === 'update') {
       // Resolve scoped file IDs for incremental symbol embedding.
-      const changedFileIds = resolveFileIds(db, context.changedSourcePaths, context.branch);
+      const changedFileIds = resolveFileIds(db, [...getOverlayDelta(context).changedPaths], context.run.branch);
 
       await embedStructural(db, embedder, changedFileIds, /* skipUnchanged */ true);
     } else {
@@ -91,7 +94,9 @@ function assertCompatibleEmbeddingMetadata(
 interface SymbolRow {
   id: number;
   name: string;
+  kind: string;
   signature: string | null;
+  doc_comment: string | null;
   resolved_type_signature: string | null;
   resolved_return_type: string | null;
 }
@@ -108,20 +113,24 @@ async function embedStructural(
   ensureEmbeddingHashColumn(db, 'symbol_embeddings');
 
   const baseQuery =
-    `SELECT id, name, signature, resolved_type_signature, resolved_return_type
+    `SELECT id, name, kind, signature, doc_comment, resolved_type_signature, resolved_return_type
      FROM effective_symbols
      WHERE (signature IS NOT NULL
         OR resolved_type_signature IS NOT NULL
-        OR resolved_return_type IS NOT NULL)`;
+        OR resolved_return_type IS NOT NULL
+        OR (doc_comment IS NOT NULL AND length(trim(doc_comment)) > 0))`;
 
   let symbols: SymbolRow[];
 
-  if (fileIds && fileIds.length > 0) {
-    symbols = db
-      .prepare(
-        `${baseQuery} AND file_id IN (${fileIds.map(() => '?').join(', ')})`,
-      )
-      .all(...fileIds) as SymbolRow[];
+  if (fileIds !== undefined) {
+    symbols = [];
+    const batchSize = 400;
+    for (let offset = 0; offset < fileIds.length; offset += batchSize) {
+      const batch = fileIds.slice(offset, offset + batchSize);
+      symbols.push(...db
+        .prepare(`${baseQuery} AND file_id IN (${batch.map(() => '?').join(', ')})`)
+        .all(...batch) as SymbolRow[]);
+    }
   } else {
     symbols = db.prepare(baseQuery).all() as SymbolRow[];
   }
@@ -171,7 +180,9 @@ async function embedStructural(
   for (const sym of symbols) {
     const text = buildStructuralEmbeddingText({
       name: sym.name,
+      kind: sym.kind,
       signature: sym.signature,
+      docComment: sym.doc_comment,
       resolvedTypeSignature: sym.resolved_type_signature,
       resolvedReturnType: sym.resolved_return_type,
     });
@@ -314,15 +325,8 @@ function deleteSymbolEmbeddings(db: Database.Database, symbolIds: number[]): voi
   if (symbolIds.length === 0) return;
   // Chunk to stay within SQLite's SQLITE_MAX_VARIABLE_NUMBER limit (default 999).
   const CHUNK = 900;
-  for (const table of [
-    'symbol_embeddings',
-    'symbol_semantic_embeddings',
-    'symbol_embeddings_hashes',
-  ]) {
-    const hasTable = db.prepare(
-      "SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?",
-    ).get(table) as { present: number } | undefined;
-    if (!hasTable) continue;
+  for (const table of ['symbol_embeddings', 'symbol_embeddings_hashes'] as const) {
+    if (!hasTable(db, table)) continue;
     for (let i = 0; i < symbolIds.length; i += CHUNK) {
       const chunk = symbolIds.slice(i, i + CHUNK);
       db.prepare(

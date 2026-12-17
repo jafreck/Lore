@@ -5,6 +5,7 @@ import {
   isExternalSymbol,
   buildContainmentIndex,
   findContainingSymbol,
+  resolveScipReferenceTarget,
 } from '../../src/indexer/stages/scip-indexer.js';
 import { classifyScipReference } from '../../src/indexer/stages/scip-helpers/symbol-kinds.js';
 import { SymbolRole } from '../../src/scip/scip_pb.js';
@@ -206,9 +207,76 @@ describe('buildSymbolDefinitionMap', () => {
     expect(map.get('sym1')!.filePath).toContain('include/api.h');
   });
 
+  it('prefers non-forward C/C++ header definition over duplicate non-forward .c definition', () => {
+    const indexes = [{
+      documents: [
+        {
+          relativePath: 'lib/legacy/zstd_v02.c',
+          occurrences: [
+            { symbolRoles: SymbolRole.Definition, symbol: 'cxx . . $ ZSTD_CCtx#', range: [813, 0] },
+          ],
+        },
+        {
+          relativePath: 'lib/zstd.h',
+          occurrences: [
+            { symbolRoles: SymbolRole.Definition, symbol: 'cxx . . $ ZSTD_CCtx#', range: [279, 0] },
+          ],
+        },
+      ],
+    }];
+    const map = buildSymbolDefinitionMap(indexes, '/root');
+    expect(map.get('cxx . . $ ZSTD_CCtx#')).toEqual({
+      filePath: '/root/lib/zstd.h',
+      line: 279,
+      character: 0,
+    });
+  });
+
   it('handles empty indexes', () => {
     const map = buildSymbolDefinitionMap([], '/root');
     expect(map.size).toBe(0);
+  });
+});
+
+describe('resolveScipReferenceTarget', () => {
+  it('resolves duplicate non-forward C definitions to same-file locally and header cross-file', () => {
+    const candidates = [
+      { id: 1, filePath: '/root/lib/legacy/zstd_v02.c', line: 813, character: 0, name: 'ZSTD_CCtx', isForward: false },
+      { id: 2, filePath: '/root/lib/legacy/zstd_v03.c', line: 813, character: 0, name: 'ZSTD_CCtx', isForward: false },
+      { id: 3, filePath: '/root/lib/zstd.h', line: 279, character: 0, name: 'ZSTD_CCtx', isForward: false },
+    ];
+
+    expect(resolveScipReferenceTarget('/root/lib/legacy/zstd_v02.c', candidates, 3)?.id).toBe(1);
+    expect(resolveScipReferenceTarget('/root/lib/legacy/zstd_v03.c', candidates, 3)?.id).toBe(2);
+    expect(resolveScipReferenceTarget('/root/lib/zstd.h', candidates, 3)?.id).toBe(3);
+    expect(resolveScipReferenceTarget('/root/lib/compress/zstd_compress.c', candidates, 3)?.id).toBe(3);
+  });
+
+  it('still prefers a real implementation over a same-file forward declaration', () => {
+    const candidates = [
+      { id: 10, filePath: '/root/lib/zstd.h', line: 100, character: 0, name: 'ZSTD_createCCtx', isForward: true },
+      { id: 11, filePath: '/root/lib/compress/zstd_compress.c', line: 500, character: 0, name: 'ZSTD_createCCtx', isForward: false },
+    ];
+
+    expect(resolveScipReferenceTarget('/root/lib/zstd.h', candidates, 11)?.id).toBe(11);
+    expect(resolveScipReferenceTarget('/root/programs/zstdcli.c', candidates, 11)?.id).toBe(11);
+  });
+
+  it('prefers same-unit definitions across duplicate same-language builds while allowing cross-unit fallback', () => {
+    // Two independent C/C++ builds (src/project-a and src/project-b) both define Config
+    // with the exact same SCIP symbol ID; project-a defines it in a header (priority 0)
+    // while project-b defines it in a .c file (priority 2).
+    const candidates = [
+      { id: 20, filePath: '/root/src/project-a/include/config.h', line: 10, character: 0, name: 'Config', isForward: false, unitId: 101 },
+      { id: 21, filePath: '/root/src/project-b/src/config.c', line: 15, character: 0, name: 'Config', isForward: false, unitId: 102 },
+    ];
+
+    // Reference inside project-b must stay in unit 102 rather than jumping to project-a's header
+    expect(resolveScipReferenceTarget('/root/src/project-b/src/main.c', candidates, 20, 102)?.id).toBe(21);
+    // Reference inside project-a stays in unit 101
+    expect(resolveScipReferenceTarget('/root/src/project-a/src/main.c', candidates, 20, 101)?.id).toBe(20);
+    // Reference from a third unit that has no local definition still resolves cross-unit
+    expect(resolveScipReferenceTarget('/root/src/shared-cli/main.c', candidates, 20, 103)?.id).toBe(20);
   });
 });
 

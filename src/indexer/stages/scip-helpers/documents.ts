@@ -56,6 +56,11 @@ export interface ScipDocumentMergeStats {
 export interface ScipDocumentMergeResult {
   documents: ScipDocument[];
   stats: ScipDocumentMergeStats;
+  /**
+   * Sorted unique workspace-relative normalized document paths that resolved
+   * inside `workspaceRoot`, indexed by input index ordinal.
+   */
+  coveredFilesByIndex: string[][];
 }
 
 interface ResolvedDocument {
@@ -80,9 +85,11 @@ interface ResolvedDocument {
 export function mergeScipDocumentsDetailed(
   parsedIndexes: ReadonlyArray<ScipIndexLike>,
   workspaceRoot: string,
+  fallbackProjectRoots?: readonly (string | undefined)[],
 ): ScipDocumentMergeResult {
   const canonicalWorkspace = canonicalPath(resolve(workspaceRoot));
   const records: ResolvedDocument[] = [];
+  const coveredSets = parsedIndexes.map(() => new Set<string>());
   const seenKeys = new Set<string>();
   const duplicateKeys = new Set<string>();
   const declaredProjectRoots = new Set(
@@ -100,6 +107,7 @@ export function mergeScipDocumentsDetailed(
       index.metadata?.projectRoot ?? '',
       canonicalWorkspace,
       preserveExternalProjectName,
+      fallbackProjectRoots?.[indexOrdinal],
     );
     index.documents.forEach((document, documentOrdinal) => {
       inputDocuments++;
@@ -115,11 +123,14 @@ export function mergeScipDocumentsDetailed(
         skippedDocuments++;
         return;
       }
+      coveredSets[indexOrdinal]!.add(resolvedDocument.relativePath);
       records.push(resolvedDocument);
       if (seenKeys.has(resolvedDocument.key)) duplicateKeys.add(resolvedDocument.key);
       else seenKeys.add(resolvedDocument.key);
     });
   });
+
+  const coveredFilesByIndex = coveredSets.map(set => [...set].sort(compareStableText));
 
   // Common case: no duplicate documents. Return the original protobuf
   // documents (except inexpensive path-normalization clones when needed) and
@@ -137,6 +148,7 @@ export function mergeScipDocumentsDetailed(
         semantics: 'none',
         provenance: [],
       },
+      coveredFilesByIndex,
     };
   }
 
@@ -183,14 +195,8 @@ export function mergeScipDocumentsDetailed(
       semantics: 'deterministic-union',
       provenance,
     },
+    coveredFilesByIndex,
   };
-}
-
-export function mergeScipDocuments(
-  parsedIndexes: ReadonlyArray<ScipIndexLike>,
-  workspaceRoot: string,
-): ScipDocument[] {
-  return mergeScipDocumentsDetailed(parsedIndexes, workspaceRoot).documents;
 }
 
 function resolveDocument(
@@ -245,17 +251,32 @@ function materializeOrigin(record: ResolvedDocument): ScipDocumentOrigin {
   };
 }
 
+function resolveFallbackRoot(
+  fallbackProjectRoot: string | undefined,
+  workspaceRoot: string,
+): string {
+  if (!fallbackProjectRoot) return workspaceRoot;
+  const decoded = decodeProjectRoot(fallbackProjectRoot);
+  if (!decoded) return workspaceRoot;
+  const candidate = canonicalPath(
+    isAbsolute(decoded) ? decoded : resolve(workspaceRoot, decoded),
+  );
+  return isPathInside(workspaceRoot, candidate) ? candidate : workspaceRoot;
+}
+
 function resolveProjectRoot(
   metadataRoot: string,
   workspaceRoot: string,
   preserveExternalProjectName: boolean,
+  fallbackProjectRoot?: string,
 ): string {
-  if (!metadataRoot) return workspaceRoot;
+  const defaultRoot = resolveFallbackRoot(fallbackProjectRoot, workspaceRoot);
+  if (!metadataRoot) return defaultRoot;
   const decoded = decodeProjectRoot(metadataRoot);
-  if (!decoded) return workspaceRoot;
+  if (!decoded) return defaultRoot;
 
   const absoluteMetadataRoot = canonicalPath(
-    isAbsolute(decoded) ? decoded : resolve(workspaceRoot, decoded),
+    isAbsolute(decoded) ? decoded : resolve(defaultRoot, decoded),
   );
   if (isPathInside(workspaceRoot, absoluteMetadataRoot)) return absoluteMetadataRoot;
 
@@ -578,6 +599,6 @@ function compareOrigins(left: ScipDocumentOrigin, right: ScipDocumentOrigin): nu
 }
 
 /** ECMAScript code-unit order is deterministic and does not consult locale data. */
-function compareStableText(left: string, right: string): number {
+export function compareStableText(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
 }

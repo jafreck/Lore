@@ -15,9 +15,8 @@ import {
   type Index,
 } from '../../src/scip/scip_pb.js';
 import {
-  mergeScipDocuments,
   mergeScipDocumentsDetailed,
-} from '../../src/indexer/stages/scip-indexer.js';
+} from '../../src/indexer/stages/scip-helpers/documents.js';
 
 const temporaryDirectories: string[] = [];
 
@@ -80,7 +79,7 @@ function makeIndex(
   });
 }
 
-describe('mergeScipDocuments', () => {
+describe('mergeScipDocumentsDetailed', () => {
   it('resolves each index against its own metadata projectRoot in a monorepo', () => {
     const workspace = makeWorkspace();
     const projectA = path.join(workspace, 'packages/a');
@@ -88,7 +87,7 @@ describe('mergeScipDocuments', () => {
     write(projectA, 'src/shared.h');
     write(projectB, 'src/shared.h');
 
-    const documents = mergeScipDocuments([
+    const { documents } = mergeScipDocumentsDetailed([
       makeIndex([makeDocument('src/shared.h', 'a')], projectA),
       makeIndex([makeDocument('src/shared.h', 'b')], projectB),
     ], workspace);
@@ -101,7 +100,7 @@ describe('mergeScipDocuments', () => {
 
   it('keeps distinct relocated project roots for virtual documents', () => {
     const workspace = makeWorkspace();
-    const documents = mergeScipDocuments([
+    const { documents } = mergeScipDocumentsDetailed([
       makeIndex([makeDocument('src/shared.h', 'a', { text: 'int a;' })], '/old/project-a'),
       makeIndex([makeDocument('src/shared.h', 'b', { text: 'int b;' })], '/old/project-b'),
     ], workspace);
@@ -117,7 +116,7 @@ describe('mergeScipDocuments', () => {
     const project = path.join(workspace, 'packages/a');
     write(project, 'src/shared.h');
 
-    const documents = mergeScipDocuments([
+    const { documents } = mergeScipDocumentsDetailed([
       makeIndex([makeDocument('src/shared.h', 'alpha')], project),
       makeIndex([makeDocument('packages/a/src/shared.h', 'beta')], workspace),
     ], workspace);

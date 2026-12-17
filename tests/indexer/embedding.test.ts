@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { testPipelineContext, type TestPipelineOverrides } from '../helpers/pipeline-context.js';
 import { openDb } from '../../src/db/schema.js';
 import type { Database } from '../../src/db/schema.js';
 import { EmbeddingStage } from '../../src/indexer/stages/embedding.js';
@@ -21,8 +22,8 @@ function createMockEmbedder(dims = 4): EmbeddingProvider {
   };
 }
 
-function makeCtx(overrides?: Partial<PipelineContext>): PipelineContext {
-  return {
+function makeCtx(overrides?: TestPipelineOverrides): PipelineContext {
+  return testPipelineContext({
     db,
     dbPath: ':memory:',
     walkerConfig: { rootDir: '/tmp/test' } as any,
@@ -32,7 +33,6 @@ function makeCtx(overrides?: Partial<PipelineContext>): PipelineContext {
     embedder: null,
     log: initLogger({ level: LogLevel.SILENT }),
     files: [],
-    indexDependencies: false,
     history: false,
     staleSymbolIds: [],
     changedSourcePaths: [],
@@ -40,7 +40,7 @@ function makeCtx(overrides?: Partial<PipelineContext>): PipelineContext {
     layer: 'baseline',
     generation: 1,
     ...overrides,
-  };
+  });
 }
 
 function insertFile(filePath: string): number {
@@ -118,12 +118,28 @@ describe('EmbeddingStage', () => {
     // Update with the same file — should skip since hash matches
     const updateCtx = makeCtx({
       embedder,
+      layer: 'overlay',
+      generation: 0,
       changedSourcePaths: ['src/a.ts'],
     });
     await stage.execute(updateCtx, 'update');
 
     const hashAfter = db.prepare('SELECT content_hash FROM symbol_embeddings_hashes WHERE rowid = ?').get(symId) as { content_hash: string };
     expect(hashAfter.content_hash).toBe(hashBefore.content_hash);
+  });
+
+  it('does not scan unrelated effective symbols for an empty overlay selection', async () => {
+    const fileId = insertFile('src/untouched.ts');
+    const symbolId = insertSymbol(fileId, 'untouched');
+    const embedded: string[] = [];
+    const embedder = createMockEmbedder();
+    embedder.embed = async (texts) => {
+      embedded.push(...texts);
+      return texts.map(() => [1, 0, 0, 0]);
+    };
+    await new EmbeddingStage().execute(makeCtx({ embedder, layer: 'overlay', generation: 0 }), 'update');
+    expect(embedded).toEqual([]);
+    expect(db.prepare('SELECT rowid FROM symbol_embeddings WHERE rowid = ?').get(symbolId)).toBeUndefined();
   });
 
   it('preserves stale symbol embeddings when no provider can recreate them', async () => {
@@ -138,11 +154,6 @@ describe('EmbeddingStage', () => {
     const hashBefore = db.prepare('SELECT * FROM symbol_embeddings_hashes WHERE rowid = ?').get(symId);
     expect(hashBefore).toBeDefined();
     expect(db.prepare('SELECT rowid FROM symbol_embeddings WHERE rowid = ?').get(symId)).toBeDefined();
-    db.prepare(
-      'INSERT INTO symbol_semantic_embeddings(rowid, embedding) VALUES (CAST(? AS INTEGER), json(?))',
-    ).run(symId, JSON.stringify([0.4, 0.3, 0.2, 0.1]));
-    expect(db.prepare('SELECT rowid FROM symbol_semantic_embeddings WHERE rowid = ?').get(symId))
-      .toBeDefined();
 
     // Update with staleSymbolIds including our symbol
     const updateCtx = makeCtx({
@@ -155,8 +166,6 @@ describe('EmbeddingStage', () => {
     expect(db.prepare('SELECT * FROM symbol_embeddings_hashes WHERE rowid = ?').get(symId))
       .toBeDefined();
     expect(db.prepare('SELECT rowid FROM symbol_embeddings WHERE rowid = ?').get(symId))
-      .toBeDefined();
-    expect(db.prepare('SELECT rowid FROM symbol_semantic_embeddings WHERE rowid = ?').get(symId))
       .toBeDefined();
   });
 

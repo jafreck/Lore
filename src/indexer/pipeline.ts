@@ -27,6 +27,7 @@
 
 import type { Database } from '../db/schema.js';
 import type { WalkerConfig } from '../discovery/walker.js';
+import type { UnitsSettingsOverrides } from '../config/units-config.js';
 import type { EmbeddingProvider } from '../embeddings/embedder.js';
 import type { EffectiveLspSettings } from '../lsp/config.js';
 import type { EffectiveScipSettings } from '../scip/config.js';
@@ -36,6 +37,7 @@ import type { ResolvedScipScope } from '../scip/scope.js';
 import type { LoreLogger } from '../logger.js';
 import { getLogger } from '../logger.js';
 import { deleteLoreMeta, setLoreMeta } from '../db/meta.js';
+import type { IndexRun } from './run-state.js';
 
 // ─── Stage interface ──────────────────────────────────────────────────────────
 
@@ -44,6 +46,8 @@ import { deleteLoreMeta, setLoreMeta } from '../db/meta.js';
  * Stages read from and write to this object.
  */
 export interface PipelineContext {
+  /** Sole run/scope/coverage contract for built-in and custom stages. */
+  run: IndexRun;
   /** Read-write database handle. */
   db: Database.Database;
   /** Persistent index_runs identifier for provenance emitted by stages. */
@@ -52,14 +56,11 @@ export interface PipelineContext {
   dbPath: string;
   /** Walker configuration (root dir, globs, etc.). */
   walkerConfig: WalkerConfig;
-  /** Resolved branch name. */
-  branch: string;
   /** Effective LSP settings (null = disabled). */
   lsp: EffectiveLspSettings | null;
   /** Effective SCIP settings (null = disabled). */
   scip: EffectiveScipSettings | null;
   scipScope?: ResolvedScipScope;
-  walkedFiles?: Array<{ path: string; language: string }>;
   /** Host-approved out-of-tree compilation/build roots. */
   approvedExternalBuildRoots?: readonly string[];
   /** Per-compilation-entry response-file budgets. */
@@ -70,12 +71,13 @@ export interface PipelineContext {
   log: LoreLogger;
 
   /**
-   * Run-scoped, parsed compilation-database snapshot. `undefined` means it
-   * has not been requested yet; a result with `database: null` is a cached
-   * negative lookup. SCIP setup populates this when it already loaded the
-   * database so later include resolution does not parse it again.
+   * Run-scoped, parsed compilation-database snapshots keyed by unit key
+   * (e.g. `'c-family:.'` or `'c-family:libs/core'`).
    */
-  compilationDatabase?: CompdbDiscoveryResult;
+  compilationDatabasesByUnit?: Map<string, CompdbDiscoveryResult>;
+
+  /** Merged repository + programmatic unit discovery overrides. */
+  unitsConfig?: UnitsSettingsOverrides;
 
   /** Optional cooperative cancellation signal for long-running stages. */
   signal?: AbortSignal;
@@ -99,65 +101,8 @@ export interface PipelineContext {
   /** Name of the stage that most recently failed, retained for provenance. */
   failedStage?: string;
 
-  /**
-   * File list populated by FileDiscoveryStage.
-   * In build mode: all walked files.
-   * In update mode: only the changed files that were (re-)indexed.
-   * Later stages (enrichment, resolution, embedding) iterate over this.
-   */
-  files: Array<{ path: string; language: string }>;
-
-  /** Legacy hint that also adds TypeScript to active LSP-enrichment server selection. */
-  indexDependencies: boolean;
   /** History ingestion policy. */
   history: boolean | { depth?: number; all?: boolean };
-
-  // ── Update-mode fields (populated by stages during incremental updates) ──
-
-  /**
-   * Absolute paths of changed files supplied by the caller for incremental
-   * updates.  Undefined in build mode.
-   */
-  changedFiles?: string[];
-
-  /**
-   * Symbol IDs whose embeddings should be removed (stale from deleted /
-   * re-processed files).  Accumulated by FileDiscoveryStage in update mode.
-   */
-  staleSymbolIds: number[];
-
-  /**
-   * Paths of changed source files — used to look up new file IDs for
-   * scoped embedding.  Accumulated by FileDiscoveryStage in update mode.
-   */
-  changedSourcePaths: string[];
-
-  /**
-   * Canonical paths whose effective row changed or was deleted. Unlike
-   * `changedSourcePaths`, this also includes deleted/out-of-scope files.
-   */
-  affectedFilePaths?: string[];
-
-
-  /**
-   * Languages for which SCIP enrichment already provided data.
-   * Set by `ScipIndexerStage`; read by `LspEnrichmentStage` to skip
-   * languages that don't need LSP fallback.
-   */
-  scipCoveredLanguages?: ReadonlySet<string>;
-
-  /**
-   * Languages fully sourced from SCIP (symbols + refs).
-   * Set by `ScipIndexerStage`; read by `FileDiscoveryStage` to skip
-   * those languages, and by `LspEnrichmentStage`.
-   */
-  scipSourcedLanguages?: ReadonlySet<string>;
-
-  /**
-   * Absolute file paths sourced from SCIP.
-   * Set by `ScipIndexerStage`; read by `FileDiscoveryStage` to skip files.
-   */
-  scipSourcedFiles?: ReadonlySet<string>;
 
   /**
    * In-memory cache of source file contents (path → source text).
@@ -167,34 +112,15 @@ export interface PipelineContext {
    */
   sourceCache: Map<string, string>;
 
-  /** Files already enriched by `LspExtractionStage` with its shared coordinator. */
-  lspEnrichedFiles?: Set<string>;
-
   // ── Incremental (baseline + overlay) fields ───────────────────────────────
 
-  /**
-   * The layer that stages should write to:
-   *  - `'baseline'` for full SCIP builds.
-   *  - `'overlay'` for LSP incremental updates.
-   */
-  layer: 'baseline' | 'overlay';
-
-  /**
-   * Baseline generation counter produced by SCIP.
-   * Baseline rows are written with this value.
-   * Overlay rows always use `generation = 0`.
-   */
-  generation: number;
-
-  /** Legacy parse-worker limit retained in context; no active stage consumes it. */
-  maxWorkers?: number;
 }
 
 /**
  * A composable pipeline stage.
  *
  * Each stage receives the shared `PipelineContext`, performs its work, and
- * may mutate the context (e.g. populating `context.files`).
+ * may mutate the run's scope or coverage.
  */
 export interface PipelineStage {
   /** Human-readable stage name (used in logging). */

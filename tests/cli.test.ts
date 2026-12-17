@@ -1,9 +1,10 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import {
   CliArgumentError,
   explicitLspEnabled,
+  explicitLspSupplementation,
+  lspOptionsFromArgs,
   explicitScipEnabled,
-  explicitBuildExecutionAllowed,
   executionOptionsFromArgs,
   parseCliArgs,
   usage,
@@ -13,6 +14,14 @@ import {
 } from '../src/cli/args.js';
 
 describe('CLI args', () => {
+  it.each(['index', 'refresh', 'mcp', 'hooks'])('separates baseline LSP supplementation from live overlays for %s', (command) => {
+    expect(lspOptionsFromArgs(parseCliArgs([command, '--no-lsp-supplementation']))).toEqual({
+      supplementation: { enabled: false },
+    });
+    expect(explicitLspSupplementation(parseCliArgs([command, '--lsp-supplementation']))).toBe(true);
+    expect(() => parseCliArgs([command, '--no-lsp', '--lsp-supplementation'])).toThrow('cannot be used together');
+  });
+
   describe('scipScopeFromArgs()', () => {
     it.each(['index', 'doctor', 'validate'])('parses explicit host scope for %s independently of permissions', (command) => {
       const parsed = parseCliArgs([
@@ -21,19 +30,46 @@ describe('CLI args', () => {
         '--scip-scope-exclude', '**/generated/**',
       ]);
       expect(scipScopeFromArgs(parsed)).toEqual({
-        languages: ['c', 'cpp'], includeGlobs: ['lib/**/*.{c,h}', 'programs/**/*.{c,h}'],
+        languages: ['c', 'cpp'],
+        units: [],
+        includeGlobs: ['lib/**/*.{c,h}', 'programs/**/*.{c,h}'],
         excludeGlobs: ['**/generated/**'],
       });
       expect(executionOptionsFromArgs(parsed)).toEqual({});
     });
 
-    it('requires explicit languages and rejects traversal, unknown languages, and disabled SCIP', () => {
+    it.each(['index', 'doctor', 'validate'])('supports repeatable --scip-scope-unit with or without languages for %s', (command) => {
+      const unitOnly = parseCliArgs([
+        command, '--scip-scope-unit', './services/api/', '--scip-scope-unit', 'javascript:packages/web',
+      ]);
+      expect(scipScopeFromArgs(unitOnly)).toEqual({
+        languages: [],
+        units: ['javascript:packages/web', 'services/api'],
+        includeGlobs: ['**/*'],
+        excludeGlobs: [],
+      });
+
+      const combined = parseCliArgs([
+        command, '--scip-scope-language', 'python', '--scip-scope-unit', 'services/api',
+        '--scip-scope-include', 'services/api/**/*.py',
+      ]);
+      expect(scipScopeFromArgs(combined)).toEqual({
+        languages: ['python'],
+        units: ['services/api'],
+        includeGlobs: ['services/api/**/*.py'],
+        excludeGlobs: [],
+      });
+    });
+
+    it('requires explicit languages or units and rejects traversal, unknown languages, and disabled SCIP', () => {
       expect(scipScopeFromArgs(['index'])).toBeUndefined();
-      expect(() => scipScopeFromArgs(['--scip-scope-include', 'lib/**'])).toThrow('at least one language');
+      expect(() => scipScopeFromArgs(['--scip-scope-include', 'lib/**'])).toThrow('at least one language or unit');
+      expect(() => scipScopeFromArgs(['--scip-scope-unit', '../escape'])).toThrow('root-relative');
       expect(() => scipScopeFromArgs(['--scip-scope-language', 'c', '--scip-scope-include', '../**']))
         .toThrow('root-relative');
       expect(() => scipScopeFromArgs(['--scip-scope-language', 'unknown'])).toThrow('Unknown');
       expect(() => scipScopeFromArgs(['--scip-scope-language', 'c', '--no-scip'])).toThrow('cannot be used together');
+      expect(() => parseCliArgs(['migrate', '--db', 'lore.db'])).toThrow('unknown subcommand: migrate');
     });
   });
 
@@ -74,8 +110,8 @@ describe('CLI args', () => {
     });
 
     it('validates typed option values in the schema', () => {
-      expect(() => parseCliArgs(['index', '--max-workers', '0']))
-        .toThrow('--max-workers must be a positive integer');
+      expect(() => parseCliArgs(['index', '--history-depth', '0']))
+        .toThrow('--history-depth must be a positive integer');
       expect(() => parseCliArgs(['doctor', '--min-symbol-coverage', '1.1']))
         .toThrow('--min-symbol-coverage must be a number from 0 to 1');
       expect(() => parseCliArgs(['analyze', '--mode', 'unknown']))
@@ -123,13 +159,6 @@ describe('CLI args', () => {
     });
   });
 
-  describe('explicitBuildExecutionAllowed()', () => {
-    it('returns true only for the explicit opt-in flag', () => {
-      expect(explicitBuildExecutionAllowed(['--allow-build-execution'])).toBe(true);
-      expect(explicitBuildExecutionAllowed(['--other'])).toBeUndefined();
-    });
-  });
-
   describe('executionOptionsFromArgs()', () => {
     it('returns no permissions when trust flags are absent', () => {
       expect(executionOptionsFromArgs(['index'])).toEqual({});
@@ -167,7 +196,7 @@ describe('CLI args', () => {
         rootDir: '/repo',
         includeGlobs: ['src/**'],
         excludeGlobs: ['**/*.gen.ts'],
-        extensions: ['.ts', '.tsx', '.C', '.c++', '.cc', '.cpp', '.cxx', '.h++', '.hh', '.hpp', '.hxx'],
+        extensions: ['.cts', '.mts', '.ts', '.tsx', '.C', '.c++', '.cc', '.cpp', '.cxx', '.h++', '.hh', '.hpp', '.hxx'],
       });
     });
   });
@@ -198,7 +227,7 @@ describe('CLI args', () => {
     });
 
     it('all values are non-empty arrays of strings', () => {
-      for (const [lang, exts] of Object.entries(LANG_TO_EXTS)) {
+      for (const [, exts] of Object.entries(LANG_TO_EXTS)) {
         expect(Array.isArray(exts)).toBe(true);
         expect(exts.length).toBeGreaterThan(0);
         for (const ext of exts) {

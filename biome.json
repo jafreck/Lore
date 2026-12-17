@@ -1,0 +1,235 @@
+{
+  "$schema": "https://biomejs.dev/schemas/2.6.11/schema.json",
+  "vcs": {
+    "enabled": true,
+    "clientKind": "git",
+    "useIgnoreFile": true
+  },
+  "files": {
+    "includes": [
+      "src/**/*.ts",
+      "!src/scip/scip_pb.ts",
+      "!!**/.benchmark",
+      "!!**/.integration-repos",
+      "!!**/jackson-lore-check",
+      "!!**/dist",
+      "!!**/coverage",
+      "!!**/node_modules"
+    ]
+  },
+  "formatter": {
+    "enabled": false
+  },
+  "assist": {
+    "enabled": false
+  },
+  "linter": {
+    "enabled": true,
+    "rules": {
+      "preset": "none",
+      "correctness": {
+        "noConstAssign": "error",
+        "noInvalidConstructorSuper": "error",
+        "noSelfAssign": "error",
+        "noUnreachable": "error",
+        "noUnreachableSuper": "error",
+        "noUnusedFunctionParameters": "error",
+        "noUnusedImports": "error",
+        "noUnusedVariables": "error",
+        "noSwitchDeclarations": "error",
+        "useIsNan": "error",
+        "useValidTypeof": "error"
+      },
+      "suspicious": {
+        "noConsole": "error",
+        "noDuplicateCase": "error",
+        "noDuplicateElseIf": "error",
+        "noDuplicateObjectKeys": "error",
+        "noDuplicateParameters": "error",
+        "noExplicitAny": "error",
+        "noImportCycles": "error",
+        "noShadowRestrictedNames": "error",
+        "noUnsafeNegation": "error",
+        "noVar": "error"
+      },
+      "complexity": {
+        "noUselessCatch": "error",
+        "noUselessConstructor": "error",
+        "noUselessLoneBlockStatements": "error",
+        "noUselessRename": "error"
+      },
+      "style": {
+        "useConst": "error",
+        "useImportType": "error"
+      },
+      "nursery": {
+        "noDuplicateExports": "error",
+        "noFloatingPromises": "error"
+      }
+    }
+  },
+  "overrides": [
+    {
+      "includes": [
+        "src/cli.ts",
+        "src/cli/**/*.ts"
+      ],
+      "linter": {
+        "rules": {
+          "suspicious": {
+            "noConsole": "off"
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "src/server/**/*.ts"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "**/indexer/**",
+                      "**/lsp/**",
+                      "**/scip/**",
+                      "**/discovery/**",
+                      "**/cli/**",
+                      "**/db/schema.js"
+                    ],
+                    "message": "src/server/** is a read-only serving layer and must not import writers, indexers, LSP, SCIP, discovery, CLI, or writable db/schema."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "src/db/**/*.ts"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "**/server/**",
+                      "**/cli/**",
+                      "**/indexer/**",
+                      "**/lsp/**",
+                      "**/scip/**",
+                      "**/discovery/**",
+                      "**/validation/**",
+                      "**/git/**",
+                      "**/resolution/**",
+                      "../../queries/**"
+                    ],
+                    "message": "src/db/** is a foundational storage layer and must not depend on higher-level subsystems."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "src/config/**/*.ts",
+        "src/embeddings/**/*.ts",
+        "src/git/**/*.ts",
+        "src/resolution/**/*.ts",
+        "src/queries/**/*.ts"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "**/server/**",
+                      "**/cli/**",
+                      "**/indexer/**",
+                      "**/lsp/**",
+                      "**/scip/**",
+                      "**/discovery/**",
+                      "**/validation/**"
+                    ],
+                    "message": "Core domain layers (config, embeddings, git, resolution, queries) must not depend on server, CLI, indexer, LSP, SCIP, discovery, or validation."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "src/lsp/**/*.ts",
+        "src/scip/**/*.ts",
+        "src/validation/**/*.ts",
+        "src/discovery/**/*.ts"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "**/server/**",
+                      "**/cli/**"
+                    ],
+                    "message": "Indexing and validation layers must not depend on src/server/** or src/cli/**."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "src/indexer/**/*.ts"
+      ],
+      "linter": {
+        "rules": {
+          "style": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "patterns": [
+                  {
+                    "group": [
+                      "**/server/**",
+                      "**/cli/**"
+                    ],
+                    "message": "src/indexer/** must not depend on src/server/** or src/cli/**."
+                  }
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  ]
+}

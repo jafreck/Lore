@@ -8,13 +8,10 @@
  *    `type_refs`, and `symbol_relationships` to concrete symbol IDs.
  *  - `normalizeTypeName(raw)` — strips qualifiers/generics/pointers to
  *    produce a bare type name for fallback matching.
- *  - `topoSort(db)` — topological ordering of files based on `file_imports`
- *    using Kahn's algorithm.
- *  - `detectCycles(db)` — cycle detection over the `file_imports` graph using
- *    Tarjan's strongly-connected-components algorithm.
  */
 
 import type { Database } from '../db/schema.js';
+import { getLanguageEcosystem } from '../languages/registry.js';
 import type { ResolutionMethod } from './resolution-method.js';
 import { reconcileEffectiveTargets } from './effective-targets.js';
 
@@ -125,91 +122,112 @@ export function resolveSymbolEdges(db: Database.Database, options?: { overlayOnl
     if (unresolvedCount === 0) return;
 
     // Pass 1: LSP containment mapping (highest confidence)
-    resolveByContainment(db, 'symbol_refs', 'callee_id', 'definition_path', 'definition_line', 'definition_character', 'callee_name', extractBareName, options?.branch);
-    resolveByContainment(db, 'type_refs', 'type_id', 'definition_path', 'definition_line', 'definition_character', 'type_name_bare', normalizeTypeName, options?.branch);
-    resolveByContainment(db, 'symbol_relationships', 'target_symbol_id', 'definition_path', 'definition_line', 'definition_character', 'target_symbol_name', normalizeTypeName, options?.branch);
+    for (const spec of CONTAINMENT_SPECS) {
+      resolveByContainment(db, spec, options?.branch);
+    }
 
     // Pass 2: Name-based fallback for remaining unresolved refs
     const nameMap = buildNameMap(db, options?.branch);
     const sourceBranchClause = options?.branch === undefined ? '' : ' AND f.branch = ?';
     const sourceBranchParams = options?.branch === undefined ? [] : [options.branch];
 
-    resolveByNameFallback(db, nameMap, {
-      tableName: 'symbol_refs',
-      targetIdColumn: 'callee_id',
-      selectUnresolved: db.prepare(
-        `SELECT sr.id, sr.callee_name AS target_name, s.file_id AS source_file_id
-         FROM effective_symbol_refs sr
-         JOIN effective_symbols s ON s.id = sr.caller_id
-         JOIN effective_files f ON f.id = s.file_id
-         WHERE sr.callee_id IS NULL AND sr.resolution_method = 'unresolved'${sourceBranchClause}`,
-      ),
-      selectParams: sourceBranchParams,
-    });
-
-    // Pass 2b: Bare-name fallback for member-access call refs.
-    resolveByNameFallback(db, nameMap, {
-      tableName: 'symbol_refs',
-      targetIdColumn: 'callee_id',
-      selectUnresolved: db.prepare(
-        `SELECT sr.id, sr.callee_name AS target_name, s.file_id AS source_file_id
-         FROM effective_symbol_refs sr
-         JOIN effective_symbols s ON s.id = sr.caller_id
-         JOIN effective_files f ON f.id = s.file_id
-         WHERE sr.callee_id IS NULL AND sr.resolution_method = 'unresolved'${sourceBranchClause}
-           AND sr.callee_name LIKE '%.%'`,
-      ),
-      selectParams: sourceBranchParams,
-      normalizeTargetName: extractBareName,
-    });
-
-    resolveByNameFallback(db, nameMap, {
-      tableName: 'type_refs',
-      targetIdColumn: 'type_id',
-      selectUnresolved: db.prepare(
-        `SELECT tr.id, tr.type_name AS target_name, COALESCE(s.file_id, tr.file_id) AS source_file_id
-         FROM effective_type_refs tr
-         JOIN effective_files f ON f.id = tr.file_id
-         LEFT JOIN effective_symbols s ON s.id = tr.symbol_id
-         WHERE tr.type_id IS NULL AND tr.resolution_method = 'unresolved'${sourceBranchClause}`,
-      ),
-      selectParams: sourceBranchParams,
-    });
-
-    // type_refs bare-name fallback pass
-    resolveByNameFallback(db, nameMap, {
-      tableName: 'type_refs',
-      targetIdColumn: 'type_id',
-      selectUnresolved: db.prepare(
-        `SELECT tr.id, tr.type_name_bare AS target_name, COALESCE(s.file_id, tr.file_id) AS source_file_id
-         FROM effective_type_refs tr
-         JOIN effective_files f ON f.id = tr.file_id
-         LEFT JOIN effective_symbols s ON s.id = tr.symbol_id
-         WHERE tr.type_id IS NULL AND tr.resolution_method = 'unresolved'${sourceBranchClause}
-           AND tr.type_name_bare != tr.type_name`,
-      ),
-      selectParams: sourceBranchParams,
-    });
-
-    resolveByNameFallback(db, nameMap, {
-      tableName: 'symbol_relationships',
-      targetIdColumn: 'target_symbol_id',
-      selectUnresolved: db.prepare(
-        `SELECT sr.id, sr.target_symbol_name AS target_name, COALESCE(s.file_id, sr.file_id) AS source_file_id
-         FROM effective_symbol_relationships sr
-         JOIN effective_files f ON f.id = sr.file_id
-         LEFT JOIN effective_symbols s ON s.id = sr.source_symbol_id
-         WHERE sr.target_symbol_id IS NULL AND sr.resolution_method = 'unresolved'${sourceBranchClause}`,
-      ),
-      selectParams: sourceBranchParams,
-      normalizeTargetName: normalizeTypeName,
-    });
+    for (const spec of NAME_FALLBACK_SPECS) {
+      resolveByNameFallback(db, nameMap, {
+        tableName: spec.tableName,
+        targetIdColumn: spec.targetIdColumn,
+        selectUnresolved: db.prepare(spec.buildSql(sourceBranchClause)),
+        selectParams: sourceBranchParams,
+        normalizeTargetName: spec.normalizeTargetName,
+      });
+    }
   });
 
   runInTransaction();
 }
 
 // ─── Containment-based resolution ─────────────────────────────────────────────
+
+interface ContainmentSpec {
+  tableName: string;
+  targetIdColumn: string;
+  targetNameColumn: string;
+  normalizeTargetName: (raw: string) => string;
+}
+
+const CONTAINMENT_SPECS: readonly ContainmentSpec[] = [
+  { tableName: 'symbol_refs', targetIdColumn: 'callee_id', targetNameColumn: 'callee_name', normalizeTargetName: extractBareName },
+  { tableName: 'type_refs', targetIdColumn: 'type_id', targetNameColumn: 'type_name_bare', normalizeTargetName: normalizeTypeName },
+  { tableName: 'symbol_relationships', targetIdColumn: 'target_symbol_id', targetNameColumn: 'target_symbol_name', normalizeTargetName: normalizeTypeName },
+];
+
+interface NameFallbackSpec {
+  tableName: string;
+  targetIdColumn: string;
+  buildSql: (branchClause: string) => string;
+  normalizeTargetName?: (raw: string) => string;
+}
+
+const NAME_FALLBACK_SPECS: readonly NameFallbackSpec[] = [
+  {
+    tableName: 'symbol_refs',
+    targetIdColumn: 'callee_id',
+    buildSql: (b) =>
+      `SELECT sr.id, sr.callee_name AS target_name, s.file_id AS source_file_id,
+              f.language AS source_language, f.unit_id AS source_unit_id
+       FROM effective_symbol_refs sr
+       JOIN effective_symbols s ON s.id = sr.caller_id
+       JOIN effective_files f ON f.id = s.file_id
+       WHERE sr.callee_id IS NULL AND sr.resolution_method = 'unresolved'${b}`,
+  },
+  {
+    tableName: 'symbol_refs',
+    targetIdColumn: 'callee_id',
+    buildSql: (b) =>
+      `SELECT sr.id, sr.callee_name AS target_name, s.file_id AS source_file_id,
+              f.language AS source_language, f.unit_id AS source_unit_id
+       FROM effective_symbol_refs sr
+       JOIN effective_symbols s ON s.id = sr.caller_id
+       JOIN effective_files f ON f.id = s.file_id
+       WHERE sr.callee_id IS NULL AND sr.resolution_method = 'unresolved'${b}
+         AND sr.callee_name LIKE '%.%'`,
+    normalizeTargetName: extractBareName,
+  },
+  {
+    tableName: 'type_refs',
+    targetIdColumn: 'type_id',
+    buildSql: (b) =>
+      `SELECT tr.id, tr.type_name AS target_name, COALESCE(s.file_id, tr.file_id) AS source_file_id,
+              f.language AS source_language, f.unit_id AS source_unit_id
+       FROM effective_type_refs tr
+       JOIN effective_files f ON f.id = tr.file_id
+       LEFT JOIN effective_symbols s ON s.id = tr.symbol_id
+       WHERE tr.type_id IS NULL AND tr.resolution_method = 'unresolved'${b}`,
+  },
+  {
+    tableName: 'type_refs',
+    targetIdColumn: 'type_id',
+    buildSql: (b) =>
+      `SELECT tr.id, tr.type_name_bare AS target_name, COALESCE(s.file_id, tr.file_id) AS source_file_id,
+              f.language AS source_language, f.unit_id AS source_unit_id
+       FROM effective_type_refs tr
+       JOIN effective_files f ON f.id = tr.file_id
+       LEFT JOIN effective_symbols s ON s.id = tr.symbol_id
+       WHERE tr.type_id IS NULL AND tr.resolution_method = 'unresolved'${b}
+         AND tr.type_name_bare != tr.type_name`,
+  },
+  {
+    tableName: 'symbol_relationships',
+    targetIdColumn: 'target_symbol_id',
+    buildSql: (b) =>
+      `SELECT sr.id, sr.target_symbol_name AS target_name, COALESCE(s.file_id, sr.file_id) AS source_file_id,
+              f.language AS source_language, f.unit_id AS source_unit_id
+       FROM effective_symbol_relationships sr
+       JOIN effective_files f ON f.id = sr.file_id
+       LEFT JOIN effective_symbols s ON s.id = sr.source_symbol_id
+       WHERE sr.target_symbol_id IS NULL AND sr.resolution_method = 'unresolved'${b}`,
+    normalizeTargetName: normalizeTypeName,
+  },
+];
 
 interface UnresolvedRefRow {
   id: number;
@@ -231,56 +249,39 @@ interface SymbolCandidate {
 }
 
 /**
- * Resolves refs in `tableName` by mapping `definition_path`+`definition_line`
+ * Resolves refs in `spec.tableName` by mapping `definition_path`+`definition_line`
  * to the narrowest enclosing symbol in the indexed files.
- *
- * Uses batched lookups: groups refs by definition_path, resolves the file and
- * its symbols once per path, then resolves all refs for that path in memory.
  */
 function resolveByContainment(
   db: Database.Database,
-  tableName: string,
-  targetIdColumn: string,
-  defPathColumn: string,
-  defLineColumn: string,
-  defCharacterColumn: string,
-  targetNameColumn: string,
-  normalizeTargetName: (raw: string) => string,
+  spec: ContainmentSpec,
   branch?: string,
 ): void {
+  const { tableName, targetIdColumn, targetNameColumn, normalizeTargetName } = spec;
   const branchClause = branch === undefined ? '' : ' AND source_file.branch = ?';
   const branchParams = branch === undefined ? [] : [branch];
   const unresolvedWithDef = db.prepare(
-    `SELECT edge.id, edge.${defPathColumn} AS definition_path,
-            edge.${defLineColumn} AS definition_line,
-            edge.${defCharacterColumn} AS definition_character,
+    `SELECT edge.id, edge.definition_path, edge.definition_line, edge.definition_character,
             edge.${targetNameColumn} AS target_name
        FROM effective_${tableName} edge
        JOIN effective_files source_file ON source_file.id = edge.file_id
       WHERE edge.${targetIdColumn} IS NULL
         AND edge.resolution_method = 'unresolved'
-        AND edge.${defPathColumn} IS NOT NULL
-        AND edge.${defLineColumn} IS NOT NULL${branchClause}`,
+        AND edge.definition_path IS NOT NULL
+        AND edge.definition_line IS NOT NULL${branchClause}`,
   ).all(...branchParams) as UnresolvedRefRow[];
 
   if (unresolvedWithDef.length === 0) {
     return;
   }
 
-  // P6: Build a bulk path→fileId map so we do one query instead of N.
-  // When branch is provided, use effective_files to get the correct
-  // layer-resolved file for each path (overlay preferred over baseline).
-  const fileRows = branch
-    ? db.prepare('SELECT id, path FROM effective_files WHERE branch = ?').all(branch)
-    : db.prepare('SELECT id, path FROM effective_files').all();
-  const fileIdByPath = new Map<string, number>(
-    (fileRows as Array<{ id: number; path: string }>)
-      .map(r => [r.path, r.id]),
-  );
-  const dirtyPathRows = (branch === undefined
-    ? db.prepare('SELECT DISTINCT path FROM dirty_files').all()
-    : db.prepare('SELECT path FROM dirty_files WHERE branch = ?').all(branch)
-  ) as Array<{ path: string }>;
+  const fileRows = db
+    .prepare(`SELECT id, path FROM effective_files${branch ? ' WHERE branch = ?' : ''}`)
+    .all(...(branch ? [branch] : [])) as Array<{ id: number; path: string }>;
+  const fileIdByPath = new Map<string, number>(fileRows.map((r) => [r.path, r.id]));
+  const dirtyPathRows = db
+    .prepare(branch === undefined ? 'SELECT DISTINCT path FROM dirty_files' : 'SELECT path FROM dirty_files WHERE branch = ?')
+    .all(...branchParams) as Array<{ path: string }>;
   const dirtyPaths = new Set(dirtyPathRows.map((row) => row.path));
 
   // Group refs by definition_path for batched symbol lookup.
@@ -460,11 +461,13 @@ interface NameMapEntry {
   id: number;
   file_id: number;
   kind: string;
+  language: string;
+  unit_id: number | null;
 }
 
 /**
- * Builds a map from symbol name → array of { id, file_id, kind } for all symbols.
- * Used by the name-based fallback pass.
+ * Builds a map from symbol name → array of { id, file_id, kind, language, unit_id }
+ * for all symbols. Used by the name-based fallback pass.
  *
  * When `branch` is provided, only symbols belonging to files on that branch
  * are included — this prevents the `name_unique` fallback from creating
@@ -473,16 +476,34 @@ interface NameMapEntry {
 function buildNameMap(db: Database.Database, branch?: string): Map<string, NameMapEntry[]> {
   const nameToSymbols = new Map<string, NameMapEntry[]>();
   const query = branch
-    ? 'SELECT s.id, s.name, s.file_id, s.kind FROM effective_symbols s JOIN effective_files f ON f.id = s.file_id WHERE f.branch = ?'
-    : 'SELECT id, name, file_id, kind FROM effective_symbols';
-  const allSymbols = (branch ? db.prepare(query).all(branch) : db.prepare(query).all()) as Array<{ id: number; name: string; file_id: number; kind: string }>;
+    ? `SELECT s.id, s.name, s.file_id, s.kind, f.language, f.unit_id
+       FROM effective_symbols s
+       JOIN effective_files f ON f.id = s.file_id
+       WHERE f.branch = ?`
+    : `SELECT s.id, s.name, s.file_id, s.kind, f.language, f.unit_id
+       FROM effective_symbols s
+       JOIN effective_files f ON f.id = s.file_id`;
+  const allSymbols = db.prepare(query).all(...(branch ? [branch] : [])) as Array<{
+    id: number;
+    name: string;
+    file_id: number;
+    kind: string;
+    language: string;
+    unit_id: number | null;
+  }>;
   for (const row of allSymbols) {
     let list = nameToSymbols.get(row.name);
     if (!list) {
       list = [];
       nameToSymbols.set(row.name, list);
     }
-    list.push({ id: row.id, file_id: row.file_id, kind: row.kind });
+    list.push({
+      id: row.id,
+      file_id: row.file_id,
+      kind: row.kind,
+      language: row.language,
+      unit_id: row.unit_id,
+    });
   }
   return nameToSymbols;
 }
@@ -497,12 +518,14 @@ interface NameFallbackConfig {
 }
 
 /**
- * Resolves remaining unresolved refs by name matching with two confidence tiers:
+ * Resolves remaining unresolved refs by name matching with layered confidence tiers:
  *
- * - `name_same_file`: target name matches exactly one symbol in the same file
- * - `name_unique`: target name matches exactly one symbol in the entire index,
- *   **excluding** macro/constant/enum_member symbols that commonly produce
- *   false cross-file edges (e.g. `MIN`, `MAX`, `main`).
+ * - `name_same_file`: target name matches exactly one symbol in the same file.
+ * - `name_unit_unique` / unit-local `name_single_file`: target name matches
+ *   within the caller's project unit (and compatible language ecosystem).
+ * - `name_unique`: target name matches exactly one compatible-ecosystem symbol
+ *   in the index, excluding macro/constant/enum_member kinds.
+ * - `name_single_file`: all compatible-ecosystem matches reside in one file.
  *
  * Non-unique cross-file matches are left as `unresolved`.
  */
@@ -515,6 +538,8 @@ function resolveByNameFallback(
     id: number;
     target_name: string;
     source_file_id: number;
+    source_language: string;
+    source_unit_id: number | null;
   }>;
 
   if (unresolved.length === 0) return;
@@ -544,20 +569,38 @@ function resolveByNameFallback(
       continue;
     }
 
-    // Tier 2: globally unique match (exactly one symbol with this name).
-    // Filter out macro/constant/enum_member kinds — these cause false
-    // cross-file edges (e.g. MIN, MAX, main in C/C++).
+    // Filter cross-file candidates by excluded kinds and compatible language ecosystem.
+    const sourceEcosystem = getLanguageEcosystem(ref.source_language);
     const crossFileEligible = candidates.filter(
-      c => !CROSS_FILE_EXCLUDED_KINDS.has(c.kind),
+      c =>
+        !CROSS_FILE_EXCLUDED_KINDS.has(c.kind)
+        && getLanguageEcosystem(c.language) === sourceEcosystem,
     );
+
+    // Tier 2a: caller project-unit scope (unique symbol or co-located overloads in one file)
+    if (ref.source_unit_id !== null) {
+      const sameUnit = crossFileEligible.filter(c => c.unit_id === ref.source_unit_id);
+      if (sameUnit.length === 1) {
+        updateResolved.run(sameUnit[0]!.id, 'name_unit_unique' satisfies ResolutionMethod, ref.id);
+        continue;
+      }
+      if (sameUnit.length > 1) {
+        const sameUnitFiles = new Set(sameUnit.map(c => c.file_id));
+        if (sameUnitFiles.size === 1) {
+          updateResolved.run(sameUnit[0]!.id, 'name_single_file' satisfies ResolutionMethod, ref.id);
+          continue;
+        }
+      }
+    }
+
+    // Tier 2b: globally unique compatible-ecosystem match
     if (crossFileEligible.length === 1) {
       updateResolved.run(crossFileEligible[0]!.id, 'name_unique' satisfies ResolutionMethod, ref.id);
       continue;
     }
 
-    // Tier 3: all candidates (after excluding macro/constant/enum_member) live
-    // in the same target file — e.g. Java method overloads in one class.
-    // Resolve to the first match (overloads are co-located; the file is correct).
+    // Tier 3: all compatible-ecosystem candidates live in the same target file
+    // (e.g. method overloads in one class).
     if (crossFileEligible.length > 1) {
       const targetFiles = new Set(crossFileEligible.map(c => c.file_id));
       if (targetFiles.size === 1) {
@@ -568,167 +611,4 @@ function resolveByNameFallback(
 
     // Non-unique cross-file across multiple files: leave as unresolved
   }
-}
-
-// ─── topoSort ─────────────────────────────────────────────────────────────────
-
-/**
- * Returns file IDs in topologically sorted order (dependencies before
- * dependents) using Kahn's algorithm over the `file_imports` graph.
- *
- * Files that are part of a cycle are excluded from the returned list (they
- * have no valid topological position).  Use `detectCycles()` to identify them.
- */
-export function topoSort(db: Database.Database): string[] {
-  // Build adjacency: importer → set of importees (edges point from user to dep)
-  // For topological sort we need: dep comes before user, so reverse edges.
-  // adjacency[dep] → [users]
-  // in-degree[user] = number of deps it imports
-
-  const allFiles = db
-    .prepare('SELECT id FROM effective_files')
-    .all() as Array<{ id: number }>;
-
-  const fileIds = allFiles.map(r => String(r.id));
-  const inDegree = new Map<string, number>();
-  const dependents = new Map<string, string[]>(); // dep → users
-
-  for (const id of fileIds) {
-    inDegree.set(id, 0);
-    dependents.set(id, []);
-  }
-
-  const edges = db
-    .prepare(
-      `SELECT fi.file_id AS importer, fi.resolved_id AS dep
-        FROM effective_file_imports fi
-        JOIN effective_files target ON target.id = fi.resolved_id
-        WHERE fi.resolved_id IS NOT NULL`,
-    )
-    .all() as Array<{ importer: number; dep: number }>;
-
-  for (const { importer, dep } of edges) {
-    const importerStr = String(importer);
-    const depStr = String(dep);
-
-    if (!inDegree.has(importerStr) || !inDegree.has(depStr)) continue;
-
-    // importer has one more dependency
-    inDegree.set(importerStr, (inDegree.get(importerStr) ?? 0) + 1);
-    dependents.get(depStr)!.push(importerStr);
-  }
-
-  // Queue all nodes with in-degree 0 (no dependencies)
-  const queue: string[] = [];
-  for (const [id, deg] of inDegree) {
-    if (deg === 0) queue.push(id);
-  }
-
-  const sorted: string[] = [];
-  while (queue.length > 0) {
-    const node = queue.shift()!;
-    sorted.push(node);
-
-    for (const dependent of dependents.get(node) ?? []) {
-      const newDeg = (inDegree.get(dependent) ?? 1) - 1;
-      inDegree.set(dependent, newDeg);
-      if (newDeg === 0) {
-        queue.push(dependent);
-      }
-    }
-  }
-
-  return sorted;
-}
-
-// ─── detectCycles ─────────────────────────────────────────────────────────────
-
-/**
- * Detects cycles in the `file_imports` graph using Tarjan's
- * strongly-connected-components (SCC) algorithm.
- *
- * Returns an array of SCCs where each SCC has more than one node (or a
- * single node with a self-loop).  Each SCC is represented as an array of
- * file IDs (as strings).
- */
-export function detectCycles(db: Database.Database): string[][] {
-  const allFiles = db
-    .prepare('SELECT id FROM effective_files')
-    .all() as Array<{ id: number }>;
-
-  // Build adjacency list: importer → [dep, ...]
-  const adjacency = new Map<string, string[]>();
-  for (const { id } of allFiles) {
-    adjacency.set(String(id), []);
-  }
-
-  const edges = db
-    .prepare(
-      `SELECT fi.file_id AS importer, fi.resolved_id AS dep
-        FROM effective_file_imports fi
-        JOIN effective_files target ON target.id = fi.resolved_id
-        WHERE fi.resolved_id IS NOT NULL`,
-    )
-    .all() as Array<{ importer: number; dep: number }>;
-
-  for (const { importer, dep } of edges) {
-    const imp = String(importer);
-    const d = String(dep);
-    if (adjacency.has(imp)) {
-      adjacency.get(imp)!.push(d);
-    }
-  }
-
-  // Tarjan's SCC
-  let index = 0;
-  const indices = new Map<string, number>();
-  const lowlink = new Map<string, number>();
-  const onStack = new Map<string, boolean>();
-  const stack: string[] = [];
-  const sccs: string[][] = [];
-
-  function strongConnect(v: string): void {
-    indices.set(v, index);
-    lowlink.set(v, index);
-    index++;
-    stack.push(v);
-    onStack.set(v, true);
-
-    for (const w of adjacency.get(v) ?? []) {
-      if (!indices.has(w)) {
-        strongConnect(w);
-        lowlink.set(v, Math.min(lowlink.get(v)!, lowlink.get(w)!));
-      } else if (onStack.get(w)) {
-        lowlink.set(v, Math.min(lowlink.get(v)!, indices.get(w)!));
-      }
-    }
-
-    if (lowlink.get(v) === indices.get(v)) {
-      const scc: string[] = [];
-      let w: string;
-      do {
-        w = stack.pop()!;
-        onStack.set(w, false);
-        scc.push(w);
-      } while (w !== v);
-
-      // Self-loops: check if any node in the scc has an edge to itself
-      if (scc.length > 1) {
-        sccs.push(scc);
-      } else {
-        // Single-node SCC — only a cycle if there's a self-loop
-        const selfLoop = (adjacency.get(scc[0]!) ?? []).includes(scc[0]!);
-        if (selfLoop) sccs.push(scc);
-      }
-    }
-  }
-
-  for (const { id } of allFiles) {
-    const v = String(id);
-    if (!indices.has(v)) {
-      strongConnect(v);
-    }
-  }
-
-  return sccs;
 }

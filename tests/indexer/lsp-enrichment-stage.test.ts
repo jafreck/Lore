@@ -14,9 +14,11 @@ function fakeLspSettings(): EffectiveLspSettings {
   return {
     enabled: true,
     requestTimeoutMs: 1000,
+    maxConcurrentServers: 2,
     allowServerExecution: true,
     allowedCwdRoots: [],
     servers: { typescript: { command: 'fake-ts', args: [] } },
+    supplementation: { maxFiles: 500, fileConcurrency: 4, strict: false },
   };
 }
 
@@ -281,7 +283,7 @@ describe('LspEnrichmentStage', () => {
     const sourceCache = new Map([['a', 'b']]);
     const ctx = {
       lsp: { enabled: true },
-      files: [],
+      run: { kind: 'baseline', scope: { files: [] } },
       sourceCache,
     } as any;
     await stage.execute(ctx, 'build');

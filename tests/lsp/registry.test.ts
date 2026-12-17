@@ -1,25 +1,28 @@
 import { describe, it, expect } from 'vitest';
 import {
   DEFAULT_LSP_SERVER_REGISTRY,
+  SUPPORTED_LANGUAGES,
   getDefaultLspServerRegistry,
   mergeLspServerRegistry,
   resolveLspServerRegistry,
   resolveExecutableOnPath,
-  getMissingLanguageServerCommands,
-  hasCompleteLanguageCoverage,
 } from '../../src/lsp/registry.js';
+import { SUPPORTED_CODE_LANGUAGES } from '../../src/languages/registry.js';
 
 describe('DEFAULT_LSP_SERVER_REGISTRY', () => {
-  it('has entries for common languages', () => {
-    expect(DEFAULT_LSP_SERVER_REGISTRY).toHaveProperty('typescript');
-    expect(DEFAULT_LSP_SERVER_REGISTRY).toHaveProperty('python');
-    expect(DEFAULT_LSP_SERVER_REGISTRY).toHaveProperty('go');
-    expect(DEFAULT_LSP_SERVER_REGISTRY).toHaveProperty('rust');
-    expect(DEFAULT_LSP_SERVER_REGISTRY).toHaveProperty('java');
+  it('has entries for all canonical code languages including dart', () => {
+    expect([...SUPPORTED_LANGUAGES]).toEqual([...SUPPORTED_CODE_LANGUAGES]);
+    for (const language of SUPPORTED_CODE_LANGUAGES) {
+      expect(DEFAULT_LSP_SERVER_REGISTRY).toHaveProperty(language);
+    }
+    expect(DEFAULT_LSP_SERVER_REGISTRY.dart).toEqual({
+      command: 'dart',
+      args: ['language-server', '--protocol=lsp'],
+    });
   });
 
   it('each entry has command and args', () => {
-    for (const [lang, cfg] of Object.entries(DEFAULT_LSP_SERVER_REGISTRY)) {
+    for (const [, cfg] of Object.entries(DEFAULT_LSP_SERVER_REGISTRY)) {
       expect(cfg).toHaveProperty('command');
       expect(cfg).toHaveProperty('args');
       expect(typeof cfg.command).toBe('string');
@@ -118,21 +121,5 @@ describe('resolveLspServerRegistry', () => {
       expect(entry).toHaveProperty('resolvedPath');
       expect(typeof entry.available).toBe('boolean');
     }
-  });
-});
-
-describe('getMissingLanguageServerCommands', () => {
-  it('returns sorted list of missing languages', () => {
-    const missing = getMissingLanguageServerCommands();
-    expect(Array.isArray(missing)).toBe(true);
-    // Verify it is sorted
-    const sorted = [...missing].sort();
-    expect(missing).toEqual(sorted);
-  });
-});
-
-describe('hasCompleteLanguageCoverage', () => {
-  it('returns a boolean', () => {
-    expect(typeof hasCompleteLanguageCoverage()).toBe('boolean');
   });
 });

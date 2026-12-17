@@ -5,12 +5,62 @@
  */
 
 import type Database from 'better-sqlite3';
-import { hasEffectiveViews } from './helpers.js';
 import {
   nullableStorageCharacterToPresentation,
   nullableStorageLineToPresentation,
   storageLineToPresentation,
 } from '../../source-coordinates.js';
+
+// ─── Shared edge-list filter helper ──────────────────────────────────────────
+
+interface CommonEdgeListOptions {
+  resolvedOnly?: boolean;
+  fileId?: number;
+  branch?: string;
+  methods?: string[];
+  limit?: number;
+}
+
+interface EdgeFilterColumns {
+  targetCol: string;
+  targetJoinCol: string;
+  fileIdCol: string;
+  branchCol: string;
+  methodCol: string;
+}
+
+function buildEdgeFilterWhere(
+  options: CommonEdgeListOptions,
+  cols: EdgeFilterColumns,
+  extra?: { clause: string; value: string | number },
+): { whereClause: string; params: Array<string | number> } {
+  const where: string[] = [`(${cols.targetCol} IS NULL OR ${cols.targetJoinCol} IS NOT NULL)`];
+  const params: Array<string | number> = [];
+
+  if (options.resolvedOnly) {
+    where.push(`${cols.targetCol} IS NOT NULL`);
+  }
+  if (options.fileId !== undefined) {
+    where.push(`${cols.fileIdCol} = ?`);
+    params.push(options.fileId);
+  }
+  if (options.branch !== undefined) {
+    where.push(`${cols.branchCol} = ?`);
+    params.push(options.branch);
+  }
+  if (extra) {
+    where.push(extra.clause);
+    params.push(extra.value);
+  }
+  if (options.methods !== undefined && options.methods.length > 0) {
+    const ph = options.methods.map(() => '?').join(', ');
+    where.push(`${cols.methodCol} IN (${ph})`);
+    params.push(...options.methods);
+  }
+
+  params.push(options.limit ?? 100_000);
+  return { whereClause: `WHERE ${where.join(' AND ')}`, params };
+}
 
 // ─── Resolved call-graph edges ────────────────────────────────────────────────
 
@@ -34,19 +84,7 @@ export interface ResolvedEdge {
   resolution_method: string;
 }
 
-export interface ListResolvedEdgesOptions {
-  /** Only include edges where `callee_id` is resolved (non-NULL). Default: false. */
-  resolvedOnly?: boolean;
-  /** Restrict to edges whose caller belongs to this file. */
-  fileId?: number;
-  /** Filter by caller branch. */
-  branch?: string;
-  /** Allowlist of resolution methods to include. When set, only edges whose
-   *  `resolution_method` is in this list are returned. */
-  methods?: string[];
-  /** Maximum rows to return. Default: 100 000. */
-  limit?: number;
-}
+export interface ListResolvedEdgesOptions extends CommonEdgeListOptions {}
 
 /**
  * Returns pre-resolved call-graph edges from `symbol_refs`, joining through
@@ -56,34 +94,13 @@ export function listResolvedEdges(
   db: Database.Database,
   options: ListResolvedEdgesOptions = {},
 ): ResolvedEdge[] {
-  const effective = hasEffectiveViews(db);
-  const refs = effective ? 'effective_symbol_refs' : 'symbol_refs';
-  const symbols = effective ? 'effective_symbols' : 'symbols';
-  const files = effective ? 'effective_files' : 'files';
-  const where: string[] = ['(sr.callee_id IS NULL OR s_callee.id IS NOT NULL)'];
-  const params: Array<string | number> = [];
-
-  if (options.resolvedOnly) {
-    where.push('sr.callee_id IS NOT NULL');
-  }
-  if (options.fileId !== undefined) {
-    where.push('sr.file_id = ?');
-    params.push(options.fileId);
-  }
-  if (options.branch !== undefined) {
-    where.push('f_caller.branch = ?');
-    params.push(options.branch);
-  }
-  if (options.methods !== undefined && options.methods.length > 0) {
-    const ph = options.methods.map(() => '?').join(', ');
-    where.push(`sr.resolution_method IN (${ph})`);
-    params.push(...options.methods);
-  }
-
-  const limit = options.limit ?? 100_000;
-  params.push(limit);
-
-  const whereClause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+  const { whereClause, params } = buildEdgeFilterWhere(options, {
+    targetCol: 'sr.callee_id',
+    targetJoinCol: 's_callee.id',
+    fileIdCol: 'sr.file_id',
+    branchCol: 'f_caller.branch',
+    methodCol: 'sr.resolution_method',
+  });
 
   const rows = db
     .prepare(
@@ -102,11 +119,11 @@ export function listResolvedEdges(
               sr.call_character,
               sr.call_kind,
               sr.resolution_method
-         FROM ${refs} sr
-         JOIN ${symbols} s_caller  ON s_caller.id = sr.caller_id
-         JOIN ${files}   f_caller  ON f_caller.id = s_caller.file_id
-         LEFT JOIN ${symbols} s_callee ON s_callee.id = sr.callee_id
-         LEFT JOIN ${files}   f_callee ON f_callee.id = s_callee.file_id
+         FROM effective_symbol_refs sr
+         JOIN effective_symbols s_caller  ON s_caller.id = sr.caller_id
+         JOIN effective_files   f_caller  ON f_caller.id = s_caller.file_id
+         LEFT JOIN effective_symbols s_callee ON s_callee.id = sr.callee_id
+         LEFT JOIN effective_files   f_callee ON f_callee.id = s_callee.file_id
          ${whereClause}
          ORDER BY sr.caller_id ASC, sr.call_line ASC
          LIMIT ?`,
@@ -142,18 +159,7 @@ export interface TypeRefEdge {
   resolution_method: string;
 }
 
-export interface ListTypeRefsOptions {
-  /** Only include edges where `type_id` is resolved (non-NULL). Default: false. */
-  resolvedOnly?: boolean;
-  /** Restrict to edges from this file. */
-  fileId?: number;
-  /** Filter by branch. */
-  branch?: string;
-  /** Allowlist of resolution methods to include. */
-  methods?: string[];
-  /** Maximum rows to return. Default: 100 000. */
-  limit?: number;
-}
+export interface ListTypeRefsOptions extends CommonEdgeListOptions {}
 
 /**
  * Returns type-reference edges from `type_refs`, joining through
@@ -163,34 +169,13 @@ export function listTypeRefs(
   db: Database.Database,
   options: ListTypeRefsOptions = {},
 ): TypeRefEdge[] {
-  const effective = hasEffectiveViews(db);
-  const refs = effective ? 'effective_type_refs' : 'type_refs';
-  const symbols = effective ? 'effective_symbols' : 'symbols';
-  const files = effective ? 'effective_files' : 'files';
-  const where: string[] = ['(tr.type_id IS NULL OR s_dst.id IS NOT NULL)'];
-  const params: Array<string | number> = [];
-
-  if (options.resolvedOnly) {
-    where.push('tr.type_id IS NOT NULL');
-  }
-  if (options.fileId !== undefined) {
-    where.push('tr.file_id = ?');
-    params.push(options.fileId);
-  }
-  if (options.branch !== undefined) {
-    where.push('f_src.branch = ?');
-    params.push(options.branch);
-  }
-  if (options.methods !== undefined && options.methods.length > 0) {
-    const ph = options.methods.map(() => '?').join(', ');
-    where.push(`tr.resolution_method IN (${ph})`);
-    params.push(...options.methods);
-  }
-
-  const limit = options.limit ?? 100_000;
-  params.push(limit);
-
-  const whereClause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+  const { whereClause, params } = buildEdgeFilterWhere(options, {
+    targetCol: 'tr.type_id',
+    targetJoinCol: 's_dst.id',
+    fileIdCol: 'tr.file_id',
+    branchCol: 'f_src.branch',
+    methodCol: 'tr.resolution_method',
+  });
 
   const rows = db
     .prepare(
@@ -210,11 +195,11 @@ export function listTypeRefs(
               tr.ref_line,
               tr.ref_character,
               tr.resolution_method
-         FROM ${refs} tr
-         JOIN ${files} f_src ON f_src.id = tr.file_id
-         LEFT JOIN ${symbols} s_src ON s_src.id = tr.symbol_id
-         LEFT JOIN ${symbols} s_dst ON s_dst.id = tr.type_id
-         LEFT JOIN ${files}   f_dst ON f_dst.id = s_dst.file_id
+         FROM effective_type_refs tr
+         JOIN effective_files f_src ON f_src.id = tr.file_id
+         LEFT JOIN effective_symbols s_src ON s_src.id = tr.symbol_id
+         LEFT JOIN effective_symbols s_dst ON s_dst.id = tr.type_id
+         LEFT JOIN effective_files   f_dst ON f_dst.id = s_dst.file_id
          ${whereClause}
          ORDER BY tr.file_id ASC, tr.ref_line ASC
          LIMIT ?`,
@@ -249,19 +234,9 @@ export interface SymbolRelationshipEdge {
   resolution_method: string;
 }
 
-export interface ListSymbolRelationshipsOptions {
-  /** Only include edges where `target_symbol_id` is resolved (non-NULL). Default: false. */
-  resolvedOnly?: boolean;
-  /** Restrict to edges from this file. */
-  fileId?: number;
-  /** Filter by branch. */
-  branch?: string;
+export interface ListSymbolRelationshipsOptions extends CommonEdgeListOptions {
   /** Filter by relationship type (e.g. 'extends', 'implements'). */
   relationshipType?: string;
-  /** Allowlist of resolution methods to include. */
-  methods?: string[];
-  /** Maximum rows to return. Default: 100 000. */
-  limit?: number;
 }
 
 /**
@@ -272,38 +247,19 @@ export function listSymbolRelationships(
   db: Database.Database,
   options: ListSymbolRelationshipsOptions = {},
 ): SymbolRelationshipEdge[] {
-  const effective = hasEffectiveViews(db);
-  const relationships = effective ? 'effective_symbol_relationships' : 'symbol_relationships';
-  const symbols = effective ? 'effective_symbols' : 'symbols';
-  const files = effective ? 'effective_files' : 'files';
-  const where: string[] = ['(rel.target_symbol_id IS NULL OR s_dst.id IS NOT NULL)'];
-  const params: Array<string | number> = [];
-
-  if (options.resolvedOnly) {
-    where.push('rel.target_symbol_id IS NOT NULL');
-  }
-  if (options.fileId !== undefined) {
-    where.push('rel.file_id = ?');
-    params.push(options.fileId);
-  }
-  if (options.branch !== undefined) {
-    where.push('f_src.branch = ?');
-    params.push(options.branch);
-  }
-  if (options.relationshipType !== undefined) {
-    where.push('rel.relationship_type = ?');
-    params.push(options.relationshipType);
-  }
-  if (options.methods !== undefined && options.methods.length > 0) {
-    const ph = options.methods.map(() => '?').join(', ');
-    where.push(`rel.resolution_method IN (${ph})`);
-    params.push(...options.methods);
-  }
-
-  const limit = options.limit ?? 100_000;
-  params.push(limit);
-
-  const whereClause = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
+  const { whereClause, params } = buildEdgeFilterWhere(
+    options,
+    {
+      targetCol: 'rel.target_symbol_id',
+      targetJoinCol: 's_dst.id',
+      fileIdCol: 'rel.file_id',
+      branchCol: 'f_src.branch',
+      methodCol: 'rel.resolution_method',
+    },
+    options.relationshipType !== undefined
+      ? { clause: 'rel.relationship_type = ?', value: options.relationshipType }
+      : undefined,
+  );
 
   const rows = db
     .prepare(
@@ -322,11 +278,11 @@ export function listSymbolRelationships(
               rel.line,
               rel.character,
               rel.resolution_method
-         FROM ${relationships} rel
-         JOIN ${files} f_src ON f_src.id = rel.file_id
-         LEFT JOIN ${symbols} s_src ON s_src.id = rel.source_symbol_id
-         LEFT JOIN ${symbols} s_dst ON s_dst.id = rel.target_symbol_id
-         LEFT JOIN ${files}   f_dst ON f_dst.id = s_dst.file_id
+         FROM effective_symbol_relationships rel
+         JOIN effective_files f_src ON f_src.id = rel.file_id
+         LEFT JOIN effective_symbols s_src ON s_src.id = rel.source_symbol_id
+         LEFT JOIN effective_symbols s_dst ON s_dst.id = rel.target_symbol_id
+         LEFT JOIN effective_files   f_dst ON f_dst.id = s_dst.file_id
          ${whereClause}
          ORDER BY rel.file_id ASC, rel.line ASC
          LIMIT ?`,

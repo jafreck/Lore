@@ -1,7 +1,7 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import type { Database } from '../../../src/db/schema.js';
 import { openPromotedTestDb as openDb } from '../../helpers/promotedDb.js';
-import { handler, toolDef, type TraceArgs } from '../../../src/server/tools/trace.js';
+import { handler, toolDef } from '../../../src/server/tools/trace.js';
 
 function seedTraceData(db: Database.Database) {
   db.prepare(`INSERT INTO files (id, path, branch, language, source) VALUES (1, 'src/main.ts', 'main', 'typescript', 'function entryPoint() { helper(); }\nfunction helper() { deepCall(); }\nfunction deepCall() {}')`).run();
@@ -16,7 +16,7 @@ describe('lore_trace toolDef', () => {
   it('has required fields', () => {
     expect(toolDef.name).toBe('lore_trace');
     expect(toolDef.description).toBeTruthy();
-    expect(toolDef.inputSchema.type).toBe('object');
+    expect(toolDef.inputSchema).toHaveProperty('from');
   });
 });
 

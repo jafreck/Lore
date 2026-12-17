@@ -5,8 +5,6 @@ import {
   normalizeTypeName,
   extractBareName,
   resolveSymbolEdges,
-  topoSort,
-  detectCycles,
 } from '../../src/resolution/call-graph.js';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────────
@@ -76,12 +74,6 @@ function insertTypeRef(db: Database.Database, opts: {
     opts.refLine ?? 3, opts.typeId ?? null, opts.resolutionMethod ?? 'unresolved',
     opts.layer ?? 'baseline', opts.definitionPath ?? null, opts.definitionLine ?? null,
   ).lastInsertRowid as number;
-}
-
-function insertFileImport(db: Database.Database, fileId: number, rawImport: string, resolvedId: number | null): number {
-  return db.prepare(
-    `INSERT INTO file_imports (file_id, raw_import, resolved_id) VALUES (?, ?, ?)`,
-  ).run(fileId, rawImport, resolvedId).lastInsertRowid as number;
 }
 
 // ─── normalizeTypeName ────────────────────────────────────────────────────────
@@ -521,134 +513,140 @@ describe('resolveSymbolEdges', () => {
     expect(rel.target_symbol_id).toBe(parentSym);
     expect(rel.resolution_method).toBe('lsp_definition');
   });
-});
 
-// ─── topoSort ─────────────────────────────────────────────────────────────────
+  // ─── Polyglot ecosystem & unit scoping ─────────────────────────────────────
 
-describe('topoSort', () => {
-  let db: Database.Database;
+  it('isolates cross-ecosystem name fallback (TypeScript does not resolve to Python)', () => {
+    const tsFile = insertFile(db, { path: 'web/app.ts', language: 'typescript' });
+    const pyFile = insertFile(db, { path: 'ml/train.py', language: 'python' });
+    const tsCaller = insertSymbol(db, { fileId: tsFile, name: 'runApp' });
+    insertSymbol(db, { fileId: pyFile, name: 'computeScore' });
 
-  beforeEach(() => {
-    db = openDb(':memory:');
+    insertSymbolRef(db, { callerId: tsCaller, fileId: tsFile, calleeName: 'computeScore' });
+
+    resolveSymbolEdges(db);
+
+    const ref = db.prepare('SELECT callee_id, resolution_method FROM symbol_refs WHERE caller_id = ?').get(tsCaller) as any;
+    expect(ref.callee_id).toBeNull();
+    expect(ref.resolution_method).toBe('unresolved');
   });
 
-  afterEach(() => {
-    db?.close();
+  it('allows name fallback across compatible languages within js-ts, c-family, and jvm ecosystems', () => {
+    // js-ts: typescript -> javascript
+    const tsFile = insertFile(db, { path: 'web/a.ts', language: 'typescript' });
+    const jsFile = insertFile(db, { path: 'web/b.js', language: 'javascript' });
+    const tsCaller = insertSymbol(db, { fileId: tsFile, name: 'tsMain' });
+    const jsCallee = insertSymbol(db, { fileId: jsFile, name: 'jsHelper' });
+    insertSymbolRef(db, { callerId: tsCaller, fileId: tsFile, calleeName: 'jsHelper' });
+
+    // c-family: cpp -> c
+    const cppFile = insertFile(db, { path: 'native/a.cpp', language: 'cpp' });
+    const cFile = insertFile(db, { path: 'native/b.c', language: 'c' });
+    const cppCaller = insertSymbol(db, { fileId: cppFile, name: 'cppMain' });
+    const cCallee = insertSymbol(db, { fileId: cFile, name: 'cInit' });
+    insertSymbolRef(db, { callerId: cppCaller, fileId: cppFile, calleeName: 'cInit' });
+
+    // jvm: kotlin -> java
+    const ktFile = insertFile(db, { path: 'svc/A.kt', language: 'kotlin' });
+    const javaFile = insertFile(db, { path: 'svc/B.java', language: 'java' });
+    const ktCaller = insertSymbol(db, { fileId: ktFile, name: 'ktRun' });
+    const javaCallee = insertSymbol(db, { fileId: javaFile, name: 'javaServe' });
+    insertSymbolRef(db, { callerId: ktCaller, fileId: ktFile, calleeName: 'javaServe' });
+
+    resolveSymbolEdges(db);
+
+    expect(db.prepare('SELECT callee_id, resolution_method FROM symbol_refs WHERE caller_id = ?').get(tsCaller))
+      .toEqual({ callee_id: jsCallee, resolution_method: 'name_unique' });
+    expect(db.prepare('SELECT callee_id, resolution_method FROM symbol_refs WHERE caller_id = ?').get(cppCaller))
+      .toEqual({ callee_id: cCallee, resolution_method: 'name_unique' });
+    expect(db.prepare('SELECT callee_id, resolution_method FROM symbol_refs WHERE caller_id = ?').get(ktCaller))
+      .toEqual({ callee_id: javaCallee, resolution_method: 'name_unique' });
   });
 
-  it('returns empty for empty DB', () => {
-    const result = topoSort(db);
-    expect(result).toEqual([]);
+  it('resolves same-unit unique symbol with name_unit_unique when another unit defines the same name', () => {
+    db.prepare('INSERT OR IGNORE INTO baseline_generations (branch, generation) VALUES (?, 0)').run('');
+    const unitA = db.prepare(
+      `INSERT INTO project_units (unit_key, branch, root_path, ecosystem, tier, generation)
+       VALUES ('js-ts:pkg-a', '', 'pkg-a', 'js-ts', 'required', 0)`,
+    ).run().lastInsertRowid as number;
+    const unitB = db.prepare(
+      `INSERT INTO project_units (unit_key, branch, root_path, ecosystem, tier, generation)
+       VALUES ('js-ts:pkg-b', '', 'pkg-b', 'js-ts', 'required', 0)`,
+    ).run().lastInsertRowid as number;
+
+    const callerFile = db.prepare(
+      `INSERT INTO files (path, language, branch, layer, unit_id) VALUES ('pkg-a/caller.ts', 'typescript', '', 'baseline', ?)`,
+    ).run(unitA).lastInsertRowid as number;
+    const targetFileA = db.prepare(
+      `INSERT INTO files (path, language, branch, layer, unit_id) VALUES ('pkg-a/util.ts', 'typescript', '', 'baseline', ?)`,
+    ).run(unitA).lastInsertRowid as number;
+    const targetFileB = db.prepare(
+      `INSERT INTO files (path, language, branch, layer, unit_id) VALUES ('pkg-b/util.ts', 'typescript', '', 'baseline', ?)`,
+    ).run(unitB).lastInsertRowid as number;
+
+    const caller = insertSymbol(db, { fileId: callerFile, name: 'runA' });
+    const targetA = insertSymbol(db, { fileId: targetFileA, name: 'sharedHelper' });
+    insertSymbol(db, { fileId: targetFileB, name: 'sharedHelper' });
+
+    insertSymbolRef(db, { callerId: caller, fileId: callerFile, calleeName: 'sharedHelper' });
+
+    resolveSymbolEdges(db);
+
+    expect(db.prepare('SELECT callee_id, resolution_method FROM symbol_refs WHERE caller_id = ?').get(caller))
+      .toEqual({ callee_id: targetA, resolution_method: 'name_unit_unique' });
   });
 
-  it('returns single file when no imports', () => {
-    const fid = insertFile(db, { path: 'a.ts' });
-    const result = topoSort(db);
-    expect(result).toEqual([String(fid)]);
+  it('resolves unit-local overloads in one file to name_single_file even when another unit defines the same name', () => {
+    db.prepare('INSERT OR IGNORE INTO baseline_generations (branch, generation) VALUES (?, 0)').run('');
+    const unitA = db.prepare(
+      `INSERT INTO project_units (unit_key, branch, root_path, ecosystem, tier, generation)
+       VALUES ('jvm:mod-a', '', 'mod-a', 'jvm', 'required', 0)`,
+    ).run().lastInsertRowid as number;
+    const unitB = db.prepare(
+      `INSERT INTO project_units (unit_key, branch, root_path, ecosystem, tier, generation)
+       VALUES ('jvm:mod-b', '', 'mod-b', 'jvm', 'required', 0)`,
+    ).run().lastInsertRowid as number;
+
+    const callerFile = db.prepare(
+      `INSERT INTO files (path, language, branch, layer, unit_id) VALUES ('mod-a/Caller.java', 'java', '', 'baseline', ?)`,
+    ).run(unitA).lastInsertRowid as number;
+    const targetFileA = db.prepare(
+      `INSERT INTO files (path, language, branch, layer, unit_id) VALUES ('mod-a/Parser.java', 'java', '', 'baseline', ?)`,
+    ).run(unitA).lastInsertRowid as number;
+    const targetFileB = db.prepare(
+      `INSERT INTO files (path, language, branch, layer, unit_id) VALUES ('mod-b/Parser.java', 'java', '', 'baseline', ?)`,
+    ).run(unitB).lastInsertRowid as number;
+
+    const caller = insertSymbol(db, { fileId: callerFile, name: 'handle' });
+    const overload1 = insertSymbol(db, { fileId: targetFileA, name: 'parse', startLine: 1, endLine: 5 });
+    insertSymbol(db, { fileId: targetFileA, name: 'parse', startLine: 7, endLine: 12 });
+    insertSymbol(db, { fileId: targetFileB, name: 'parse', startLine: 1, endLine: 5 });
+
+    insertSymbolRef(db, { callerId: caller, fileId: callerFile, calleeName: 'parse' });
+
+    resolveSymbolEdges(db);
+
+    expect(db.prepare('SELECT callee_id, resolution_method FROM symbol_refs WHERE caller_id = ?').get(caller))
+      .toEqual({ callee_id: overload1, resolution_method: 'name_single_file' });
   });
 
-  it('sorts dependencies before dependents', () => {
-    const fid1 = insertFile(db, { path: 'utils.ts' });
-    const fid2 = insertFile(db, { path: 'app.ts' });
-    insertFileImport(db, fid2, './utils', fid1);
+  it('preserves cross-ecosystem lsp_definition containment resolution', () => {
+    const tsFile = insertFile(db, { path: 'web/ffi.ts', language: 'typescript' });
+    const rustFile = insertFile(db, { path: 'native/lib.rs', language: 'rust' });
+    const tsCaller = insertSymbol(db, { fileId: tsFile, name: 'callNative', startLine: 1, endLine: 10 });
+    const rustCallee = insertSymbol(db, { fileId: rustFile, name: 'native_fn', startLine: 5, endLine: 15 });
 
-    const result = topoSort(db);
-    const idx1 = result.indexOf(String(fid1));
-    const idx2 = result.indexOf(String(fid2));
-    expect(idx1).toBeLessThan(idx2);
-  });
+    insertSymbolRef(db, {
+      callerId: tsCaller,
+      fileId: tsFile,
+      calleeName: 'native_fn',
+      definitionPath: 'native/lib.rs',
+      definitionLine: 8,
+    });
 
-  it('handles diamond dependency', () => {
-    const a = insertFile(db, { path: 'a.ts' });
-    const b = insertFile(db, { path: 'b.ts' });
-    const c = insertFile(db, { path: 'c.ts' });
-    const d = insertFile(db, { path: 'd.ts' });
-    // d depends on b and c, both depend on a
-    insertFileImport(db, b, './a', a);
-    insertFileImport(db, c, './a', a);
-    insertFileImport(db, d, './b', b);
-    insertFileImport(db, d, './c', c);
+    resolveSymbolEdges(db);
 
-    const result = topoSort(db);
-    expect(result.indexOf(String(a))).toBeLessThan(result.indexOf(String(b)));
-    expect(result.indexOf(String(a))).toBeLessThan(result.indexOf(String(c)));
-    expect(result.indexOf(String(b))).toBeLessThan(result.indexOf(String(d)));
-    expect(result.indexOf(String(c))).toBeLessThan(result.indexOf(String(d)));
-  });
-
-  it('excludes cyclic files from sorted output', () => {
-    const a = insertFile(db, { path: 'a.ts' });
-    const b = insertFile(db, { path: 'b.ts' });
-    // Cycle: a → b → a
-    insertFileImport(db, a, './b', b);
-    insertFileImport(db, b, './a', a);
-
-    const result = topoSort(db);
-    // Both should be excluded (they have non-zero in-degree in the cycle)
-    expect(result).not.toContain(String(a));
-    expect(result).not.toContain(String(b));
-  });
-});
-
-// ─── detectCycles ─────────────────────────────────────────────────────────────
-
-describe('detectCycles', () => {
-  let db: Database.Database;
-
-  beforeEach(() => {
-    db = openDb(':memory:');
-  });
-
-  afterEach(() => {
-    db?.close();
-  });
-
-  it('returns empty for acyclic graph', () => {
-    const a = insertFile(db, { path: 'a.ts' });
-    const b = insertFile(db, { path: 'b.ts' });
-    insertFileImport(db, a, './b', b);
-
-    const sccs = detectCycles(db);
-    expect(sccs).toEqual([]);
-  });
-
-  it('detects simple two-file cycle', () => {
-    const a = insertFile(db, { path: 'a.ts' });
-    const b = insertFile(db, { path: 'b.ts' });
-    insertFileImport(db, a, './b', b);
-    insertFileImport(db, b, './a', a);
-
-    const sccs = detectCycles(db);
-    expect(sccs).toHaveLength(1);
-    expect(sccs[0]).toHaveLength(2);
-    expect(sccs[0]!.sort()).toEqual([String(a), String(b)].sort());
-  });
-
-  it('detects self-loop', () => {
-    const a = insertFile(db, { path: 'a.ts' });
-    insertFileImport(db, a, './a', a);
-
-    const sccs = detectCycles(db);
-    expect(sccs).toHaveLength(1);
-    expect(sccs[0]).toEqual([String(a)]);
-  });
-
-  it('returns no SCC for single node without self-loop', () => {
-    insertFile(db, { path: 'a.ts' });
-    const sccs = detectCycles(db);
-    expect(sccs).toEqual([]);
-  });
-
-  it('detects three-file cycle', () => {
-    const a = insertFile(db, { path: 'a.ts' });
-    const b = insertFile(db, { path: 'b.ts' });
-    const c = insertFile(db, { path: 'c.ts' });
-    insertFileImport(db, a, './b', b);
-    insertFileImport(db, b, './c', c);
-    insertFileImport(db, c, './a', a);
-
-    const sccs = detectCycles(db);
-    expect(sccs).toHaveLength(1);
-    expect(sccs[0]!.sort()).toEqual([String(a), String(b), String(c)].sort());
+    expect(db.prepare('SELECT callee_id, resolution_method FROM symbol_refs WHERE caller_id = ?').get(tsCaller))
+      .toEqual({ callee_id: rustCallee, resolution_method: 'lsp_definition' });
   });
 });

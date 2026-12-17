@@ -12,7 +12,7 @@
  */
 
 import { readFileSync, readdirSync, statSync } from 'node:fs';
-import { join, relative } from 'node:path';
+import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { openReadOnly } from '../../../src/db/read-only.js';
 import type { EmbeddingProvider } from '../../../src/embeddings/embedder.js';

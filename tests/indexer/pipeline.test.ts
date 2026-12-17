@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { testPipelineContext } from '../helpers/pipeline-context.js';
 import { IndexPipeline } from '../../src/indexer/pipeline.js';
 import type { PipelineContext, PipelineStage } from '../../src/indexer/pipeline.js';
 import { initLogger, LogLevel, resetLogger } from '../../src/logger.js';
@@ -21,7 +22,7 @@ describe('IndexPipeline', () => {
   beforeEach(() => {
     resetLogger();
     const log = initLogger({ level: LogLevel.SILENT });
-    ctx = {
+    ctx = testPipelineContext({
       db: {} as any,
       dbPath: ':memory:',
       walkerConfig: { rootDir: '/tmp/test' } as any,
@@ -31,14 +32,13 @@ describe('IndexPipeline', () => {
       embedder: null,
       log,
       files: [],
-      indexDependencies: false,
       history: false,
       staleSymbolIds: [],
       changedSourcePaths: [],
       sourceCache: new Map(),
       layer: 'baseline',
       generation: 1,
-    };
+    });
   });
 
   it('executes stages sequentially in order', async () => {

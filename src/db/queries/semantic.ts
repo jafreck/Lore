@@ -7,10 +7,8 @@
 import type Database from 'better-sqlite3';
 import { presentSymbolRow, type SymbolRow } from './symbols.js';
 import {
-  escapeLikeWildcards,
-  filesTable,
+  appendFileScope,
   hasSymbolEmbeddingsTable,
-  symbolsTable,
 } from './helpers.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -21,6 +19,7 @@ export interface SemanticSearchSymbolsArgs {
   kind?: string;
   pathPrefix?: string;
   language?: string;
+  unit?: string;
   limit?: number;
 }
 
@@ -38,7 +37,8 @@ function hasSemanticFilters(args: SemanticSearchSymbolsArgs): boolean {
   return args.branch !== undefined
     || args.kind !== undefined
     || args.pathPrefix !== undefined
-    || args.language !== undefined;
+    || args.language !== undefined
+    || args.unit !== undefined;
 }
 
 function matchesSemanticFilters(
@@ -66,21 +66,10 @@ export function semanticSearchSymbols(
   const where: string[] = ['se.embedding MATCH ?', 'se.k = ?'];
   const filterParams: Array<string | number> = [];
 
-  if (args.branch !== undefined) {
-    where.push('f.branch = ?');
-    filterParams.push(args.branch);
-  }
+  appendFileScope(where, filterParams, 'f', args);
   if (args.kind !== undefined) {
     where.push('s.kind = ?');
     filterParams.push(args.kind);
-  }
-  if (args.pathPrefix !== undefined) {
-    where.push(`f.path LIKE ? ESCAPE '\\'`);
-    filterParams.push(`${escapeLikeWildcards(args.pathPrefix)}%`);
-  }
-  if (args.language !== undefined) {
-    where.push('f.language = ?');
-    filterParams.push(args.language);
   }
 
   const statement = db.prepare(
@@ -90,9 +79,9 @@ export function semanticSearchSymbols(
               f.language AS file_language,
               distance AS score
          FROM symbol_embeddings se
-         JOIN ${symbolsTable(db)} s ON s.id = se.rowid
-         JOIN ${filesTable(db)} f ON f.id = s.file_id
-         LEFT JOIN ${symbolsTable(db)} sp ON sp.id = s.parent_symbol_id
+         JOIN effective_symbols s ON s.id = se.rowid
+         JOIN effective_files f ON f.id = s.file_id
+         LEFT JOIN effective_symbols sp ON sp.id = s.parent_symbol_id
         WHERE ${where.join(' AND ')}
         ORDER BY distance ASC,
                  f.path ASC,

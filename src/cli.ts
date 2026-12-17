@@ -25,7 +25,6 @@ import { runHooksCommand } from './cli/commands/hooks-cmd.js';
 import { runAnalyzeCommand } from './cli/commands/analyze-cmd.js';
 import { runInstallScipCommand } from './cli/commands/install-scip-cmd.js';
 import { runDoctorCommand } from './cli/commands/doctor-cmd.js';
-import { runMigrateCommand } from './cli/commands/migrate-cmd.js';
 
 // ─── Main ─────────────────────────────────────────────────────────────────────
 
@@ -73,8 +72,6 @@ async function main(): Promise<void> {
     await runInstallScipCommand(args, log);
   } else if (subcommand === 'doctor' || subcommand === 'validate') {
     await runDoctorCommand(args, log);
-  } else if (subcommand === 'migrate') {
-    await runMigrateCommand(args, log);
   }
 }
 

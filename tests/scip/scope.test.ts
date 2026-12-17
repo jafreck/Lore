@@ -109,5 +109,42 @@ describe('host SCIP scope', () => {
       .toThrow('root-relative globs');
     expect(() => resolveScipScope(walker, { languages: ['not-a-language'] }, files))
       .toThrow('Unknown SCIP scope language');
+    expect(() => resolveScipScope(walker, { units: ['../outside'] }, files))
+      .toThrow('root-relative unit');
+  });
+
+  it('always populates requested.units and unitCounts and resolves unit-scoped manifests with canonical symlink checks', async () => {
+    const polyRoot = join(directory, 'poly');
+    mkdirSync(join(polyRoot, 'web/src'), { recursive: true });
+    mkdirSync(join(polyRoot, 'api'), { recursive: true });
+    writeFileSync(join(polyRoot, 'web/package.json'), '{"name":"web"}\n');
+    writeFileSync(join(polyRoot, 'web/src/app.ts'), 'export const app = 1;\n');
+    writeFileSync(join(polyRoot, 'api/pyproject.toml'), '[project]\nname = "api"\n');
+    writeFileSync(join(polyRoot, 'api/server.py'), 'def run():\n    return 1\n');
+    // In-root symlink inside web/ pointing to api/server.py must resolve canonically before unit membership check.
+    symlinkSync(join(polyRoot, 'api/server.py'), join(polyRoot, 'web/src/alias.py'));
+
+    const walker = { rootDir: polyRoot };
+    const files = await walkFiles(walker);
+
+    const langOnly = resolveScipScope(walker, { languages: ['typescript'] }, files);
+    expect(langOnly.requested.units).toEqual([]);
+    expect(langOnly.unitCounts).toEqual({});
+
+    const unitOnly = resolveScipScope(walker, { units: ['web'] }, files);
+    expect(unitOnly.requested).toEqual({
+      languages: [],
+      units: ['web'],
+      includeGlobs: ['**/*'],
+      excludeGlobs: [],
+    });
+    expect(unitOnly.effectiveFiles).toEqual([{ path: 'web/src/app.ts', language: 'typescript' }]);
+    expect(unitOnly.languageCounts).toEqual({ typescript: 1 });
+    expect(unitOnly.unitCounts).toEqual({ 'js-ts:web': 1 });
+
+    const byKey = resolveScipScope(walker, { units: ['python:api'] }, files);
+    expect(byKey.effectiveFiles).toEqual([{ path: 'api/server.py', language: 'python' }]);
+    expect(byKey.languageCounts).toEqual({ python: 1 });
+    expect(byKey.unitCounts).toEqual({ 'python:api': 1 });
   });
 });

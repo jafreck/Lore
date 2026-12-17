@@ -37,7 +37,8 @@ describe('lore_snippet toolDef', () => {
   it('has required fields', () => {
     expect(toolDef.name).toBe('lore_snippet');
     expect(toolDef.description).toBeTruthy();
-    expect(toolDef.inputSchema.required).toContain('path');
+    expect(toolDef.inputSchema).toHaveProperty('path');
+    expect(toolDef.inputSchema).toHaveProperty('symbol_id');
   });
 });
 

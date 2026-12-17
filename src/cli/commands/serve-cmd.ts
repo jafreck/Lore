@@ -10,10 +10,13 @@ import {
   parseCliArgs,
   usage,
   executionOptionsFromArgs,
+  lspOptionsFromArgs,
+  explicitScipEnabled,
   walkerConfigFromArgs,
 } from '../args.js';
 import type { ResolvedIndexBuilderConfiguration } from '../../indexer/index.js';
 import type { LoreLogger } from '../../logger.js';
+import { installRuntimeSignalHandlers } from '../signals.js';
 
 export async function runServeCommand(args: string[], log: LoreLogger): Promise<void> {
   const parsedArgs = parseCliArgs(args, 'mcp');
@@ -39,13 +42,22 @@ export async function runServeCommand(args: string[], log: LoreLogger): Promise<
   }
 
   const execution = executionOptionsFromArgs(parsedArgs);
+  const lsp = lspOptionsFromArgs(parsedArgs);
+  const scip = explicitScipEnabled(parsedArgs);
+  if (!rootDir && (lsp !== undefined || scip !== undefined)) {
+    throw new CliArgumentError('--root <dir> is required when configuring indexing providers for mcp');
+  }
   const walkerConfig = walkerConfigFromArgs(parsedArgs, rootDir ?? '.');
   let configuration: ResolvedIndexBuilderConfiguration | null = null;
   let indexBuilder: import('../../indexer/index.js').IndexBuilder | null = null;
   if (rootDir) {
     try {
       const { IndexBuilder } = await import('../../indexer/index.js');
-      indexBuilder = new IndexBuilder(dbPath, walkerConfig, undefined, { execution });
+      indexBuilder = new IndexBuilder(dbPath, walkerConfig, undefined, {
+        execution,
+        ...(lsp !== undefined && { lsp }),
+        ...(scip !== undefined && { scip }),
+      });
       configuration = await indexBuilder.resolveConfiguration();
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -83,7 +95,7 @@ export async function runServeCommand(args: string[], log: LoreLogger): Promise<
   const { openReadOnly } = await import('../../db/read-only.js');
   const { assertLoreSchemaCompatible } = await import('../../db/schema-info.js');
   const { createLoreMcpServer } = await import('../../server/server.js');
-  const { getLoreMeta } = await import('../../db/schema.js');
+  const { getLoreMeta } = await import('../../db/meta.js');
 
   const db = openReadOnly(dbPath);
   try {
@@ -120,7 +132,6 @@ export async function runServeCommand(args: string[], log: LoreLogger): Promise<
     scip: configuration?.scip ?? null,
     execution,
     history: false,
-    indexDependencies: false,
     embeddingModel: modelName ?? undefined,
     refreshMode: (watchMode && rootDir) ? 'watch' : (pollMode && rootDir) ? 'poll' : 'none',
   }, log);
@@ -139,7 +150,23 @@ export async function runServeCommand(args: string[], log: LoreLogger): Promise<
     commitCount,
   });
 
-  const server = await createLoreMcpServer(db, dbPath, embedder, { logger: log });
+  const httpMode = parsedArgs.has('--http');
+  const port = parsedArgs.int('--port') ?? 0;
+
+  if (httpMode) {
+    db.close();
+    const { LoreHttpServer } = await import('../../server/http-server.js');
+    const httpServer = new LoreHttpServer(dbPath, embedder, undefined, undefined, { port });
+    await httpServer.start();
+    log.startup('mcp server ready', { transport: 'http', url: httpServer.url });
+    process.stdout.write(JSON.stringify(httpServer.mcpConfig, null, 2) + '\n');
+    process.stderr.write('READY\n');
+
+    installRuntimeSignalHandlers(runtime, () => httpServer.stop());
+    return;
+  }
+
+  const server = await createLoreMcpServer(db, embedder, { logger: log });
 
   const transport = new StdioServerTransport();
   await server.connect(transport);
@@ -149,5 +176,5 @@ export async function runServeCommand(args: string[], log: LoreLogger): Promise<
   // Signal readiness on stderr so parent processes can detect it.
   process.stderr.write('READY\n');
 
-  runtime.installSignalHandlers();
+  installRuntimeSignalHandlers(runtime);
 }

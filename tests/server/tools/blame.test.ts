@@ -16,8 +16,6 @@ import {
   computeRiskSignals,
   sortedCommits,
   buildCommitContextMap,
-  type BlameArgs,
-  type BlameRiskSignals,
 } from '../../../src/server/tools/blame.js';
 import type { CommitWithFiles } from '../../../src/server/tools/history.js';
 
@@ -25,7 +23,7 @@ describe('lore_blame toolDef', () => {
   it('has required fields', () => {
     expect(toolDef.name).toBe('lore_blame');
     expect(toolDef.description).toBeTruthy();
-    expect(toolDef.inputSchema.type).toBe('object');
+    expect(toolDef.inputSchema).toHaveProperty('path');
   });
 });
 
@@ -673,7 +671,6 @@ describe('lore_blame handler with git fixture', () => {
   });
 
   it('handleBlameMode with symbol', async () => {
-    const filePath = join(tmpDir, 'main.ts');
     const result = await handler(db, { symbol: 'hello', mode: 'blame' });
     if ('lines' in result) {
       expect(result.lines.length).toBeGreaterThan(0);

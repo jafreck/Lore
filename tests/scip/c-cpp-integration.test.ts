@@ -285,7 +285,6 @@ describe('scip-clang external repository integration matrix', () => {
             allowCustomIndexerCommands: true,
           },
           lsp: resolveEffectiveLspSettings({}, { enabled: false }),
-          maxWorkers: 0,
           validation: false,
         });
         await builder.build();
