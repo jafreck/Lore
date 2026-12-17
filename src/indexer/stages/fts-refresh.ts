@@ -8,6 +8,7 @@
 
 import type { Database } from '../../db/schema.js';
 import type { PipelineContext, PipelineStage } from '../pipeline.js';
+import { getOverlayDelta } from '../run-state.js';
 import {
   deleteRowsByIds,
   SQLITE_PARAMETER_BATCH,
@@ -101,8 +102,9 @@ function rebuildFts(db: Database.Database): void {
 }
 
 function refreshOverlayFts(context: PipelineContext): void {
-  const staleIds = uniqueIds(context.staleSymbolIds);
-  const changedPaths = [...new Set(context.changedSourcePaths)];
+  const delta = getOverlayDelta(context, 'update');
+  const staleIds = uniqueIds([...delta.staleSymbolIds]);
+  const changedPaths = [...delta.changedPaths];
   const rows: FtsSourceRow[] = [];
 
   for (let offset = 0; offset < changedPaths.length; offset += SQLITE_PARAMETER_BATCH) {

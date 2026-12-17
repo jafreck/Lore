@@ -18,6 +18,18 @@ indexing, and serving internals.
 - `IndexPipeline` executes ordered `PipelineStage` entries. An array entry runs
     concurrently with `Promise.allSettled`; every stage is disposed after success
     or failure.
+- `IndexRun` separates baseline/overlay state, selected files and project units
+    (`IndexScope`), and SCIP/LSP coverage (`ProviderCoverage`). `OverlayDelta`
+    owns changed snapshots, affected paths (including deletions), and stale
+    symbol IDs; discovery writes it and derived stages consume it.
+- `IndexWriter` is the prepared, provider-independent fact writer. SCIP and
+    LSP share file replacement and symbol/call persistence; SCIP type,
+    relationship, import, and bulk virtual-dispatch writes also use it.
+    Provider interpretation and transaction boundaries remain with their stages.
+- `GraphStore` (`src/queries/graph-store.ts`) owns effective edge adjacency and
+    reverse graph SQL; `graph-traversal.ts` supplies frontier, DFS, and shortest-path
+    strategies. Shared file scope and bounded ID batching live in
+    `src/db/queries/helpers.ts`; symbol and file anchors live in `src/paths.ts`.
 - `LoreRuntime` owns long-lived embedding and watch/poll resources. Index-time
     LSP coordinators remain stage-owned.
 - `createLoreMcpServer()` opens no writers. It requires a schema-compatible

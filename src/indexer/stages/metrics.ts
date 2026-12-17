@@ -13,6 +13,7 @@
 import type { Database } from '../../db/schema.js';
 import { getLanguageDescriptor } from '../../languages/registry.js';
 import type { PipelineContext, PipelineStage } from '../pipeline.js';
+import { getOverlayDelta } from '../run-state.js';
 import {
   deleteRowsByIds,
   SQLITE_PARAMETER_BATCH,
@@ -476,8 +477,9 @@ export class MetricsStage implements PipelineStage {
       return;
     }
 
-    const staleIds = uniqueIds(context.staleSymbolIds);
-    const changedPaths = [...new Set(context.changedSourcePaths)];
+    const delta = getOverlayDelta(context, mode);
+    const staleIds = uniqueIds([...delta.staleSymbolIds]);
+    const changedPaths = [...delta.changedPaths];
     const rows: CallableSymbolRow[] = [];
     for (let offset = 0; offset < changedPaths.length; offset += SQLITE_PARAMETER_BATCH) {
       const batch = changedPaths.slice(offset, offset + SQLITE_PARAMETER_BATCH);

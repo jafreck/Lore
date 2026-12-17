@@ -202,6 +202,10 @@ export type {
 // ── Pipeline (composable indexing stages) ─────────────────────────────────────
 export { IndexPipeline } from './indexer/pipeline.js';
 export type { PipelineContext, PipelineStage } from './indexer/pipeline.js';
+export { OverlayDelta, createIndexRun } from './indexer/run-state.js';
+export type { IndexRun, IndexScope, ProviderCoverage } from './indexer/run-state.js';
+export { IndexWriter } from './indexer/fact-writer.js';
+export type { FileFact, SymbolFact, CallFact, TypeFact, RelationshipFact, ImportFact } from './indexer/fact-writer.js';
 export {
   ScipIndexerStage,
   FileDiscoveryStage,
@@ -255,9 +259,9 @@ export type {
 } from './db/queries/edges.js';
 export {
   getIndexRootDir, resolveEffectiveRootDir, resolveIndexedFile, resolveUniqueSymbol,
-  toIndexedPathPrefix, toRepoRelativePath, resolveDirectorySegment,
+  resolveSymbolAnchor, resolveSymbolRangeAnchor, toIndexedPathPrefix, toRepoRelativePath, resolveDirectorySegment,
 } from './paths.js';
-export type { ResolveUniqueSymbolOptions, SymbolDisambiguationCandidate } from './paths.js';
+export type { ResolveUniqueSymbolOptions, SymbolAnchorOptions, SymbolDisambiguationCandidate } from './paths.js';
 export { clearQueryEmbeddingCache } from './embeddings/query-cache.js';
 
 // ── Logging ───────────────────────────────────────────────────────────────────

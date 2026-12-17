@@ -11,8 +11,7 @@ import type { CohesionArgs } from './types.js';
 import {
   clampLimit,
   escapeLikeWildcards,
-  normalizeUnitFilter,
-  unitFileExistsClause,
+  edgeFileScope,
 } from '../db/queries/helpers.js';
 import {
   resolveEffectiveRootDir,
@@ -50,24 +49,13 @@ export function getCohesion(db: Database.Database, args: CohesionArgs): Cohesion
   const conditions: string[] = ['sr.callee_id IS NOT NULL'];
   const params: Array<string | number> = [];
 
-  if (args.branch !== undefined) {
-    conditions.push('f_caller.branch = ?');
-    params.push(args.branch);
-  }
+  const scope = edgeFileScope('f_caller', 'f_callee', { branch: args.branch, language: args.language, unit: args.unit });
+  conditions.push(...scope.clauses); params.push(...scope.params);
   const resolvedPrefix = toIndexedPathPrefix(db, args.path_prefix, args.branch);
   if (resolvedPrefix !== undefined) {
     const pattern = `${escapeLikeWildcards(resolvedPrefix)}%`;
     conditions.push(`(f_caller.path LIKE ? ESCAPE '\\' OR f_callee.path LIKE ? ESCAPE '\\')`);
     params.push(pattern, pattern);
-  }
-  if (args.language !== undefined) {
-    conditions.push('f_caller.language = ? AND f_callee.language = ?');
-    params.push(args.language, args.language);
-  }
-  if (args.unit !== undefined) {
-    const normalizedUnit = normalizeUnitFilter(args.unit);
-    conditions.push(`${unitFileExistsClause('f_caller')} AND ${unitFileExistsClause('f_callee')}`);
-    params.push(normalizedUnit, normalizedUnit, normalizedUnit, normalizedUnit);
   }
 
   // Fetch resolved edges with their caller/callee file paths, capped to MAX_EDGES.

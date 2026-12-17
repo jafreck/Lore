@@ -7,10 +7,8 @@
 import type Database from 'better-sqlite3';
 import { presentSymbolRow, type SymbolRow } from './symbols.js';
 import {
-  escapeLikeWildcards,
+  appendFileScope,
   hasSymbolEmbeddingsTable,
-  normalizeUnitFilter,
-  unitFileExistsClause,
 } from './helpers.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -68,26 +66,10 @@ export function semanticSearchSymbols(
   const where: string[] = ['se.embedding MATCH ?', 'se.k = ?'];
   const filterParams: Array<string | number> = [];
 
-  if (args.branch !== undefined) {
-    where.push('f.branch = ?');
-    filterParams.push(args.branch);
-  }
+  appendFileScope(where, filterParams, 'f', args);
   if (args.kind !== undefined) {
     where.push('s.kind = ?');
     filterParams.push(args.kind);
-  }
-  if (args.pathPrefix !== undefined) {
-    where.push(`f.path LIKE ? ESCAPE '\\'`);
-    filterParams.push(`${escapeLikeWildcards(args.pathPrefix)}%`);
-  }
-  if (args.language !== undefined) {
-    where.push('f.language = ?');
-    filterParams.push(args.language);
-  }
-  if (args.unit !== undefined) {
-    const normalizedUnit = normalizeUnitFilter(args.unit);
-    where.push(unitFileExistsClause('f'));
-    filterParams.push(normalizedUnit, normalizedUnit);
   }
 
   const statement = db.prepare(

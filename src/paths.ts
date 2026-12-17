@@ -21,7 +21,7 @@ import {
   listSampleFilePaths,
   type FileRow,
 } from './db/queries/files.js';
-import { getSymbolsByName, type SymbolRow } from './db/queries/symbols.js';
+import { getSymbolById, getSymbolsByName, resolveSymbolRangeByName, type SymbolRow, type SymbolRangeResolution } from './db/queries/symbols.js';
 import { hasTable } from './db/queries/helpers.js';
 
 /** Normalize path separators to POSIX `/` and strip trailing slashes (except root `/`). */
@@ -131,6 +131,33 @@ export interface ResolveUniqueSymbolOptions {
     scopeDescription: string,
     candidates: SymbolDisambiguationCandidate[],
   ) => string;
+}
+
+export interface SymbolAnchorOptions extends Omit<ResolveUniqueSymbolOptions, 'name'> {
+  id?: number;
+  name?: string;
+  idNotFoundMessage?: string;
+}
+
+/** Shared explicit-ID/name/path/branch/unit anchor policy for query operations. */
+export function resolveSymbolAnchor(db: Database.Database, options: SymbolAnchorOptions): SymbolRow | undefined {
+  if (options.id !== undefined) {
+    const symbol = getSymbolById(db, options.id);
+    if (!symbol) throw new Error(options.idNotFoundMessage ?? `No symbol found with id ${options.id}`);
+    return symbol;
+  }
+  const name = options.name?.trim();
+  return name ? resolveUniqueSymbol(db, { ...options, name }) : undefined;
+}
+
+/** Resolve a symbol's stored range without throwing away ambiguity details. */
+export function resolveSymbolRangeAnchor(
+  db: Database.Database,
+  options: { name: string; path?: string; branch?: string },
+): SymbolRangeResolution {
+  const path = options.path?.trim();
+  const resolved = path ? resolveIndexedFile(db, path, options.branch)?.path ?? path : undefined;
+  return resolveSymbolRangeByName(db, options.name, { path: resolved, branch: options.branch });
 }
 
 /**

@@ -28,6 +28,7 @@ import { ingestGitHistory } from '../git/history.js';
 import { getLogger } from '../logger.js';
 import { IndexPipeline, type PipelineContext, type PipelineStage } from './pipeline.js';
 import { ByteBudgetLRU } from './byte-budget-lru.js';
+import { createIndexRun } from './run-state.js';
 import {
   IndexValidationError,
   validateIndex,
@@ -394,8 +395,17 @@ function createPipelineContext(input: {
     runSignal,
     writerLease,
   } = params;
+  const files: Array<{ path: string; language: string }> = [];
+  const walkedFiles = scipScope?.effectiveFiles.map((file) => ({
+    path: resolve(scipScope.rootDir, file.path), language: file.language,
+  }));
+  const run = createIndexRun(branch, baselineRun
+    ? { kind: 'baseline', generation }
+    : { kind: 'overlay', changedFiles: mode.kind === 'update' ? mode.changedFiles : [] },
+  { files, selectedFiles: walkedFiles });
   return {
     db,
+    run,
     runId,
     dbPath,
     walkerConfig: { ...walkerConfig, rootDir: canonicalRootDir },
@@ -404,14 +414,12 @@ function createPipelineContext(input: {
     scip: configuration.scip,
     scipScope,
     ...(configuration.units && { unitsConfig: configuration.units }),
-    walkedFiles: scipScope?.effectiveFiles.map((file) => ({
-      path: resolve(scipScope.rootDir, file.path), language: file.language,
-    })),
+    walkedFiles,
     approvedExternalBuildRoots: configuration.execution.allowedCwdRoots,
     responseFileLimits,
     embedder,
     log,
-    files: [],
+    files,
     history,
     staleSymbolIds: [],
     changedSourcePaths: [],

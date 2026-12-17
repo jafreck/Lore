@@ -13,6 +13,8 @@ import {
 } from '../pipeline.js';
 import { ImportResolver } from '../../resolution/resolver.js';
 import type { ProjectUnit } from '../../discovery/units.js';
+import { IndexWriter } from '../fact-writer.js';
+import { getIndexRun } from '../run-state.js';
 import { realpathSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import {
@@ -282,9 +284,7 @@ export class ImportResolutionStage implements PipelineStage {
        FROM effective_file_imports
        WHERE file_id IN (${idPlaceholders})`,
     );
-    const insertImport = db.prepare(
-      'INSERT INTO file_imports (file_id, raw_import, layer, generation) VALUES (?, ?, ?, ?)',
-    );
+    const writer = new IndexWriter(db, context.layer, context.generation);
     const insertIncludes = db.transaction((sourceFiles: readonly CSourceRow[]) => {
       const ids = sourceFiles.map(file => file.id);
       const paddedIds = padParameters(ids, SOURCE_BATCH_SIZE, -1);
@@ -297,7 +297,7 @@ export class ImportResolutionStage implements PipelineStage {
         for (const rawImport of extractCIncludes(file.source)) {
           const key = `${file.id}\0${rawImport}`;
           if (existingImports.has(key)) continue;
-          insertImport.run(file.id, rawImport, context.layer, context.generation);
+          writer.import(file.id, { raw: rawImport });
           existingImports.add(key);
           inserted++;
         }
@@ -356,7 +356,7 @@ export class ImportResolutionStage implements PipelineStage {
     const compilationPathsBySource = new WeakMap<CompilationIncludePaths, Map<string, readonly string[] | null>>();
     const canonicalPathCache = new Map<string, string | null>();
     const lookupUnit = (filePath: string): ProjectUnit | undefined => {
-      const fileToUnit = context.projectUnits?.fileToUnit;
+      const fileToUnit = getIndexRun(context).scope.units?.fileToUnit;
       if (!fileToUnit) return undefined;
       const direct = fileToUnit.get(filePath);
       if (direct) return direct;
@@ -429,7 +429,7 @@ export class ImportResolutionStage implements PipelineStage {
           row.language,
           {
             unit,
-            allUnits: context.projectUnits?.units,
+            allUnits: getIndexRun(context).scope.units?.units,
             indexedFiles: indexedFileSet,
           },
         );

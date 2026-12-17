@@ -117,6 +117,8 @@ describe('EmbeddingStage', () => {
     // Update with the same file — should skip since hash matches
     const updateCtx = makeCtx({
       embedder,
+      layer: 'overlay',
+      generation: 0,
       changedSourcePaths: ['src/a.ts'],
     });
     await stage.execute(updateCtx, 'update');

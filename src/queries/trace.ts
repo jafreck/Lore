@@ -13,10 +13,12 @@
 
 import type { Database } from '../db/read-only.js';
 import type { TraceArgs } from './types.js';
-import { clampInt } from '../db/queries/helpers.js';
+import { batches, clampInt, placeholders, uniqueIds } from '../db/queries/helpers.js';
 import { getLanguagesInEcosystem } from '../languages/registry.js';
 import { storageLineToPresentation } from '../source-coordinates.js';
-import { resolveUniqueSymbol } from '../paths.js';
+import { resolveSymbolAnchor } from '../paths.js';
+import { GraphStore } from './graph-store.js';
+import { depthFirst, shortestPath } from './graph-traversal.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -80,7 +82,8 @@ function resolveSymbolName(
   unit?: string,
 ): number {
   const pathHint = filePath ? ` in "${filePath}"` : '';
-  return resolveUniqueSymbol(db, {
+  if (!name.trim()) throw new Error(`Symbol not found: "${name}"${pathHint}`);
+  return resolveSymbolAnchor(db, {
     name,
     path: filePath,
     branch,
@@ -101,7 +104,7 @@ function resolveSymbolName(
         .join('\n');
       return `Ambiguous symbol name "${name}" (${count} matches, none in ${scopeDescription}). Provide \`${role}_path\`, \`${role}_unit\`, or a specific symbol ID instead.\n${locations}`;
     },
-  }).id;
+  })!.id;
 }
 
 /** Fetch full symbol info with source for a batch of symbol IDs. */
@@ -111,21 +114,18 @@ function getSymbolsWithSource(
 ): Map<number, SymbolWithSource> {
   if (symbolIds.length === 0) return new Map();
 
-  const placeholders = symbolIds.map(() => '?').join(', ');
-  const sql = `
+  const map = new Map<number, SymbolWithSource>();
+  for (const batch of batches(uniqueIds(symbolIds))) {
+    const sql = `
     SELECT s.id, s.name, s.kind, f.path AS file_path, f.language AS language,
            u.unit_key AS unit_key,
            s.start_line, s.end_line, s.signature, f.source
       FROM effective_symbols s
       JOIN effective_files f ON f.id = s.file_id
       LEFT JOIN effective_project_units u ON u.id = f.unit_id
-     WHERE s.id IN (${placeholders})`;
-
-  const rows = db.prepare(sql).all(...symbolIds) as SymbolWithSource[];
-
-  const map = new Map<number, SymbolWithSource>();
-  for (const row of rows) {
-    map.set(row.id, row);
+     WHERE s.id IN (${placeholders(batch)})`;
+    const rows = db.prepare(sql).all(...batch) as SymbolWithSource[];
+    for (const row of rows) map.set(row.id, row);
   }
   return map;
 }
@@ -137,42 +137,7 @@ function getCallees(
   branch?: string,
   allowedLanguages?: readonly string[],
 ): CalleeEdge[] {
-  const joins: string[] = [];
-  const conds: string[] = ['edge.caller_id = ?', 'edge.callee_id IS NOT NULL'];
-  const params: Array<string | number> = [callerId];
-
-  if (branch !== undefined) {
-    joins.push(
-      'JOIN effective_symbols caller ON caller.id = edge.caller_id',
-      'JOIN effective_files f_caller ON f_caller.id = caller.file_id',
-    );
-    conds.push('f_caller.branch = ?');
-    params.push(branch);
-  }
-
-  if (branch !== undefined || (allowedLanguages && allowedLanguages.length > 0)) {
-    joins.push('JOIN effective_files f_target ON f_target.id = target.file_id');
-    if (branch !== undefined) {
-      conds.push('f_target.branch = ?');
-      params.push(branch);
-    }
-    if (allowedLanguages && allowedLanguages.length > 0) {
-      const langPlaceholders = allowedLanguages.map(() => '?').join(', ');
-      conds.push(`f_target.language IN (${langPlaceholders})`);
-      params.push(...allowedLanguages);
-    }
-  }
-
-  return db
-    .prepare(
-      `SELECT edge.callee_id, edge.callee_name, edge.call_line, edge.resolution_method
-         FROM effective_symbol_refs edge
-         JOIN effective_symbols target ON target.id = edge.callee_id
-         ${joins.join('\n         ')}
-        WHERE ${conds.join(' AND ')}
-        ORDER BY edge.call_line ASC`,
-    )
-    .all(...params) as CalleeEdge[];
+  return new GraphStore(db).outgoingCalls(callerId, { branch, languages: allowedLanguages });
 }
 
 /** Extract source lines for a symbol, applying truncation. */
@@ -231,65 +196,21 @@ function forwardTrace(
   branch?: string,
   allowedLanguages?: readonly string[],
 ): { steps: TraceStep[]; truncated: boolean; visitedIds: Set<number> } {
-  let truncated = false;
-
-  interface DfsFrame {
-    symbolId: number;
-    depthLevel: number;
-    callLine?: number;
-    resolutionMethod?: string;
-  }
-
-  // Single pre-order iterative DFS pass, bounded by maxDepth and maxNodes.
-  const planned: DfsFrame[] = [];
-  const planStack: DfsFrame[] = [{ symbolId: entryId, depthLevel: 0 }];
-  const planVisited = new Set<number>();
-
-  while (planStack.length > 0) {
-    const frame = planStack.pop()!;
-    if (planVisited.has(frame.symbolId)) continue;
-    if (planned.length >= maxNodes) {
-      truncated = true;
-      break;
-    }
-    planVisited.add(frame.symbolId);
-    planned.push(frame);
-
-    if (frame.depthLevel < maxDepth) {
-      const edges = getCallees(db, frame.symbolId, branch, allowedLanguages);
-      // Push in reverse order so first callee is processed first (stack is LIFO)
-      for (let i = edges.length - 1; i >= 0; i--) {
-        const edge = edges[i]!;
-        if (!planVisited.has(edge.callee_id)) {
-          planStack.push({
-            symbolId: edge.callee_id,
-            depthLevel: frame.depthLevel + 1,
-            callLine: storageLineToPresentation(edge.call_line),
-            resolutionMethod: edge.resolution_method,
-          });
-        }
-      }
-    } else if (frame.depthLevel === maxDepth) {
-      // Check if there are further edges we're cutting off
-      const edges = getCallees(db, frame.symbolId, branch, allowedLanguages);
-      if (edges.some((edge) => !planVisited.has(edge.callee_id))) {
-        truncated = true;
-      }
-    }
-  }
+  const { frames: planned, truncated } = depthFirst(entryId, maxDepth, maxNodes,
+    (id) => getCallees(db, id, branch, allowedLanguages), (edge) => edge.callee_id);
 
   // Batch-fetch all symbols with source in one query and build steps in exact DFS pre-order.
-  const allIds = planned.map((f) => f.symbolId);
+  const allIds = planned.map((f) => f.id);
   const symbolMap = getSymbolsWithSource(db, allIds);
 
   const steps: TraceStep[] = [];
   const emittedIds = new Set<number>();
   for (const frame of planned) {
-    const sym = symbolMap.get(frame.symbolId);
+    const sym = symbolMap.get(frame.id);
     if (!sym) continue;
     emittedIds.add(sym.id);
     steps.push(
-      buildStep(sym, frame.depthLevel, maxLines, frame.callLine, frame.resolutionMethod),
+      buildStep(sym, frame.depth, maxLines, frame.edge ? storageLineToPresentation(frame.edge.call_line) : undefined, frame.edge?.resolution_method),
     );
   }
 
@@ -307,51 +228,13 @@ function pointToPointTrace(
   branch?: string,
   allowedLanguages?: readonly string[],
 ): { steps: TraceStep[]; truncated: boolean; visitedIds: Set<number> } {
-  // BFS to find shortest path from → to
-  const parentMap = new Map<number, { parentId: number; callLine: number; resolutionMethod: string }>();
-  const visited = new Set<number>();
-  const queue: Array<{ id: number; depth: number }> = [{ id: fromId, depth: 0 }];
-  visited.add(fromId);
-  let found = false;
-
-  while (queue.length > 0) {
-    const { id, depth } = queue.shift()!;
-    if (id === toId) {
-      found = true;
-      break;
-    }
-    if (depth >= maxDepth) continue;
-
-    const edges = getCallees(db, id, branch, allowedLanguages);
-    for (const edge of edges) {
-      if (!visited.has(edge.callee_id)) {
-        visited.add(edge.callee_id);
-        parentMap.set(edge.callee_id, {
-          parentId: id,
-          callLine: storageLineToPresentation(edge.call_line),
-          resolutionMethod: edge.resolution_method,
-        });
-        queue.push({ id: edge.callee_id, depth: depth + 1 });
-      }
-    }
-  }
-
-  if (!found) {
+  const path = shortestPath(fromId, toId, maxDepth,
+    (id) => getCallees(db, id, branch, allowedLanguages), (edge) => edge.callee_id);
+  if (!path) {
     throw new Error(
       `No call path found from symbol ${fromId} to symbol ${toId} within depth ${maxDepth}.`,
     );
   }
-
-  // Reconstruct path from `to` back to `from`
-  const path: Array<{ id: number; callLine?: number; resolutionMethod?: string }> = [];
-  let current = toId;
-  while (current !== fromId) {
-    const parent = parentMap.get(current)!;
-    path.push({ id: current, callLine: parent.callLine, resolutionMethod: parent.resolutionMethod });
-    current = parent.parentId;
-  }
-  path.push({ id: fromId });
-  path.reverse();
 
   const pathIds = path.map((p) => p.id);
   const symbolMap = getSymbolsWithSource(db, pathIds);
@@ -361,7 +244,7 @@ function pointToPointTrace(
     const node = path[i]!;
     const sym = symbolMap.get(node.id);
     if (!sym) continue;
-    steps.push(buildStep(sym, i, maxLines, node.callLine, node.resolutionMethod));
+    steps.push(buildStep(sym, i, maxLines, node.edge ? storageLineToPresentation(node.edge.call_line) : undefined, node.edge?.resolution_method));
   }
 
   return { steps, truncated: false, visitedIds: new Set(pathIds) };

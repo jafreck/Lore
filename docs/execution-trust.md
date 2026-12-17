@@ -4,6 +4,8 @@ The library's query entry point (`@jafreck/lore/queries`) opens no writers
 and starts no providers. MCP serving is explicitly imported from
 `@jafreck/lore/mcp`; it never starts indexers or language servers. The CLI
 alone owns process signals and may auto-index when `--root` is provided.
+The public `IndexWriter` and `OverlayDelta` are indexing contracts, not
+execution grants; provider commands still require the host capabilities below.
 
 Lore indexes checkouts that may be untrusted. A checked-in `.lore.config` can
 request indexing work, but only the process owner can grant permission to run

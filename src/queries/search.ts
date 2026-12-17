@@ -16,8 +16,7 @@ import type { Database } from '../db/read-only.js';
 import type { SearchArgs } from './types.js';
 import {
   escapeLikeWildcards,
-  normalizeUnitFilter,
-  unitFileExistsClause,
+  appendFileScope,
 } from '../db/queries/helpers.js';
 import { semanticSearchSymbols, type SemanticSymbolRow } from '../db/queries/semantic.js';
 import type { EmbeddingProvider } from '../embeddings/embedder.js';
@@ -162,14 +161,9 @@ function structuralSearch(
 
   const extraClauses: string[] = [];
   const extraParams: Array<string | number> = [];
-  if (branch !== undefined) { extraClauses.push('f.branch = ?'); extraParams.push(branch); }
-  if (filters?.path_prefix) { extraClauses.push(`f.path LIKE ? ESCAPE '\\'`); extraParams.push(`${escapeLikeWildcards(filters.path_prefix)}%`); }
-  if (filters?.language) { extraClauses.push('f.language = ?'); extraParams.push(filters.language); }
-  if (filters?.unit) {
-    const normalizedUnit = normalizeUnitFilter(filters.unit);
-    extraClauses.push(unitFileExistsClause('f'));
-    extraParams.push(normalizedUnit, normalizedUnit);
-  }
+  appendFileScope(extraClauses, extraParams, 'f', {
+    branch, pathPrefix: filters?.path_prefix || undefined, language: filters?.language || undefined, unit: filters?.unit || undefined,
+  });
   if (filters?.kind) { extraClauses.push('s.kind = ?'); extraParams.push(filters.kind); }
   const extraSql = extraClauses.length > 0 ? ` AND ${extraClauses.join(' AND ')}` : '';
   const ftsSql = `SELECT 'symbol' AS result_type,

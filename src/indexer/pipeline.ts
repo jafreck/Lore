@@ -38,6 +38,7 @@ import type { ResolvedScipScope } from '../scip/scope.js';
 import type { LoreLogger } from '../logger.js';
 import { getLogger } from '../logger.js';
 import { deleteLoreMeta, setLoreMeta } from '../db/meta.js';
+import type { IndexRun } from './run-state.js';
 
 // ─── Stage interface ──────────────────────────────────────────────────────────
 
@@ -46,6 +47,8 @@ import { deleteLoreMeta, setLoreMeta } from '../db/meta.js';
  * Stages read from and write to this object.
  */
 export interface PipelineContext {
+  /** Explicit run/scope/coverage contract; legacy fields support custom stage contexts. */
+  run?: IndexRun;
   /** Read-write database handle. */
   db: Database.Database;
   /** Persistent index_runs identifier for provenance emitted by stages. */
@@ -125,24 +128,28 @@ export interface PipelineContext {
   // ── Update-mode fields (populated by stages during incremental updates) ──
 
   /**
+   * @deprecated Use run.delta.requestedPaths for overlay runs.
    * Absolute paths of changed files supplied by the caller for incremental
    * updates.  Undefined in build mode.
    */
   changedFiles?: string[];
 
   /**
+   * @deprecated Use run.delta.staleSymbolIds.
    * Symbol IDs whose embeddings should be removed (stale from deleted /
    * re-processed files).  Accumulated by FileDiscoveryStage in update mode.
    */
   staleSymbolIds: number[];
 
   /**
+   * @deprecated Use run.delta.changedPaths.
    * Paths of changed source files — used to look up new file IDs for
    * scoped embedding.  Accumulated by FileDiscoveryStage in update mode.
    */
   changedSourcePaths: string[];
 
   /**
+   * @deprecated Use run.delta.affectedPaths.
    * Canonical paths whose effective row changed or was deleted. Unlike
    * `changedSourcePaths`, this also includes deleted/out-of-scope files.
    */
@@ -150,6 +157,7 @@ export interface PipelineContext {
 
 
   /**
+   * @deprecated Use run.coverage.coveredLanguages.
    * Languages for which SCIP enrichment already provided data.
    * Set by `ScipIndexerStage`; read by `LspEnrichmentStage` to skip
    * languages that don't need LSP fallback.
@@ -157,6 +165,7 @@ export interface PipelineContext {
   scipCoveredLanguages?: ReadonlySet<string>;
 
   /**
+   * @deprecated Use run.coverage.coveredLanguages.
    * Languages fully sourced from SCIP (symbols + refs).
    * Set by `ScipIndexerStage`; read by `FileDiscoveryStage` to skip
    * those languages, and by `LspEnrichmentStage`.
@@ -164,6 +173,7 @@ export interface PipelineContext {
   scipSourcedLanguages?: ReadonlySet<string>;
 
   /**
+   * @deprecated Use run.coverage.sourcedFiles.
    * Absolute file paths sourced from SCIP.
    * Set by `ScipIndexerStage`; read by `FileDiscoveryStage` to skip files.
    */

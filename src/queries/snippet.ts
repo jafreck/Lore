@@ -8,12 +8,11 @@
 import type { Database } from '../db/read-only.js';
 import type { SnippetArgs } from './types.js';
 import { getFileById } from '../db/queries/files.js';
-import { getSymbolById } from '../db/queries/symbols.js';
 import {
   presentationLineToStorage,
   storageLineToPresentation,
 } from '../source-coordinates.js';
-import { resolveIndexedFile } from '../paths.js';
+import { resolveIndexedFile, resolveSymbolAnchor, resolveSymbolRangeAnchor } from '../paths.js';
 
 // ─── Handler ──────────────────────────────────────────────────────────────────
 
@@ -59,24 +58,17 @@ function resolveSymbolBounds(
   fileId: number,
   path: string,
   symbol: string,
+  branch?: string,
 ): SymbolBounds {
-  const matches = db
-    .prepare(
-      'SELECT start_line, end_line FROM effective_symbols WHERE file_id = ? AND name = ? COLLATE NOCASE ORDER BY start_line ASC, end_line ASC',
-    )
-    .all(fileId, symbol) as SymbolBounds[];
-
-  if (matches.length === 0) {
+  const resolution = resolveSymbolRangeAnchor(db, { name: symbol, path, branch });
+  if (resolution.outcome === 'missing') {
     throw new Error(`Symbol not found in indexed file: ${symbol} (${path})`);
   }
-  if (matches.length > 1) {
+  if (resolution.outcome === 'ambiguous') {
     throw new Error(`Symbol is ambiguous in indexed file: ${symbol} (${path})`);
   }
-  const [match] = matches;
-  if (!match) {
-    throw new Error(`Symbol not found in indexed file: ${symbol} (${path})`);
-  }
-  return match;
+  if (resolution.match.file_id !== fileId) throw new Error(`Symbol not found in indexed file: ${symbol} (${path})`);
+  return { start_line: presentationLineToStorage(resolution.match.start_line), end_line: presentationLineToStorage(resolution.match.end_line) };
 }
 
 function formatContainingSymbol(
@@ -153,7 +145,7 @@ export function getSnippet(db: Database.Database, args: SnippetArgs): SnippetRes
     if (args.symbol !== undefined || args.start_line !== undefined || args.end_line !== undefined) {
       throw new Error('Provide either `symbol_id`, `symbol`, or `start_line`/`end_line`, not a combination.');
     }
-    const sym = getSymbolById(db, args.symbol_id);
+    const sym = resolveSymbolAnchor(db, { id: args.symbol_id, idNotFoundMessage: `Symbol not found in index: id=${args.symbol_id}` });
     if (!sym) throw new Error(`Symbol not found in index: id=${args.symbol_id}`);
     const fileRow = getFileById(db, sym.file_id, args.branch);
     if (!fileRow) throw new Error(`File not found in index for symbol id=${args.symbol_id}`);
@@ -189,7 +181,7 @@ export function getSnippet(db: Database.Database, args: SnippetArgs): SnippetRes
   if (args.symbol !== undefined) {
     const symbolName = args.symbol.trim();
     if (symbolName.length === 0) throw new Error('`symbol` must be a non-empty string.');
-    const bounds = resolveSymbolBounds(db, fileRow.id, fileRow.path, symbolName);
+    const bounds = resolveSymbolBounds(db, fileRow.id, fileRow.path, symbolName, fileRow.branch);
     requestedStart = storageLineToPresentation(Math.floor(bounds.start_line));
     requestedEnd = storageLineToPresentation(Math.floor(bounds.end_line));
   }

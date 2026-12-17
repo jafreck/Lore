@@ -28,6 +28,7 @@ import type { PipelineContext, PipelineStage } from '../pipeline.js';
 import type { Database } from '../../db/schema.js';
 import type { ProjectUnit } from '../../discovery/units.js';
 import { LspEnrichmentCoordinator } from '../../lsp/enrichment.js';
+import { getIndexRun } from '../run-state.js';
 import {
   groupFilesByLspServer,
   lookupFileUnit,
@@ -57,13 +58,11 @@ export class LspEnrichmentStage implements PipelineStage {
 
     // In baseline builds, SCIP is primary. LSP still enriches files in
     // languages that SCIP did not source or cover.
-    const scipSourced = context.scipSourcedLanguages;
-    const scipCovered = context.scipCoveredLanguages;
-    const sourcedFiles = context.scipSourcedFiles;
+    const coverage = getIndexRun(context).coverage;
     const nonScipFiles = context.files.filter((file) => {
-      if (context.lspEnrichedFiles?.has(file.path)) return false;
-      if (sourcedFiles) return !sourcedFiles.has(file.path);
-      return !(scipSourced?.has(file.language) || scipCovered?.has(file.language));
+      if (coverage.enrichedFiles.has(file.path)) return false;
+      if (coverage.sourcedFilesKnown) return !coverage.sourcedFiles.has(file.path);
+      return !coverage.coveredLanguages.has(file.language);
     });
     if (nonScipFiles.length === 0) {
       context.sourceCache.clear();
@@ -74,7 +73,7 @@ export class LspEnrichmentStage implements PipelineStage {
     this.coordinator = coordinator;
     await preCacheFiles(nonScipFiles, context.sourceCache);
 
-    const fileToUnit = context.projectUnits?.fileToUnit;
+    const fileToUnit = getIndexRun(context).scope.units?.fileToUnit;
     const groups = groupFilesByLspServer(nonScipFiles, coordinator, fileToUnit);
     await mapWithConcurrency(
       groups,

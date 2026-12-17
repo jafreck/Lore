@@ -38,6 +38,8 @@ import { discoverCompilationDatabase } from '../../scip/compdb.js';
 import { reconcileEffectiveTargets } from '../../resolution/effective-targets.js';
 import { lookupFileUnit } from './lsp-helpers.js';
 import { createFileDeleter } from './stage-helpers.js';
+import { getIndexRun, getOverlayDelta, setIndexUnits } from '../run-state.js';
+import { IndexWriter } from '../fact-writer.js';
 
 // ─── Stage implementation ────────────────────────────────────────────────────
 
@@ -176,10 +178,6 @@ async function executeOverlayDiscovery(
        FROM effective_project_units
       WHERE branch = ?`,
   ).all(branch) as EffectiveProjectUnitRow[];
-  const insertFile = db.prepare(
-    `INSERT INTO files (path, branch, language, size_bytes, last_hash, source, layer, generation, unit_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  );
   const selectExistingFile = db.prepare(
     'SELECT id FROM files WHERE path = ? AND branch = ? AND layer = ? AND generation = ?',
   );
@@ -190,26 +188,27 @@ async function executeOverlayDiscovery(
   const markDirty = db.prepare(
     'INSERT OR REPLACE INTO dirty_files (path, branch, dirty_since, overlay_gen) VALUES (?, ?, unixepoch(), ?)',
   );
+  const delta = getOverlayDelta(context, 'update');
+  context.affectedFilePaths ??= [];
+  const staleSink = { push: (id: number) => { delta.stale([id]); context.staleSymbolIds.push(id); return 0; } };
   const deleteExistingFile = createFileDeleter(db, {
     requeueTargets: true,
-    staleSymbolIds: context.staleSymbolIds,
+    staleSymbolIds: staleSink,
   });
+  const writer = new IndexWriter(db, layer, generation, { requeueTargets: true, staleSymbolIds: staleSink });
   const markEffectiveSymbolsStale = (fileId: number): void => {
     const staleSymbols = selectSymbolsForFile.all(fileId) as Array<{ id: number }>;
+    delta.stale(staleSymbols.map((symbol) => symbol.id));
     for (const symbol of staleSymbols) context.staleSymbolIds.push(symbol.id);
   };
 
   const scopedFiles = new Map(
-    (context.walkedFiles ?? await walkFiles(context.walkerConfig, cFamilyOptions))
+    (getIndexRun(context).scope.selectedFiles ?? await walkFiles(context.walkerConfig, cFamilyOptions))
       .map((file) => [file.path, file.language]),
   );
-  context.affectedFilePaths ??= [];
-  const affectedPathSet = new Set(context.affectedFilePaths);
   const recordAffectedPath = (filePath: string): void => {
-    if (!affectedPathSet.has(filePath)) {
-      affectedPathSet.add(filePath);
-      context.affectedFilePaths!.push(filePath);
-    }
+    delta.affected(filePath);
+    if (!context.affectedFilePaths!.includes(filePath)) context.affectedFilePaths!.push(filePath);
   };
   const removeAndMarkDirty = (absPath: string, persistedId: number | undefined): void => {
     if (persistedId !== undefined) markEffectiveSymbolsStale(persistedId);
@@ -232,7 +231,7 @@ async function executeOverlayDiscovery(
       | { id: number; last_hash: string | null }
       | undefined;
 
-    if (context.scipSourcedFiles?.has(absPath)) continue;
+    if (getIndexRun(context).coverage.sourcedFiles.has(absPath)) continue;
 
     if (!isInCurrentScope || !language) {
       if (!persisted) continue;
@@ -253,12 +252,11 @@ async function executeOverlayDiscovery(
     const hash = crypto.createHash('sha256').update(source).digest('hex');
     if (persisted?.last_hash === hash) continue;
 
-    if (persisted) markEffectiveSymbolsStale(persisted.id);
     const existing = selectExistingFile.get(absPath, branch, layer, generation) as { id: number } | undefined;
-    if (existing) deleteExistingFile(existing.id);
+    if (persisted && persisted.id !== existing?.id) markEffectiveSymbolsStale(persisted.id);
 
     const matchedUnit = matchEffectiveUnit(absPath, language, canonicalRootDir, effectiveUnits);
-    insertFile.run(absPath, branch, language, sizeBytes, hash, source, layer, generation, matchedUnit?.id ?? null);
+    writer.replaceFile({ path: absPath, branch, language, source, sizeBytes, hash, unitId: matchedUnit?.id });
     if (matchedUnit) {
       let acc = overlayUnitAssignments.get(matchedUnit.unit_key);
       if (!acc) {
@@ -273,6 +271,7 @@ async function executeOverlayDiscovery(
     markDirty.run(absPath, branch, generation);
 
     context.files.push({ path: absPath, language });
+    delta.changed(absPath);
     context.changedSourcePaths.push(absPath);
     discoveredFiles++;
   }
@@ -303,13 +302,13 @@ async function executeOverlayDiscovery(
       const unit = unitById.get(unitKey);
       if (unit) fileToUnit.set(absPath, unit);
     }
-    context.projectUnits = { units, fileToUnit, unitById };
+    setIndexUnits(context, { units, fileToUnit, unitById });
   }
 
   const reconciliation = reconcileEffectiveTargets(db, branch);
   log.indexing('file-discovery: overlay files processed', {
     files: context.files.length,
-    affectedPaths: context.affectedFilePaths.length,
+    affectedPaths: delta.affectedPaths.size,
     ...reconciliation,
   });
   return { discoveredFiles, skippedScipFiles: 0 };
@@ -321,14 +320,7 @@ async function executeBaselineDiscovery(
 ): Promise<DiscoveryStats> {
   const { db, log, branch, layer, generation } = context;
   const rootDir = context.walkerConfig.rootDir;
-  const insertFile = db.prepare(
-    `INSERT INTO files (path, branch, language, size_bytes, last_hash, source, layer, generation, unit_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  );
-  const selectExistingFile = db.prepare(
-    'SELECT id FROM files WHERE path = ? AND branch = ? AND layer = ? AND generation = ?',
-  );
-  const deleteExistingFile = createFileDeleter(db, {
+  const writer = new IndexWriter(db, layer, generation, {
     requeueTargets: true,
     staleSymbolIds: context.staleSymbolIds,
   });
@@ -338,17 +330,13 @@ async function executeBaselineDiscovery(
     path: path.resolve(rootDir, file.path),
     language: file.language,
   }));
-  context.projectUnits ??= discoverProjectUnits(rootDir, normalizedWalked, {
-    config: context.unitsConfig,
-  });
-  context.unitRowIds ??= persistProjectUnits(
-    db,
-    branch,
-    generation,
-    context.projectUnits.units,
-  );
-  const fileToUnit = context.projectUnits.fileToUnit;
-  const unitRowIds = context.unitRowIds;
+  const scope = getIndexRun(context).scope;
+  if (!scope.units) {
+    setIndexUnits(context, discoverProjectUnits(rootDir, normalizedWalked, { config: context.unitsConfig }));
+  }
+  if (!scope.unitRowIds) setIndexUnits(context, scope.units!, persistProjectUnits(db, branch, generation, scope.units!.units));
+  const fileToUnit = scope.units!.fileToUnit;
+  const unitRowIds = scope.unitRowIds!;
 
   let filesProcessed = 0;
   let filesSkippedScip = 0;
@@ -365,9 +353,7 @@ async function executeBaselineDiscovery(
 
   const processBatch = db.transaction((items: typeof batch) => {
     for (const { absPath, language, source, sizeBytes, hash, unitId } of items) {
-      const existing = selectExistingFile.get(absPath, branch, layer, generation) as { id: number } | undefined;
-      if (existing) deleteExistingFile(existing.id);
-      insertFile.run(absPath, branch, language, sizeBytes, hash, source, layer, generation, unitId);
+      writer.replaceFile({ path: absPath, branch, language, source, sizeBytes, hash, unitId });
       context.files.push({ path: absPath, language });
       filesProcessed++;
     }
@@ -376,8 +362,9 @@ async function executeBaselineDiscovery(
   // Build a canonical lookup set for SCIP-sourced files so symlinked roots
   // (e.g. macOS /var/folders -> /private/var/folders) never produce duplicate rows.
   const scipKnownPaths = new Set<string>();
-  if (context.scipSourcedFiles) {
-    for (const p of context.scipSourcedFiles) {
+  const sourcedFiles = getIndexRun(context).coverage.sourcedFiles;
+  if (getIndexRun(context).coverage.sourcedFilesKnown) {
+    for (const p of sourcedFiles) {
       scipKnownPaths.add(p);
       try { scipKnownPaths.add(fs.realpathSync(p)); } catch { /* synthetic test path */ }
     }

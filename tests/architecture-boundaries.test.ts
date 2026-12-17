@@ -166,4 +166,15 @@ describe('architectural boundaries', () => {
       expect(content, file).not.toMatch(/from ['"](?:zod|[^'"]*\/server\/)/u);
     }
   });
+
+  it('shares fact persistence, graph queries, and SQL scope primitives', () => {
+    const source = (file: string) => fs.readFileSync(path.join(srcRoot, file), 'utf8');
+    expect(source('indexer/stages/scip-indexer.ts')).toContain('new IndexWriter');
+    expect(source('indexer/stages/lsp-extraction.ts')).toContain('new IndexWriter');
+    expect(source('queries/graph.ts')).toContain('new GraphStore');
+    expect(source('queries/trace.ts')).toContain('new GraphStore');
+    expect(source('queries/dependents.ts')).toContain('new GraphStore');
+    expect(source('queries/search.ts')).toContain('appendFileScope');
+    expect(source('queries/architecture.ts')).toContain('batches(');
+  });
 });

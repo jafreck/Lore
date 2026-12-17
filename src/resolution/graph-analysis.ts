@@ -16,7 +16,7 @@
  */
 
 import type { Database } from '../db/schema.js';
-import { normalizeUnitFilter, unitFileExistsClause } from '../db/queries/helpers.js';
+import { appendFileScope, normalizeUnitFilter } from '../db/queries/helpers.js';
 import type { ResolutionMethod } from './resolution-method.js';
 import { RESOLVED_METHODS } from './resolution-method.js';
 import { storageLineToPresentation } from '../source-coordinates.js';
@@ -47,19 +47,8 @@ function appendFileScopeFilters(
   options: GraphAnalysisOptions,
   includeBranch = true,
 ): void {
-  if (includeBranch && options.branch !== undefined) {
-    where.push(`${fileAlias}.branch = ?`);
-    params.push(options.branch);
-  }
-  if (options.language !== undefined) {
-    where.push(`${fileAlias}.language = ?`);
-    params.push(options.language);
-  }
-  if (options.unit !== undefined) {
-    const normalized = normalizeUnitFilter(options.unit);
-    where.push(unitFileExistsClause(fileAlias));
-    params.push(normalized, normalized);
-  }
+  appendFileScope(where, params, fileAlias, { branch: includeBranch ? options.branch : undefined,
+    language: options.language, unit: options.unit });
 }
 
 export interface LineSpan {

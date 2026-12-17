@@ -24,6 +24,8 @@ import * as path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { PipelineContext, PipelineStage } from '../pipeline.js';
 import type { Database } from '../../db/schema.js';
+import { getIndexRun } from '../run-state.js';
+import { IndexWriter } from '../fact-writer.js';
 import type { ProjectUnit } from '../../discovery/units.js';
 import { recordIndexerRun } from '../../db/index-runs.js';
 import {
@@ -32,7 +34,6 @@ import {
 } from '../../lsp/enrichment.js';
 import { enrichProjectRefs } from './lsp-enrichment.js';
 import type { CallHierarchyOutgoingCall } from '../../lsp/client.js';
-import { extractReturnType } from '../../enrichment-types.js';
 import {
   DEFAULT_LSP_MAX_CONCURRENT_SERVERS,
   DEFAULT_LSP_SUPPLEMENTATION_FILE_CONCURRENCY,
@@ -170,12 +171,9 @@ export class LspExtractionStage implements PipelineStage {
     }
 
     const coordinator = new LspEnrichmentCoordinator(lspSettings, rootDir);
-    const insertCallRef = db.prepare(
-      `INSERT INTO symbol_refs (caller_id, file_id, callee_id, callee_name, call_line, call_character, call_kind, resolution_method, resolved_type_signature, resolved_return_type, definition_uri, definition_path, definition_line, definition_character, layer, generation)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    );
+    const writer = new IndexWriter(db, layer, generation);
 
-    const fileToUnit = context.projectUnits?.fileToUnit;
+    const fileToUnit = getIndexRun(context).scope.units?.fileToUnit;
     const groups = groupFilesByLspServer(filesToProcess, coordinator, fileToUnit);
     let groupResults: GroupExtractionResult[] = [];
 
@@ -272,14 +270,12 @@ export class LspExtractionStage implements PipelineStage {
                   for (const call of calls) {
                     metrics.callRefsInserted += insertOutgoingCallRefs(
                       db,
-                      insertCallRef,
+                      writer,
                       call,
                       work.callerId,
                       work.file.fileId,
                       branch,
                       rootDir,
-                      layer,
-                      generation,
                     );
                   }
                 }
@@ -296,8 +292,9 @@ export class LspExtractionStage implements PipelineStage {
                   context.sourceCache,
                   fileToUnit,
                 );
-                context.lspEnrichedFiles ??= new Set();
-                for (const file of metrics.fallbackFiles) context.lspEnrichedFiles.add(file.path);
+                const coverage = getIndexRun(context).coverage;
+                context.lspEnrichedFiles ??= coverage.enrichedFiles;
+                for (const file of metrics.fallbackFiles) coverage.enrichedFiles.add(file.path);
                 log.indexing('lsp-extraction: fallback enrichment complete', {
                   filesEnriched: metrics.fallbackFiles.length,
                   ...(group.unit && { unitKey: group.unit.id }),
@@ -455,9 +452,10 @@ function selectExtractionFiles(
     context.db,
     context.branch,
     context.files,
-    context.scipSourcedFiles,
+    getIndexRun(context).coverage.sourcedFilesKnown
+      ? getIndexRun(context).coverage.sourcedFiles : undefined,
     supplementation,
-    context.projectUnits?.fileToUnit,
+    getIndexRun(context).scope.units?.fileToUnit,
   );
   context.log.indexing('lsp-extraction: baseline supplementation planned', {
     eligibleFiles: plan.eligibleFiles,
@@ -506,10 +504,7 @@ function persistExtractedSymbols(
   generation: number,
   metrics: GroupExtractionMetrics,
 ): CallableWork[] {
-  const insertSymbol = db.prepare(
-    `INSERT INTO symbols (file_id, name, kind, start_line, start_character, end_line, end_character, selection_line, selection_character, signature, doc_comment, resolved_type_signature, resolved_return_type, definition_uri, definition_path, is_exported, parent_symbol_id, layer, generation)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-  );
+  const writer = new IndexWriter(db, layer, generation);
   const updateScipSpan = db.prepare(
     `UPDATE symbols
      SET start_line = ?, start_character = ?, end_line = ?, end_character = ?,
@@ -600,28 +595,14 @@ function persistExtractedSymbols(
           filePath: file.path,
           explicitExports,
         });
-        const result = insertSymbol.run(
-          file.fileId,
-          candidate.name,
-          candidate.kind,
-          candidate.range.startLine,
-          candidate.range.startCharacter,
-          candidate.range.endLine,
-          candidate.range.endCharacter,
-          candidate.selectionLine,
-          candidate.selectionCharacter,
-          signature,
-          candidate.docComment,
-          signature,
-          signature ? extractReturnType(signature) : null,
-          definitionUri,
-          file.path,
-          isExported,
-          parentId,
-          layer,
-          generation,
-        ) as { lastInsertRowid: number | bigint };
-        const symbolId = Number(result.lastInsertRowid);
+        const symbolId = writer.symbol(file.fileId, {
+          name: candidate.name, kind: candidate.kind,
+          startLine: candidate.range.startLine, startCharacter: candidate.range.startCharacter,
+          endLine: candidate.range.endLine, endCharacter: candidate.range.endCharacter,
+          selectionLine: candidate.selectionLine, selectionCharacter: candidate.selectionCharacter,
+          signature, docComment: candidate.docComment, resolvedTypeSignature: signature, definitionUri, definitionPath: file.path,
+          isExported, parentSymbolId: parentId,
+        });
         candidateIds.set(candidate.index, symbolId);
         mutableExisting.push(toExistingSymbol(candidate, symbolId, parentId));
         metrics.symbolsInserted++;
@@ -870,14 +851,12 @@ function isCallable(kind: string): boolean {
 
 function insertOutgoingCallRefs(
   db: PipelineContext['db'],
-  insertCallRef: Database.Statement,
+  writer: IndexWriter,
   call: CallHierarchyOutgoingCall,
   callerId: number,
   fileId: number,
   branch: string,
   rootDir: string,
-  layer: 'baseline' | 'overlay',
-  generation: number,
 ): number {
   const calleeUri = call.to.uri;
   const calleePath = calleeUri ? uriToFilePath(calleeUri) : null;
@@ -902,24 +881,9 @@ function insertOutgoingCallRefs(
   let inserted = 0;
   for (const fromRange of call.fromRanges) {
     try {
-      insertCallRef.run(
-        callerId,
-        fileId,
-        calleeId,
-        call.to.name,
-        fromRange.start.line,
-        fromRange.start.character,
-        'direct',
-        resolutionMethod,
-        null,
-        null,
-        calleeUri,
-        calleePath,
-        calleeDefLine,
-        calleeDefChar,
-        layer,
-        generation,
-      );
+      writer.call(fileId, { callerId, targetId: calleeId, targetName: call.to.name,
+        line: fromRange.start.line, character: fromRange.start.character, kind: 'direct', method: resolutionMethod,
+        definitionUri: calleeUri, definitionPath: calleePath, definitionLine: calleeDefLine, definitionCharacter: calleeDefChar });
       inserted++;
     } catch (error: unknown) {
       if (!(error instanceof Error && error.message.includes('UNIQUE constraint'))) throw error;

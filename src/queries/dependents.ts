@@ -12,14 +12,14 @@
 import type { Database } from '../db/read-only.js';
 import type { DependentsArgs } from './types.js';
 import { getFileById } from '../db/queries/files.js';
-import { normalizeUnitFilter, unitFileExistsClause } from '../db/queries/helpers.js';
-import { getSymbolById } from '../db/queries/symbols.js';
+import { fileScope } from '../db/queries/helpers.js';
+import { GraphStore, type ReverseGraphSpec } from './graph-store.js';
 import {
   nullableStorageCharacterToPresentation,
   nullableStorageLineToPresentation,
   storageLineToPresentation,
 } from '../source-coordinates.js';
-import { resolveIndexedFile, resolveUniqueSymbol } from '../paths.js';
+import { resolveIndexedFile, resolveSymbolAnchor } from '../paths.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -164,22 +164,10 @@ function queryTypeReferences(
   limit: number,
 ): RawTypeRefRow[] {
   if (symbolIds.length === 0) return [];
-  const placeholders = symbolIds.map(() => '?').join(', ');
-  const conditions = [`tr.type_id IN (${placeholders})`];
-  const params: Array<string | number> = [...symbolIds];
-  if (scope.branch !== undefined) {
-    conditions.push('f.branch = ?');
-    params.push(scope.branch);
-  }
-  if (scope.language !== undefined) {
-    conditions.push('f.language = ?');
-    params.push(scope.language);
-  }
-  if (scope.unit !== undefined) {
-    const normalizedUnit = normalizeUnitFilter(scope.unit);
-    conditions.push(unitFileExistsClause('f'));
-    params.push(normalizedUnit, normalizedUnit);
-  }
+  const conditions = ['tr.type_id IN (SELECT value FROM json_each(?))'];
+  const params: Array<string | number> = [JSON.stringify(symbolIds)];
+  const filters = fileScope('f', scope);
+  conditions.push(...filters.clauses); params.push(...filters.params);
   params.push(limit);
 
   return db
@@ -294,19 +282,6 @@ function formatTypeRef(row: RawTypeRefRow, compact: boolean): TypeRefEntry | Com
 
 // ─── Multi-hop expansion ──────────────────────────────────────────────────────
 
-interface ReverseGraphSpec {
-  nodeCol: string;
-  recursiveSelect: string;
-  recursiveJoins: string;
-  recursiveBranchJoin?: string;
-  recursiveExtraWhere?: string;
-  outerSelect: string;
-  outerJoins: string;
-  outerExtraWhere?: string;
-  groupBy: string;
-  orderBy: string;
-}
-
 const CALLERS_SPEC: ReverseGraphSpec = {
   nodeCol: 'symbol_id',
   recursiveSelect: 'sr.caller_id',
@@ -393,58 +368,7 @@ function expandReverseGraph<TRow>(
   depth: number,
   limit: number,
 ): TRow[] {
-  if (seedIds.length === 0) return [];
-
-  const seedPlaceholders = seedIds.map(() => '(?)').join(', ');
-  const params: Array<string | number> = [...seedIds, depth];
-  const recursiveBranchJoin = scope.branch !== undefined ? (spec.recursiveBranchJoin ?? '') : '';
-  const recursiveBranchCond = scope.branch !== undefined ? 'AND f_r.branch = ?' : '';
-  if (scope.branch !== undefined) {
-    params.push(scope.branch);
-  }
-  const outerConds: string[] = [];
-  if (scope.branch !== undefined) {
-    outerConds.push('AND f.branch = ?');
-    params.push(scope.branch);
-  }
-  if (scope.language !== undefined) {
-    outerConds.push('AND f.language = ?');
-    params.push(scope.language);
-  }
-  if (scope.unit !== undefined) {
-    const normalizedUnit = normalizeUnitFilter(scope.unit);
-    outerConds.push(`AND ${unitFileExistsClause('f')}`);
-    params.push(normalizedUnit, normalizedUnit);
-  }
-  params.push(limit);
-
-  return db
-    .prepare(
-      `WITH RECURSIVE
-         seeds(id) AS (VALUES ${seedPlaceholders}),
-         reachable(${spec.nodeCol}, depth) AS (
-           SELECT id, 0 FROM seeds
-           UNION
-           SELECT ${spec.recursiveSelect}, r.depth + 1
-             FROM reachable r
-             ${spec.recursiveJoins}
-             ${recursiveBranchJoin}
-            WHERE r.depth < ?
-              ${spec.recursiveExtraWhere ?? ''}
-              ${recursiveBranchCond}
-         ),
-         min_depths(${spec.nodeCol}, hop) AS (
-           SELECT ${spec.nodeCol}, MIN(depth) FROM reachable GROUP BY ${spec.nodeCol}
-         )
-       SELECT ${spec.outerSelect}
-       FROM min_depths e
-       ${spec.outerJoins}
-       WHERE e.hop > 0 ${spec.outerExtraWhere ?? ''} ${outerConds.join(' ')}
-       GROUP BY ${spec.groupBy}
-       ORDER BY ${spec.orderBy}
-       LIMIT ?`,
-    )
-    .all(...params) as TRow[];
+  return new GraphStore(db).reverse<TRow>(spec, seedIds, scope, depth, limit);
 }
 
 // ─── Handler ──────────────────────────────────────────────────────────────────
@@ -514,29 +438,16 @@ function handleSymbolDependents(
   compact: boolean,
   limit: number,
 ): DependentsResult {
-  let primarySymbol = args.symbol_id !== undefined
-    ? getSymbolById(db, args.symbol_id)
-    : undefined;
-
-  if (args.symbol_id !== undefined) {
-    if (!primarySymbol) {
-      throw new Error(`No symbol found with id ${args.symbol_id}`);
-    }
-  } else {
-    const pathHint = args.path ? ` in "${args.path}"` : '';
-    primarySymbol = resolveUniqueSymbol(db, {
-      name: args.query,
-      path: args.path,
-      branch: args.branch,
-      language: args.language,
-      unit: args.unit,
-      notFoundMessage: `No symbol found matching name "${args.query}"${pathHint}`,
-      ambiguousMessage: (count, candidates) =>
-        `Ambiguous: ${count} symbols match "${args.query}". Pass \`path\` or \`symbol_id\` to disambiguate. Candidates: ${JSON.stringify(candidates)}`,
-      ambiguousScopeMismatchMessage: (count, scopeDescription, candidates) =>
-        `Ambiguous: ${count} symbols match "${args.query}", none in ${scopeDescription}. Pass \`path\` or \`symbol_id\` to disambiguate. Candidates: ${JSON.stringify(candidates)}`,
-    });
-  }
+  const pathHint = args.path ? ` in "${args.path}"` : '';
+  const primarySymbol = resolveSymbolAnchor(db, {
+    id: args.symbol_id, name: args.query, path: args.path, branch: args.branch, language: args.language, unit: args.unit,
+    notFoundMessage: `No symbol found matching name "${args.query}"${pathHint}`,
+    ambiguousMessage: (count, candidates) =>
+      `Ambiguous: ${count} symbols match "${args.query}". Pass \`path\` or \`symbol_id\` to disambiguate. Candidates: ${JSON.stringify(candidates)}`,
+    ambiguousScopeMismatchMessage: (count, scopeDescription, candidates) =>
+      `Ambiguous: ${count} symbols match "${args.query}", none in ${scopeDescription}. Pass \`path\` or \`symbol_id\` to disambiguate. Candidates: ${JSON.stringify(candidates)}`,
+  });
+  if (!primarySymbol) throw new Error(`No symbol found matching name "${args.query}"${pathHint}`);
 
   const primaryFile = getFileById(db, primarySymbol.file_id, args.branch);
 

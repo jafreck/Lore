@@ -11,7 +11,7 @@
 
 import type { Database } from '../db/read-only.js';
 import type { StructureArgs } from './types.js';
-import { normalizeUnitFilter, unitFileExistsClause } from '../db/queries/helpers.js';
+import { edgeFileScope } from '../db/queries/helpers.js';
 import { findStronglyConnectedComponents } from '../resolution/graph-analysis.js';
 import {
   resolveEffectiveRootDir,
@@ -88,19 +88,8 @@ function buildDirGraph(
   const conditions: string[] = ['fi.resolved_id IS NOT NULL'];
   const params: Array<string | number> = [];
 
-  if (branch !== undefined) {
-    conditions.push('f_src.branch = ?');
-    params.push(branch);
-  }
-  if (language !== undefined) {
-    conditions.push('f_src.language = ? AND f_dst.language = ?');
-    params.push(language, language);
-  }
-  if (unit !== undefined) {
-    const normalizedUnit = normalizeUnitFilter(unit);
-    conditions.push(`${unitFileExistsClause('f_src')} AND ${unitFileExistsClause('f_dst')}`);
-    params.push(normalizedUnit, normalizedUnit, normalizedUnit, normalizedUnit);
-  }
+  const scope = edgeFileScope('f_src', 'f_dst', { branch, language, unit });
+  conditions.push(...scope.clauses); params.push(...scope.params);
 
   const whereClause = conditions.join(' AND ');
 

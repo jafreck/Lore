@@ -15,6 +15,7 @@ import {
   type CFamilyLanguageEvidence,
 } from '../../../discovery/walker.js';
 import type { SymbolInformation as ScipSymbolInformation } from '../../../scip/scip_pb.js';
+import { IndexWriter } from '../../fact-writer.js';
 import {
   extractNameFromScipSymbol,
   extractParentTypeSymbol,
@@ -172,56 +173,7 @@ export function materializeVirtualDispatch(
   if (mappings.length === 0) return 0;
 
   // Step 4: Bulk insert using a temp table + INSERT ... SELECT
-  const edgesInserted = db.transaction(() => {
-    db.exec(`CREATE TEMP TABLE _vdispatch_map (
-      iface_method_id INTEGER NOT NULL,
-      concrete_method_id INTEGER NOT NULL,
-      concrete_name TEXT NOT NULL,
-      concrete_def_uri TEXT,
-      concrete_def_path TEXT,
-      concrete_def_line INTEGER,
-      concrete_def_char INTEGER
-    )`);
-
-    const insertMapping = db.prepare(
-      `INSERT INTO _vdispatch_map VALUES (?, ?, ?, ?, ?, ?, ?)`,
-    );
-    for (const m of mappings) {
-      insertMapping.run(
-        m.interfaceMethodId, m.concreteMethodId, m.concreteName,
-        m.concreteDefUri, m.concreteDefPath, m.concreteDefLine, m.concreteDefChar,
-      );
-    }
-
-    const result = db.prepare(`
-      INSERT INTO symbol_refs (
-        caller_id, file_id, callee_id, callee_name,
-        call_line, call_character, call_kind, resolution_method,
-        resolved_type_signature, resolved_return_type,
-        definition_uri, definition_path, definition_line, definition_character,
-        layer, generation
-      )
-      SELECT
-        sr.caller_id, sr.file_id, m.concrete_method_id, m.concrete_name,
-        sr.call_line, sr.call_character, 'virtual_dispatch', 'scip_definition',
-        sr.resolved_type_signature, sr.resolved_return_type,
-        m.concrete_def_uri, m.concrete_def_path, m.concrete_def_line, m.concrete_def_char,
-        @layer, @gen
-      FROM _vdispatch_map m
-      JOIN symbol_refs sr ON sr.callee_id = m.iface_method_id
-      WHERE NOT EXISTS (
-        SELECT 1 FROM symbol_refs ex
-        WHERE ex.caller_id = sr.caller_id
-          AND ex.callee_id = m.concrete_method_id
-          AND ex.call_line = sr.call_line
-          AND ex.call_character IS sr.call_character
-      )
-    `).run({ layer, gen: generation });
-
-    db.exec(`DROP TABLE _vdispatch_map`);
-
-    return result.changes;
-  })();
+  const edgesInserted = db.transaction(() => new IndexWriter(db, layer, generation).virtualDispatch(mappings))();
 
   if (edgesInserted > 0) {
     log.indexing('scip-indexer: virtual dispatch edges materialized', {

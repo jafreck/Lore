@@ -23,6 +23,7 @@ import type { EmbeddingProvider } from '../../embeddings/embedder.js';
 import { createVec0Tables } from '../../db/vec.js';
 import { getLoreMeta } from '../../db/meta.js';
 import { hasTable } from '../../db/queries/helpers.js';
+import { getOverlayDelta } from '../run-state.js';
 import { buildStructuralEmbeddingText, hashEmbeddingText, tokenAwareBatch, estimateTokens, MAX_BATCH_TOKENS, MAX_BATCH_ITEMS } from '../../embeddings/embedder.js';
 
 /**
@@ -45,12 +46,12 @@ export class EmbeddingStage implements PipelineStage {
     await embedder.init();
     assertCompatibleEmbeddingMetadata(db, embedder);
     if (mode === 'update') {
-      deleteSymbolEmbeddings(context.db, context.staleSymbolIds);
+      deleteSymbolEmbeddings(context.db, [...getOverlayDelta(context, mode).staleSymbolIds]);
     }
 
     if (mode === 'update') {
       // Resolve scoped file IDs for incremental symbol embedding.
-      const changedFileIds = resolveFileIds(db, context.changedSourcePaths, context.branch);
+      const changedFileIds = resolveFileIds(db, [...getOverlayDelta(context, mode).changedPaths], context.branch);
 
       await embedStructural(db, embedder, changedFileIds, /* skipUnchanged */ true);
     } else {

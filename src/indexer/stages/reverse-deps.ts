@@ -7,6 +7,7 @@
  */
 
 import type { PipelineContext, PipelineStage } from '../pipeline.js';
+import { getOverlayDelta } from '../run-state.js';
 
 export class ReverseDepsStage implements PipelineStage {
   readonly name = 'reverse-deps';
@@ -41,7 +42,10 @@ export class ReverseDepsStage implements PipelineStage {
       })();
     } else {
       // Update mode: refresh reverse_deps for changed files only.
-      const changedFiles = context.affectedFilePaths ?? context.changedFiles ?? [];
+      const delta = getOverlayDelta(context, mode);
+      const changedFiles = context.affectedFilePaths === undefined && context.changedFiles
+        ? [...new Set([...delta.affectedPaths, ...context.changedFiles])]
+        : [...delta.affectedPaths];
       if (changedFiles.length === 0) return;
 
       const staleFileIds = new Set<number>();

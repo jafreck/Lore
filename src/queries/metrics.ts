@@ -9,9 +9,7 @@ import type { Database } from '../db/read-only.js';
 import type { MetricsArgs } from './types.js';
 import {
   clampLimit,
-  escapeLikeWildcards,
-  normalizeUnitFilter,
-  unitFileExistsClause,
+  appendFileScope,
 } from '../db/queries/helpers.js';
 import { presentSymbolSpan } from '../source-coordinates.js';
 import { toIndexedPathPrefix } from '../paths.js';
@@ -62,24 +60,8 @@ export function getMetrics(db: Database.Database, args: MetricsArgs = {}): Metri
   const where: string[] = ['sm.cyclomatic >= ?'];
   const params: Array<string | number> = [minCyclomatic];
 
-  if (args.branch !== undefined) {
-    where.push('f.branch = ?');
-    params.push(args.branch);
-  }
   const resolvedPrefix = toIndexedPathPrefix(db, args.path_prefix, args.branch);
-  if (resolvedPrefix !== undefined) {
-    where.push(`f.path LIKE ? ESCAPE '\\'`);
-    params.push(`${escapeLikeWildcards(resolvedPrefix)}%`);
-  }
-  if (args.language !== undefined) {
-    where.push('f.language = ?');
-    params.push(args.language);
-  }
-  if (args.unit !== undefined) {
-    const normalizedUnit = normalizeUnitFilter(args.unit);
-    where.push(unitFileExistsClause('f'));
-    params.push(normalizedUnit, normalizedUnit);
-  }
+  appendFileScope(where, params, 'f', { branch: args.branch, language: args.language, unit: args.unit, pathPrefix: resolvedPrefix });
 
   const storedSymbols = db
     .prepare(

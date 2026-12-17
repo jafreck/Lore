@@ -12,7 +12,7 @@ import {
   type CommitWithFiles,
 } from '../db/queries/commits.js';
 import { listFilesByPathPrefix } from '../db/queries/files.js';
-import { resolveSymbolRangeByName, type SymbolRangeMatch } from '../db/queries/symbols.js';
+import type { SymbolRangeMatch } from '../db/queries/symbols.js';
 import {
   clearGitRootCache,
   computeChurnForScope,
@@ -28,7 +28,7 @@ import {
   type BlameLine,
   type BlameRiskSignals,
 } from '../git/blame.js';
-import { resolveIndexedFile, toIndexedPathPrefix } from '../paths.js';
+import { resolveIndexedFile, resolveSymbolRangeAnchor, toIndexedPathPrefix } from '../paths.js';
 
 export {
   clearGitRootCache,
@@ -173,7 +173,7 @@ function resolveFileTarget(
 
   let symbolMatch: SymbolRangeMatch | undefined;
   if (symbolName) {
-    const symbolResolution = resolveSymbolRangeByName(db, symbolName, {
+    const symbolResolution = resolveSymbolRangeAnchor(db, { name: symbolName,
       path: canonicalArgPath,
       branch: branchFromArgs,
     });

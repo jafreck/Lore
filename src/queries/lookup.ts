@@ -14,9 +14,8 @@ import {
 import { semanticSearchSymbols, type SemanticSymbolRow } from '../db/queries/semantic.js';
 import type { FileRow } from '../db/queries/files.js';
 import {
-  escapeLikeWildcards,
-  normalizeUnitFilter,
-  unitFileExistsClause,
+  appendFileScope,
+  fileScope,
 } from '../db/queries/helpers.js';
 import type { EmbeddingProvider } from '../embeddings/embedder.js';
 import { resolveIndexedFile, toIndexedPathPrefix } from '../paths.js';
@@ -105,23 +104,7 @@ function listFilteredFiles(
   const where: string[] = [];
   const params: Array<string | number> = [];
 
-  if (options.branch !== undefined) {
-    where.push('f.branch = ?');
-    params.push(options.branch);
-  }
-  if (options.pathPrefix !== undefined) {
-    where.push(`f.path LIKE ? ESCAPE '\\'`);
-    params.push(`${escapeLikeWildcards(options.pathPrefix)}%`);
-  }
-  if (options.language !== undefined) {
-    where.push('f.language = ?');
-    params.push(options.language);
-  }
-  if (options.unit !== undefined) {
-    const normalizedUnit = normalizeUnitFilter(options.unit);
-    where.push(unitFileExistsClause('f'));
-    params.push(normalizedUnit, normalizedUnit);
-  }
+  appendFileScope(where, params, 'f', options);
 
   const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
   return db
@@ -224,10 +207,10 @@ export async function lookup(
     if (!row) return { results: [] };
     if (args.language !== undefined && row.language !== args.language) return { results: [] };
     if (args.unit !== undefined) {
-      const normalizedUnit = normalizeUnitFilter(args.unit);
+      const scope = fileScope('f', { unit: args.unit });
       const inUnit = db
-        .prepare(`SELECT 1 AS ok FROM effective_files f WHERE f.id = ? AND ${unitFileExistsClause('f')} LIMIT 1`)
-        .get(row.id, normalizedUnit, normalizedUnit) as { ok: number } | undefined;
+        .prepare(`SELECT 1 AS ok FROM effective_files f WHERE f.id = ? AND ${scope.clauses.join(' AND ')} LIMIT 1`)
+        .get(row.id, ...scope.params) as { ok: number } | undefined;
       if (!inUnit) return { results: [] };
     }
     return { results: [row] };

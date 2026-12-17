@@ -8,8 +8,8 @@ import type { Database } from '../db/read-only.js';
 import type { DiffArgs } from './types.js';
 import {
   clampLimit,
-  normalizeUnitFilter,
-  unitFileExistsClause,
+  appendFileScope,
+  escapeLikeWildcards,
 } from '../db/queries/helpers.js';
 import { storageLineToPresentation } from '../source-coordinates.js';
 import { toIndexedPathPrefix } from '../paths.js';
@@ -71,7 +71,7 @@ export function diffSymbols(db: Database.Database, args: DiffArgs): DiffResult {
   const resolvedPrefix = toIndexedPathPrefix(db, args.path_prefix, newBranch)
     ?? toIndexedPathPrefix(db, args.path_prefix, oldBranch);
   if (resolvedPrefix) {
-    const prefixPattern = escapeLikePrefix(resolvedPrefix);
+    const prefixPattern = `${escapeLikeWildcards(resolvedPrefix)}%`;
     filterClauses.push('AND r.path LIKE ? ESCAPE \'\\\'');
     filterParams.push(prefixPattern);
     changedFilterClauses.push('AND r_new.path LIKE ? ESCAPE \'\\\'');
@@ -93,15 +93,7 @@ export function diffSymbols(db: Database.Database, args: DiffArgs): DiffResult {
   if (exportedOnly) {
     cteWhereClauses.push('s.is_exported = 1');
   }
-  if (args.language !== undefined) {
-    cteWhereClauses.push('f.language = ?');
-    cteParams.push(args.language);
-  }
-  if (args.unit !== undefined) {
-    const normalizedUnit = normalizeUnitFilter(args.unit);
-    cteWhereClauses.push(unitFileExistsClause('f'));
-    cteParams.push(normalizedUnit, normalizedUnit);
-  }
+  appendFileScope(cteWhereClauses, cteParams, 'f', { language: args.language, unit: args.unit });
   const cteWhere = cteWhereClauses.length > 0 ? `WHERE ${cteWhereClauses.join(' AND ')}` : '';
 
   // CTE that ranks overloaded symbols by ordinal position within each
@@ -272,10 +264,4 @@ function resolveDefaultBranch(db: Database.Database, oldBranch: string): string 
     );
   }
   return row.branch;
-}
-
-/** Escape a path prefix for use with LIKE … ESCAPE '\\'. */
-function escapeLikePrefix(prefix: string): string {
-  const escaped = prefix.replace(/\\/g, '\\\\').replace(/%/g, '\\%').replace(/_/g, '\\_');
-  return escaped + '%';
 }

@@ -282,6 +282,11 @@ Additional package entry points and helpers:
   `hasPersistedEmbeddings()`.
 - **Graph analysis**: `detectSymbolCycles()`, `findConnectedComponents()`,
   `clusterSymbols()`, `buildCodebaseSummary()`.
+- **Custom indexing stages**: `IndexRun`, `IndexScope`, `ProviderCoverage`,
+  `OverlayDelta`, and `IndexWriter` expose explicit run state and shared
+  provider-independent fact writes. The built-in SCIP and LSP stages use the
+  same writer for symbols and calls; each provider retains its interpretation
+  and transaction boundaries.
 
 ### Host-owned SCIP scope
 

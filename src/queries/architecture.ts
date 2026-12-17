@@ -14,8 +14,10 @@ import type { ArchitectureArgs } from './types.js';
 import {
   clampInt,
   clampLimit,
+  appendFileScope,
+  batches,
   normalizeUnitFilter,
-  unitFileExistsClause,
+  placeholders,
 } from '../db/queries/helpers.js';
 import {
   buildCodebaseSummary,
@@ -159,12 +161,8 @@ function batchLoadByIds<TRow extends { id: number }, TVal>(
   mapRow: (row: TRow) => TVal,
 ): Map<number, TVal> {
   const map = new Map<number, TVal>();
-  const uniqueIds = [...new Set(ids)];
-  const BATCH = 400;
-  for (let i = 0; i < uniqueIds.length; i += BATCH) {
-    const batch = uniqueIds.slice(i, i + BATCH);
-    const placeholders = batch.map(() => '?').join(', ');
-    const rows = db.prepare(buildSql(placeholders)).all(...batch) as TRow[];
+  for (const batch of batches([...new Set(ids)])) {
+    const rows = db.prepare(buildSql(placeholders(batch))).all(...batch) as TRow[];
     for (const row of rows) {
       map.set(row.id, mapRow(row));
     }
@@ -205,27 +203,6 @@ function loadFileMetaMap(
     (ph) => `SELECT id, path FROM effective_files WHERE id IN (${ph})`,
     (row) => ({ id: row.id, path: toRepoRelativePath(row.path, rootDir) }),
   );
-}
-
-function appendFileScope(
-  where: string[],
-  params: Array<string | number>,
-  fileAlias: string,
-  scope: { branch?: string; language?: string; unit?: string },
-): void {
-  if (scope.branch !== undefined) {
-    where.push(`${fileAlias}.branch = ?`);
-    params.push(scope.branch);
-  }
-  if (scope.language !== undefined) {
-    where.push(`${fileAlias}.language = ?`);
-    params.push(scope.language);
-  }
-  if (scope.unit !== undefined) {
-    const normalized = normalizeUnitFilter(scope.unit);
-    where.push(unitFileExistsClause(fileAlias));
-    params.push(normalized, normalized);
-  }
 }
 
 function loadUnitsSummary(

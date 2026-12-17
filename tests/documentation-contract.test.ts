@@ -216,6 +216,9 @@ describe('documentation contracts', () => {
     expect(readme).toContain('overlay_symbol_less_files');
     expect(architecture).toContain('src/queries');
     expect(architecture).toContain('lsp.supplementation.enabled');
+    expect(architecture).toContain('IndexRun');
+    expect(architecture).toContain('IndexWriter');
+    expect(architecture).toContain('GraphStore');
     expect(executionTrust).toContain('@jafreck/lore/mcp');
   });
 });
