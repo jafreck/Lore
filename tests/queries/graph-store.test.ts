@@ -4,6 +4,7 @@ import { batches, fileScope, placeholders } from '../../src/db/queries/helpers.j
 import { getDependents } from '../../src/queries/dependents.js';
 import { GraphStore } from '../../src/queries/graph-store.js';
 import { depthFirst, shortestPath, walkFrontiers } from '../../src/queries/graph-traversal.js';
+import { traceCalls } from '../../src/queries/trace.js';
 
 describe('graph and SQL query primitives', () => {
   it('shares scope and parameter batching without interpolating input', () => {
@@ -37,6 +38,27 @@ describe('graph and SQL query primitives', () => {
       expect(result.dependents.callers).toEqual([expect.objectContaining({ caller_id: 1002, line: 4 })]);
       expect(new GraphStore(db).outgoingCalls(1002, { branch: 'main', languages: ['typescript'] }))
         .toEqual([{ callee_id: 1001, callee_name: 'target1001', call_line: 3, resolution_method: 'scip_definition' }]);
+    } finally { db.close(); }
+  });
+
+  it('never traces effective references to hidden symbols without a branch or language filter', () => {
+    const db = openDb(':memory:');
+    try {
+      db.prepare("INSERT INTO baseline_generations (branch, generation) VALUES ('main', 1)").run();
+      db.prepare(`INSERT INTO files (id, path, branch, language, source, layer, generation) VALUES
+        (1, '/repo/visible.ts', 'main', 'typescript', 'function entry() {}', 'baseline', 1),
+        (2, '/repo/hidden.ts', 'main', 'typescript', 'function hidden() {}', 'baseline', 2)`).run();
+      db.prepare(`INSERT INTO symbols (id, file_id, name, kind, start_line, end_line, layer, generation) VALUES
+        (1, 1, 'entry', 'function', 0, 0, 'baseline', 1),
+        (2, 2, 'hidden', 'function', 0, 0, 'baseline', 2)`).run();
+      db.prepare(`INSERT INTO symbol_refs (caller_id, file_id, callee_id, callee_name, call_line, resolution_method, layer, generation)
+        VALUES (1, 1, 2, 'hidden', 0, 'scip_definition', 'baseline', 1)`).run();
+      expect(db.prepare('SELECT id FROM effective_symbols WHERE id = 2').get()).toBeUndefined();
+      expect(new GraphStore(db).outgoingCalls(1)).toEqual([]);
+      expect(new GraphStore(db).outgoingCalls(1, { branch: 'main' })).toEqual([]);
+      expect(new GraphStore(db).outgoingCalls(1, { languages: ['typescript'] })).toEqual([]);
+      expect(traceCalls(db, { from: 1 })).toMatchObject({ total_nodes: 1, steps: [{ symbol_id: 1 }] });
+      expect(() => traceCalls(db, { from: 1, to: 2 })).toThrow(/No call path found/);
     } finally { db.close(); }
   });
 });

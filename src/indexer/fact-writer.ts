@@ -96,7 +96,6 @@ export class IndexWriter {
   private readonly insertCall;
   private readonly insertType;
   private readonly insertRelationship;
-  private readonly updateRelationshipTarget;
   private readonly insertImport;
   private readonly updateScipImport;
   private readonly deleteFile;
@@ -111,10 +110,8 @@ export class IndexWriter {
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
     this.insertType = db.prepare(`INSERT INTO type_refs (file_id, symbol_id, type_id, type_name, type_name_bare, ref_kind, ref_line, ref_character, resolution_method, resolved_type_signature, definition_uri, definition_path, definition_line, definition_character, layer, generation)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-    this.insertRelationship = db.prepare(`INSERT INTO symbol_relationships (file_id, source_symbol_id, target_symbol_name, relationship_type, line, character, resolution_method, definition_uri, definition_path, definition_line, definition_character, layer, generation)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
-    this.updateRelationshipTarget = db.prepare(`UPDATE symbol_relationships SET target_symbol_id = ?
-      WHERE file_id = ? AND source_symbol_id = ? AND target_symbol_name = ? AND relationship_type = ?`);
+    this.insertRelationship = db.prepare(`INSERT INTO symbol_relationships (file_id, source_symbol_id, target_symbol_id, target_symbol_name, relationship_type, line, character, resolution_method, definition_uri, definition_path, definition_line, definition_character, layer, generation)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
     this.insertImport = db.prepare(`INSERT INTO file_imports (file_id, raw_import, resolved_id, resolution_method, layer, generation)
       VALUES (?, ?, ?, ?, ?, ?)`);
     this.updateScipImport = db.prepare(`UPDATE file_imports SET resolved_id = ?, resolution_method = 'scip_definition'
@@ -162,12 +159,9 @@ export class IndexWriter {
   }
 
   relationship(fileId: number, fact: RelationshipFact): number {
-    const result = this.insertRelationship.run(fileId, fact.sourceId ?? null, fact.targetName, fact.kind, fact.line ?? null,
+    const result = this.insertRelationship.run(fileId, fact.sourceId ?? null, fact.targetId ?? null, fact.targetName, fact.kind, fact.line ?? null,
       fact.character ?? null, fact.method ?? 'unresolved', fact.definitionUri ?? null, fact.definitionPath ?? null,
       fact.definitionLine ?? null, fact.definitionCharacter ?? null, this.layer, this.generation);
-    if (fact.targetId != null) {
-      this.updateRelationshipTarget.run(fact.targetId, fileId, fact.sourceId ?? null, fact.targetName, fact.kind);
-    }
     return Number(result.lastInsertRowid);
   }
 

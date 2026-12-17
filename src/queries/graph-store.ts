@@ -272,7 +272,7 @@ export class GraphStore {
 
   outgoingCalls(callerId: number, options: { branch?: string; languages?: readonly string[] } = {}): CallEdge[] {
     const spec = STRUCTURAL_EDGE_QUERIES.call;
-    const conditions = ['sr.caller_id = ?', 'sr.callee_id IS NOT NULL'];
+    const conditions = ['sr.caller_id = ?', 'sr.callee_id IS NOT NULL', 's_callee.id IS NOT NULL'];
     const params: Array<string | number> = [callerId];
     if (options.branch !== undefined) { conditions.push('f_caller.branch = ?', 'f_callee.branch = ?'); params.push(options.branch, options.branch); }
     if (options.languages?.length) { conditions.push('f_callee.language IN (' + options.languages.map(() => '?').join(', ') + ')'); params.push(...options.languages); }

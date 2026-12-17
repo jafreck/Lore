@@ -38,4 +38,22 @@ describe('index fact and run contracts', () => {
     expect([...delta.staleSymbolIds]).toEqual([1]);
     expect(createIndexRun('main', { kind: 'baseline', generation: 8 })).toMatchObject({ kind: 'baseline', generation: 8 });
   });
+
+  it('persists known targets for source-less relationships without rewriting sibling rows', () => {
+    const db = openDb(':memory:');
+    try {
+      const writer = new IndexWriter(db, 'baseline', 1);
+      const file = writer.replaceFile({ path: '/repo/a.ts', branch: 'main', language: 'typescript', source: 'a' });
+      const first = writer.symbol(file, { name: 'first', kind: 'class', startLine: 0, endLine: 0 });
+      const second = writer.symbol(file, { name: 'second', kind: 'class', startLine: 1, endLine: 1 });
+      const a = writer.relationship(file, { targetId: first, targetName: 'target', kind: 'implements', method: 'scip_definition' });
+      const b = writer.relationship(file, { sourceId: null, targetId: second, targetName: 'target', kind: 'implements', method: 'scip_definition' });
+      const c = writer.relationship(file, { targetName: 'target', kind: 'implements' });
+      expect(db.prepare('SELECT id, source_symbol_id, target_symbol_id FROM symbol_relationships ORDER BY id').all()).toEqual([
+        { id: a, source_symbol_id: null, target_symbol_id: first },
+        { id: b, source_symbol_id: null, target_symbol_id: second },
+        { id: c, source_symbol_id: null, target_symbol_id: null },
+      ]);
+    } finally { db.close(); }
+  });
 });
