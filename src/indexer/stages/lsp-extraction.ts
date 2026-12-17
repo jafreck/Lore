@@ -109,15 +109,15 @@ export class LspExtractionStage implements PipelineStage {
           indexer: 'lsp',
           status: 'disabled',
           attempted: false,
-          ...(context.layer === 'overlay' && {
-            files: context.files.length,
+          ...(context.run.kind === 'overlay' && {
+            files: context.run.scope.files.length,
             message: 'LSP disabled; changed overlay snapshots may have no structural facts',
           }),
         });
       }
       return;
     }
-    if (context.layer === 'baseline' && lspSettings.supplementation.enabled === false) {
+    if (context.run.kind === 'baseline' && lspSettings.supplementation.enabled === false) {
       if (context.runId) {
         recordIndexerRun(context.db, {
           runId: context.runId,
@@ -134,9 +134,9 @@ export class LspExtractionStage implements PipelineStage {
     const log = context.log;
     const db = context.db;
     const rootDir = context.walkerConfig.rootDir;
-    const branch = context.branch;
-    const layer = context.layer;
-    const generation = context.generation;
+    const branch = context.run.branch;
+    const layer = context.run.kind;
+    const generation = context.run.generation;
     const supplementation = {
       maxFiles: positiveInteger(
         lspSettings.supplementation.maxFiles,
@@ -293,8 +293,7 @@ export class LspExtractionStage implements PipelineStage {
                   fileToUnit,
                 );
                 const coverage = getIndexRun(context).coverage;
-                context.lspEnrichedFiles ??= coverage.enrichedFiles;
-                for (const file of metrics.fallbackFiles) coverage.enrichedFiles.add(file.path);
+                coverage.enrichFiles(metrics.fallbackFiles.map((file) => file.path));
                 log.indexing('lsp-extraction: fallback enrichment complete', {
                   filesEnriched: metrics.fallbackFiles.length,
                   ...(group.unit && { unitKey: group.unit.id }),
@@ -435,8 +434,8 @@ function selectExtractionFiles(
   context: PipelineContext,
   supplementation: { maxFiles: number; fileConcurrency: number; strict: boolean },
 ): { filesToProcess: WorkFile[]; baselinePlan: BaselineSupplementationPlan | null } {
-  if (context.layer !== 'baseline') {
-    const unique = new Map(context.files.map((file) => [file.path, file]));
+  if (context.run.kind !== 'baseline') {
+    const unique = new Map(context.run.scope.files.map((file) => [file.path, file]));
     return {
       filesToProcess: [...unique.values()].map((file) => ({
         fileId: null,
@@ -450,8 +449,8 @@ function selectExtractionFiles(
 
   const plan = planBaselineLspSupplementation(
     context.db,
-    context.branch,
-    context.files,
+    context.run.branch,
+    context.run.scope.files,
     getIndexRun(context).coverage.sourcedFilesKnown
       ? getIndexRun(context).coverage.sourcedFiles : undefined,
     supplementation,

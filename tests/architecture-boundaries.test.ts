@@ -177,4 +177,13 @@ describe('architectural boundaries', () => {
     expect(source('queries/search.ts')).toContain('appendFileScope');
     expect(source('queries/architecture.ts')).toContain('batches(');
   });
+
+  it('keeps run state sole-owned and dependents free of SQL specifications', () => {
+    const source = (file: string) => fs.readFileSync(path.join(srcRoot, file), 'utf8');
+    expect(source('indexer/pipeline.ts')).toMatch(/run: IndexRun/u);
+    expect(source('indexer/pipeline.ts')).not.toMatch(/(?:changedFiles|scipSourcedFiles|staleSymbolIds|projectUnits)\??:/u);
+    expect(source('indexer/stages/source-index.ts')).not.toMatch(/context\.(?:changedFiles|affectedFilePaths|changedSourcePaths|staleSymbolIds)/u);
+    expect(source('queries/dependents.ts')).not.toMatch(/(?:SELECT|JOIN|ReverseGraphSpec)/u);
+    expect(source('queries/dependents.ts')).toContain('new GraphStore(db).callers');
+  });
 });

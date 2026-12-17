@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { testPipelineContext } from '../helpers/pipeline-context.js';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -90,7 +91,7 @@ describe('ImportResolutionStage polyglot unit-rooted resolution', () => {
     insertImport.run(fileIds.get(webApp)!, '@dist/generated');
     insertImport.run(fileIds.get(apiMain)!, 'example.com/api/pkg/auth');
 
-    const context: PipelineContext = {
+    const context: PipelineContext = testPipelineContext({
       db,
       dbPath: ':memory:',
       walkerConfig: { rootDir } as PipelineContext['walkerConfig'],
@@ -108,7 +109,7 @@ describe('ImportResolutionStage polyglot unit-rooted resolution', () => {
       generation: 1,
       projectUnits,
       unitRowIds,
-    };
+    });
 
     await new ImportResolutionStage().execute(context, 'build');
 
@@ -206,7 +207,7 @@ describe('ImportResolutionStage polyglot unit-rooted resolution', () => {
       approvedExternalRoots: [rootDir],
     });
 
-    const context: PipelineContext = {
+    const context: PipelineContext = testPipelineContext({
       db,
       dbPath: ':memory:',
       walkerConfig: { rootDir } as PipelineContext['walkerConfig'],
@@ -228,7 +229,7 @@ describe('ImportResolutionStage polyglot unit-rooted resolution', () => {
         ['c-family:native/alpha', alphaCompdb],
         ['c-family:native/beta', betaCompdb],
       ]),
-    };
+    });
 
     await new ImportResolutionStage().execute(context, 'build');
 

@@ -5,6 +5,7 @@
  * Uses vi.mock to replace LspEnrichmentCoordinator with a controllable fake.
  */
 import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { testPipelineContext } from '../helpers/pipeline-context.js';
 import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -40,7 +41,7 @@ import { LspEnrichmentCoordinator } from '../../src/lsp/enrichment.js';
 // ── Helpers ─────────────────────────────────────────────────────────────────────
 
 function makeContext(overrides: Record<string, unknown> = {}): any {
-  return {
+  return testPipelineContext({
     db: null as any,
     branch: 'main',
     lsp: {
@@ -59,7 +60,7 @@ function makeContext(overrides: Record<string, unknown> = {}): any {
     scipSourcedLanguages: undefined as ReadonlySet<string> | undefined,
     scipCoveredLanguages: undefined as ReadonlySet<string> | undefined,
     ...overrides,
-  };
+  } as any);
 }
 
 function insertFile(db: Database.Database, filePath: string, lang = 'typescript'): number {

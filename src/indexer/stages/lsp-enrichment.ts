@@ -50,7 +50,7 @@ export class LspEnrichmentStage implements PipelineStage {
   private coordinator: LspEnrichmentCoordinator | null = null;
 
   async execute(context: PipelineContext, _mode: 'build' | 'update'): Promise<void> {
-    if (!context.lsp?.enabled || context.files.length === 0 || context.layer === 'overlay'
+    if (!context.lsp?.enabled || context.run.scope.files.length === 0 || context.run.kind === 'overlay'
       || context.lsp.supplementation.enabled === false) {
       context.sourceCache.clear();
       return;
@@ -59,7 +59,7 @@ export class LspEnrichmentStage implements PipelineStage {
     // In baseline builds, SCIP is primary. LSP still enriches files in
     // languages that SCIP did not source or cover.
     const coverage = getIndexRun(context).coverage;
-    const nonScipFiles = context.files.filter((file) => {
+    const nonScipFiles = context.run.scope.files.filter((file) => {
       if (coverage.enrichedFiles.has(file.path)) return false;
       if (coverage.sourcedFilesKnown) return !coverage.sourcedFiles.has(file.path);
       return !coverage.coveredLanguages.has(file.language);
@@ -89,7 +89,7 @@ export class LspEnrichmentStage implements PipelineStage {
           );
           await enrichProjectRefs(
             context.db,
-            context.branch,
+            context.run.branch,
             group.files,
             coordinator,
             context.sourceCache,

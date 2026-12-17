@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { testPipelineContext, type TestPipelineOverrides } from '../helpers/pipeline-context.js';
 import { openDb } from '../../src/db/schema.js';
 import type { Database } from '../../src/db/schema.js';
 import { EmbeddingStage } from '../../src/indexer/stages/embedding.js';
@@ -21,8 +22,8 @@ function createMockEmbedder(dims = 4): EmbeddingProvider {
   };
 }
 
-function makeCtx(overrides?: Partial<PipelineContext>): PipelineContext {
-  return {
+function makeCtx(overrides?: TestPipelineOverrides): PipelineContext {
+  return testPipelineContext({
     db,
     dbPath: ':memory:',
     walkerConfig: { rootDir: '/tmp/test' } as any,
@@ -39,7 +40,7 @@ function makeCtx(overrides?: Partial<PipelineContext>): PipelineContext {
     layer: 'baseline',
     generation: 1,
     ...overrides,
-  };
+  });
 }
 
 function insertFile(filePath: string): number {

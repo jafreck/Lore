@@ -42,10 +42,8 @@ export class ReverseDepsStage implements PipelineStage {
       })();
     } else {
       // Update mode: refresh reverse_deps for changed files only.
-      const delta = getOverlayDelta(context, mode);
-      const changedFiles = context.affectedFilePaths === undefined && context.changedFiles
-        ? [...new Set([...delta.affectedPaths, ...context.changedFiles])]
-        : [...delta.affectedPaths];
+      const delta = getOverlayDelta(context);
+      const changedFiles = [...delta.affectedPaths];
       if (changedFiles.length === 0) return;
 
       const staleFileIds = new Set<number>();
@@ -57,9 +55,9 @@ export class ReverseDepsStage implements PipelineStage {
         'SELECT id FROM effective_files WHERE path = ? AND branch = ?',
       );
       for (const path of changedFiles) {
-        const rows = getRawFileIds.all(path, context.branch) as Array<{ id: number }>;
+        const rows = getRawFileIds.all(path, context.run.branch) as Array<{ id: number }>;
         for (const row of rows) staleFileIds.add(row.id);
-        const effective = getEffectiveFileId.get(path, context.branch) as { id: number } | undefined;
+        const effective = getEffectiveFileId.get(path, context.run.branch) as { id: number } | undefined;
         if (effective) effectiveFileIds.add(effective.id);
       }
       if (staleFileIds.size === 0) return;

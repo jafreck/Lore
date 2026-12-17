@@ -21,13 +21,16 @@ indexing, and serving internals.
 - `IndexRun` separates baseline/overlay state, selected files and project units
     (`IndexScope`), and SCIP/LSP coverage (`ProviderCoverage`). `OverlayDelta`
     owns changed snapshots, affected paths (including deletions), and stale
-    symbol IDs; discovery writes it and derived stages consume it.
+    symbol IDs; discovery writes it and derived stages consume it. It is the
+    sole stage state contract: `PipelineContext.run` is required, and legacy
+    branch/layer/generation/file/coverage mirrors are removed.
 - `IndexWriter` is the prepared, provider-independent fact writer. SCIP and
     LSP share file replacement and symbol/call persistence; SCIP type,
     relationship, import, and bulk virtual-dispatch writes also use it.
     Provider interpretation and transaction boundaries remain with their stages.
 - `GraphStore` (`src/queries/graph-store.ts`) owns effective edge adjacency and
-    reverse graph SQL; `graph-traversal.ts` supplies frontier, DFS, and shortest-path
+    typed callers, importers, subclasses, type references, and file symbol
+    lookup; dependents supplies presentation only. `graph-traversal.ts` supplies frontier, DFS, and shortest-path
     strategies. Shared file scope and bounded ID batching live in
     `src/db/queries/helpers.ts`; symbol and file anchors live in `src/paths.ts`.
 - `LoreRuntime` owns long-lived embedding and watch/poll resources. Index-time

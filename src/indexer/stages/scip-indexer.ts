@@ -38,8 +38,7 @@
  * ## Pipeline ordering
  *
  * This stage runs **before** `FileDiscoveryStage`.  It stores which
- * languages and files it handled in `context.scipSourcedLanguages`,
- * `context.scipSourcedFiles`, and `context.scipCoveredLanguages` so
+ * languages and files it handled in `context.run.coverage` so
  * `FileDiscoveryStage` can skip those files and `LspEnrichmentStage`
  * knows not to re-enrich these languages.
  */
@@ -410,7 +409,7 @@ export class ScipIndexerStage implements PipelineStage {
       return;
     }
     // SCIP only runs during baseline builds — never during overlay updates.
-    if (context.layer === 'overlay') {
+    if (context.run.kind === 'overlay') {
       if (context.runId) {
         recordIndexerRun(context.db, {
           runId: context.runId,
@@ -429,7 +428,7 @@ export class ScipIndexerStage implements PipelineStage {
     const scope = getIndexRun(context).scope;
     const selectedFiles = scope.selectedFiles ?? await walkFiles(context.walkerConfig);
     if (!scope.units) setIndexUnits(context, discoverProjectUnits(rootDir, selectedFiles, { config: context.unitsConfig }));
-    if (!scope.unitRowIds) setIndexUnits(context, scope.units!, persistProjectUnits(context.db, context.branch, context.generation, scope.units!.units));
+    if (!scope.unitRowIds) setIndexUnits(context, scope.units!, persistProjectUnits(context.db, context.run.branch, context.run.generation, scope.units!.units));
 
     // Load SCIP indexes (one per unit/indexer invocation that succeeds)
     const loadDiagnostics: ScipIndexLoadDiagnostics = {};
@@ -545,8 +544,8 @@ export class ScipIndexerStage implements PipelineStage {
       ingested.scipToLoreId,
       symbolInfoMap,
       symbolDefinitions,
-      context.layer,
-      context.generation,
+      context.run.kind,
+      context.run.generation,
       log,
     );
 
@@ -557,7 +556,7 @@ export class ScipIndexerStage implements PipelineStage {
       const absPath = resolve(rootDir, doc.relativePath);
       const loreLang = inferLoreLanguage(doc.language, doc.relativePath, cFamilyEvidence);
       if (loreLang && ingested.fileIdMap.has(absPath)) {
-        context.files.push({ path: absPath, language: loreLang });
+        context.run.scope.files.push({ path: absPath, language: loreLang });
       }
     }
   }
@@ -880,7 +879,8 @@ function ingestFilesSymbolsAndImports(
   cFamilyEvidence: CFamilyLanguageEvidence,
   symbolDefinitions: ReadonlyMap<string, ScipDefinitionLocation>,
 ): ScipIngestionState {
-  const { db, branch, layer, generation } = context;
+  const { db } = context;
+  const { branch, kind: layer, generation } = context.run;
   const rootDir = context.walkerConfig.rootDir;
 
   const writer = new IndexWriter(db, layer, generation);
@@ -921,7 +921,7 @@ function ingestFilesSymbolsAndImports(
             return undefined;
           }
         })();
-      const unitId = fileUnit ? (context.unitRowIds?.get(fileUnit.id) ?? null) : null;
+      const unitId = fileUnit ? (context.run.scope.unitRowIds?.get(fileUnit.id) ?? null) : null;
       const fileId = writer.replaceFile({ path: absPath, branch, language: loreLang, source, unitId });
       state.fileIdMap.set(absPath, fileId);
       state.fileUnitMap.set(absPath, unitId);
@@ -1105,7 +1105,7 @@ function insertScipRelationships(
   symbolInfoMap: ReadonlyMap<string, ScipSymbolInformation>,
   symbolDefinitions: ReadonlyMap<string, ScipDefinitionLocation>,
 ): void {
-  const { db, layer, generation } = context;
+  const { db } = context; const { kind: layer, generation } = context.run;
   const rootDir = context.walkerConfig.rootDir;
   const writer = new IndexWriter(db, layer, generation);
 
@@ -1181,7 +1181,8 @@ function ingestDocumentReferences(
   symbolDefinitions: ReadonlyMap<string, ScipDefinitionLocation>,
   internalPrefixes: ReadonlySet<string>,
 ): void {
-  const { db, branch, layer, generation, log } = context;
+  const { db, log } = context;
+  const { branch, kind: layer, generation } = context.run;
   const rootDir = context.walkerConfig.rootDir;
 
   const writer = new IndexWriter(db, layer, generation);

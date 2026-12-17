@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { testPipelineContext, type TestPipelineOverrides } from '../helpers/pipeline-context.js';
 import { openDb } from '../../src/db/schema.js';
 import type { Database } from '../../src/db/schema.js';
 import { ReverseDepsStage } from '../../src/indexer/stages/reverse-deps.js';
@@ -7,8 +8,8 @@ import { initLogger, LogLevel, resetLogger } from '../../src/logger.js';
 
 let db: Database.Database;
 
-function makeCtx(overrides?: Partial<PipelineContext>): PipelineContext {
-  return {
+function makeCtx(overrides?: TestPipelineOverrides): PipelineContext {
+  return testPipelineContext({
     db,
     dbPath: ':memory:',
     walkerConfig: { rootDir: '/tmp/test' } as any,
@@ -25,7 +26,7 @@ function makeCtx(overrides?: Partial<PipelineContext>): PipelineContext {
     layer: 'baseline',
     generation: 1,
     ...overrides,
-  };
+  });
 }
 
 function insertFile(filePath: string, lang = 'typescript'): number {
@@ -144,7 +145,7 @@ describe('ReverseDepsStage', () => {
     expect(depsBeforeB.length).toBe(1);
 
     // Now update with only a.ts changed
-    const updateCtx = makeCtx({ changedFiles: ['src/a.ts'] });
+    const updateCtx = makeCtx({ layer: 'overlay', changedFiles: ['src/a.ts'] });
     await stage.execute(updateCtx, 'update');
 
     // b's reverse deps should still include a
@@ -156,7 +157,7 @@ describe('ReverseDepsStage', () => {
     insertFile('src/a.ts');
 
     const stage = new ReverseDepsStage();
-    await stage.execute(makeCtx({ changedFiles: [] }), 'update');
+    await stage.execute(makeCtx({ layer: 'overlay', changedFiles: [] }), 'update');
 
     const deps = db.prepare('SELECT * FROM reverse_deps').all();
     expect(deps.length).toBe(0);
@@ -166,7 +167,7 @@ describe('ReverseDepsStage', () => {
     insertFile('src/a.ts');
 
     const stage = new ReverseDepsStage();
-    await stage.execute(makeCtx({ changedFiles: ['src/nonexistent.ts'] }), 'update');
+    await stage.execute(makeCtx({ layer: 'overlay', changedFiles: ['src/nonexistent.ts'] }), 'update');
 
     const deps = db.prepare('SELECT * FROM reverse_deps').all();
     expect(deps.length).toBe(0);

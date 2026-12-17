@@ -246,7 +246,7 @@ function presentGraphEdge(edge: GraphEdge): GraphEdge {
 
 export interface CallEdge { callee_id: number; callee_name: string; call_line: number; resolution_method: string; }
 
-export interface ReverseGraphSpec {
+interface ReverseGraphSpec {
   nodeCol: string;
   recursiveSelect: string;
   recursiveJoins: string;
@@ -264,6 +264,12 @@ export class GraphStore {
 
   edges(args: GraphArgs, limit: number): GraphEdge[] { return getStructuralEdges(this.db, args, limit); }
 
+  callers(seeds: readonly number[], scope: GraphScope, depth: number, limit: number): CallerRow[] { return this.reverse(CALLERS_SPEC, seeds, scope, depth, limit); }
+  importers(seeds: readonly number[], scope: GraphScope, depth: number, limit: number): ImporterRow[] { return this.reverse(IMPORTERS_SPEC, seeds, scope, depth, limit); }
+  subclasses(seeds: readonly number[], scope: GraphScope, depth: number, limit: number): SubclassRow[] { return this.reverse(SUBCLASSES_SPEC, seeds, scope, depth, limit); }
+  typeReferences(seeds: readonly number[], scope: GraphScope, limit: number): TypeRefRow[] { return typeReferences(this.db, seeds, scope, limit); }
+  symbolIdsInFiles(fileIds: readonly number[], branch?: string): number[] { return symbolIdsInFiles(this.db, fileIds, branch); }
+
   outgoingCalls(callerId: number, options: { branch?: string; languages?: readonly string[] } = {}): CallEdge[] {
     const spec = STRUCTURAL_EDGE_QUERIES.call;
     const conditions = ['sr.caller_id = ?', 'sr.callee_id IS NOT NULL'];
@@ -274,7 +280,7 @@ export class GraphStore {
       .map(edge => ({ callee_id: edge.target_id!, callee_name: edge.target_name, call_line: edge.line!, resolution_method: edge.resolution_method! }));
   }
 
-  reverse<T>(spec: ReverseGraphSpec, seeds: readonly number[], scope: { branch?: string; language?: string; unit?: string }, depth: number, limit: number): T[] {
+  private reverse<T>(spec: ReverseGraphSpec, seeds: readonly number[], scope: GraphScope, depth: number, limit: number): T[] {
     if (seeds.length === 0) return [];
     const params: Array<string | number> = [JSON.stringify(seeds), depth];
     const recursiveBranchJoin = scope.branch !== undefined ? (spec.recursiveBranchJoin ?? '') : '';
@@ -294,4 +300,188 @@ export class GraphStore {
       WHERE e.hop > 0 ${spec.outerExtraWhere ?? ''} ${outer.clauses.map((clause) => `AND ${clause}`).join(' ')}
       GROUP BY ${spec.groupBy} ORDER BY ${spec.orderBy} LIMIT ?`).all(...params) as T[];
   }
+}
+
+export interface CallerRow {
+  caller_id: number;
+  caller_name: string;
+  caller_kind: string;
+  caller_file: string;
+  language: string;
+  caller_parent_symbol_id: number | null;
+  enclosing_name: string | null;
+  hop: number;
+  line: number;
+  character: number | null;
+  resolution_method: string;
+}
+
+export interface ImporterRow {
+  file_id: number;
+  file_path: string;
+  language: string;
+  raw_import: string;
+  hop: number;
+}
+
+export interface SubclassRow {
+  symbol_id: number;
+  symbol_name: string;
+  symbol_kind: string;
+  file: string;
+  language: string;
+  relationship_type: string;
+  hop: number;
+  line: number | null;
+  character: number | null;
+  resolution_method: string;
+}
+
+export interface TypeRefRow {
+  symbol_id: number;
+  symbol_name: string;
+  symbol_kind: string;
+  file: string;
+  language: string;
+  ref_kind: string;
+  line: number;
+  character: number | null;
+  resolution_method: string;
+}
+
+export interface GraphScope {
+  branch?: string;
+  language?: string;
+  unit?: string;
+}
+
+const CALLERS_SPEC: ReverseGraphSpec = {
+  nodeCol: 'symbol_id',
+  recursiveSelect: 'sr.caller_id',
+  recursiveJoins: `
+    JOIN effective_symbol_refs sr ON sr.callee_id = r.symbol_id
+    JOIN effective_symbols s_r ON s_r.id = sr.caller_id`,
+  recursiveBranchJoin: 'JOIN effective_files f_r ON f_r.id = s_r.file_id',
+  outerSelect: `
+    e.symbol_id AS caller_id,
+    e.hop AS hop,
+    s.name AS caller_name,
+    s.kind AS caller_kind,
+    f.path AS caller_file,
+    f.language AS language,
+    s.parent_symbol_id AS caller_parent_symbol_id,
+    sp.name AS enclosing_name,
+    MIN(sr.call_line) AS line,
+    MIN(sr.call_character) AS character,
+    MIN(sr.resolution_method) AS resolution_method`,
+  outerJoins: `
+    JOIN effective_symbols s ON s.id = e.symbol_id
+    JOIN effective_files f ON f.id = s.file_id
+    LEFT JOIN effective_symbols sp ON sp.id = s.parent_symbol_id
+    JOIN effective_symbol_refs sr ON sr.caller_id = e.symbol_id
+    JOIN min_depths tgt ON tgt.symbol_id = sr.callee_id AND tgt.hop < e.hop`,
+  groupBy: 'e.symbol_id, e.hop, s.name, s.kind, f.path, f.language, s.parent_symbol_id, sp.name',
+  orderBy: 'e.hop ASC, f.path ASC, s.name ASC',
+};
+
+const IMPORTERS_SPEC: ReverseGraphSpec = {
+  nodeCol: 'file_id',
+  recursiveSelect: 'fi.file_id',
+  recursiveJoins: `
+    JOIN effective_file_imports fi ON fi.resolved_id = r.file_id
+    JOIN effective_files f_r ON f_r.id = fi.file_id`,
+  outerSelect: `
+    e.file_id,
+    e.hop,
+    f.path AS file_path,
+    f.language AS language,
+    MIN(fi.raw_import) AS raw_import`,
+  outerJoins: `
+    JOIN effective_files f ON f.id = e.file_id
+    JOIN effective_file_imports fi ON fi.file_id = e.file_id
+    JOIN min_depths tgt ON tgt.file_id = fi.resolved_id AND tgt.hop < e.hop`,
+  groupBy: 'e.file_id, e.hop, f.path, f.language',
+  orderBy: 'e.hop ASC, f.path ASC',
+};
+
+const SUBCLASSES_SPEC: ReverseGraphSpec = {
+  nodeCol: 'symbol_id',
+  recursiveSelect: 'rel.source_symbol_id',
+  recursiveJoins: `
+    JOIN effective_symbol_relationships rel ON rel.target_symbol_id = r.symbol_id
+    JOIN effective_symbols s_r ON s_r.id = rel.source_symbol_id`,
+  recursiveBranchJoin: 'JOIN effective_files f_r ON f_r.id = s_r.file_id',
+  recursiveExtraWhere: "AND rel.relationship_type IN ('extends', 'implements')",
+  outerSelect: `
+    e.symbol_id,
+    e.hop,
+    s.name AS symbol_name,
+    s.kind AS symbol_kind,
+    f.path AS file,
+    f.language AS language,
+    MIN(rel.relationship_type) AS relationship_type,
+    MIN(rel.line) AS line,
+    MIN(rel.character) AS character,
+    MIN(rel.resolution_method) AS resolution_method`,
+  outerJoins: `
+    JOIN effective_symbols s ON s.id = e.symbol_id
+    JOIN effective_files f ON f.id = s.file_id
+    JOIN effective_symbol_relationships rel ON rel.source_symbol_id = e.symbol_id
+    JOIN min_depths tgt ON tgt.symbol_id = rel.target_symbol_id AND tgt.hop < e.hop`,
+  outerExtraWhere: "AND rel.relationship_type IN ('extends', 'implements')",
+  groupBy: 'e.symbol_id, e.hop, s.name, s.kind, f.path, f.language',
+  orderBy: 'e.hop ASC, f.path ASC, s.name ASC',
+};
+
+
+function typeReferences(db: Database.Database, symbolIds: readonly number[], scope: GraphScope, limit: number): TypeRefRow[] {
+  if (symbolIds.length === 0) return [];
+  const conditions = ['tr.type_id IN (SELECT value FROM json_each(?))'];
+  const params: Array<string | number> = [JSON.stringify(symbolIds)];
+  const filters = fileScope('f', scope);
+  conditions.push(...filters.clauses); params.push(...filters.params);
+  params.push(limit);
+
+  return db
+    .prepare(
+      `SELECT tr.symbol_id,
+              COALESCE(s.name, '') AS symbol_name,
+              COALESCE(s.kind, '') AS symbol_kind,
+              f.path AS file,
+              f.language AS language,
+              tr.ref_kind,
+              tr.ref_line AS line,
+              tr.ref_character AS character,
+              tr.resolution_method
+         FROM effective_type_refs tr
+         JOIN effective_files f ON f.id = tr.file_id
+         JOIN effective_symbols target ON target.id = tr.type_id
+         LEFT JOIN effective_symbols s ON s.id = tr.symbol_id
+        WHERE ${conditions.join(' AND ')}
+        LIMIT ?`,
+    )
+    .all(...params) as TypeRefRow[];
+}
+
+
+
+function symbolIdsInFiles(db: Database.Database, fileIds: readonly number[], branch?: string): number[] {
+  if (fileIds.length === 0) return [];
+  const conditions = ['s.file_id IN (SELECT value FROM json_each(?))'];
+  const params: Array<string | number> = [JSON.stringify(fileIds)];
+  if (branch !== undefined) {
+    conditions.push('f.branch = ?');
+    params.push(branch);
+  }
+
+  const rows = db
+    .prepare(
+      `SELECT s.id
+        FROM effective_symbols s
+        JOIN effective_files f ON f.id = s.file_id
+        WHERE ${conditions.join(' AND ')}`,
+    )
+    .all(...params) as Array<{ id: number }>;
+
+  return rows.map((r) => r.id);
 }

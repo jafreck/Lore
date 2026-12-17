@@ -1,4 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { testPipelineContext, type TestPipelineOverrides } from '../helpers/pipeline-context.js';
 import { openDb, type Database } from '../../src/db/schema.js';
 import {
   collectFileExplicitExports,
@@ -17,8 +18,8 @@ import { buildStructuralEmbeddingText } from '../../src/embeddings/embedder.js';
 import type { PipelineContext } from '../../src/indexer/pipeline.js';
 import { initLogger, LogLevel, resetLogger } from '../../src/logger.js';
 
-function makeContext(db: Database.Database, overrides: Partial<PipelineContext> = {}): PipelineContext {
-  return {
+function makeContext(db: Database.Database, overrides: TestPipelineOverrides = {}): PipelineContext {
+  return testPipelineContext({
     db,
     dbPath: ':memory:',
     walkerConfig: { rootDir: '/repo' },
@@ -35,7 +36,7 @@ function makeContext(db: Database.Database, overrides: Partial<PipelineContext> 
     layer: 'baseline',
     generation: 1,
     ...overrides,
-  };
+  });
 }
 
 describe('export-detection', () => {

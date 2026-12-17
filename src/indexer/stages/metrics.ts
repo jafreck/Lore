@@ -469,7 +469,8 @@ export class MetricsStage implements PipelineStage {
   readonly name = 'metrics';
 
   async execute(context: PipelineContext, mode: 'build' | 'update'): Promise<void> {
-    const { db, layer, generation, branch } = context;
+    const { db } = context;
+    const { branch, kind: layer, generation } = context.run;
     if (mode === 'build' || layer === 'baseline') {
       const rows = queryCallableSymbols(db);
       if (rows.length === 0) return;
@@ -477,7 +478,7 @@ export class MetricsStage implements PipelineStage {
       return;
     }
 
-    const delta = getOverlayDelta(context, mode);
+    const delta = getOverlayDelta(context);
     const staleIds = uniqueIds([...delta.staleSymbolIds]);
     const changedPaths = [...delta.changedPaths];
     const rows: CallableSymbolRow[] = [];

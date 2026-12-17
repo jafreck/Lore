@@ -232,7 +232,7 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
       }
     }
 
-    logPostCommitSummary(db, mode.kind, dbPath, generation, runEmbedder.provider, context.files.length, startTime, log);
+    logPostCommitSummary(db, mode.kind, dbPath, generation, runEmbedder.provider, context.run.scope.files.length, startTime, log);
   } catch (error) {
     if (committed) {
       try {
@@ -381,7 +381,7 @@ function createPipelineContext(input: {
   log: ReturnType<typeof getLogger>;
   params: RunIndexPipelineParams;
 }): PipelineContext {
-  const { db, runId, canonicalRootDir, layer, generation, baselineRun, embedder, log, params } = input;
+  const { db, runId, canonicalRootDir, generation, baselineRun, embedder, log, params } = input;
   const {
     dbPath,
     walkerConfig,
@@ -395,37 +395,29 @@ function createPipelineContext(input: {
     runSignal,
     writerLease,
   } = params;
-  const files: Array<{ path: string; language: string }> = [];
   const walkedFiles = scipScope?.effectiveFiles.map((file) => ({
     path: resolve(scipScope.rootDir, file.path), language: file.language,
   }));
   const run = createIndexRun(branch, baselineRun
     ? { kind: 'baseline', generation }
     : { kind: 'overlay', changedFiles: mode.kind === 'update' ? mode.changedFiles : [] },
-  { files, selectedFiles: walkedFiles });
+  { files: [], selectedFiles: walkedFiles });
   return {
     db,
     run,
     runId,
     dbPath,
     walkerConfig: { ...walkerConfig, rootDir: canonicalRootDir },
-    branch,
     lsp: configuration.lsp,
     scip: configuration.scip,
     scipScope,
     ...(configuration.units && { unitsConfig: configuration.units }),
-    walkedFiles,
     approvedExternalBuildRoots: configuration.execution.allowedCwdRoots,
     responseFileLimits,
     embedder,
     log,
-    files,
     history,
-    staleSymbolIds: [],
-    changedSourcePaths: [],
     sourceCache: new ByteBudgetLRU(),
-    layer,
-    generation,
     ...(baselineRun && { stagedMetadata: new Map<string, string | null>() }),
     ...(runSignal && { signal: runSignal }),
     ...(writerLease && {
@@ -435,7 +427,6 @@ function createPipelineContext(input: {
     ...(pipelineTimeoutMs !== undefined && {
       deadlineAt: Date.now() + pipelineTimeoutMs,
     }),
-    ...(mode.kind === 'update' && { changedFiles: mode.changedFiles }),
   };
 }
 
@@ -625,7 +616,7 @@ function resolutionStage(): PipelineStage {
   return {
     name: 'symbol-resolution',
     execute: async (ctx) => {
-      resolveSymbolEdges(ctx.db, { overlayOnly: ctx.layer === 'overlay', branch: ctx.branch });
+      resolveSymbolEdges(ctx.db, { overlayOnly: ctx.run.kind === 'overlay', branch: ctx.run.branch });
     },
   };
 }

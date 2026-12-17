@@ -12,8 +12,7 @@
 import type { Database } from '../db/read-only.js';
 import type { DependentsArgs } from './types.js';
 import { getFileById } from '../db/queries/files.js';
-import { fileScope } from '../db/queries/helpers.js';
-import { GraphStore, type ReverseGraphSpec } from './graph-store.js';
+import { GraphStore, type CallerRow, type ImporterRow, type SubclassRow, type TypeRefRow, type GraphScope } from './graph-store.js';
 import {
   nullableStorageCharacterToPresentation,
   nullableStorageLineToPresentation,
@@ -100,127 +99,9 @@ export interface DependentsResult {
   truncated: boolean;
 }
 
-// ─── Raw SQL row shapes ──────────────────────────────────────────────────────
-
-interface RawCallerRow {
-  caller_id: number;
-  caller_name: string;
-  caller_kind: string;
-  caller_file: string;
-  language: string;
-  caller_parent_symbol_id: number | null;
-  enclosing_name: string | null;
-  hop: number;
-  line: number;
-  character: number | null;
-  resolution_method: string;
-}
-
-interface RawImporterRow {
-  file_id: number;
-  file_path: string;
-  language: string;
-  raw_import: string;
-  hop: number;
-}
-
-interface RawSubclassRow {
-  symbol_id: number;
-  symbol_name: string;
-  symbol_kind: string;
-  file: string;
-  language: string;
-  relationship_type: string;
-  hop: number;
-  line: number | null;
-  character: number | null;
-  resolution_method: string;
-}
-
-interface RawTypeRefRow {
-  symbol_id: number;
-  symbol_name: string;
-  symbol_kind: string;
-  file: string;
-  language: string;
-  ref_kind: string;
-  line: number;
-  character: number | null;
-  resolution_method: string;
-}
-
-interface DependentScopeFilters {
-  branch?: string;
-  language?: string;
-  unit?: string;
-}
-
-// ─── Query helpers ────────────────────────────────────────────────────────────
-
-function queryTypeReferences(
-  db: Database.Database,
-  symbolIds: number[],
-  scope: DependentScopeFilters,
-  limit: number,
-): RawTypeRefRow[] {
-  if (symbolIds.length === 0) return [];
-  const conditions = ['tr.type_id IN (SELECT value FROM json_each(?))'];
-  const params: Array<string | number> = [JSON.stringify(symbolIds)];
-  const filters = fileScope('f', scope);
-  conditions.push(...filters.clauses); params.push(...filters.params);
-  params.push(limit);
-
-  return db
-    .prepare(
-      `SELECT tr.symbol_id,
-              COALESCE(s.name, '') AS symbol_name,
-              COALESCE(s.kind, '') AS symbol_kind,
-              f.path AS file,
-              f.language AS language,
-              tr.ref_kind,
-              tr.ref_line AS line,
-              tr.ref_character AS character,
-              tr.resolution_method
-         FROM effective_type_refs tr
-         JOIN effective_files f ON f.id = tr.file_id
-         JOIN effective_symbols target ON target.id = tr.type_id
-         LEFT JOIN effective_symbols s ON s.id = tr.symbol_id
-        WHERE ${conditions.join(' AND ')}
-        LIMIT ?`,
-    )
-    .all(...params) as RawTypeRefRow[];
-}
-
-/** For kind="file", find all symbols defined in the given file(s) so we can query their callers. */
-function getSymbolIdsInFiles(
-  db: Database.Database,
-  fileIds: number[],
-  branch: string | undefined,
-): number[] {
-  if (fileIds.length === 0) return [];
-  const placeholders = fileIds.map(() => '?').join(', ');
-  const conditions = [`s.file_id IN (${placeholders})`];
-  const params: Array<string | number> = [...fileIds];
-  if (branch !== undefined) {
-    conditions.push('f.branch = ?');
-    params.push(branch);
-  }
-
-  const rows = db
-    .prepare(
-      `SELECT s.id
-        FROM effective_symbols s
-        JOIN effective_files f ON f.id = s.file_id
-        WHERE ${conditions.join(' AND ')}`,
-    )
-    .all(...params) as Array<{ id: number }>;
-
-  return rows.map((r) => r.id);
-}
-
 // ─── Entry formatting helpers ────────────────────────────────────────────────
 
-function formatCaller(row: RawCallerRow, compact: boolean): CallerEntry | CompactCallerEntry {
+function formatCaller(row: CallerRow, compact: boolean): CallerEntry | CompactCallerEntry {
   const base: CompactCallerEntry = {
     caller_id: row.caller_id,
     caller_name: row.caller_name,
@@ -241,7 +122,7 @@ function formatCaller(row: RawCallerRow, compact: boolean): CallerEntry | Compac
       };
 }
 
-function formatSubclass(row: RawSubclassRow, compact: boolean): SubclassEntry | CompactSubclassEntry {
+function formatSubclass(row: SubclassRow, compact: boolean): SubclassEntry | CompactSubclassEntry {
   const base: CompactSubclassEntry = {
     symbol_id: row.symbol_id,
     symbol_name: row.symbol_name,
@@ -261,7 +142,7 @@ function formatSubclass(row: RawSubclassRow, compact: boolean): SubclassEntry | 
       };
 }
 
-function formatTypeRef(row: RawTypeRefRow, compact: boolean): TypeRefEntry | CompactTypeRefEntry {
+function formatTypeRef(row: TypeRefRow, compact: boolean): TypeRefEntry | CompactTypeRefEntry {
   const base: CompactTypeRefEntry = {
     symbol_id: row.symbol_id,
     symbol_name: row.symbol_name,
@@ -278,97 +159,6 @@ function formatTypeRef(row: RawTypeRefRow, compact: boolean): TypeRefEntry | Com
         character: nullableStorageCharacterToPresentation(row.character),
         resolution_method: row.resolution_method,
       };
-}
-
-// ─── Multi-hop expansion ──────────────────────────────────────────────────────
-
-const CALLERS_SPEC: ReverseGraphSpec = {
-  nodeCol: 'symbol_id',
-  recursiveSelect: 'sr.caller_id',
-  recursiveJoins: `
-    JOIN effective_symbol_refs sr ON sr.callee_id = r.symbol_id
-    JOIN effective_symbols s_r ON s_r.id = sr.caller_id`,
-  recursiveBranchJoin: 'JOIN effective_files f_r ON f_r.id = s_r.file_id',
-  outerSelect: `
-    e.symbol_id AS caller_id,
-    e.hop AS hop,
-    s.name AS caller_name,
-    s.kind AS caller_kind,
-    f.path AS caller_file,
-    f.language AS language,
-    s.parent_symbol_id AS caller_parent_symbol_id,
-    sp.name AS enclosing_name,
-    MIN(sr.call_line) AS line,
-    MIN(sr.call_character) AS character,
-    MIN(sr.resolution_method) AS resolution_method`,
-  outerJoins: `
-    JOIN effective_symbols s ON s.id = e.symbol_id
-    JOIN effective_files f ON f.id = s.file_id
-    LEFT JOIN effective_symbols sp ON sp.id = s.parent_symbol_id
-    JOIN effective_symbol_refs sr ON sr.caller_id = e.symbol_id
-    JOIN min_depths tgt ON tgt.symbol_id = sr.callee_id AND tgt.hop < e.hop`,
-  groupBy: 'e.symbol_id, e.hop, s.name, s.kind, f.path, f.language, s.parent_symbol_id, sp.name',
-  orderBy: 'e.hop ASC, f.path ASC, s.name ASC',
-};
-
-const IMPORTERS_SPEC: ReverseGraphSpec = {
-  nodeCol: 'file_id',
-  recursiveSelect: 'fi.file_id',
-  recursiveJoins: `
-    JOIN effective_file_imports fi ON fi.resolved_id = r.file_id
-    JOIN effective_files f_r ON f_r.id = fi.file_id`,
-  outerSelect: `
-    e.file_id,
-    e.hop,
-    f.path AS file_path,
-    f.language AS language,
-    MIN(fi.raw_import) AS raw_import`,
-  outerJoins: `
-    JOIN effective_files f ON f.id = e.file_id
-    JOIN effective_file_imports fi ON fi.file_id = e.file_id
-    JOIN min_depths tgt ON tgt.file_id = fi.resolved_id AND tgt.hop < e.hop`,
-  groupBy: 'e.file_id, e.hop, f.path, f.language',
-  orderBy: 'e.hop ASC, f.path ASC',
-};
-
-const SUBCLASSES_SPEC: ReverseGraphSpec = {
-  nodeCol: 'symbol_id',
-  recursiveSelect: 'rel.source_symbol_id',
-  recursiveJoins: `
-    JOIN effective_symbol_relationships rel ON rel.target_symbol_id = r.symbol_id
-    JOIN effective_symbols s_r ON s_r.id = rel.source_symbol_id`,
-  recursiveBranchJoin: 'JOIN effective_files f_r ON f_r.id = s_r.file_id',
-  recursiveExtraWhere: "AND rel.relationship_type IN ('extends', 'implements')",
-  outerSelect: `
-    e.symbol_id,
-    e.hop,
-    s.name AS symbol_name,
-    s.kind AS symbol_kind,
-    f.path AS file,
-    f.language AS language,
-    MIN(rel.relationship_type) AS relationship_type,
-    MIN(rel.line) AS line,
-    MIN(rel.character) AS character,
-    MIN(rel.resolution_method) AS resolution_method`,
-  outerJoins: `
-    JOIN effective_symbols s ON s.id = e.symbol_id
-    JOIN effective_files f ON f.id = s.file_id
-    JOIN effective_symbol_relationships rel ON rel.source_symbol_id = e.symbol_id
-    JOIN min_depths tgt ON tgt.symbol_id = rel.target_symbol_id AND tgt.hop < e.hop`,
-  outerExtraWhere: "AND rel.relationship_type IN ('extends', 'implements')",
-  groupBy: 'e.symbol_id, e.hop, s.name, s.kind, f.path, f.language',
-  orderBy: 'e.hop ASC, f.path ASC, s.name ASC',
-};
-
-function expandReverseGraph<TRow>(
-  db: Database.Database,
-  spec: ReverseGraphSpec,
-  seedIds: number[],
-  scope: DependentScopeFilters,
-  depth: number,
-  limit: number,
-): TRow[] {
-  return new GraphStore(db).reverse<TRow>(spec, seedIds, scope, depth, limit);
 }
 
 // ─── Handler ──────────────────────────────────────────────────────────────────
@@ -409,24 +199,24 @@ function handleFileDependents(
     file: file.path,
   };
 
-  const scope: DependentScopeFilters = {
+  const scope: GraphScope = {
     branch: args.branch,
     language: args.language,
     unit: args.unit,
   };
 
   // Get importers of this file
-  const importerRows = expandReverseGraph<RawImporterRow>(db, IMPORTERS_SPEC, [file.id], scope, depth, limit);
+  const importerRows = new GraphStore(db).importers([file.id], scope, depth, limit);
 
   // Get symbols defined in this file, then find callers from other files
-  const symbolIds = getSymbolIdsInFiles(db, [file.id], args.branch);
-  const callerRows = expandReverseGraph<RawCallerRow>(db, CALLERS_SPEC, symbolIds, scope, depth, limit)
+  const symbolIds = new GraphStore(db).symbolIdsInFiles([file.id], args.branch);
+  const callerRows = new GraphStore(db).callers(symbolIds, scope, depth, limit)
     // Exclude callers that are within the same file
     .filter((row) => row.caller_file !== file.path);
 
   // For files, subclasses and type_references target symbols within the file
-  const subclassRows = expandReverseGraph<RawSubclassRow>(db, SUBCLASSES_SPEC, symbolIds, scope, depth, limit);
-  const typeRefRows = queryTypeReferences(db, symbolIds, scope, limit);
+  const subclassRows = new GraphStore(db).subclasses(symbolIds, scope, depth, limit);
+  const typeRefRows = new GraphStore(db).typeReferences(symbolIds, scope, limit);
 
   return buildResult(target, callerRows, importerRows, subclassRows, typeRefRows, compact, depth, limit);
 }
@@ -458,28 +248,28 @@ function handleSymbolDependents(
     file: primaryFile?.path,
   };
 
-  const scope: DependentScopeFilters = {
+  const scope: GraphScope = {
     branch: args.branch,
     language: args.language,
     unit: args.unit,
   };
 
-  const callerRows = expandReverseGraph<RawCallerRow>(db, CALLERS_SPEC, [primarySymbol.id], scope, depth, limit);
-  const subclassRows = expandReverseGraph<RawSubclassRow>(db, SUBCLASSES_SPEC, [primarySymbol.id], scope, depth, limit);
-  const typeRefRows = queryTypeReferences(db, [primarySymbol.id], scope, limit);
+  const callerRows = new GraphStore(db).callers([primarySymbol.id], scope, depth, limit);
+  const subclassRows = new GraphStore(db).subclasses([primarySymbol.id], scope, depth, limit);
+  const typeRefRows = new GraphStore(db).typeReferences([primarySymbol.id], scope, limit);
 
   // For symbols, importers are files that import the file containing this symbol
-  const importerRows = expandReverseGraph<RawImporterRow>(db, IMPORTERS_SPEC, [primarySymbol.file_id], scope, depth, limit);
+  const importerRows = new GraphStore(db).importers([primarySymbol.file_id], scope, depth, limit);
 
   return buildResult(target, callerRows, importerRows, subclassRows, typeRefRows, compact, depth, limit);
 }
 
 function buildResult(
   target: DependentTarget,
-  callerRows: RawCallerRow[],
-  importerRows: RawImporterRow[],
-  subclassRows: RawSubclassRow[],
-  typeRefRows: RawTypeRefRow[],
+  callerRows: CallerRow[],
+  importerRows: ImporterRow[],
+  subclassRows: SubclassRow[],
+  typeRefRows: TypeRefRow[],
   compact: boolean,
   depth: number,
   limit: number,

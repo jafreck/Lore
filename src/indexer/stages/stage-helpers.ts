@@ -30,7 +30,7 @@ export interface FileDeleterOptions {
   /** Also mark cleared target edges as `resolution_method = 'unresolved'` and clear relationship target IDs. */
   requeueTargets?: boolean;
   /** Optional sink collecting symbol IDs deleted from the removed file. */
-  staleSymbolIds?: Pick<number[], 'push'>;
+  staleSymbolIds?: (id: number) => void;
 }
 
 /**
@@ -70,7 +70,7 @@ export function createFileDeleter(
   return (fileId: number): void => {
     if (selectSymbolsForFile && options.staleSymbolIds) {
       const staleSymbols = selectSymbolsForFile.all(fileId) as Array<{ id: number }>;
-      for (const symbol of staleSymbols) options.staleSymbolIds.push(symbol.id);
+      for (const symbol of staleSymbols) options.staleSymbolIds(symbol.id);
     }
     deleteRelationshipsForFile.run(fileId);
     deleteTypeRefsForFile.run(fileId);

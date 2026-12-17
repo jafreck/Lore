@@ -46,12 +46,12 @@ export class EmbeddingStage implements PipelineStage {
     await embedder.init();
     assertCompatibleEmbeddingMetadata(db, embedder);
     if (mode === 'update') {
-      deleteSymbolEmbeddings(context.db, [...getOverlayDelta(context, mode).staleSymbolIds]);
+      deleteSymbolEmbeddings(context.db, [...getOverlayDelta(context).staleSymbolIds]);
     }
 
     if (mode === 'update') {
       // Resolve scoped file IDs for incremental symbol embedding.
-      const changedFileIds = resolveFileIds(db, [...getOverlayDelta(context, mode).changedPaths], context.branch);
+      const changedFileIds = resolveFileIds(db, [...getOverlayDelta(context).changedPaths], context.run.branch);
 
       await embedStructural(db, embedder, changedFileIds, /* skipUnchanged */ true);
     } else {

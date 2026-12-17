@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { testPipelineContext } from '../helpers/pipeline-context.js';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -9,7 +10,7 @@ import { initLogger, LogLevel, resetLogger } from '../../src/logger.js';
 import { discoverCompilationDatabase } from '../../src/scip/compdb.js';
 
 function makeContext(db: Database.Database, rootDir: string): PipelineContext {
-  return {
+  return testPipelineContext({
     db,
     dbPath: ':memory:',
     walkerConfig: { rootDir } as PipelineContext['walkerConfig'],
@@ -25,7 +26,7 @@ function makeContext(db: Database.Database, rootDir: string): PipelineContext {
     sourceCache: new Map(),
     layer: 'baseline',
     generation: 1,
-  };
+  });
 }
 
 describe('ImportResolutionStage compilation database integration', () => {

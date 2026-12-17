@@ -2,6 +2,7 @@
  * Tests for LspExtractionStage — overlay-mode LSP-driven extraction.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { testPipelineContext, type TestPipelineOverrides } from '../helpers/pipeline-context.js';
 import { openDb, type Database } from '../../src/db/schema.js';
 import {
   mapLspSymbolKind,
@@ -45,8 +46,8 @@ vi.mock('../../src/indexer/stages/lsp-enrichment.js', () => ({
 // Must import the stage AFTER the mocks are set up
 const { LspExtractionStage } = await import('../../src/indexer/stages/lsp-extraction.js');
 
-function makeContext(db: Database.Database, overrides: Partial<PipelineContext> = {}): PipelineContext {
-  return {
+function makeContext(db: Database.Database, overrides: TestPipelineOverrides = {}): PipelineContext {
+  return testPipelineContext({
     db,
     dbPath: ':memory:',
     walkerConfig: { rootDir: '/tmp', extensions: ['.ts'], includeGlobs: ['**/*'], excludeGlobs: [] },
@@ -70,7 +71,7 @@ function makeContext(db: Database.Database, overrides: Partial<PipelineContext> 
     layer: 'overlay',
     generation: 0,
     ...overrides,
-  };
+  });
 }
 
 describe('LspExtractionStage', () => {

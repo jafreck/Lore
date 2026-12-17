@@ -219,6 +219,7 @@ describe('documentation contracts', () => {
     expect(architecture).toContain('IndexRun');
     expect(architecture).toContain('IndexWriter');
     expect(architecture).toContain('GraphStore');
+    expect(architecture).toContain('sole stage state contract');
     expect(executionTrust).toContain('@jafreck/lore/mcp');
   });
 });

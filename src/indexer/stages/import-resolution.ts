@@ -259,7 +259,8 @@ export class ImportResolutionStage implements PipelineStage {
   readonly name = 'import-resolution';
 
   async execute(context: PipelineContext, _mode: 'build' | 'update'): Promise<void> {
-    const { db, branch, walkerConfig } = context;
+    const { db, walkerConfig } = context;
+    const branch = context.run.branch;
     const rootDir = walkerConfig.rootDir;
     const resolver = new ImportResolver();
 
@@ -284,7 +285,7 @@ export class ImportResolutionStage implements PipelineStage {
        FROM effective_file_imports
        WHERE file_id IN (${idPlaceholders})`,
     );
-    const writer = new IndexWriter(db, context.layer, context.generation);
+    const writer = new IndexWriter(db, context.run.kind, context.run.generation);
     const insertIncludes = db.transaction((sourceFiles: readonly CSourceRow[]) => {
       const ids = sourceFiles.map(file => file.id);
       const paddedIds = padParameters(ids, SOURCE_BATCH_SIZE, -1);
@@ -309,7 +310,7 @@ export class ImportResolutionStage implements PipelineStage {
     // include directives from stored source snapshots before resolution. Blob
     // reads are bounded and overlay runs query only files in the current run.
     let includesExtracted = 0;
-    if (context.layer === 'overlay') {
+    if (context.run.kind === 'overlay') {
       const overlayPaths = scopedPaths(context);
       for (let offset = 0; offset < overlayPaths.length; offset += PATH_SCOPE_BATCH_SIZE) {
         throwIfPipelineCancelled(context);
@@ -482,8 +483,8 @@ export class ImportResolutionStage implements PipelineStage {
             insertExternalDep.run(
               row.file_id,
               resolved.externalName,
-              context.layer,
-              context.generation,
+              context.run.kind,
+              context.run.generation,
             );
             markExternal.run(row.id);
             externalResolved++;
@@ -492,8 +493,8 @@ export class ImportResolutionStage implements PipelineStage {
           insertExternalDep.run(
             row.file_id,
             resolved.externalName,
-            context.layer,
-            context.generation,
+            context.run.kind,
+            context.run.generation,
           );
           markExternal.run(row.id);
           externalResolved++;
@@ -514,7 +515,7 @@ export class ImportResolutionStage implements PipelineStage {
       `${unresolvedSelect} AND fi.id > ? ORDER BY fi.id LIMIT ?`,
     );
     let totalUnresolved = 0;
-    if (context.layer === 'overlay') {
+    if (context.run.kind === 'overlay') {
       let afterId = 0;
       for (;;) {
         throwIfPipelineCancelled(context);
@@ -584,7 +585,7 @@ interface UnresolvedImportRow {
 }
 
 function scopedPaths(context: PipelineContext): string[] {
-  return [...new Set(context.files.map(file => file.path))].sort();
+  return [...new Set(context.run.scope.files.map(file => file.path))].sort();
 }
 
 function padParameters<T>(values: readonly T[], size: number, padding: T): T[] {

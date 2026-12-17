@@ -1,4 +1,5 @@
 import * as fs from 'node:fs';
+import { testPipelineContext, type TestPipelineOverrides } from '../helpers/pipeline-context.js';
 import * as path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -76,9 +77,9 @@ function makeSettings(overrides: Partial<EffectiveLspSettings> = {}): EffectiveL
 function makePipelineContext(
   db: Database.Database,
   rootDir: string,
-  overrides: Partial<PipelineContext> = {},
+  overrides: TestPipelineOverrides = {},
 ): PipelineContext {
-  return {
+  return testPipelineContext({
     db,
     dbPath: ':memory:',
     walkerConfig: {
@@ -106,7 +107,7 @@ function makePipelineContext(
     layer: 'baseline',
     generation: 1,
     ...overrides,
-  };
+  });
 }
 
 describe('polyglot unit-scoped pooled LSP', () => {
@@ -595,6 +596,6 @@ describe('polyglot unit-scoped pooled LSP', () => {
     ]);
 
     // Ensure persistProjectUnits export works as expected too (sanity check).
-    expect(persistProjectUnits(db, 'main', 2, baselineCtx.projectUnits!.units).size).toBe(2);
+    expect(persistProjectUnits(db, 'main', 2, baselineCtx.run.scope.units!.units).size).toBe(2);
   });
 });
