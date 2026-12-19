@@ -1,7 +1,7 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { expect, expectTypeOf, it, vi } from 'vitest';
 import { createLore } from '../../src/index.js';
 import type { Freshness, RunReport } from '../../src/queries/index.js';
@@ -100,10 +100,12 @@ it('does not use another branch root when checkout suffix matching is needed', a
   try {
     mkdirSync(join(root, 'src'));
     writeFileSync(join(root, 'example.ts'), 'root copy\n');
-    writeFileSync(join(root, 'src', 'example.ts'), 'nested copy\n');
     execFileSync('git', ['init', '-q'], { cwd: root });
-    execFileSync('git', ['add', '.'], { cwd: root });
-    execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'initial'], { cwd: root });
+    execFileSync('git', ['add', 'example.ts'], { cwd: root });
+    execFileSync('git', ['-c', 'user.name=Root', '-c', 'user.email=root@example.com', 'commit', '-qm', 'root'], { cwd: root });
+    writeFileSync(join(root, 'src', 'example.ts'), 'nested copy\n');
+    execFileSync('git', ['add', 'src/example.ts'], { cwd: root });
+    execFileSync('git', ['-c', 'user.name=Nested', '-c', 'user.email=nested@example.com', 'commit', '-qm', 'nested'], { cwd: root });
     const persisted = '/outside/src/example.ts';
     db.prepare("INSERT INTO baseline_generations (branch, generation) VALUES ('feature', 1)").run();
     db.prepare("INSERT INTO index_runs (id, mode, root_dir, branch, layer, generation, status) VALUES ('main-run', 'build', '/outside/src', 'main', 'baseline', 1, 'succeeded')")
@@ -114,6 +116,38 @@ it('does not use another branch root when checkout suffix matching is needed', a
     const result = await read.git.blame({ path: persisted, line: 1, branch: 'feature' });
     expect(result.path).toBe(persisted);
     expect(result.lines[0]?.text).toBe('nested copy');
+    const inferred = await read.git.blame({ path: persisted, line: 1 });
+    expect(inferred.lines[0]?.text).toBe('nested copy');
+    const ownership = await read.git.blame({ path: '/outside/src', mode: 'ownership', scope: 'directory' });
+    expect(ownership.ownership).toEqual([expect.objectContaining({ author: 'Nested', lines: 1 })]);
+  } finally {
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it('honors relative checkout symlink aliases for deleted files', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'lore-service-relative-alias-'));
+  const checkout = join(root, 'checkout');
+  const alias = join(root, 'alias');
+  const persisted = join(alias, 'example.ts');
+  const db = openDb(':memory:');
+  try {
+    mkdirSync(checkout);
+    writeFileSync(join(checkout, 'example.ts'), 'aliased copy\n');
+    execFileSync('git', ['init', '-q'], { cwd: checkout });
+    execFileSync('git', ['add', '.'], { cwd: checkout });
+    execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'initial'], { cwd: checkout });
+    symlinkSync(checkout, alias, 'dir');
+    rmSync(join(checkout, 'example.ts'));
+    db.prepare("INSERT INTO baseline_generations (branch, generation) VALUES ('main', 1)").run();
+    db.prepare("INSERT INTO index_runs (id, mode, root_dir, branch, layer, generation, status) VALUES ('root', 'build', ?, 'main', 'baseline', 1, 'succeeded')")
+      .run(root);
+    db.prepare("INSERT INTO files (path, branch, language, source, layer, generation) VALUES (?, 'main', 'typescript', 'aliased copy', 'baseline', 1)")
+      .run(persisted);
+    const read = adaptReadIndex(db, { checkoutRoot: relative(process.cwd(), alias) });
+    const result = await read.git.blame({ path: persisted, line: 1, branch: 'main' });
+    expect(result.lines[0]?.text).toBe('aliased copy');
   } finally {
     db.close();
     rmSync(root, { recursive: true, force: true });
