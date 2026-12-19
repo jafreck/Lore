@@ -14,6 +14,34 @@ import type { Database } from '../db/schema.js';
 import { getLanguageEcosystem } from '../languages/registry.js';
 import type { ResolutionMethod } from './resolution-method.js';
 import { reconcileEffectiveTargets } from './effective-targets.js';
+import { resolveIndexedImports, type ImportResolutionInput } from './write-resolution.js';
+
+export interface SymbolResolutionOptions {
+  overlayOnly?: boolean;
+  branch?: string;
+}
+
+/** Write-side resolution; read-side graph traversal remains independent. */
+export class WriteResolutionService {
+  constructor(
+    private readonly db: Database.Database,
+    private readonly transaction?: <T>(work: () => T) => T,
+  ) {}
+
+  resolveSymbols(options?: SymbolResolutionOptions): void {
+    resolveSymbolEdgesInStore(this.db, options, this.transaction);
+  }
+
+  resolveImports<CompilationPaths extends object>(
+    input: Omit<ImportResolutionInput<CompilationPaths>, 'db'>,
+  ): void {
+    resolveIndexedImports({ db: this.db, transaction: this.transaction, ...input });
+  }
+
+  reconcileTargets(branch?: string): ReturnType<typeof reconcileEffectiveTargets> {
+    return reconcileEffectiveTargets(this.db, branch);
+  }
+}
 
 // ─── normalizeTypeName ────────────────────────────────────────────────────────
 
@@ -93,8 +121,16 @@ export function extractBareName(raw: string): string {
  *      exactly one symbol across the entire index, resolve it.
  *   4. Leave as `unresolved` / `external_definition` otherwise.
  */
-export function resolveSymbolEdges(db: Database.Database, options?: { overlayOnly?: boolean; branch?: string }): void {
-  const runInTransaction = db.transaction(() => {
+export function resolveSymbolEdges(db: Database.Database, options?: SymbolResolutionOptions): void {
+  new WriteResolutionService(db).resolveSymbols(options);
+}
+
+function resolveSymbolEdgesInStore(
+  db: Database.Database,
+  options?: SymbolResolutionOptions,
+  transaction?: <T>(work: () => T) => T,
+): void {
+  const work = (): void => {
     // Overlay updates can hide a baseline target while the source edge remains
     // an effective baseline row in an unchanged file. Repair those IDs before
     // counting unresolved work. The overlayOnly flag therefore scopes the run
@@ -140,9 +176,10 @@ export function resolveSymbolEdges(db: Database.Database, options?: { overlayOnl
         normalizeTargetName: spec.normalizeTargetName,
       });
     }
-  });
+  };
 
-  runInTransaction();
+  if (transaction) transaction(work);
+  else db.transaction(work)();
 }
 
 // ─── Containment-based resolution ─────────────────────────────────────────────

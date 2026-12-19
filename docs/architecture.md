@@ -223,6 +223,15 @@ in the active builder pipeline.
 | `EmbeddingStage` | When a provider exists, embed eligible effective symbols (kind, name, signature, type, and doc comment) and optional commit messages; overlay work deletes hidden IDs and hashes inputs to skip unchanged text. |
 | `FtsRefreshStage` | Insert candidate FTS rows (including `doc_comment` and camelCase/snake_case split identifier tokens) for a baseline or replace only stale/changed overlay symbol rows. |
 
+`DerivedIndexService` (`src/indexer/derived-indexes.ts`) composes reverse
+dependencies, metrics, embeddings, and FTS behind the same branch/generation
+and overlay invalidation inputs. Stages are thin adapters to that service.
+Candidate writes use distinct baseline IDs without clearing active rows; cleanup
+is explicit and retryable. On overlays without an embedding provider, old
+vectors remain inert and effective-symbol joins hide them. `WriteResolutionService`
+(`src/resolution/call-graph.ts`) owns write-side symbol and import resolution;
+read-side graph traversal and queries remain separate.
+
 The LSP extraction and enrichment stages use `lsp.supplementation.enabled`
 (default `true`) for baseline fallback/repair only. Disabling it leaves live
 overlay extraction active; `lsp: false` disables both. The baseline-only
