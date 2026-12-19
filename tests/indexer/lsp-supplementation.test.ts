@@ -130,6 +130,37 @@ describe('planBaselineLspSupplementation', () => {
     expect(plan.skippedByCap).toBe(1);
     expect(plan.complete).toBe(false);
   });
+
+  it('keeps selected and skipped numeric IDs scoped to the requested baseline branch', () => {
+    insertFile(db, 1, '/repo/a.py', 'python');
+    insertFile(db, 2, '/repo/b.py', 'python');
+    db.prepare("INSERT INTO baseline_generations (branch, generation) VALUES ('feature', 1)").run();
+    db.prepare(
+      "INSERT INTO files (id, path, branch, language, source, layer, generation) VALUES (?, ?, 'feature', 'python', '', 'baseline', 1)",
+    ).run(3, '/repo/a.py');
+    db.prepare(
+      "INSERT INTO files (id, path, branch, language, source, layer, generation) VALUES (?, ?, 'feature', 'python', '', 'baseline', 1)",
+    ).run(4, '/repo/feature.py');
+    const files = [
+      { path: '/repo/a.py', language: 'python' },
+      { path: '/repo/b.py', language: 'python' },
+      { path: '/repo/feature.py', language: 'python' },
+    ];
+
+    const main = planBaselineLspSupplementation(db, 'main', files, new Set(), {
+      maxFiles: 1, fileConcurrency: 2, strict: false,
+    });
+    expect(main.files.map((file) => [file.path, file.fileId])).toEqual([['/repo/a.py', 1]]);
+    expect(main.skippedFiles.map((file) => [file.path, file.fileId])).toEqual([['/repo/b.py', 2]]);
+    expect(main.eligibleFiles).toBe(2);
+
+    const feature = planBaselineLspSupplementation(db, 'feature', files, new Set(), {
+      maxFiles: 2, fileConcurrency: 2, strict: false,
+    });
+    expect(feature.files.map((file) => [file.path, file.fileId])).toEqual([
+      ['/repo/a.py', 3], ['/repo/feature.py', 4],
+    ]);
+  });
 });
 
 describe('stableMatchSymbols', () => {

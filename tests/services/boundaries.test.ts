@@ -28,6 +28,18 @@ const stageFiles = files.filter((file) =>
 const serviceStageFiles = stageFiles.filter((file) => file.startsWith('src/services/stages/'));
 const readFiles = files.filter((file) => file.startsWith('src/queries/'));
 const serverFiles = files.filter((file) => file.startsWith('src/server/'));
+const stageRegistry = 'src/indexer/run-pipeline.ts';
+const coreStageFiles = [
+  'src/indexer/stages/scip-indexer.ts',
+  'src/indexer/stages/source-index.ts',
+  'src/indexer/stages/lsp-extraction.ts',
+  'src/indexer/stages/import-resolution.ts',
+  'src/indexer/stages/lsp-enrichment.ts',
+  'src/indexer/stages/reverse-deps.ts',
+  'src/indexer/stages/metrics.ts',
+  'src/indexer/stages/embedding.ts',
+  'src/indexer/stages/fts-refresh.ts',
+];
 
 function isService(file: string, name: string): boolean {
   const pattern = new RegExp(`(?:^|/)${name}(?:-service)?(?:\\.ts|/index\\.ts|/)`, 'u');
@@ -43,28 +55,63 @@ const providerFiles = files.filter((file) =>
   || /\/providers?\//u.test(file) || /\/[^/]*provider(?:s)?(?:\.ts|\/)/u.test(file)
   || /\bimplements\s+(?:ScipProvider|LspProvider)\b/u.test(code(file)));
 
-const hasNewStagePort = (file: string): boolean =>
-  /\b(?:StageContext|IndexStage)\b/u.test(code(file));
-const migratedStages = stageFiles.filter((file) =>
-  file.startsWith('src/indexer/stages/') && !file.endsWith('/index.ts') && hasNewStagePort(file));
+function resolveImport(file: string, spec: string): string {
+  if (!spec.startsWith('.')) return spec;
+  const base = resolve(dirname(resolve(rootDir, file)), spec);
+  const target = base.endsWith('.js') ? base.slice(0, -3) + '.ts' : base;
+  const resolved = existsSync(target) ? target : existsSync(`${target}.ts`)
+    ? `${target}.ts` : existsSync(join(target, 'index.ts')) ? join(target, 'index.ts') : target;
+  return relative(rootDir, resolved).split(sep).join('/');
+}
+
 function imports(file: string): string[] {
   const content = code(file);
   const specs = [
     ...content.matchAll(/^\s*(?:import|export)\s+(?:type\s+)?(?:[^;'"]*?\s+from\s+)?['"]([^'"]+)['"]/gmu),
     ...content.matchAll(/\bimport\s*\(\s*['"]([^'"]+)['"]\s*\)/gu),
   ].map((match) => match[1]!);
-  return specs.flatMap((spec) => {
-    if (!spec.startsWith('.')) return [spec];
-    const base = resolve(dirname(resolve(rootDir, file)), spec);
-    const target = base.endsWith('.js') ? base.slice(0, -3) + '.ts' : base;
-    const resolved = existsSync(target) ? target : existsSync(`${target}.ts`)
-      ? `${target}.ts` : existsSync(join(target, 'index.ts')) ? join(target, 'index.ts') : target;
-    return [relative(rootDir, resolved).split(sep).join('/')];
-  });
+  return specs.map((spec) => resolveImport(file, spec));
+}
+
+function namedBindings(file: string, kind: 'import' | 'export'): Map<string, { target: string; name: string }> {
+  const bindings = new Map<string, { target: string; name: string }>();
+  const pattern = new RegExp(`^\\s*${kind}\\s+(?:type\\s+)?\\{([^}]*)\\}\\s+from\\s+['"]([^'"]+)['"]`, 'gmu');
+  for (const match of code(file).matchAll(pattern)) {
+    const target = resolveImport(file, match[2]!);
+    for (const entry of match[1]!.split(',')) {
+      const binding = entry.trim().replace(/^type\s+/u, '');
+      if (!binding) continue;
+      const [name, alias] = binding.split(/\s+as\s+/u);
+      bindings.set(alias ?? name!, { target, name: name! });
+    }
+  }
+  return bindings;
+}
+
+function registeredStage(file: string, name: string, seen = new Set<string>()): string | undefined {
+  const key = `${file}:${name}`;
+  if (seen.has(key)) return undefined;
+  seen.add(key);
+  const binding = namedBindings(file, 'import').get(name) ?? namedBindings(file, 'export').get(name);
+  if (!binding) return undefined;
+  if (stageFiles.includes(binding.target) && !binding.target.endsWith('/index.ts')) return binding.target;
+  if (binding.target.endsWith('/index.ts') && files.includes(binding.target)) {
+    return registeredStage(binding.target, binding.name, seen);
+  }
+  return undefined;
+}
+
+const stageImplementations = stageFiles.filter((file) =>
+  !file.endsWith('/index.ts')
+  && /\bimplements\s+(?:[\w$]+\s*,\s*)*(?:PipelineStage|IndexStage)\b/u.test(code(file)));
+const registeredStages = new Set<string>();
+for (const match of code(stageRegistry).matchAll(/\b(?:new\s+)?([A-Za-z_$][\w$]*)\s*\(/gu)) {
+  const file = registeredStage(stageRegistry, match[1]!);
+  if (file) registeredStages.add(file);
 }
 
 function stageDependencies(): string[] {
-  const selected = new Set([...serviceStageFiles, ...migratedStages]);
+  const selected = new Set([...serviceStageFiles, ...stageImplementations, ...registeredStages]);
   for (const file of selected) {
     for (const target of imports(file)) {
       if (stageFiles.includes(target) && !target.endsWith('/index.ts')) selected.add(target);
@@ -109,15 +156,33 @@ describe('service boundaries', () => {
     expect(violations).toEqual([]);
   });
 
-  it.runIf(stageDependencies().length > 0)('keeps new stage ports and their stage helpers free of SQL and writable SQLite', () => {
+  it('discovers active core stages and recursively includes their stage helpers', () => {
+    for (const file of coreStageFiles) {
+      expect(stageImplementations, file).toContain(file);
+      expect(registeredStages, file).toContain(file);
+      expect(stageDependencies(), file).toContain(file);
+    }
+    expect(stageDependencies()).toContain('src/indexer/stages/lsp-helpers.ts');
+    expect(stageDependencies()).toContain('src/indexer/stages/scip-helpers/references.ts');
+  });
+
+  it('keeps active stages and all stage helpers free of SQL and writable SQLite', () => {
     const violations: string[] = [];
-    for (const file of stageDependencies()) {
+    for (const file of stageFiles) {
       if (sql.test(code(file))) violations.push(`${file}: SQL`);
       for (const target of imports(file)) {
         if (sqliteHandle(target)) violations.push(`${file} -> ${target}`);
       }
     }
     expect(violations).toEqual([]);
+  });
+
+  it('keeps compatibility-only stage helpers as thin storage forwarders', () => {
+    const lsp = 'src/indexer/stages/lsp-supplementation.ts';
+    const scip = 'src/indexer/stages/scip-helpers/ingest.ts';
+    expect(imports(lsp)).toContain('src/indexer/legacy-stage-storage.ts');
+    expect(imports(scip)).toContain('src/indexer/legacy-stage-storage.ts');
+    for (const file of [lsp, scip]) expect(sql.test(code(file)), file).toBe(false);
   });
 
   it('keeps the read entry, query adapters and MCP transport independent of writers/indexers/LSP', () => {

@@ -7,10 +7,10 @@
  * `symbol-kinds.ts`.
  */
 
-import type { Database } from '../../../db/schema.js';
+import type Database from 'better-sqlite3';
 import type { getLogger } from '../../../logger.js';
 import type { SymbolInformation as ScipSymbolInformation } from '../../../scip/scip_pb.js';
-import { IndexWriter } from '../../fact-writer.js';
+import { materializeVirtualDispatchMappings } from '../../legacy-stage-storage.js';
 import { collectVirtualDispatchMappings } from './dispatch.js';
 
 // ─── SCIP language detection ────────────────────────────────────────────────
@@ -27,10 +27,6 @@ export { inferLoreLanguage } from './language.js';
  * that callers of interface methods are also recorded as callers of the
  * corresponding concrete implementations.
  *
- * Uses a bulk SQL approach: builds a temp table of (interface_method_id →
- * concrete_method_id) mappings, then does a single INSERT ... SELECT to
- * copy all caller edges at once.
- *
  * Returns the number of edges inserted.
  */
 export function materializeVirtualDispatch(
@@ -45,8 +41,7 @@ export function materializeVirtualDispatch(
   const { implementsPairs, mappings } = collectVirtualDispatchMappings(scipToLoreId, symbolInfoMap, symbolDefinitions);
   if (mappings.length === 0) return 0;
 
-  // Step 4: Bulk insert using a temp table + INSERT ... SELECT
-  const edgesInserted = db.transaction(() => new IndexWriter(db, layer, generation).virtualDispatch(mappings))();
+  const edgesInserted = materializeVirtualDispatchMappings(db, mappings, layer, generation);
 
   if (edgesInserted > 0) {
     log.indexing('scip-indexer: virtual dispatch edges materialized', {

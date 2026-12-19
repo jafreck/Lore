@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import {
   inferLoreLanguage,
   materializeVirtualDispatch,
@@ -285,5 +285,31 @@ describe('materializeVirtualDispatch', () => {
     expect(allVd.length).toBe(1);
     expect(allVd[0]!.caller_id).toBe(callerId);
     expect(allVd[0]!.callee_id).toBe(concreteMethodId);
+  });
+
+  it('keeps standalone dispatch atomic and cleans temporary storage on failure', () => {
+    const fileId = insertFile('/src/failure.ts');
+    const interfaceType = 'scip-ts npm pkg 1.0 IFailure#';
+    const concreteType = 'scip-ts npm pkg 1.0 Failure#';
+    const interfaceMethod = `${interfaceType}run().`;
+    const concreteMethod = `${concreteType}run().`;
+    const interfaceMethodId = insertSymbol(fileId, 'run', 'method', 0);
+    const concreteMethodId = insertSymbol(fileId, 'run', 'method', 10);
+    const callerId = insertSymbol(fileId, 'caller', 'function', 20);
+    insertCallRef(callerId, interfaceMethodId, fileId);
+    db.exec(`CREATE TRIGGER fail_dispatch BEFORE INSERT ON symbol_refs
+      WHEN NEW.call_kind = 'virtual_dispatch' BEGIN SELECT RAISE(ABORT, 'dispatch failed'); END`);
+    const transaction = vi.spyOn(db, 'transaction');
+
+    expect(() => materializeVirtualDispatch(
+      db,
+      new Map([[interfaceType, 100], [interfaceMethod, interfaceMethodId], [concreteType, 200], [concreteMethod, concreteMethodId]]),
+      new Map([[concreteType, makeSymbolInfo(concreteType, [{ symbol: interfaceType, isImplementation: true }])]]),
+      new Map(), 'baseline', 1, getLogger(),
+    )).toThrow('dispatch failed');
+    expect(transaction).toHaveBeenCalledOnce();
+    expect(db.inTransaction).toBe(false);
+    expect(db.prepare("SELECT COUNT(*) AS count FROM symbol_refs WHERE call_kind = 'virtual_dispatch'").get()).toEqual({ count: 0 });
+    expect(db.prepare("SELECT name FROM sqlite_temp_master WHERE name = '_vdispatch_map'").get()).toBeUndefined();
   });
 });
