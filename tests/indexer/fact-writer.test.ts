@@ -56,4 +56,21 @@ describe('index fact and run contracts', () => {
       ]);
     } finally { db.close(); }
   });
+
+  it('deduplicates numeric virtual-dispatch mappings before inserting edges', () => {
+    const db = openDb(':memory:');
+    try {
+      const writer = new IndexWriter(db, 'baseline', 1);
+      const file = writer.file({ path: '/repo/a.ts', branch: 'main', language: 'typescript', source: 'a' });
+      const caller = writer.symbol(file, { name: 'caller', kind: 'function', startLine: 0, endLine: 0 });
+      const iface = writer.symbol(file, { name: 'iface', kind: 'method', startLine: 1, endLine: 1 });
+      const concrete = writer.symbol(file, { name: 'concrete', kind: 'method', startLine: 2, endLine: 2 });
+      writer.call(file, { callerId: caller, targetId: iface, targetName: 'iface', line: 10, method: 'scip_definition' });
+      const mapping = { interfaceMethodId: iface, concreteMethodId: concrete, concreteName: 'concrete',
+        concreteDefUri: null, concreteDefPath: null, concreteDefLine: null, concreteDefChar: null };
+      expect(writer.virtualDispatch([mapping, mapping])).toBe(1);
+      expect(writer.virtualDispatch([mapping])).toBe(0);
+      expect(db.prepare("SELECT COUNT(*) AS count FROM symbol_refs WHERE call_kind = 'virtual_dispatch'").get()).toEqual({ count: 1 });
+    } finally { db.close(); }
+  });
 });

@@ -212,12 +212,14 @@ export class IndexWriter {
 
   virtualDispatch(mappings: readonly VirtualDispatchMapping[]): number {
     if (mappings.length === 0) return 0;
+    const unique = new Map<string, VirtualDispatchMapping>();
+    for (const mapping of mappings) unique.set(`${mapping.interfaceMethodId}:${mapping.concreteMethodId}`, mapping);
     this.db.exec(`CREATE TEMP TABLE _vdispatch_map (
       iface_method_id INTEGER NOT NULL, concrete_method_id INTEGER NOT NULL, concrete_name TEXT NOT NULL,
       concrete_def_uri TEXT, concrete_def_path TEXT, concrete_def_line INTEGER, concrete_def_char INTEGER)`);
     try {
       const insert = this.db.prepare('INSERT INTO _vdispatch_map VALUES (?, ?, ?, ?, ?, ?, ?)');
-      for (const m of mappings) insert.run(m.interfaceMethodId, m.concreteMethodId, m.concreteName,
+      for (const m of unique.values()) insert.run(m.interfaceMethodId, m.concreteMethodId, m.concreteName,
         m.concreteDefUri, m.concreteDefPath, m.concreteDefLine, m.concreteDefChar);
       return this.db.prepare(`INSERT INTO symbol_refs (caller_id, file_id, callee_id, callee_name, call_line, call_character,
         call_kind, resolution_method, resolved_type_signature, resolved_return_type, definition_uri, definition_path, definition_line, definition_character, layer, generation)
