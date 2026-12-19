@@ -19,6 +19,7 @@ export type { FileDeleterOptions } from './fact-writer.js';
 export interface FactStoreOptions extends FileDeleterOptions {
   rootDir?: string;
   branch?: string;
+  legacyPaths?: boolean;
   staleSymbols?: (symbol: { id: number; key: SymbolKey }) => void;
   unitRowIds?: ReadonlyMap<string, number>;
 }
@@ -233,6 +234,7 @@ export class SqliteFactStore implements FactStore {
     const own = this.findFile.get(path, file.branch, this.layer, this.generation) as { id: number } | undefined;
     if (own) return own.id;
     if (this.layer === 'overlay') return this.effectiveFile(file)?.id;
+    if (this.options.legacyPaths && this.layer === 'baseline' && this.generation === 0) return this.effectiveFile(file)?.id;
     return undefined;
   }
 
@@ -352,6 +354,9 @@ export class SqliteFactStore implements FactStore {
   }
 
   private absolutePath(file: FileKey): string {
+    if (this.options.legacyPaths && this.options.rootDir) {
+      return isAbsolute(file.path) ? file.path : resolve(this.options.rootDir, file.path);
+    }
     return this.options.rootDir
       ? resolve(realpathSync(this.options.rootDir), repoPath(this.options.rootDir, file.path))
       : file.path;
@@ -413,9 +418,9 @@ export class SqliteFactStore implements FactStore {
 
   private keyForRow(row: { path: string; branch: string }): FileKey {
     if (!this.options.rootDir) return { branch: row.branch, path: row.path as FileKey['path'] };
-    const root = realpathSync(this.options.rootDir);
+    const root = this.options.legacyPaths ? resolve(this.options.rootDir) : realpathSync(this.options.rootDir);
     const path = relative(root, row.path).split(sep).join('/');
-    return { branch: row.branch, path: (path || '.') as FileKey['path'] };
+    return { branch: row.branch, path: (path === '' ? '.' : path === '..' || path.startsWith('../') ? row.path : path) as FileKey['path'] };
   }
 
   private registerSymbol(key: SymbolKey, id: number): void {
@@ -459,7 +464,7 @@ export class SqliteFactStore implements FactStore {
     const parentId = parent ? this.symbolId(parent) : null;
     const id = this.numericSymbol(fileId, {
       ...declaration,
-      definitionPath: normalizeDefinitionPath(declaration.definitionPath, this.options.rootDir),
+      definitionPath: normalizeDefinitionPath(declaration.definitionPath, this.options.rootDir, this.options.legacyPaths),
       parentSymbolId: parentId ?? null,
     });
     if (parent && parentId === undefined) {
@@ -475,6 +480,7 @@ export class SqliteFactStore implements FactStore {
 
   private definitionFile(path: string, branch: string): FileKey | undefined {
     if (!this.options.rootDir) return undefined;
+    if (this.options.legacyPaths) return this.keyForRow({ path, branch });
     try { return { branch, path: repoPath(this.options.rootDir, path) }; } catch { return undefined; }
   }
 
@@ -500,7 +506,7 @@ export class SqliteFactStore implements FactStore {
     }
     const target = this.target(edge.target, edge.data, edge.file.branch);
     const id = this.numericCall(fileId, { ...edge.data, ...target.fact,
-      definitionPath: normalizeDefinitionPath(target.fact.definitionPath, this.options.rootDir),
+      definitionPath: normalizeDefinitionPath(target.fact.definitionPath, this.options.rootDir, this.options.legacyPaths),
       callerId: source, targetId: target.id ?? null });
     if (target.key) this.addPendingTarget(target.key, { table: 'symbol_refs', column: 'callee_id', id, method: edge.data.method ?? 'unresolved' });
   }
@@ -510,7 +516,7 @@ export class SqliteFactStore implements FactStore {
     const source = edge.source ? this.symbolId(edge.source) : undefined;
     const target = this.target(edge.target, edge.data, edge.file.branch);
     const id = this.numericType(fileId, { ...edge.data, ...target.fact,
-      definitionPath: normalizeDefinitionPath(target.fact.definitionPath, this.options.rootDir),
+      definitionPath: normalizeDefinitionPath(target.fact.definitionPath, this.options.rootDir, this.options.legacyPaths),
       symbolId: source ?? null, targetId: target.id ?? null });
     if (target.key) this.addPendingTarget(target.key, { table: 'type_refs', column: 'type_id', id, method: edge.data.method ?? 'unresolved' });
   }
@@ -520,7 +526,7 @@ export class SqliteFactStore implements FactStore {
     const source = edge.source ? this.symbolId(edge.source) : undefined;
     const target = this.target(edge.target, edge.data, edge.file.branch);
     const id = this.numericRelationship(fileId, { ...edge.data, ...target.fact,
-      definitionPath: normalizeDefinitionPath(target.fact.definitionPath, this.options.rootDir),
+      definitionPath: normalizeDefinitionPath(target.fact.definitionPath, this.options.rootDir, this.options.legacyPaths),
       sourceId: source ?? null, targetId: target.id ?? null });
     if (target.key) this.addPendingTarget(target.key, { table: 'symbol_relationships', column: 'target_symbol_id', id, method: edge.data.method ?? 'unresolved' });
   }
@@ -633,7 +639,8 @@ export class SqliteFactStore implements FactStore {
 
   private ownFileId(file: FileKey): number | undefined {
     const row = this.findFile.get(this.absolutePath(file), file.branch, this.layer, this.generation) as { id: number } | undefined;
-    return row?.id;
+    return row?.id ?? (this.options.legacyPaths && this.layer === 'baseline' && this.generation === 0
+      ? this.effectiveFile(file)?.id : undefined);
   }
 
   private edgeId(key: EdgeKey): number | undefined {
@@ -687,6 +694,36 @@ export class SqliteFactStore implements FactStore {
 
 export function createFactStore(db: Database.Database, layer: string, generation: number, options?: FactStoreOptions): SqliteFactStore {
   return new SqliteFactStore(db, layer, generation, options);
+}
+
+/** Apply provider facts in bounded synchronous transactions without spanning awaits. */
+export function applyFactBatch(db: Database.Database, store: FactStore, batch: FactBatch): void {
+  const files = batch.files ?? [];
+  const symbols = batch.symbols ?? [];
+  const edges = batch.edges ?? [];
+  const imports = batch.imports ?? [];
+  const enrichments = batch.enrichments ?? [];
+  const total = files.length + symbols.length + edges.length + imports.length + enrichments.length;
+  const apply = (part: FactBatch): void => {
+    if (db.inTransaction) store.apply(part);
+    else db.transaction(() => store.apply(part))();
+  };
+  if (total <= 200) { if (total > 0) apply(batch); return; }
+  const fallback = files.length === 1 ? files[0]!.file : undefined;
+  const normalized = fallback ? symbols.map(symbol => symbol.key.kind === 'provider' && !symbol.key.file
+    ? { ...symbol, key: { ...symbol.key, file: fallback } } : symbol) : symbols;
+  if (files.length === 1) {
+    apply({ files, symbols: normalized.slice(0, 199) });
+  } else {
+    for (let offset = 0; offset < files.length; offset += 200) apply({ files: files.slice(offset, offset + 200) });
+    for (let offset = 0; offset < normalized.length; offset += 200) apply({ symbols: normalized.slice(offset, offset + 200) });
+  }
+  if (files.length === 1) {
+    for (let offset = 199; offset < normalized.length; offset += 200) apply({ symbols: normalized.slice(offset, offset + 200) });
+  }
+  for (let offset = 0; offset < edges.length; offset += 200) apply({ edges: edges.slice(offset, offset + 200) });
+  for (let offset = 0; offset < imports.length; offset += 200) apply({ imports: imports.slice(offset, offset + 200) });
+  for (let offset = 0; offset < enrichments.length; offset += 200) apply({ enrichments: enrichments.slice(offset, offset + 200) });
 }
 
 export { SqliteFactStore as SQLiteFactStore };
@@ -759,7 +796,8 @@ function definitionParams(id: number, definition: NonNullable<EnrichmentFact['da
   };
 }
 
-function normalizeDefinitionPath(path: string | null | undefined, rootDir?: string): string | null | undefined {
+function normalizeDefinitionPath(path: string | null | undefined, rootDir?: string, legacy = false): string | null | undefined {
   if (!path || !rootDir || isAbsolute(path)) return path;
+  if (legacy) return resolve(rootDir, path);
   try { return resolve(realpathSync(rootDir), repoPath(rootDir, path)); } catch { return path; }
 }

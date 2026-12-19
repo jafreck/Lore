@@ -47,7 +47,8 @@ export class ScipIndexerStage implements PipelineStage {
       settings: context.scip, responseFileLimits: context.responseFileLimits, log: context.log,
     });
     const batch = await adapter.baseline({ ...input, ...(context.scipScope && { scope: context.scipScope }) }) as ScipProviderBatch;
-    applyLegacyProviderBatch(context, batch);
+    const sourcedFiles = batch.sourcedFiles ?? batch.facts.files?.map(file => file.file);
+    applyLegacyProviderBatch(context, { ...batch, ...(sourcedFiles && { sourcedFiles }) });
     for (const [key, value] of Object.entries(batch.metadata ?? {})) {
       if (key === 'scip_c_cpp_reproducibility') stage.provenance.metadata(key, value);
     }
@@ -55,7 +56,7 @@ export class ScipIndexerStage implements PipelineStage {
       const byUnit = context.compilationDatabasesByUnit ??= new Map();
       for (const [unit, entry] of batch.compilationDatabases) byUnit.set(unit, entry);
     }
-    for (const key of batch.sourcedFiles ?? []) {
+    for (const key of sourcedFiles ?? []) {
       const file = legacyAbsolutePath(rootDir, key);
       if (!scope.files.some(entry => entry.path === file)) {
         const language = input.files.find(entry => entry.absolutePath === file)?.language

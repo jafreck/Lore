@@ -690,6 +690,14 @@ describe('LspExtractionStage.execute with mocked coordinator', () => {
           { start: { line: 0, character: 20 }, end: { line: 0, character: 26 } },
         ],
       },
+      {
+        to: {
+          name: 'external',
+          uri: 'jdt://contents/module.jar/External.class',
+          selectionRange: { start: { line: 1, character: 0 }, end: { line: 1, character: 8 } },
+        },
+        fromRanges: [{ start: { line: 0, character: 27 }, end: { line: 0, character: 35 } }],
+      },
     ]);
 
     const stage = new LspExtractionStage();
@@ -707,6 +715,7 @@ describe('LspExtractionStage.execute with mocked coordinator', () => {
     }>;
     expect(refs.length).toBeGreaterThanOrEqual(1);
     expect(refs.some(r => r.callee_name === 'helper' && r.resolution_method === 'unresolved')).toBe(true);
+    expect(refs.some(r => r.callee_name === 'external' && r.resolution_method === 'external_definition')).toBe(true);
   });
 
   it('skips files without file_id in DB', async () => {

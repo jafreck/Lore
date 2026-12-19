@@ -60,7 +60,7 @@ import type { ResponseFileLimits } from '../scip/compdb.js';
 import type { ResolvedScipScope } from '../scip/scope.js';
 import type { IndexPublication, IndexPublicationBase } from '../services/contracts.js';
 import type { ResolvedIndexBuilderConfiguration } from './configuration.js';
-import type { IndexPlan, ProviderOverrides } from '../services/contracts.js';
+import type { IndexPlan, IndexStage, ProviderOverrides } from '../services/contracts.js';
 import { getPipelineFactStore } from './fact-store.js';
 import { getPipelineSourceReader } from './source-reader.js';
 import { createWorkspaceService } from '../services/workspace.js';
@@ -379,13 +379,21 @@ function createIndexPipeline(plan?: IndexPlan): IndexPipeline {
   const core = new Set(stages.flatMap(stage => Array.isArray(stage) ? stage.map(item => item.name) : [stage.name]));
   const supplied = plan.entries.flatMap(entry => Array.isArray(entry) ? entry : [entry]);
   const replacements = new Map(supplied.filter(stage => core.has(stage.name)).map(stage => [stage.name, stage]));
-  if (replacements.size === core.size) return new IndexPipeline(plan);
+  const single = (entry: IndexStage | readonly IndexStage[]): entry is IndexStage => 'name' in entry;
+  const typed = (stage: IndexStage): IndexStage & { stageApi: 'typed' } => ({
+    name: stage.name, reads: stage.reads, writes: stage.writes, stageApi: 'typed',
+    execute: context => stage.execute(context),
+    ...(stage.dispose && { dispose: () => stage.dispose!() }),
+  });
+  if (replacements.size === core.size) return new IndexPipeline({
+    entries: plan.entries.map(entry => single(entry) ? typed(entry) : entry.map(typed)),
+  });
   const composed = stages.map(entry => Array.isArray(entry)
-    ? entry.map(stage => replacements.get(stage.name) ?? stage)
-    : replacements.get(entry.name) ?? entry);
+    ? entry.map(stage => replacements.has(stage.name) ? typed(replacements.get(stage.name)!) : stage)
+    : replacements.has(entry.name) ? typed(replacements.get(entry.name)!) : entry);
   const additions = plan.entries.flatMap(entry => Array.isArray(entry)
-    ? [entry.filter(stage => !core.has(stage.name))]
-    : 'name' in entry && core.has(entry.name) ? [] : [entry]).filter(entry => !Array.isArray(entry) || entry.length > 0);
+    ? [entry.filter(stage => !core.has(stage.name)).map(typed)]
+    : single(entry) && !core.has(entry.name) ? [typed(entry)] : []).filter(entry => !Array.isArray(entry) || entry.length > 0);
   return new IndexPipeline([...composed, ...additions]);
 }
 
@@ -424,6 +432,7 @@ function createPipelineContext(input: {
   const context: PipelineContext = {
     db,
     run,
+    runMode: mode.kind,
     runId,
     dbPath,
     walkerConfig: { ...walkerConfig, rootDir: canonicalRootDir },

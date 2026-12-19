@@ -1,8 +1,9 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { openDb, type Database } from '../../src/db/schema.js';
-import { createFactStore } from '../../src/indexer/fact-store.js';
+import { applyFactBatch, createFactStore } from '../../src/indexer/fact-store.js';
+import { legacyFactStore } from '../../src/indexer/legacy-fact-adapter.js';
 import { IndexWriter } from '../../src/indexer/fact-writer.js';
 import { createIndexRun, OverlayDelta } from '../../src/indexer/run-state.js';
 import { FileDiscoveryStage } from '../../src/indexer/stages/source-index.js';
@@ -34,6 +35,38 @@ function provider(file: FileKey | undefined, id: string): SymbolKey {
 }
 
 describe('logical FactStore', () => {
+  it('uses canonical storage for standalone legacy contexts and infers a single-file provider key', () => {
+    const context = testPipelineContext({
+      db, dbPath: ':memory:', walkerConfig: { rootDir: '/tmp' }, lsp: null, scip: null,
+      embedder: null, log: new LoreLogger({ level: LogLevel.SILENT }), history: false, sourceCache: new Map(),
+      branch: 'main', layer: 'baseline', generation: 1,
+    });
+    const store = legacyFactStore(context);
+    const file = { branch: 'main', path: 'global.ts' as FileKey['path'] };
+    const global = provider(undefined, 'global');
+    store.apply({ files: [{ file, language: 'typescript', source: 'global' }],
+      symbols: [{ key: global, name: 'global', kind: 'function', startLine: 0, endLine: 0 }] });
+    expect(store.symbolId(global)).toEqual(expect.any(Number));
+    expect(store.symbolId({ ...global, file })).toBe(store.symbolId(global));
+    expect(db.prepare('SELECT path FROM files').get()).toEqual({ path: '/tmp/global.ts' });
+  });
+
+  it('bounds synchronous fact transactions without holding them across provider awaits', () => {
+    const a = key('a.ts');
+    const store = createFactStore(db, 'baseline', 1, { rootDir: dir, branch: 'main' });
+    const transaction = vi.spyOn(db, 'transaction');
+    applyFactBatch(db, store, {
+      files: [{ file: a, language: 'typescript', source: 'a' }],
+      symbols: Array.from({ length: 201 }, (_, index) => ({
+        key: local(a, `symbol${index}`, 'function', index), name: `symbol${index}`, kind: 'function',
+        startLine: index, endLine: index,
+      })),
+    });
+    expect(transaction).toHaveBeenCalledTimes(2);
+    expect(db.inTransaction).toBe(false);
+    expect(db.prepare('SELECT COUNT(*) AS count FROM symbols').get()).toEqual({ count: 201 });
+  });
+
   it('persists files, provider/local symbols, edges, imports, and enrichment without exposing numeric IDs', () => {
     const a = key('a.ts');
     const b = key('b.ts');

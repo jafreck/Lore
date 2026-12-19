@@ -14,7 +14,22 @@ const legacyStores = new WeakMap<PipelineContext['run'], SqliteFactStore | Legac
 
 export function legacyFactStore(context: PipelineContext, writerFactory?: () => IndexWriter): SqliteFactStore | LegacyFactAdapter {
   if (context.stagePorts?.facts instanceof SqliteFactStore) return context.stagePorts.facts;
-  if (typeof context.db?.prepare === 'function' && context.stagePorts?.facts) return getPipelineFactStore(context);
+  if (typeof context.db?.prepare === 'function') {
+    if (context.stagePorts?.facts) return getPipelineFactStore(context);
+    let store = legacyStores.get(context.run);
+    if (!store) {
+      store = new SqliteFactStore(context.db, context.run.kind, context.run.generation, {
+        rootDir: context.walkerConfig.rootDir, branch: context.run.branch, legacyPaths: true, requeueTargets: true,
+        unitRowIds: context.run.scope.unitRowIds,
+        ...(context.run.kind === 'overlay' && {
+          staleSymbolIds: id => getOverlayDelta(context).stale([id]),
+          staleSymbols: ({ id, key }) => getOverlayDelta(context).staleSymbol(id, key),
+        }),
+      });
+      legacyStores.set(context.run, store);
+    }
+    return store;
+  }
   let store = legacyStores.get(context.run);
   if (!store) {
     store = new LegacyFactAdapter(context, writerFactory);

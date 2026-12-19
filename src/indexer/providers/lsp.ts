@@ -388,7 +388,8 @@ function outgoingEdges(
       }
     } catch { /* external definitions are retained as names/URIs */ }
   }
-  const external = calleePath !== null && !isInside(input.workspace.rootDir, calleePath);
+  const external = Boolean(uri && !uri.startsWith('file://'))
+    || (calleePath !== null && !isInside(input.workspace.rootDir, calleePath));
   const method = target ? 'lsp_definition' : external ? 'external_definition' : 'unresolved';
   const definition = calleePath ? definitionPath(calleePath, input.repoPath) : undefined;
   const edgeTarget: Target = target ? { kind: 'symbol', key: target } : external ? { kind: 'external', name: call.to.name }

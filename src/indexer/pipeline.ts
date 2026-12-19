@@ -61,6 +61,7 @@ export const DEFAULT_STAGE_ORDER = Object.freeze([
 export interface PipelineContext {
   /** Sole run/scope/coverage contract for built-in and custom stages. */
   run: IndexRun;
+  runMode?: 'build' | 'update' | 'rebuild';
   /** Read-write database handle. */
   db: Database.Database;
   /** Persistent index_runs identifier for provenance emitted by stages. */
@@ -226,7 +227,7 @@ function stageEntries(entry: PipelineEntry): readonly AnyStage[] {
 
 function isTypedStage(stage: AnyStage, plan: boolean): boolean {
   if (stage.stageApi) return stage.stageApi === 'typed';
-  if (plan) return stage.execute.length !== 2;
+  if (plan) return true;
   return stage.execute.length === 1 && stage.name !== 'symbol-resolution' && stage.name !== 'git-history';
 }
 

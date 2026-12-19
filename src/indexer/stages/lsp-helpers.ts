@@ -12,6 +12,7 @@ import { resolveIndexExecutionPolicy } from '../../execution-policy.js';
 import { recordIndexerRun } from '../../db/index-runs.js';
 import { deleteLoreMeta, setLoreMeta } from '../../db/meta.js';
 import { legacyFactStore } from '../legacy-fact-adapter.js';
+import { applyFactBatch } from '../fact-store.js';
 import {
   legacyAbsolutePath, legacyRepoPath, legacyWorkspaceFile, type PipelineContext,
 } from '../legacy-paths.js';
@@ -66,7 +67,8 @@ export function legacyStageContext(context: PipelineContext, control = legacyCon
   const facts = legacyFactStore(context);
   return {
     run: run.kind === 'baseline'
-      ? { id: context.runId ?? 'legacy', mode: 'build', layer: 'baseline', branch: run.branch, generation: run.generation }
+      ? { id: context.runId ?? 'legacy', mode: context.runMode === 'rebuild' ? 'rebuild' : 'build',
+          layer: 'baseline', branch: run.branch, generation: run.generation }
       : { id: context.runId ?? 'legacy', mode: 'update', layer: 'overlay', branch: run.branch, generation: 0 },
     scope: { files: workspace.files, ...(run.scope.selectedFiles && {
       selectedFiles: run.scope.selectedFiles.map(file => legacyWorkspaceFile(context, file)),
@@ -125,7 +127,10 @@ export function applyLegacyProviderBatch(context: PipelineContext, batch: Provid
   const stage = legacyStageContext(context);
   const structural = Boolean(batch.facts.files?.length || batch.facts.symbols?.length || batch.facts.edges?.length
     || batch.facts.imports?.length);
-  if (structural || batch.facts.enrichments?.length) stage.facts.apply(batch.facts);
+  if (structural || batch.facts.enrichments?.length) {
+    if (typeof context.db?.transaction === 'function') applyFactBatch(context.db, stage.facts, batch.facts);
+    else stage.facts.apply(batch.facts);
+  }
   if (structural && context.run.kind === 'overlay') stage.facts.reconcileTargets?.();
   for (const diagnostic of batch.diagnostics) stage.provenance.record(diagnostic);
   if (batch.sourcedFiles) {

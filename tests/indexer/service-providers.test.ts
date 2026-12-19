@@ -23,7 +23,7 @@ it('composes host providers and custom stages with the default indexing core', a
             }],
           },
           diagnostics: [{ provider: 'custom-scip', indexer: 'fixture', status: 'succeeded', attempted: true }],
-          sourcedFiles: [file.key], coveredLanguages: ['typescript'],
+          coveredLanguages: ['typescript'],
         };
       }),
     };
@@ -32,7 +32,7 @@ it('composes host providers and custom stages with the default indexing core', a
       extract: vi.fn(async () => ({ facts: {}, diagnostics: [] })),
       enrich: vi.fn(async () => ({ facts: {}, diagnostics: [] })),
     };
-    const custom: IndexStage = { name: 'custom-stage', writes: ['custom'], execute: vi.fn(async () => {}) };
+    const custom: IndexStage = { name: 'custom-stage', writes: ['custom'], execute: vi.fn(async (..._args: [Parameters<IndexStage['execute']>[0]]) => {}) };
     const lore = createLore({
       dbPath: join(root, 'index.db'), workspace: { rootDir: root, branch: 'main' },
       indexing: { scip: false, lsp: false, validation: false, plan: { entries: [custom] } },
@@ -43,6 +43,10 @@ it('composes host providers and custom stages with the default indexing core', a
     expect(scip.baseline).toHaveBeenCalledOnce();
     expect(lsp.extract).toHaveBeenCalledOnce();
     expect(custom.execute).toHaveBeenCalledOnce();
+    await lore.index.rebuild();
+    expect(custom.execute).toHaveBeenLastCalledWith(expect.objectContaining({
+      run: expect.objectContaining({ mode: 'rebuild' }),
+    }));
     const read = lore.openRead();
     try {
       expect(read.catalog.symbol({ name: 'custom', branch: 'main' }).name).toBe('custom');

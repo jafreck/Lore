@@ -17,6 +17,7 @@ import type { IndexWriter } from './fact-writer.js';
 /** Legacy fields required by stage adapters; typed stages never receive this bag. */
 export interface PipelineContext {
   run: IndexRun;
+  runMode?: 'build' | 'update' | 'rebuild';
   db: ConstructorParameters<typeof IndexWriter>[0];
   runId?: string;
   walkerConfig: WalkerConfig;
