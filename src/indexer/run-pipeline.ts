@@ -60,6 +60,10 @@ import type { ResponseFileLimits } from '../scip/compdb.js';
 import type { ResolvedScipScope } from '../scip/scope.js';
 import type { IndexPublication, IndexPublicationBase } from '../services/contracts.js';
 import type { ResolvedIndexBuilderConfiguration } from './configuration.js';
+import type { IndexPlan, ProviderOverrides } from '../services/contracts.js';
+import { getPipelineFactStore } from './fact-store.js';
+import { getPipelineSourceReader } from './source-reader.js';
+import { createWorkspaceService } from '../services/workspace.js';
 
 export type { ResolvedIndexBuilderConfiguration } from './configuration.js';
 
@@ -86,6 +90,8 @@ export interface RunIndexPipelineParams {
   };
   onRunStarted?: (runId: string) => void;
   onValidationReport: (report: IndexHealthReport) => void;
+  plan?: IndexPlan;
+  providers?: ProviderOverrides;
 }
 
 /**
@@ -155,7 +161,7 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
     });
     params.onRunStarted?.(runId);
 
-    const pipeline = createIndexPipeline();
+    const pipeline = createIndexPipeline(params.plan);
     context = createPipelineContext({
       db,
       runId,
@@ -356,7 +362,7 @@ function buildRunConfigSnapshot(params: RunIndexPipelineParams): Record<string, 
   };
 }
 
-function createIndexPipeline(): IndexPipeline {
+function createIndexPipeline(plan?: IndexPlan): IndexPipeline {
   const stages: (PipelineStage | PipelineStage[])[] = [
     new ScipIndexerStage(),
     new FileDiscoveryStage(),
@@ -369,7 +375,11 @@ function createIndexPipeline(): IndexPipeline {
     new EmbeddingStage(),
     new FtsRefreshStage(),
   ];
-  return new IndexPipeline(stages);
+  if (!plan) return new IndexPipeline(stages);
+  const core = new Set(stages.flatMap(stage => Array.isArray(stage) ? stage.map(item => item.name) : [stage.name]));
+  const supplied = plan.entries.flatMap(entry => Array.isArray(entry) ? entry : [entry]);
+  if (supplied.some(stage => core.has(stage.name))) return new IndexPipeline(plan);
+  return new IndexPipeline([...stages, ...plan.entries]);
 }
 
 function createPipelineContext(input: {
@@ -404,7 +414,7 @@ function createPipelineContext(input: {
     ? { kind: 'baseline', generation }
     : { kind: 'overlay', changedFiles: mode.kind === 'update' ? mode.changedFiles : [] },
   { files: [], selectedFiles: walkedFiles });
-  return {
+  const context: PipelineContext = {
     db,
     run,
     runId,
@@ -420,6 +430,8 @@ function createPipelineContext(input: {
     log,
     history,
     sourceCache: new ByteBudgetLRU(),
+    execution: configuration.execution,
+    ...(params.providers && { providers: params.providers }),
     ...(baselineRun && { stagedMetadata: new Map<string, string | null>() }),
     ...(runSignal && { signal: runSignal }),
     ...(writerLease && {
@@ -430,6 +442,13 @@ function createPipelineContext(input: {
       deadlineAt: Date.now() + pipelineTimeoutMs,
     }),
   };
+  context.stagePorts = {
+    workspace: createWorkspaceService({ ...walkerConfig, rootDir: canonicalRootDir, branch, units: configuration.units ?? undefined },
+      configuration.execution, responseFileLimits),
+    sources: getPipelineSourceReader(context),
+    facts: getPipelineFactStore(context),
+  };
+  return context;
 }
 
 function validateCandidateRun(input: {

@@ -9,7 +9,7 @@ import {
 import type { IndexExecutionOptions } from '../execution-policy.js';
 import { repoPath } from '../services/keys.js';
 import type {
-  IndexPublication, IndexService, IndexServiceOptions, RefreshResult,
+  IndexPublication, IndexService, IndexServiceOptions, ProviderOverrides, RefreshResult,
 } from '../services/contracts.js';
 import type { IndexValidationPolicy, ValidationProfile } from '../validation/config.js';
 import { validateIndex, type IndexHealthReport } from '../validation/index-health.js';
@@ -20,7 +20,10 @@ import { collectRefreshChanges, resolveIndexBranch } from './refresh.js';
 import { IndexRunCoordinator, type IndexRunPreparation } from './run-coordinator.js';
 
 /** Host-only execution grants can be supplied separately from indexing requests. */
-export type IndexServiceFactoryOptions = IndexServiceOptions & { execution?: IndexExecutionOptions };
+export type IndexServiceFactoryOptions = IndexServiceOptions & {
+  execution?: IndexExecutionOptions;
+  providers?: ProviderOverrides;
+};
 export type IndexRunEmbedderResolver = (db: Database.Database) => { provider: EmbeddingProvider | null; owned: boolean };
 
 /** Concrete service; the public `IndexService` interface exposes no storage handles. */
@@ -51,6 +54,8 @@ export class DefaultIndexService implements IndexService {
       responseFileLimits: options.responseFileLimits,
       pipelineTimeoutMs: this.pipelineTimeoutMs,
       signal: options.signal,
+      plan: options.plan,
+      providers: options.providers,
       resolveRunEmbedder: resolveRunEmbedder ?? ((db) => resolveIndexRunEmbedder(db, options, embedder)),
       onOperationStarted: () => { this.runId = null; },
       onRunStarted: (runId) => { this.runId = runId; },
@@ -64,12 +69,10 @@ export class DefaultIndexService implements IndexService {
   }
 
   async build(options?: IndexBuilderRunOptions): Promise<IndexPublication> {
-    this.assertPlanSupported();
     return this.coordinator.run({ mode: 'build' }, options);
   }
 
   async update(paths: readonly string[], options?: IndexBuilderRunOptions): Promise<IndexPublication> {
-    this.assertPlanSupported();
     this.runId = null;
     const canonicalPaths = paths.map((input) => this.absolutePath(input));
     return this.coordinator.withWriter((writer) => {
@@ -78,13 +81,11 @@ export class DefaultIndexService implements IndexService {
   }
 
   async rebuild(options?: IndexBuilderRunOptions): Promise<IndexPublication> {
-    this.assertPlanSupported();
     return this.coordinator.run({ mode: 'rebuild' }, options);
   }
 
   /** Hash and conditionally run under the same writer lease; unchanged refreshes publish nothing. */
   async refresh(options?: IndexBuilderRunOptions): Promise<RefreshResult> {
-    this.assertPlanSupported();
     return this.coordinator.withWriter(async (writer) => {
       const prepared = await this.prepareRun();
       const signal = this.coordinator.combineSignals(options?.signal);
@@ -149,11 +150,6 @@ export class DefaultIndexService implements IndexService {
     return resolve(realpathSync(this.walkerConfig.rootDir), key);
   }
 
-  private assertPlanSupported(): void {
-    if (this.options.plan !== undefined) {
-      throw new Error('Custom index plans are not supported by the default indexing coordinator');
-    }
-  }
 }
 
 /** Construct a lazy indexing service without starting any writer or provider. */

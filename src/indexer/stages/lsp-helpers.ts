@@ -17,8 +17,8 @@ import type {
 } from '../../services/contracts.js';
 import type { LspExistingSymbol, LspStructuralReader } from '../providers/lsp-state.js';
 import { stableKey } from '../providers/facts.js';
-import { IndexWriter } from '../fact-writer.js';
-import { createFileDeleter } from './stage-helpers.js';
+import { createFileDeleter, IndexWriter } from '../fact-writer.js';
+import { getPipelineFactStore, SqliteFactStore } from '../fact-store.js';
 import { getOverlayDelta } from '../run-state.js';
 import { reconcileEffectiveTargets } from '../../resolution/effective-targets.js';
 import { discoverCompilationDatabase } from '../../scip/compdb.js';
@@ -56,7 +56,7 @@ interface PipelineContext {
   log: LoreLogger;
 }
 
-const legacyStores = new WeakMap<PipelineContext['run'], LegacyFactStore>();
+const legacyStores = new WeakMap<PipelineContext['run'], SqliteFactStore | LegacyFactAdapter>();
 
 export function legacyRepoPath(root: string, input: string): RepoPath {
   let canonicalRoot = path.resolve(root);
@@ -221,10 +221,12 @@ function legacyDelta(context: PipelineContext): OverlayDeltaRead {
   return { requestedPaths: delta.requestedPaths, changedPaths: delta.changedPaths, affectedPaths: delta.affectedPaths, staleSymbols };
 }
 
-export function legacyFactStore(context: PipelineContext, writerFactory?: () => IndexWriter): LegacyFactStore {
+export function legacyFactStore(context: PipelineContext, writerFactory?: () => IndexWriter): SqliteFactStore | LegacyFactAdapter {
+  if (context.stagePorts?.facts instanceof SqliteFactStore) return context.stagePorts.facts;
+  if (typeof context.db?.prepare === 'function' && context.stagePorts?.facts) return getPipelineFactStore(context);
   let store = legacyStores.get(context.run);
   if (!store) {
-    store = new LegacyFactStore(context, writerFactory);
+    store = new LegacyFactAdapter(context, writerFactory);
     legacyStores.set(context.run, store);
   }
   return store;
@@ -236,8 +238,8 @@ type SymbolRow = {
   signature: string | null; parent_symbol_id: number | null;
 };
 
-/** Adapts legacy writable operations at the stage boundary. Provider interpretation never receives this class. */
-export class LegacyFactStore implements FactStore {
+/** Synthetic compatibility adapter for legacy tests without a database; production uses SqliteFactStore. */
+export class LegacyFactAdapter implements FactStore {
   private readonly symbols = new Map<string, number>();
   private readonly symbolKeys = new Map<number, SymbolKey>();
   private writer?: IndexWriter;

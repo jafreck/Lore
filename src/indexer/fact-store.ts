@@ -101,6 +101,7 @@ export class SqliteFactStore implements FactStore {
 
   private readonly providerFiles = new Map<string, Map<string, number>>();
   private readonly providerGlobal = new Map<string, Set<number>>();
+  private readonly symbolKeys = new Map<number, SymbolKey>();
   private readonly edgeKeys = new Map<string, number>();
   private readonly pendingTargets = new Map<string, TargetPending[]>();
   private readonly pendingImports = new Map<string, Array<{ id: number; method: string }>>();
@@ -226,7 +227,8 @@ export class SqliteFactStore implements FactStore {
     return row && { id: row.id, hash: row.last_hash };
   }
 
-  fileId(file: FileKey): number | undefined {
+  fileId(file: FileKey, effective = false): number | undefined {
+    if (effective) return this.effectiveFile(file)?.id;
     const path = this.absolutePath(file);
     const own = this.findFile.get(path, file.branch, this.layer, this.generation) as { id: number } | undefined;
     if (own) return own.id;
@@ -240,6 +242,7 @@ export class SqliteFactStore implements FactStore {
         const id = this.providerFiles.get(providerToken(key))?.get(fileToken(key.file));
         if (id !== undefined && this.findSymbol.get(id)) return id;
       }
+
       const ids = this.providerGlobal.get(providerToken(key));
       const live = [...(ids ?? [])].filter((id) => {
         const row = this.findSymbol.get(id) as StoredSymbol | undefined;
@@ -256,6 +259,18 @@ export class SqliteFactStore implements FactStore {
     if (matches.length === 1) return matches[0]!.id;
     return undefined;
   }
+
+  keyForId(id: number): SymbolKey | undefined {
+    const known = this.symbolKeys.get(id);
+    if (known) return known;
+    const row = this.findSymbol.get(id) as StoredSymbol | undefined;
+    if (!row) return undefined;
+    const key = this.localKey(row);
+    if (key) this.symbolKeys.set(id, key);
+    return key;
+  }
+
+  staleKey(id: number): SymbolKey | undefined { return this.keyForId(id); }
 
   /** Overlay unit assignments come from promoted storage, never from new unit rows. */
   effectiveUnits(branch: string, rootDir: string, files: readonly { path: string; language: string }[]): {
@@ -375,7 +390,10 @@ export class SqliteFactStore implements FactStore {
       this.options.staleSymbolIds?.(row.id);
       if (this.options.staleSymbols) {
         const key = this.localKey(row);
-        if (key) this.options.staleSymbols({ id: row.id, key });
+        if (key) {
+          this.symbolKeys.set(row.id, key);
+          this.options.staleSymbols({ id: row.id, key });
+        }
       }
     }
   }
@@ -401,6 +419,7 @@ export class SqliteFactStore implements FactStore {
   }
 
   private registerSymbol(key: SymbolKey, id: number): void {
+    this.symbolKeys.set(id, key);
     if (key.kind === 'provider') {
       const token = providerToken(key);
       if (key.file) {
