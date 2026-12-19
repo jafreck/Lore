@@ -29,14 +29,13 @@ export interface DerivedStoreOptions {
 export interface DerivedInvalidation {
   staleSymbolIds: number[];
   changedPaths: string[];
-  affectedPaths: string[];
-  staleFileIds: number[];
+  affectedFileIds: number[];
+  effectiveFileIds: number[];
 }
 
 interface SymbolScope {
   generation: number;
   promoted: boolean;
-  overlay?: boolean;
 }
 
 interface StoredSymbolScope {
@@ -47,6 +46,12 @@ interface StoredSymbolScope {
   file_generation: number;
   symbol_layer: string;
   symbol_generation: number;
+}
+
+interface SymbolFile {
+  id: number;
+  path: string;
+  effective: number;
 }
 
 /** Internal bridge for legacy numeric invalidation after a fact row was deleted. */
@@ -96,7 +101,7 @@ function symbolRow(db: Database.Database, id: number): StoredSymbolScope | undef
 }
 
 function matchesCleanupScope(row: StoredSymbolScope, scope?: SymbolScope): boolean {
-  if (!scope || scope.overlay) return true;
+  if (!scope) return true;
   if (row.file_layer !== row.symbol_layer || row.file_generation !== row.symbol_generation) return false;
   if (scope.promoted) {
     return row.file_layer === 'overlay'
@@ -132,8 +137,7 @@ function resolveSymbolIds(
     if (seen.has(key)) continue;
     const nextSeen = new Set(seen);
     nextSeen.add(key);
-    if (key.kind === 'provider' && key.file && key.file.branch !== branch) continue;
-    if (key.kind === 'local' && key.file.branch !== branch) continue;
+    if (key.file && key.file.branch !== branch) continue;
     if (key.kind === 'provider' && key.provider === SQLITE_SYMBOL_PROVIDER) {
       const id = Number(key.id);
       if (Number.isSafeInteger(id) && id > 0) {
@@ -149,11 +153,10 @@ function resolveSymbolIds(
         ids.add(external);
         continue;
       }
-      if (!row && (!scope || scope.overlay)) {
+      if (!row && !scope) {
         ids.add(external);
         continue;
       }
-      if (key.kind === 'provider') continue;
     }
     if (key.kind === 'provider') continue;
 
@@ -183,7 +186,7 @@ function resolveSymbolIds(
       where.push(`s.parent_symbol_id IN (${parentIds.map(() => '?').join(', ')})`);
       params.push(...parentIds);
     }
-    if (scope && !scope.overlay) {
+    if (scope) {
       const fileScope = cleanupScopePredicate('f', scope);
       const symbolScope = cleanupScopePredicate('s', scope);
       where.push(fileScope.sql, symbolScope.sql, 's.layer = f.layer', 's.generation = f.generation');
@@ -197,43 +200,50 @@ function resolveSymbolIds(
   return [...ids];
 }
 
-function fileIdsForSymbols(db: Database.Database, ids: readonly number[]): number[] {
-  const files = new Set<number>();
+function symbolFiles(db: Database.Database, ids: readonly number[]): SymbolFile[] {
+  const files = new Map<number, SymbolFile>();
   for (const batch of batches(ids, SQLITE_PARAMETER_BATCH)) {
     const rows = db
-      .prepare(`SELECT DISTINCT file_id FROM symbols WHERE id IN (${batch.map(() => '?').join(', ')})`)
-      .all(...batch) as Array<{ file_id: number }>;
-    for (const row of rows) files.add(row.file_id);
+      .prepare(`SELECT DISTINCT f.id, f.path, EXISTS (
+                  SELECT 1 FROM effective_files current WHERE current.id = f.id
+                ) AS effective
+                FROM symbols s JOIN files f ON f.id = s.file_id
+                WHERE s.id IN (${batch.map(() => '?').join(', ')})`)
+      .all(...batch) as SymbolFile[];
+    for (const row of rows) files.set(row.id, row);
   }
-  return [...files];
+  return [...files.values()];
 }
 
-function staleFilesForPaths(
+function filesForPaths(
   db: Database.Database,
   branch: string,
   paths: readonly string[],
-): { symbols: number[]; files: number[] } {
+): { symbols: number[]; files: number[]; effective: number[] } {
   const symbols = new Set<number>();
   const files = new Set<number>();
+  const effective = new Set<number>();
   for (const batch of batches(paths, SQLITE_PARAMETER_BATCH)) {
     const rows = db
       .prepare(
-        `SELECT f.id AS file_id, s.id AS symbol_id
-         FROM files f LEFT JOIN symbols s ON s.file_id = f.id
+        `SELECT f.id AS file_id, s.id AS symbol_id, current.id AS effective_id
+         FROM files f
          LEFT JOIN effective_files current ON current.path = f.path AND current.branch = f.branch
-        WHERE f.branch = ? AND f.path IN (${batch.map(() => '?').join(', ')})
-          AND (current.id IS NULL OR current.id != f.id)`,
+         LEFT JOIN symbols s ON s.file_id = f.id AND (current.id IS NULL OR current.id != f.id)
+        WHERE f.branch = ? AND f.path IN (${batch.map(() => '?').join(', ')})`,
       )
       .all(branch, ...batch) as Array<{
       file_id: number;
       symbol_id: number | null;
+      effective_id: number | null;
     }>;
     for (const row of rows) {
       files.add(row.file_id);
-      if (row.symbol_id !== null) symbols.add(row.symbol_id);
+      if (row.effective_id !== null) effective.add(row.effective_id);
+      if (row.symbol_id !== null && row.effective_id !== row.file_id) symbols.add(row.symbol_id);
     }
   }
-  return { symbols: [...symbols], files: [...files] };
+  return { symbols: [...symbols], files: [...files], effective: [...effective] };
 }
 
 export function overlayInvalidation(options: DerivedStoreOptions, input: OverlayDerivedInput): DerivedInvalidation {
@@ -245,26 +255,21 @@ export function overlayInvalidation(options: DerivedStoreOptions, input: Overlay
     ...changedPaths,
   ]);
   for (const key of input.delta.staleSymbols) {
-    if (key.kind === 'local' && key.file.branch === input.branch) {
-      for (const path of pathVariants(key.file.path, options.rootDir)) affected.add(path);
-    } else if (key.kind === 'provider' && key.file?.branch === input.branch) {
+    if (key.file?.branch === input.branch) {
       for (const path of pathVariants(key.file.path, options.rootDir)) affected.add(path);
     }
   }
-  const stale = new Set(
-    resolveSymbolIds(options.db, input.delta.staleSymbols, input.branch, options, {
-      generation: 0,
-      promoted: false,
-      overlay: true,
-    }),
-  );
-  const inferred = staleFilesForPaths(options.db, input.branch, [...affected]);
+  const stale = new Set(resolveSymbolIds(options.db, input.delta.staleSymbols, input.branch, options));
+  for (const file of symbolFiles(options.db, [...stale])) {
+    for (const path of pathVariants(file.path, options.rootDir)) affected.add(path);
+  }
+  const inferred = filesForPaths(options.db, input.branch, [...affected]);
   for (const id of inferred.symbols) stale.add(id);
   return {
     staleSymbolIds: [...stale],
     changedPaths,
-    affectedPaths: [...affected],
-    staleFileIds: [...new Set([...inferred.files, ...fileIdsForSymbols(options.db, [...stale])])],
+    affectedFileIds: inferred.files,
+    effectiveFileIds: inferred.effective,
   };
 }
 
@@ -277,15 +282,9 @@ export function cleanupInvalidation(options: DerivedStoreOptions, input: Generat
     promoted: promoted?.generation === input.generation,
   };
   const stale = new Set(resolveSymbolIds(options.db, input.staleSymbols, input.branch, options, scope));
-  const files = new Set(fileIdsForSymbols(options.db, [...stale]));
+  const files = new Set(symbolFiles(options.db, [...stale]).filter((file) => !file.effective).map((file) => file.id));
   if (input.staleSymbols.length > 0) {
-    for (const batch of batches([...files], SQLITE_PARAMETER_BATCH)) {
-      const effective = options.db.prepare(
-        `SELECT id FROM effective_files WHERE branch = ? AND id IN (${batch.map(() => '?').join(', ')})`,
-      ).all(input.branch, ...batch) as Array<{ id: number }>;
-      for (const row of effective) files.delete(row.id);
-    }
-    return { staleSymbolIds: [...stale], staleFileIds: [...files], changedPaths: [], affectedPaths: [] };
+    return { staleSymbolIds: [...stale], affectedFileIds: [...files], changedPaths: [], effectiveFileIds: [] };
   }
   const fileScope = cleanupScopePredicate('f', scope);
   const params = [input.branch, ...fileScope.params];
@@ -301,8 +300,8 @@ export function cleanupInvalidation(options: DerivedStoreOptions, input: Generat
   }
   return {
     staleSymbolIds: [...stale],
-    staleFileIds: [...files],
+    affectedFileIds: [...files],
     changedPaths: [],
-    affectedPaths: [],
+    effectiveFileIds: [],
   };
 }

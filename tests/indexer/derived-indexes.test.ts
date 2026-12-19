@@ -1,35 +1,20 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { openDb, type Database } from '../../src/db/schema.js';
-import type { EmbeddingProvider } from '../../src/embeddings/embedder.js';
-import { createDerivedIndexService, executeDerivedStage, SqlDerivedIndexService } from '../../src/indexer/derived-indexes.js';
-import { sqliteSymbolKey } from '../../src/indexer/derived-indexes/types.js';
+import type { Database } from '../../src/db/schema.js';
+import { createDerivedIndexService, executeDerivedStage, DerivedIndexService, sqliteSymbolKey } from '../../src/indexer/derived-indexes.js';
 import { getOverlayDelta } from '../../src/indexer/run-state.js';
 import { installStagingEffectiveViews } from '../../src/indexer/staging-views.js';
 import { getLogger } from '../../src/logger.js';
 import type {
-  BaselineDerivedInput, OverlayDeltaRead, OverlayDerivedInput, RepoPath, SourceReader, SymbolKey,
+  OverlayDeltaRead, OverlayDerivedInput, RepoPath, SourceReader, SymbolKey,
 } from '../../src/services/contracts.js';
+import {
+  baselineInput as baseline, derivedFile, derivedIds, derivedSymbol, mockEmbeddingProvider as embedder, openDerivedDb,
+} from '../helpers/derived-indexes.js';
 import { testPipelineContext } from '../helpers/pipeline-context.js';
 
 let db: Database.Database;
-
-function file(path: string, options: { branch?: string; generation?: number; layer?: 'baseline' | 'overlay'; source?: string } = {}): number {
-  const { branch = 'main', generation = 1, layer = 'baseline', source = '' } = options;
-  return Number(db.prepare(
-    `INSERT INTO files (path, branch, language, source, layer, generation)
-     VALUES (?, ?, 'typescript', ?, ?, ?)`,
-  ).run(path, branch, source, layer, generation).lastInsertRowid);
-}
-
-function symbol(fileId: number, name: string, options: {
-  generation?: number; layer?: 'baseline' | 'overlay'; line?: number; end?: number; signature?: string | null; kind?: string;
-} = {}): number {
-  const { generation = 1, layer = 'baseline', line = 0, end = line, signature = `(): void`, kind = 'function' } = options;
-  return Number(db.prepare(
-    `INSERT INTO symbols (file_id, name, kind, start_line, start_character, end_line, selection_line, selection_character, signature, layer, generation)
-     VALUES (?, ?, ?, ?, 0, ?, ?, 0, ?, ?, ?)`,
-  ).run(fileId, name, kind, line, end, line, signature, layer, generation).lastInsertRowid);
-}
+const file = (path: string, options?: Parameters<typeof derivedFile>[2]) => derivedFile(db, path, options);
+const symbol = (fileId: number, name: string, options?: Parameters<typeof derivedSymbol>[3]) => derivedSymbol(db, fileId, name, options);
 
 function importFile(source: number, target: number, generation = 1): void {
   db.prepare(
@@ -50,10 +35,6 @@ function sourceReader(entries: Record<string, string> = {}): SourceReader {
   } };
 }
 
-function baseline(branch = 'main', generation = 1, sources = sourceReader()): BaselineDerivedInput {
-  return { branch, generation, sources, control: { checkpoint: vi.fn() } };
-}
-
 function overlay(options: {
   changed?: string[]; affected?: string[]; stale?: SymbolKey[]; sources?: SourceReader;
 } = {}): OverlayDerivedInput {
@@ -64,19 +45,6 @@ function overlay(options: {
     staleSymbols: options.stale ?? [],
   };
   return { branch: 'main', delta, sources: options.sources ?? sourceReader(), control: { checkpoint: vi.fn() } };
-}
-
-function embedder(embedded: string[] = []): EmbeddingProvider {
-  return {
-    modelName: 'test-model',
-    dims: 4,
-    async init() {},
-    async dispose() {},
-    async embed(texts) {
-      embedded.push(...texts);
-      return texts.map(() => [1, 0, 0, 0]);
-    },
-  };
 }
 
 function local(path: string, name: string): SymbolKey {
@@ -92,7 +60,7 @@ function metrics(): Array<{ symbol_id: number; cyclomatic: number }> {
 }
 
 function vectorIds(): number[] {
-  return (db.prepare('SELECT rowid FROM symbol_embeddings ORDER BY rowid').all() as Array<{ rowid: number }>).map((row) => row.rowid);
+  return derivedIds(db, 'symbol_embeddings');
 }
 
 function reverse(): Array<{ file_id: number; dependent_id: number; dep_kind: string }> {
@@ -100,15 +68,14 @@ function reverse(): Array<{ file_id: number; dependent_id: number; dep_kind: str
 }
 
 beforeEach(() => {
-  db = openDb(':memory:');
-  db.prepare("INSERT INTO baseline_generations (branch, generation) VALUES ('main', 1), ('feature', 1)").run();
+  db = openDerivedDb();
 });
 
 afterEach(() => {
   db.close();
 });
 
-describe('SqlDerivedIndexService', () => {
+describe('DerivedIndexService', () => {
   it('rebuilds only candidate IDs and keeps active and other-branch rows intact', async () => {
     const oldA = file('/repo/a.ts');
     const oldB = file('/repo/b.ts');
@@ -159,7 +126,7 @@ describe('SqlDerivedIndexService', () => {
     importFile(c, b);
     ref(b, stableB, oldA);
     const provider = embedder();
-    const service = new SqlDerivedIndexService(db, { rootDir: '/repo', embedder: provider });
+    const service = new DerivedIndexService(db, { rootDir: '/repo', embedder: provider });
     await service.rebuild(baseline());
 
     const overlayA = file('/repo/a.ts', { layer: 'overlay', generation: 0 });
@@ -347,6 +314,22 @@ describe('SqlDerivedIndexService', () => {
     expect(reverse()).toEqual([{ file_id: b, dependent_id: c, dep_kind: 'import' }]);
   });
 
+  it('refreshes reverse dependencies from a numeric stale key when its file still exists', async () => {
+    const a = file('/repo/a.ts');
+    const b = file('/repo/b.ts');
+    const stale = symbol(a, 'stale');
+    const stable = symbol(b, 'stable');
+    importFile(a, b);
+    const service = createDerivedIndexService(db);
+    await service.rebuild(baseline());
+    db.prepare('DELETE FROM file_imports WHERE file_id = ?').run(a);
+
+    await service.applyOverlay(overlay({ stale: [sqliteSymbolKey(stale)] }));
+
+    expect(reverse()).toEqual([]);
+    expect(fts()).toEqual([{ rowid: stable, name: 'stable' }]);
+  });
+
   it('cleans a failed candidate and retries cleanup without deleting promoted or other-branch indexes', async () => {
     const a = file('/repo/a.ts');
     const old = symbol(a, 'old');
@@ -401,6 +384,12 @@ describe('SqlDerivedIndexService', () => {
     expect(metrics().map((row) => row.symbol_id)).toEqual([second]);
     expect(vectorIds()).toEqual([second]);
     expect(db.prepare('SELECT rowid FROM symbol_embeddings_hashes WHERE rowid = ?').get(first)).toBeUndefined();
+
+    service.indexes.find((index) => index.name === 'fts-refresh')!.cleanup({
+      branch: 'main', generation: 2, staleSymbols: [local('b.ts', 'second')],
+    });
+    expect(fts()).toEqual([]);
+    expect(metrics().map((row) => row.symbol_id)).toEqual([second]);
   });
 
   it.each([

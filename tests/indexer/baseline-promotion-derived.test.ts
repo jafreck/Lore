@@ -1,8 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { openDb, type Database } from '../../src/db/schema.js';
+import type { Database } from '../../src/db/schema.js';
 import { claimWriterGeneration, getBranchRevision, reserveBaselineGeneration } from '../../src/db/meta.js';
-import type { EmbeddingProvider } from '../../src/embeddings/embedder.js';
 import {
   applyBaselinePromotion,
   cleanupFailedBaselineGeneration,
@@ -10,43 +9,20 @@ import {
 } from '../../src/indexer/baseline-promotion.js';
 import {
   createDerivedIndexService,
-  SqlDerivedIndexService,
+  DerivedIndexService,
   sqliteSymbolKey,
 } from '../../src/indexer/derived-indexes.js';
+import {
+  baselineInput, derivedFile, derivedIds, derivedSymbol, mockEmbeddingProvider, openDerivedDb,
+} from '../helpers/derived-indexes.js';
 
 let db: Database.Database;
-
-const provider: EmbeddingProvider = {
-  modelName: 'cleanup-test',
-  dims: 4,
-  async init() {},
-  async dispose() {},
-  async embed(texts) { return texts.map(() => [1, 0, 0, 0]); },
-};
-
-function file(path: string, branch = 'main', generation = 1): number {
-  return Number(db.prepare(
-    "INSERT INTO files (path, branch, language, layer, generation) VALUES (?, ?, 'typescript', 'baseline', ?)",
-  ).run(path, branch, generation).lastInsertRowid);
-}
-
-function symbol(fileId: number, name: string, generation = 1): number {
-  return Number(db.prepare(
-    `INSERT INTO symbols (file_id, name, kind, start_line, end_line, signature, layer, generation)
-     VALUES (?, ?, 'function', 0, 0, '(): void', 'baseline', ?)`,
-  ).run(fileId, name, generation).lastInsertRowid);
-}
+const file = (path: string, branch = 'main', generation = 1) => derivedFile(db, path, { branch, generation });
+const symbol = (fileId: number, name: string, generation = 1) => derivedSymbol(db, fileId, name, { generation });
+const ids = (table: Parameters<typeof derivedIds>[1]) => derivedIds(db, table);
 
 async function rebuild(branch = 'main', generation = 1): Promise<void> {
-  await createDerivedIndexService(db, { embedder: provider }).rebuild({
-    branch, generation, sources: { get: () => undefined }, control: { checkpoint() {} },
-  });
-}
-
-function ids(table: 'symbols_fts' | 'symbol_embeddings' | 'symbol_embeddings_hashes' | 'symbol_metrics'): number[] {
-  const column = table === 'symbol_metrics' ? 'symbol_id' : 'rowid';
-  return (db.prepare(`SELECT ${column} AS id FROM ${table} ORDER BY ${column}`).all() as Array<{ id: number }>)
-    .map((row) => row.id);
+  await createDerivedIndexService(db, { embedder: mockEmbeddingProvider() }).rebuild(baselineInput(branch, generation));
 }
 
 function promote(generation: number, writerGeneration?: number): void {
@@ -57,8 +33,7 @@ function promote(generation: number, writerGeneration?: number): void {
 }
 
 beforeEach(() => {
-  db = openDb(':memory:');
-  db.prepare("INSERT INTO baseline_generations (branch, generation) VALUES ('main', 1), ('feature', 1)").run();
+  db = openDerivedDb();
 });
 
 afterEach(() => {
@@ -81,8 +56,8 @@ describe('baseline promotion derived cleanup', () => {
     const fence = claimWriterGeneration(db);
     promote(2, fence);
 
-    const originalCleanup = SqlDerivedIndexService.prototype.cleanup;
-    const cleanup = vi.spyOn(SqlDerivedIndexService.prototype, 'cleanup').mockImplementation(function (this: SqlDerivedIndexService, input) {
+    const originalCleanup = DerivedIndexService.prototype.cleanup;
+    const cleanup = vi.spyOn(DerivedIndexService.prototype, 'cleanup').mockImplementation(function (this: DerivedIndexService, input) {
       expect(db.inTransaction).toBe(true);
       originalCleanup.call(this, input);
     });
@@ -118,7 +93,7 @@ describe('baseline promotion derived cleanup', () => {
     await rebuild('feature');
     await rebuild('main', failed);
     await rebuild('main', failed + 1);
-    const cleanup = vi.spyOn(SqlDerivedIndexService.prototype, 'cleanup');
+    const cleanup = vi.spyOn(DerivedIndexService.prototype, 'cleanup');
     const transactions = vi.spyOn(db, 'transaction');
 
     cleanupFailedBaselineGeneration(db, 'main', failed, fence);
@@ -143,7 +118,7 @@ describe('baseline promotion derived cleanup', () => {
     await rebuild();
     await rebuild('main', 2);
     promote(2);
-    const cleanup = vi.spyOn(SqlDerivedIndexService.prototype, 'cleanup');
+    const cleanup = vi.spyOn(DerivedIndexService.prototype, 'cleanup');
 
     cleanupSupersededBaselineRows(db, 'main', 2);
 

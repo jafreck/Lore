@@ -1,21 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { openDb, type Database } from '../../src/db/schema.js';
+import type { Database } from '../../src/db/schema.js';
 import { WriteResolutionService } from '../../src/resolution/call-graph.js';
+import { derivedFile, derivedSymbol, openDerivedDb } from '../helpers/derived-indexes.js';
 
 let db: Database.Database;
-
-function file(path: string, options: { language?: string; source?: string; layer?: 'baseline' | 'overlay'; generation?: number } = {}): number {
-  const { language = 'typescript', source = '', layer = 'baseline', generation = 1 } = options;
-  return Number(db.prepare(
-    "INSERT INTO files (path, branch, language, source, layer, generation) VALUES (?, 'main', ?, ?, ?, ?)",
-  ).run(path, language, source, layer, generation).lastInsertRowid);
-}
-
-function symbol(fileId: number, name: string, layer: 'baseline' | 'overlay' = 'baseline', generation = 1): number {
-  return Number(db.prepare(
-    'INSERT INTO symbols (file_id, name, kind, start_line, end_line, layer, generation) VALUES (?, ?, ?, 0, 0, ?, ?)',
-  ).run(fileId, name, 'function', layer, generation).lastInsertRowid);
-}
+const file = (path: string, options?: Parameters<typeof derivedFile>[2]) => derivedFile(db, path, options);
+const symbol = (fileId: number, name: string, layer: 'baseline' | 'overlay' = 'baseline', generation = 1) =>
+  derivedSymbol(db, fileId, name, { layer, generation, signature: null, startCharacter: null, selectionLine: null, selectionCharacter: null });
 
 function importRow(fileId: number, raw: string, target: number | null = null, method = 'unresolved'): number {
   return Number(db.prepare(
@@ -24,8 +15,7 @@ function importRow(fileId: number, raw: string, target: number | null = null, me
 }
 
 beforeEach(() => {
-  db = openDb(':memory:');
-  db.prepare("INSERT INTO baseline_generations (branch, generation) VALUES ('main', 1)").run();
+  db = openDerivedDb(['main']);
 });
 
 afterEach(() => db.close());

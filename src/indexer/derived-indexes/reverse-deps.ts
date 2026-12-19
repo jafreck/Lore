@@ -43,28 +43,9 @@ export function refreshOverlayReverseDeps(
   input: OverlayDerivedInput,
   invalidation: DerivedInvalidation,
 ): void {
-  const changedFiles = invalidation.affectedPaths;
-  if (changedFiles.length === 0) return;
-
-  const staleFileIds = new Set<number>();
-  const effectiveFileIds = new Set<number>();
-  const getRawFileIds = db.prepare('SELECT id FROM files WHERE path = ? AND branch = ?');
-  const getEffectiveFileId = db.prepare('SELECT id FROM effective_files WHERE path = ? AND branch = ?');
-  for (const [index, path] of changedFiles.entries()) {
-    if ((index & 255) === 0) input.control.checkpoint();
-    const rows = getRawFileIds.all(path, input.branch) as Array<{ id: number }>;
-    for (const row of rows) staleFileIds.add(row.id);
-    const effective = getEffectiveFileId.get(path, input.branch) as { id: number } | undefined;
-    if (effective) effectiveFileIds.add(effective.id);
-  }
-  if (staleFileIds.size === 0) return;
-
-  const deleteByFile = db.prepare('DELETE FROM reverse_deps WHERE file_id = ?');
-  const deleteByDependent = db.prepare('DELETE FROM reverse_deps WHERE dependent_id = ?');
-  for (const fid of staleFileIds) {
-    deleteByFile.run(fid);
-    deleteByDependent.run(fid);
-  }
+  if (invalidation.affectedFileIds.length === 0) return;
+  cleanupReverseDeps(db, invalidation.affectedFileIds);
+  if (invalidation.effectiveFileIds.length === 0) return;
 
   const insertFromImports = db.prepare(`
     INSERT OR IGNORE INTO reverse_deps (file_id, dependent_id, dep_kind)
@@ -97,7 +78,8 @@ export function refreshOverlayReverseDeps(
     WHERE sr.callee_id IS NOT NULL AND s_callee.file_id = ? AND sr.file_id != s_callee.file_id
   `);
 
-  for (const fid of effectiveFileIds) {
+  for (const [index, fid] of invalidation.effectiveFileIds.entries()) {
+    if ((index & 255) === 0) input.control.checkpoint();
     insertFromImports.run(fid);
     insertFromRefs.run(fid);
     insertInboundImports.run(fid);
@@ -106,6 +88,7 @@ export function refreshOverlayReverseDeps(
 }
 
 export function cleanupReverseDeps(db: Database.Database, fileIds: readonly number[]): void {
+  if (fileIds.length === 0) return;
   const deleteByFile = db.prepare('DELETE FROM reverse_deps WHERE file_id = ?');
   const deleteByDependent = db.prepare('DELETE FROM reverse_deps WHERE dependent_id = ?');
   for (const id of fileIds) {
