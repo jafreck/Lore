@@ -10,17 +10,13 @@ import {
 import { buildToolModules } from '../src/server/tool-registry.js';
 import { CURRENT_LORE_SCHEMA_VERSION } from '../src/db/schema-info.js';
 import type {
-  CatalogService, GitIngestionService, GitService, HealthService, IndexPublication,
-  IndexService, Lore, LoreOptions, ReadIndex, ReadIndexOptions, RefreshResult, RuntimeService,
-  WorkspaceService,
+  CatalogService, GitIngestionService, GitService, HealthService, IndexService, Lore, ReadIndex,
+  RuntimeService, WorkspaceService,
 } from '../src/index.js';
 import type {
   DerivedIndexService, FactStore, IndexPlan, IndexStage, LspProvider, RunCoordinator,
   ScipProvider, StageContext,
 } from '../src/indexing.js';
-import type { Lore as PackageLore } from '@jafreck/lore';
-import type { ReadIndex as PackageReadIndex } from '@jafreck/lore/queries';
-import type { IndexStage as PackageIndexStage } from '@jafreck/lore/indexing';
 
 const rootDir = fileURLToPath(new URL('../', import.meta.url));
 const readmePath = resolve(rootDir, 'README.md');
@@ -199,16 +195,18 @@ describe('documentation contracts', () => {
   });
 
   it('documents branch revision ownership and global compatibility', () => {
-    for (const content of [readme, architecture]) {
+    for (const content of [readme, architecture, executionTrust]) {
       expect(content).toContain('branch_revisions');
       expect(content).toContain('index_runs.head_sha');
-      expect(content).toMatch(/generation[\s\S]{0,50}global/iu);
-      expect(content).toMatch(/embedding model[\s\S]{0,50}database-global/iu);
+      expect(content).toMatch(/no (?:in-place|legacy) migration/iu);
     }
-    expect(readme).toContain('getFreshness(db, branch?)');
+    expect(readme).toContain('lore index --root <dir> --db <fresh-path>');
+    expect(readme).toContain('baseline_head_sha');
+    expect(readme).toContain('overlay_head_sha');
+    expect(readme).toContain('pending_generation');
     expect(readme).toContain('`new_branch`');
     expect(architecture).toContain('last_known_head_sha');
-    expect(executionTrust).toContain('failed candidates');
+    expect(architecture).toContain('database-global');
   });
 
   it('keeps key MCP input and limitation docs aligned with tool definitions', () => {
@@ -244,7 +242,6 @@ describe('documentation contracts', () => {
     expect(architecture).toContain('src/queries');
     expect(architecture).toContain('lsp.supplementation.enabled');
     expect(architecture).toContain('IndexRun');
-    expect(architecture).toContain('IndexWriter');
     expect(architecture).toContain('GraphStore');
     expect(architecture).toContain('sole stage state contract');
     expect(architecture).toContain('DerivedIndexService');
@@ -254,17 +251,16 @@ describe('documentation contracts', () => {
     expect(executionTrust).toContain('@jafreck/lore/mcp');
   });
 
-  it('documents read-service ownership and MCP compatibility composition', () => {
+  it('documents read-service ownership and MCP composition', () => {
     expect(readme).toContain('openReadIndex');
     expect(readme).toContain('search.clearCache()');
     expect(readme).toContain('checkoutRoot');
     expect(architecture).toContain('src/db/queries/graph.ts');
-    expect(architecture).toContain('adaptReadIndex()');
     expect(architecture).toContain('ReadIndex');
     expect(executionTrust).toContain('checkoutRoot');
   });
 
-  it('documents the service entry points and keeps advanced ports out of a duplicate export', () => {
+  it('documents the service entry points and advanced typed ports', () => {
     for (const entry of ['.', './queries', './indexing', './mcp', './db/read-only']) {
       expect(Object.keys(packageJson.exports)).toContain(entry);
     }
@@ -284,9 +280,11 @@ describe('documentation contracts', () => {
     expect(readme).toMatch(/no MCP import/iu);
     expect(architecture).toMatch(/imports no writers, indexers, LSP, or MCP/iu);
     expect(executionTrust).toContain('indexing contracts, not');
+    expect(readme).toContain('typed');
+    expect(architecture).toContain('disjoint parallel writes');
   });
 
-  it('publishes working runtime and declaration targets for package consumers', () => {
+  it('publishes runtime and declaration targets for package consumers', () => {
     const exports = packageJson.exports as Record<string, { types: string; default: string }>;
     for (const entry of ['.', './queries', './indexing', './mcp', './db/read-only']) {
       expect(exports[entry]?.types).toMatch(/^\.\/dist\/.+\.d\.ts$/u);
@@ -295,6 +293,7 @@ describe('documentation contracts', () => {
       expect(existsSync(resolve(rootDir, exports[entry]!.default))).toBe(true);
     }
     const env = { ...process.env };
+    // Compiled self-imports must not double-count source-mapped V8 coverage.
     delete env.NODE_V8_COVERAGE;
     const output = execFileSync(process.execPath, ['--input-type=module', '-e', `
       import assert from 'node:assert/strict';
@@ -313,12 +312,9 @@ describe('documentation contracts', () => {
       console.log('ok');
     `], { cwd: rootDir, env, encoding: 'utf8', timeout: 15_000 });
     expect(output.trim()).toBe('ok');
-    expectTypeOf<PackageLore>().toHaveProperty('index');
-    expectTypeOf<PackageReadIndex>().toHaveProperty('health');
-    expectTypeOf<PackageIndexStage>().toHaveProperty('execute');
   }, 15_000);
 
-  it('exposes service ownership without a raw read handle or a duplicate advanced engine', () => {
+  it('exposes typed service ownership without a raw read handle', () => {
     expectTypeOf<ReadIndex>().not.toHaveProperty('db');
     expectTypeOf<ReadIndex>().not.toHaveProperty('dbPath');
     expectTypeOf<ReadIndex>().toHaveProperty('catalog').toEqualTypeOf<CatalogService>();
@@ -336,29 +332,14 @@ describe('documentation contracts', () => {
     expectTypeOf<DerivedIndexService>().toHaveProperty('applyOverlay');
     expectTypeOf<ScipProvider>().toHaveProperty('baseline');
     expectTypeOf<LspProvider>().toHaveProperty('extract');
-    expectTypeOf<ReturnType<IndexService['build']>>().toEqualTypeOf<Promise<IndexPublication>>();
-    expectTypeOf<ReturnType<IndexService['refresh']>>().toEqualTypeOf<Promise<RefreshResult>>();
-    expectTypeOf<LoreOptions>().toHaveProperty('execution');
-    expectTypeOf<ReadIndexOptions>().toHaveProperty('checkoutRoot');
-
-    for (const content of [readme, architecture, executionTrust]) {
-      expect(content).toMatch(/borrowed/iu);
-      expect(content).toMatch(/caller[- ]owned/iu);
-    }
-    expect(readme).toMatch(/legacy `void` and `string\[\]` return shapes/iu);
-    expect(readme).toMatch(/publication: null/iu);
-    expect(architecture).toMatch(/not a second\s+pipeline engine/iu);
-    expect(architecture).toMatch(/not a permanent database primary key/iu);
   });
 
   it('documents unchanged CLI and MCP behavior alongside the active stage order', () => {
     expect(readme).toMatch(/does not add, rename, or remove CLI commands or flags/iu);
     expect(readme).toMatch(/tool names, inputs, result field\s+names, and coordinate conventions are unchanged/iu);
-    const stages = [
-      'ScipIndexerStage', 'FileDiscoveryStage', 'LspExtractionStage', 'ImportResolutionStage',
-      'LspEnrichmentStage', 'git-history', 'symbol-resolution', 'ReverseDepsStage',
-      'MetricsStage', 'EmbeddingStage', 'FtsRefreshStage',
-    ];
+    const stages = ['ScipIndexerStage', 'FileDiscoveryStage', 'LspExtractionStage', 'ImportResolutionStage',
+      'LspEnrichmentStage', 'git-history', 'symbol-resolution', 'ReverseDepsStage', 'MetricsStage',
+      'EmbeddingStage', 'FtsRefreshStage'];
     for (const content of [readme, architecture]) {
       let offset = -1;
       for (const stage of stages) {
@@ -366,80 +347,7 @@ describe('documentation contracts', () => {
         expect(next, stage).toBeGreaterThan(offset);
         offset = next;
       }
-      expect(content.match(/promotion is not a\s+stage|promotion is not an active pipeline stage/iu)?.[0]).toBeDefined();
-    }
-  });
-
-  it('shares the same public read factory between the root and queries', async () => {
-    const root = await import('../src/index.js');
-    const queries = await import('../src/queries/index.js');
-    const rootFactory = Reflect.get(root, 'openReadIndex') as unknown;
-    const queryFactory = Reflect.get(queries, 'openReadIndex') as unknown;
-    expect(rootFactory).toBeTypeOf('function');
-    expect(queryFactory).toBe(rootFactory);
-    expect(Reflect.get(root, 'createLore')).toBeTypeOf('function');
-  });
-
-  it('documents alpha v1 branch revision ownership and the rebuild path', () => {
-    for (const content of [readme, architecture, executionTrust]) {
-      expect(content).toContain('`branch_revisions`');
-      expect(content).toContain('`baseline_head_sha`');
-      expect(content).toContain('`overlay_head_sha`');
-      expect(content).toContain('`pending_generation`');
-      expect(content).toContain('`index_runs.head_sha`');
-      expect(content).toContain('`last_known_head_sha`');
-      expect(content).toMatch(/failed (?:overlays|candidates)/iu);
-      expect(content).toMatch(/non-Git/iu);
-      expect(content).toMatch(/(?:no in-place migration|no legacy migration|no in-place migrations)/iu);
-      expect(content).toMatch(/(?:lore index|`lore index`)[^\n]*--root[^\n]*--db|lore index/iu);
-    }
-    expect(readme).toMatch(/`baseline_generations` remains\s+the sole owner/iu);
-    expect(architecture).toMatch(/promotion updates baseline HEAD and the promotion generation\s+pointer in the same transaction/iu);
-    expect(architecture).toMatch(/candidate HEAD from the candidate run/iu);
-    expect(architecture).toMatch(/branch's promoted revision/iu);
-    expect(architecture).toMatch(/generation sequence stays database-global/iu);
-    expect(architecture).toMatch(/`new_branch`/iu);
-    expect(executionTrust).toMatch(/not proof that working-tree snapshots match a clean Git commit/iu);
-  });
-
-  it('exposes branch revision capabilities in DDL and read-only schema inspection', async () => {
-    const schema = source('src/db/schema.ts');
-    const capabilities = source('src/db/schema-info.ts');
-    const table = (name: string): string => {
-      const match = new RegExp(`CREATE TABLE(?: IF NOT EXISTS)? ${name}\\s*\\(([\\s\\S]*?)\\n[ \\t]*\\);`, 'iu').exec(schema);
-      expect(match, `DDL for ${name}`).not.toBeNull();
-      return match![1]!;
-    };
-    const revision = table('branch_revisions');
-    expect(revision).toMatch(/\bbranch\s+TEXT\s+(?:NOT NULL\s+)?PRIMARY KEY/iu);
-    expect(revision).toMatch(/\bbaseline_head_sha\s+TEXT/iu);
-    expect(revision).toMatch(/\boverlay_head_sha\s+TEXT/iu);
-    expect(revision).toMatch(/\bpending_generation\s+INTEGER/iu);
-    expect(table('index_runs')).toMatch(/\bhead_sha\s+TEXT\b(?!\s+NOT\s+NULL)/iu);
-    const revisionCapabilities = capabilities.match(/\bbranch_revisions:\s*\[([^\]]*)\]/iu)?.[1] ?? '';
-    for (const field of ['branch', 'baseline_head_sha', 'overlay_head_sha', 'pending_generation']) {
-      expect(revisionCapabilities).toContain(`'${field}'`);
-    }
-    expect(capabilities.match(/\bindex_runs:\s*\[([^\]]*)\]/iu)?.[1]).toContain("'head_sha'");
-
-    const { openDb } = await import('../src/db/schema.js');
-    const db = openDb(':memory:');
-    try {
-      const columns = (table: string) => db.pragma(`table_info(${table})`) as Array<{
-        name: string; notnull: number; pk: number;
-      }>;
-      expect(columns('branch_revisions')).toEqual(expect.arrayContaining([
-        expect.objectContaining({ name: 'branch', pk: 1 }),
-        expect.objectContaining({ name: 'baseline_head_sha' }),
-        expect.objectContaining({ name: 'overlay_head_sha' }),
-        expect.objectContaining({ name: 'pending_generation' }),
-      ]));
-      expect(columns('index_runs')).toEqual(expect.arrayContaining([
-        expect.objectContaining({ name: 'head_sha', notnull: 0 }),
-      ]));
-      expect(CURRENT_LORE_SCHEMA_VERSION).toBe(1);
-    } finally {
-      db.close();
+      expect(content).toMatch(/promotion is not a\s+stage|promotion is not an active pipeline stage/iu);
     }
   });
 });

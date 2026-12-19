@@ -117,7 +117,7 @@ conflicting pairs (`--watch`/`--poll`, `--lsp`/`--no-lsp`, `--scip`/`--no-scip`,
 `.lore.config` is repository-owned input: it may request provider settings,
 timeouts, precomputed SCIP paths, LSP supplementation limits, and validation
 policies, but it never grants execution authority. Host grants come exclusively
-from CLI flags, `IndexBuilderOptions.execution`, or `LoreOptions.execution`.
+from CLI flags or `LoreOptions.execution`.
 Repository `false` values can narrow a host grant; repository `true` values
 cannot widen it.
 
@@ -180,26 +180,20 @@ rebuild incompatible databases into a new database with
 their SQLite sidecars aside before rebuilding; both schema markers can be `1`
 while required capabilities are still missing.
 
-`branch_revisions` stores baseline/overlay checkout HEADs and pending baseline
-generations per branch; `index_runs.head_sha` records attempts, including
-failures and non-Git runs (`null`). Generation allocation remains global, and
-embedding model/dimensions are database-global: changing models requires a new
-database. HEAD is an observed revision, not proof that snapshots match a clean
-Git commit.
+`branch_revisions` owns each branch's `baseline_head_sha`, `overlay_head_sha`,
+and `pending_generation`; `baseline_generations` alone owns the promoted
+generation. `index_runs.head_sha` records attempts, including failures and
+non-Git runs (`null`). Successful overlays update only their branch's overlay
+HEAD; failures retain prior published revisions. `expectedHeadSha` checks a
+candidate before publication and the promoted branch revision otherwise;
+`last_known_head_sha` is diagnostic only. HEAD is an observed revision, not
+proof that working-tree snapshots match a clean Git commit. Generation
+allocation and embedding model/dimensions remain database-global; switching
+models requires a new database.
 
 `lore doctor` (alias `lore validate`) and `lore mcp` open the database
 read-only. Incompatible databases report `SCHEMA_MISSING`, `SCHEMA_OUTDATED`,
 or `SCHEMA_NEWER`.
-
-Revision state is branch-scoped: `branch_revisions` owns `baseline_head_sha`,
-`overlay_head_sha`, and `pending_generation`; `baseline_generations` remains
-the sole owner of the promoted generation. A successful overlay updates only
-its branch's overlay HEAD, while failed overlays and candidates retain prior
-published revisions. `index_runs.head_sha` records each attempted run, including
-failed candidates; non-Git runs can have a null HEAD. `expectedHeadSha`
-compares the candidate run before publication and the promoted branch revision
-otherwise; `last_known_head_sha` is not an authority. HEAD is an observed
-checkout revision, not proof that working-tree snapshots match a clean commit.
 
 ```bash
 npx @jafreck/lore doctor --db ./lore.db
@@ -256,18 +250,26 @@ build, the previous promoted generation stays intact.
 
 | Entry point | Surface |
 |---|---|
-| `@jafreck/lore` | `createLore()`, `openReadIndex()`, core service/domain types, and existing compatibility exports; no MCP import |
-| `@jafreck/lore/queries` | The same `openReadIndex()` and read-service types plus transport-independent free query adapters; opens no writers, indexers, or LSP |
+| `@jafreck/lore` | `createLore()`, `openReadIndex()`, core service/domain types; no MCP import |
+| `@jafreck/lore/queries` | The same `openReadIndex()` and read-service types plus transport-independent query functions; opens no writers, indexers, or LSP |
 | `@jafreck/lore/indexing` | Advanced typed ports: `IndexStage`, `StageContext`, `IndexPlan`, `RunCoordinator`, `FactStore`, `DerivedIndexService`, and provider ports |
-| `@jafreck/lore/mcp` | `createLoreMcpServer()` and `LoreHttpServer`; accepts `ReadIndex`, with legacy database overloads |
+| `@jafreck/lore/mcp` | `createLoreMcpServer()` and `LoreHttpServer`; serving composes `ReadIndex` |
 | `@jafreck/lore/db/read-only` | Low-level `openReadOnly()` and `getFreshness()`; callers own the SQLite handle |
+
+Use `createLore()`/`IndexService` for indexing and `openReadIndex()`/`ReadIndex`
+for queries. Public indexing extensions use only `IndexStage` and `StageContext`;
+raw database-backed stage contexts and numeric fact facades are not a public
+compatibility surface. Public MCP serving accepts `ReadIndex`; the transport
+does not expose a raw database API.
 
 `createLore()` is the lazy writable composition root: it does not perform I/O,
 start indexing, start a watcher, or start MCP implicitly. `openReadIndex()` is
 the synchronous read-only root; it asserts schema compatibility before returning
 and never creates a database or runs indexing. `lore.openRead()` returns a
 separately caller-owned read handle; `lore.close()` closes only resources that
-the composition created, not borrowed providers or returned read handles.
+the composition created, not borrowed providers or returned read handles. The
+CLI command names and flags and all 13 MCP tool names, inputs, result fields and
+coordinates remain unchanged.
 
 ```ts
 import { createLore, openReadIndex } from '@jafreck/lore';
@@ -323,54 +325,23 @@ borrowed. `ReadIndex.close()` closes only its SQLite handle. Optional
 `checkoutRoot` is explicit and containment-checked for live blame; persisted
 paths and history are database-owned and are not relocated to the process cwd.
 
-### Legacy indexing and query adapters
+### Indexing and read options
 
-```ts
-import { IndexBuilder } from '@jafreck/lore';
+`IndexService.resolveConfiguration()` merges defaults, repository requests and
+host grants without opening SQLite; results are cached per composition.
+`build()`, `update()`, `rebuild()`, and `refresh()` accept optional per-call
+`{ signal?: AbortSignal }`; `pipelineTimeoutMs` bounds the whole run.
+`build()` and `rebuild()` publish hidden baselines; `update()` applies paths in
+one overlay transaction; `refresh()` hashes configured scope and builds when no
+baseline exists. `read.health.validate()` provides the read-only health report.
 
-const builder = new IndexBuilder(
-  './lore.db',
-  {
-    rootDir: './my-project',
-    includeGlobs: ['src/**'],
-    excludeGlobs: ['**/*.generated.ts'],
-  },
-  undefined,
-  {
-    scip: true,
-    lsp: { supplementation: { maxFiles: 500, strict: true } },
-    execution: { allowSubprocessExecution: true },
-    validation: 'strict',
-  },
-);
-
-await builder.build();
-```
-
-`IndexBuilder` construction stores options without parsing `.lore.config` or
-opening SQLite; configuration resolves via `resolveConfiguration()` or on first
-run. `build()`, `update()`, `refresh()`, and `baselineRebuild()` accept optional
-per-call `{ signal?: AbortSignal }` combined with constructor `signal` and
-`pipelineTimeoutMs`. These methods delegate to the same indexing implementation
-as `IndexService`; their legacy `void` and `string[]` return shapes remain.
-`IndexPipeline` adapts legacy stages, `IndexWriter` adapts numeric operations,
-and the free query functions remain adapters rather than duplicate engines.
-
-| Member | Behavior |
-|---|---|
-| `resolveConfiguration()` | Merge defaults, repository requests, explicit provider settings, host grants, and validation without opening the DB |
-| `build(runOptions?)` | Create, validate, and promote a hidden baseline generation |
-| `update(changedFiles, runOptions?)` | Apply absolute file paths in one overlay transaction |
-| `refresh(runOptions?)` | Hash configured scope, build if no baseline exists, otherwise apply creations/changes/deletions; returns changed paths |
-| `baselineRebuild(runOptions?)` | Reconcile overlays with a new full baseline generation |
-| `validate(policy)` | Run the read-only health report for this builder's DB |
-| `lastValidationReport` | Return the report from the most recent policy-enforced run |
-
-`IndexBuilderOptions` supports `history`, `embeddings`, `embeddingModel`, `lsp`,
-`scip`, host-owned `scipScope` and `execution`, `signal`, `pipelineTimeoutMs`,
-`validation`, and `responseFileLimits`. Pass an explicit `EmbeddingProvider` as
-the third constructor argument; `embeddings: false` suppresses both that
-provider and persisted model reuse.
+`LoreOptions.indexing` supports `history`, `embeddings`, `embeddingModel`,
+`lsp`, `scip`, `validation`, `responseFileLimits`, `signal`,
+`pipelineTimeoutMs`, and `plan`. Host grants belong in `LoreOptions.execution`;
+`workspace.scipScope` and `workspace.units` are host-owned and can be overridden
+explicitly in `indexing`. Supply a borrowed `EmbeddingProvider` through
+`providers.embedding`; `embeddings: false` suppresses provider and persisted
+model reuse.
 
 `createLore()` also accepts `workspace.scipScope` and `workspace.units`.
 When the same fields are supplied under `indexing`, those explicit indexing
@@ -381,11 +352,9 @@ database-owned.
 Additional package entry points and helpers:
 
 - **MCP serving**: `createLoreMcpServer(read, options?)` for stdio/custom
-  transports; the legacy `(db, embedder?, options?)` overload remains available.
-  `LoreHttpServer` serves multi-session Streamable HTTP on `127.0.0.1` with
-  a shared read-only `ReadIndex`; use `{ dbPath, readOptions, ...httpOptions }`
-  or the legacy positional constructor. Import these from `@jafreck/lore/mcp`,
-  not the package root.
+  transports; `LoreHttpServer` serves multi-session Streamable HTTP on
+  `127.0.0.1` with a shared read-only `ReadIndex`. Its object constructor takes
+  `{ dbPath, readOptions, ...httpOptions }`. Import from `@jafreck/lore/mcp`.
 - **Read-only queries**: `@jafreck/lore/db/read-only` (`openReadOnly`,
   `getFreshness(db, branch?)`, global by default) and query helpers from `@jafreck/lore` (`listFiles`,
   `listSymbols`, `listResolvedEdges`, `listTypeRefs`,
@@ -401,9 +370,9 @@ Additional package entry points and helpers:
   schema-compatible database synchronously and returns `catalog`, `graph`,
   `search`, `architecture`, `health`, and `git`. The caller owns `close()`;
   injected embedders and loggers remain borrowed. `search.clearCache()` clears
-  only that handle's query cache; free query functions retain their shared
-  legacy cache. Pass `checkoutRoot` explicitly to relocate live Git blame to a
-  contained checkout; persisted paths and history remain database-owned.
+  only that handle's query cache. Pass `checkoutRoot` explicitly to relocate
+  live Git blame to a contained checkout; persisted paths and history remain
+  database-owned.
 - **Validation & fingerprinting**: `validateIndex()`,
   `formatIndexHealthReport()`, `computeIndexFingerprints()`,
   `hasPersistedEmbeddings()`.
@@ -411,10 +380,11 @@ Additional package entry points and helpers:
   `clusterSymbols()`, `buildCodebaseSummary()`.
 - **Custom indexing stages**: `@jafreck/lore/indexing` exports `IndexPlan`,
   `IndexStage`, `StageContext`, `RunCoordinator`, `FactStore`,
-  `DerivedIndexService`, and `ScipProvider`/`LspProvider`. Custom plans must
-  preserve core dependencies and declare disjoint parallel writes. `IndexRun`,
-  `IndexScope`, `ProviderCoverage`, `OverlayDelta`, and `IndexWriter` remain
-  legacy adapters for explicit run state and numeric fact writes.
+  `DerivedIndexService`, and `ScipProvider`/`LspProvider`. Custom stages are
+  typed: `execute(context: StageContext)` receives no raw database or numeric
+  fact IDs. Plans must preserve core dependencies and declare disjoint parallel
+  writes; they are not a second indexing engine. The built-in pipeline keeps its
+  own internal adapters; custom stages use the typed ports only.
 
 ### Host-owned SCIP scope
 
@@ -425,7 +395,7 @@ C/C++ compilation databases into a private temporary file, and ignores
 repository `validation` settings during scoped certification.
 
 ```ts
-import { IndexBuilder, validateIndex, type ScipScope } from '@jafreck/lore';
+import { createLore, validateIndex, type ScipScope } from '@jafreck/lore';
 
 const walkerConfig = { rootDir: checkout };
 const scipScope: ScipScope = {
@@ -434,15 +404,17 @@ const scipScope: ScipScope = {
   excludeGlobs: ['**/generated/**'],
 };
 
-const builder = new IndexBuilder(dbPath, walkerConfig, undefined, {
-  scip: true,
-  scipScope,
-  lsp: false,
-  embeddings: false,
+const lore = createLore({
+  dbPath,
+  workspace: { ...walkerConfig, scipScope },
+  indexing: {
+    scip: true, lsp: false, embeddings: false,
+    validation: { profile: 'migration-grade', thresholds: { minCallRefs: 1 } },
+  },
   execution: { allowSubprocessExecution: true },
-  validation: { profile: 'migration-grade', thresholds: { minCallRefs: 1 } },
 });
-await builder.build();
+await lore.index.build();
+await lore.close();
 
 const report = validateIndex(dbPath, {
   walkerConfig,
@@ -507,10 +479,9 @@ deleted paths are not snapshots. `lore doctor` reports the same branch-scoped
 coverage as `freshness.overlaySymbolLessFiles` and `overlaySymbolLessPaths`.
 MCP freshness scopes to an explicit `branch`, or to the resolved `new_branch`
 for `lore_diff`; without one it remains a database-global aggregate. Empty
-state maps to the legacy `baseline` source value. The low-level `getFreshness(db)` remains a
-database-global compatibility adapter; an optional branch selector is additive.
-The service can report `source: 'empty'`; MCP preserves its legacy field shape
-and does not add service-only fields to tool JSON.
+state maps to the `baseline` source value; MCP preserves its field shape. The
+low-level `getFreshness(db, branch?)` is database-global by default, while the
+service can report `source: 'empty'`.
 
 Key behavior and limits:
 
@@ -550,7 +521,7 @@ For Streamable HTTP (`127.0.0.1`), run `npx @jafreck/lore mcp --db /path/to/lore
 ## Optional history and embeddings
 
 Git history is disabled unless `--history`, `--history-depth <n>`, or
-`--history-all` (or `IndexBuilderOptions.history`) is supplied. Ingestion
+`--history-all` (or `LoreOptions.indexing.history`) is supplied. Ingestion
 traverses all refs by default, storing commit metadata, parents, touched-file
 stats, and branch/tag refs; `--history-depth <n>` caps the newest commits.
 
