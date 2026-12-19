@@ -76,7 +76,9 @@ indexing, and serving internals.
     provider-owned, not started by MCP.
 - `createLoreMcpServer()` opens no writers. It requires a schema-compatible
     `ReadIndex`, reports `LORE_VERSION` and agent usage `instructions`, and
-    registers a fixed list of 13 tool modules.
+    registers a fixed list of 13 tool modules. Raw SQLite overloads and
+    legacy tool adapters are not public; custom registration takes
+    `registerTools(server, modules, { read, logger })`.
 - `src/paths.ts` bridges canonical absolute `files.path`
     entries, repo-relative `commit_files.file_path` entries, and caller-supplied
     repo-relative paths using recorded `index_runs.root_dir`.
@@ -123,7 +125,7 @@ schema compatibility synchronously, and never creates a database or starts
 indexing. `Lore.openRead(options?)` opens a caller-owned handle separately from
 the composition. `ReadIndex.close()` closes only its handle; embedders,
 loggers, and search observers are borrowed. `SearchService.clearCache()` clears
-that handle's cache; explicitly injected caches can be shared.
+that handle's cache; `QueryEmbeddingCache` can be explicitly shared.
 
 Read selectors consistently apply branch, language, unit and path-prefix scope.
 Numeric symbol IDs are global, but an explicitly supplied scope must match:

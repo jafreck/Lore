@@ -17,6 +17,9 @@ import type {
   DerivedIndexService, FactStore, IndexPlan, IndexStage, LspProvider, RunCoordinator,
   ScipProvider, StageContext,
 } from '../src/indexing.js';
+import type { Lore as PackageLore } from '@jafreck/lore';
+import type { ReadIndex as PackageReadIndex } from '@jafreck/lore/queries';
+import type { IndexStage as PackageIndexStage } from '@jafreck/lore/indexing';
 
 const rootDir = fileURLToPath(new URL('../', import.meta.url));
 const readmePath = resolve(rootDir, 'README.md');
@@ -288,6 +291,8 @@ describe('documentation contracts', () => {
     expect(readme).toContain('read.health.validate()');
     expect(readme).not.toContain('IndexBuilder');
     expect(architecture).not.toContain('adaptReadIndex');
+    expect(readme).toContain('registerTools(server, modules,');
+    expect(readme).toContain('QueryEmbeddingCache');
   });
 
   it('publishes runtime and declaration targets for package consumers', () => {
@@ -318,6 +323,9 @@ describe('documentation contracts', () => {
       console.log('ok');
     `], { cwd: rootDir, env, encoding: 'utf8', timeout: 15_000 });
     expect(output.trim()).toBe('ok');
+    expectTypeOf<PackageLore>().toHaveProperty('index');
+    expectTypeOf<PackageReadIndex>().toHaveProperty('health');
+    expectTypeOf<PackageIndexStage>().toHaveProperty('execute');
   }, 15_000);
 
   it('exposes typed service ownership without a raw read handle', () => {

@@ -16,6 +16,11 @@ const serviceFiles = files('src/services');
 const readFiles = files('src/queries');
 const serverFiles = files('src/server');
 const providerFiles = files('src/indexer/providers');
+const serviceWriters = new Set([
+  'src/services/git-ingestion.ts', 'src/services/index-service.ts', 'src/services/workspace-service.ts',
+  'src/services/derived-index.ts', 'src/services/derived-index-service.ts', 'src/services/run-coordinator.ts',
+  'src/services/fact-store.ts',
+]);
 const coreStages = [
   'ScipIndexerStage', 'FileDiscoveryStage', 'LspExtractionStage', 'ImportResolutionStage',
   'LspEnrichmentStage', 'ReverseDepsStage', 'MetricsStage', 'EmbeddingStage', 'FtsRefreshStage',
@@ -84,10 +89,15 @@ describe('service boundaries', () => {
       /\/(?:read-index|catalog|graph|search|architecture|health|git)\.ts$/u.test(file))];
     const forbidden = (target: string): boolean =>
       target.startsWith('src/indexer/') || target.startsWith('src/lsp/') || target.startsWith('src/scip/')
-      || target === 'src/db/schema.ts';
+      || target === 'src/db/schema.ts' || serviceWriters.has(target)
+      || /^src\/services\/(?:index-service|workspace-service|derived-index(?:-service)?|run-coordinator|fact-store|git-ingestion)(?:\/|\.ts$)/u.test(target);
     const violations = [...readers, ...serverFiles].flatMap((file) => imports(file)
       .filter(forbidden).map((target) => `${file} -> ${target}`));
     expect(violations).toEqual([]);
+    expect(forbidden('src/services/git-ingestion.ts')).toBe(true);
+    expect(forbidden('src/services/index-service.ts')).toBe(true);
+    expect(forbidden('src/services/workspace-service/index.ts')).toBe(true);
+    expect(forbidden('src/services/derived-index.ts')).toBe(true);
     expect(readers.flatMap((file) => imports(file).filter((target) =>
       target.startsWith('src/server/') || target.startsWith('@modelcontextprotocol/')))).toEqual([]);
     expect(serverFiles.filter((file) => /\bopenDb\s*\(/u.test(code(file)))).toEqual([]);

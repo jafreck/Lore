@@ -357,7 +357,9 @@ Additional package entry points and helpers:
 - **MCP serving**: `createLoreMcpServer(read, options?)` for stdio/custom
   transports; `LoreHttpServer` serves multi-session Streamable HTTP on
   `127.0.0.1` with a shared read-only `ReadIndex`. Its object constructor takes
-  `{ dbPath, readOptions, ...httpOptions }`. Import from `@jafreck/lore/mcp`.
+  `{ dbPath, readOptions, ...httpOptions }`. `registerTools(server, modules,
+  { read, logger })` registers service-backed tools. Import from
+  `@jafreck/lore/mcp`; raw database overloads and tool adapters are not public.
 - **Read-only queries**: `@jafreck/lore/db/read-only` (`openReadOnly`,
   `getFreshness(db, branch?)`, global by default) and query helpers from `@jafreck/lore` (`listFiles`,
   `listSymbols`, `listResolvedEdges`, `listTypeRefs`,
@@ -373,7 +375,8 @@ Additional package entry points and helpers:
   schema-compatible database synchronously and returns `catalog`, `graph`,
   `search`, `architecture`, `health`, and `git`. The caller owns `close()`;
   injected embedders and loggers remain borrowed. `search.clearCache()` clears
-  only that handle's query cache. Pass `checkoutRoot` explicitly to relocate
+  only that handle's query cache; `QueryEmbeddingCache` is available when a
+  host explicitly shares a cache. Pass `checkoutRoot` explicitly to relocate
   live Git blame to a contained checkout; persisted paths and history remain
   database-owned.
 - **Validation & fingerprinting**: `validateIndex()`,
