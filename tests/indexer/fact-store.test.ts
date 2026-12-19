@@ -352,6 +352,75 @@ describe('logical FactStore', () => {
     expect(db.prepare("SELECT COUNT(*) AS count FROM symbols WHERE name IN ('child', 'explicit')").get()).toEqual({ count: 2 });
   });
 
+  it('notifies pending local targets for numeric writes and revisits only unresolved locals on reconcile', () => {
+    const file = key('a.ts');
+    const caller = local(file, 'caller');
+    const numeric = local(file, 'numeric', 'function', 2, 3);
+    const external = local(file, 'external', 'function', 3, 4);
+    const resolvedProvider = provider(file, 'resolved');
+    const store = createFactStore(db, 'baseline', 1, { rootDir: dir, branch: 'main' });
+    store.apply({
+      files: [{ file, language: 'typescript', source: 'a' }],
+      symbols: [{ key: caller, name: 'caller', kind: 'function', startLine: 0, endLine: 0 },
+        { key: resolvedProvider, name: 'resolved', kind: 'function', startLine: 1, endLine: 1 }],
+      edges: [
+        { kind: 'call', file, source: caller, target: { kind: 'symbol', key: numeric },
+          data: { targetName: 'numeric', line: 2, method: 'scip_definition' } },
+        { kind: 'call', file, source: caller, target: { kind: 'symbol', key: external },
+          data: { targetName: 'external', line: 3, method: 'scip_definition' } },
+        { kind: 'call', file, source: caller, target: { kind: 'symbol', key: provider(undefined, 'resolved') },
+          data: { targetName: 'resolved', line: 4, method: 'scip_definition' } },
+      ],
+    });
+    const fileId = store.fileId(file)!;
+    const numericId = store.numericSymbol(fileId, { name: 'numeric', kind: 'function', startLine: 2, startCharacter: 3,
+      endLine: 2, selectionLine: 2, selectionCharacter: 3 });
+    expect(db.prepare("SELECT callee_id FROM symbol_refs WHERE callee_name = 'numeric'").get()).toEqual({ callee_id: numericId });
+    const externalId = new IndexWriter(db, 'baseline', 1).symbol(fileId, { name: 'external', kind: 'function',
+      startLine: 3, startCharacter: 4, endLine: 3, selectionLine: 3, selectionCharacter: 4 });
+    const lookup = vi.spyOn(store, 'symbolId');
+    store.reconcileTargets();
+    expect(db.prepare("SELECT callee_id FROM symbol_refs WHERE callee_name = 'external'").get()).toEqual({ callee_id: externalId });
+    expect(lookup.mock.calls.some(([key]) => key.kind === 'provider')).toBe(false);
+  });
+
+  it('indexes queued calls and dispatches by their affected symbol dependencies', () => {
+    const file = key('a.ts');
+    const sourceA = provider(undefined, 'source-a');
+    const sourceB = provider(undefined, 'source-b');
+    const iface = provider(undefined, 'iface');
+    const concrete = provider(undefined, 'concrete');
+    const store = createFactStore(db, 'baseline', 1, { rootDir: dir, branch: 'main' });
+    store.apply({ files: [{ file, language: 'typescript', source: 'a' }],
+      edges: [
+        { kind: 'call', file, source: sourceA, target: { kind: 'external', name: 'external' },
+          data: { targetName: 'external', line: 0 } },
+        { kind: 'call', file, source: sourceB, target: { kind: 'external', name: 'external' },
+          data: { targetName: 'external', line: 1 } },
+        { kind: 'dispatch', interfaceMethod: iface, concreteMethod: concrete,
+          data: { concreteName: 'concrete', concreteDefUri: null, concreteDefPath: null, concreteDefLine: null, concreteDefChar: null } },
+      ],
+    });
+    const lookup = vi.spyOn(store, 'symbolId');
+    store.apply({ symbols: [{ key: provider(file, 'unrelated'), name: 'unrelated', kind: 'function', startLine: 0, endLine: 0 }] });
+    expect(lookup).not.toHaveBeenCalled();
+    store.apply({ symbols: [{ key: provider(file, 'source-a'), name: 'source-a', kind: 'function', startLine: 1, endLine: 1 }] });
+    expect(lookup.mock.calls.filter(([key]) => key.kind === 'provider' && key.id === 'source-a')).toHaveLength(1);
+    expect(lookup.mock.calls.some(([key]) => key.kind === 'provider' && (key.id === 'source-b' || key.id === 'iface' || key.id === 'concrete'))).toBe(false);
+    expect(db.prepare('SELECT COUNT(*) AS count FROM symbol_refs').get()).toEqual({ count: 1 });
+    store.apply({ symbols: [{ key: provider(file, 'iface'), name: 'iface', kind: 'method', startLine: 2, endLine: 2 }] });
+    expect(lookup.mock.calls.filter(([key]) => key.kind === 'provider' && key.id === 'source-b')).toHaveLength(0);
+    expect(lookup.mock.calls.filter(([key]) => key.kind === 'provider' && key.id === 'iface')).toHaveLength(1);
+    expect(lookup.mock.calls.filter(([key]) => key.kind === 'provider' && key.id === 'concrete')).toHaveLength(1);
+    store.apply({ edges: [{ kind: 'call', file, source: provider(file, 'source-a'), target: { kind: 'symbol', key: iface },
+      data: { targetName: 'iface', line: 2, method: 'scip_definition' } }] });
+    store.apply({ symbols: [{ key: provider(file, 'concrete'), name: 'concrete', kind: 'method', startLine: 3, endLine: 3 }] });
+    expect(lookup.mock.calls.filter(([key]) => key.kind === 'provider' && key.id === 'source-b')).toHaveLength(0);
+    expect(lookup.mock.calls.filter(([key]) => key.kind === 'provider' && key.id === 'concrete')).toHaveLength(2);
+    expect(db.prepare("SELECT callee_id FROM symbol_refs WHERE call_kind = 'virtual_dispatch'").get())
+      .toEqual({ callee_id: store.symbolId(provider(file, 'concrete')) });
+  });
+
   it('does not bind the first provider candidate when ambiguity is present in one batch', () => {
     const a = key('a.ts');
     const b = key('b.ts');

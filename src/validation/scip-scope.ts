@@ -61,10 +61,15 @@ export function validateScipScope(input: {
   const baseline = provenance.latestBaselineRun;
   const config = z.object({
     scipScope: z.unknown().optional(),
+    units: z.object({
+      exclude: z.array(z.string()).optional(),
+      tiers: z.record(z.string(), z.enum(['required', 'best-effort'])).optional(),
+    }).nullish(),
     responseFileLimits: ResponseLimitsSchema.nullish(),
     execution: z.object({ allowedCwdRoots: z.array(z.string()).optional() }).optional(),
   }).safeParse(baseline?.config);
   const recorded = config.success ? config.data.scipScope : undefined;
+  const unitConfig = config.success ? config.data.units ?? undefined : undefined;
   const responseFileLimits = config.success ? config.data.responseFileLimits ?? undefined : undefined;
   const approvedExternalRoots = config.success ? config.data.execution?.allowedCwdRoots : undefined;
   if (!recorded && !requested) return null;
@@ -92,7 +97,7 @@ export function validateScipScope(input: {
       approvedExternalRoots, responseFileLimits,
     }).database;
     scope = resolveScipScope(walkerConfig, requested ?? persisted.requested,
-      walkFilesSync(walkerConfig, { compilationDatabase }));
+      walkFilesSync(walkerConfig, { compilationDatabase }), { unitConfig });
     if (JSON.stringify(scope) !== JSON.stringify(persisted)) {
       fail('SCIP_SCOPE_MISMATCH', 'Persisted SCIP scope does not match the requested scope, walker selection, or current files.');
     }
