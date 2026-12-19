@@ -60,7 +60,11 @@ export function isAbsoluteLikePath(filePath: string): boolean {
  * Read the most recent recorded index root directory from `index_runs` on an
  * already-open database connection.
  */
-export function getIndexRootDir(db: Database.Database, branch?: string): string | undefined {
+export function getIndexRootDir(
+  db: Database.Database,
+  branch?: string,
+  options: { fallbackToGlobal?: boolean } = {},
+): string | undefined {
   try {
     if (!hasTable(db, 'index_runs')) return undefined;
 
@@ -75,6 +79,7 @@ export function getIndexRootDir(db: Database.Database, branch?: string): string 
         )
         .get(branch) as { root_dir: string } | undefined;
       if (branchRow?.root_dir) return branchRow.root_dir;
+      if (options.fallbackToGlobal === false) return undefined;
     }
 
     const row = db

@@ -130,7 +130,7 @@ function checkoutPath(
 ): string {
   if (!checkoutRoot) return persistedPath;
   const checkout = realpathSync(checkoutRoot);
-  const recorded = getIndexRootDir(db, branch);
+  const recorded = getIndexRootDir(db, branch, { fallbackToGlobal: false });
   if (!isAbsoluteLikePath(persistedPath)) {
     return resolve(checkout, repoPath(checkout, toRepoRelativePath(persistedPath)));
   }

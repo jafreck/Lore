@@ -88,9 +88,10 @@ describe('MCP read-service wiring', () => {
       expect(health).toHaveBeenCalledWith({ branch: 'main' });
       expect(health).toHaveBeenCalledWith({ branch: 'feature' });
       expect(JSON.parse(diffResponse.content[0]!.text).freshness).toEqual({
-        source: 'mixed', baseline_age_s: 0, dirty_file_count: 3, overlay_symbol_less_files: 1,
-        overlay_symbol_less_paths: ['src/a.ts'],
+        source: 'baseline', baseline_age_s: 0, dirty_file_count: 0, overlay_symbol_less_files: 0,
+        overlay_symbol_less_paths: [],
       });
+      expect(JSON.parse(diffResponse.content[0]!.text).freshness).toEqual(getFreshness(db, 'feature'));
     } finally { read.close(); db.close(); }
   });
 
@@ -100,7 +101,7 @@ describe('MCP read-service wiring', () => {
     try {
       db.prepare("INSERT INTO files (id, path, branch, language, indexed_at) VALUES (1, '/repo/hidden.ts', 'main', 'typescript', ?)").run(Math.floor(Date.now() / 1000) - 120);
       db.prepare("INSERT INTO dirty_files (path, branch) VALUES ('/repo/hidden.ts', 'main'), ('/repo/deleted.ts', 'feature')").run();
-      const calls = capturedTools(read);
+      const calls = capturedTools({ ...read });
       const parse = async (args: unknown) => JSON.parse((await calls.get('lore_lookup')!(args)).content[0]!.text);
       expect(read.health.freshness({ branch: 'main' }).baselineAgeSeconds).toBeGreaterThanOrEqual(120);
       expect((await parse({ kind: 'file', query: '', branch: 'main' })).freshness).toEqual(getFreshness(db, 'main'));

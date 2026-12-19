@@ -8,10 +8,12 @@ import { tableHasColumns } from '../../src/db/schema-info.js';
 import type { EmbeddingProvider } from '../../src/embeddings/embedder.js';
 import { clearQueryEmbeddingCache, QueryEmbeddingCache } from '../../src/embeddings/query-cache.js';
 import { LoreLogger, LogLevel } from '../../src/logger.js';
+import { createLore } from '../../src/index.js';
 import { adaptReadIndex, openReadIndex } from '../../src/services/read-index.js';
 import {
   diffSymbols, getArchitecture, getBlame, getCohesion, getDependents, getHistory, getMetrics,
   getSnippet, getStructure, lookup, queryGraph, searchSymbols, traceCalls,
+  type ReadIndexOptions,
 } from '../../src/queries/index.js';
 
 const directories: string[] = [];
@@ -221,6 +223,34 @@ describe('read index service composition', () => {
     } finally { one.close(); two.close(); separate.close(); db.close(); }
   });
 
+  it('forwards public searchCache options through Lore.openRead', async () => {
+    const directory = mkdtempSync(join(process.cwd(), '.lore-read-cache-'));
+    directories.push(directory);
+    const dbPath = join(directory, 'index.db');
+    const writer = openDb(dbPath);
+    writer.close();
+    const provider = embedder();
+    const cache = new QueryEmbeddingCache();
+    const options: ReadIndexOptions = { searchCache: cache };
+    const lore = createLore({ dbPath, workspace: { rootDir: directory }, providers: { embedding: provider } });
+    const one = lore.openRead(options);
+    const two = lore.openRead(options);
+    const separate = lore.openRead();
+    try {
+      await one.search.symbols({ query: 'same', mode: 'semantic' });
+      await two.search.lookup({ kind: 'symbol', query: 'same', mode: 'semantic' });
+      expect(provider.embed).toHaveBeenCalledOnce();
+      await separate.search.symbols({ query: 'same', mode: 'semantic' });
+      expect(provider.embed).toHaveBeenCalledTimes(2);
+      one.search.clearCache();
+      await two.search.symbols({ query: 'same', mode: 'semantic' });
+      expect(provider.embed).toHaveBeenCalledTimes(3);
+    } finally {
+      one.close(); two.close(); separate.close(); await lore.close();
+    }
+    expect(provider.dispose).not.toHaveBeenCalled();
+  });
+
   it('reports branch freshness without leaking global revisions and exposes persisted run provenance', () => {
     const db = fixture();
     db.prepare("INSERT INTO lore_meta (key, value) VALUES ('baseline_head_sha', 'wrong-global'), ('overlay_head_sha', 'wrong-overlay'), ('generation_pending', '99')").run();
@@ -317,6 +347,35 @@ describe('read index service composition', () => {
       expect(directoryResult).toMatchObject({ files_analyzed: 1, ownership: [{ author: 'Correct' }] });
       const fileResult = await read.git.blame({ path: '/old/main/src/shared.ts', mode: 'ownership' });
       expect(fileResult).toMatchObject({ files_analyzed: 1, ownership: [{ author: 'Correct' }] });
+    } finally { read.close(); db.close(); }
+  });
+
+  it('rejects outside absolute paths with a recorded root and only falls back to suffixes without one', async () => {
+    const directory = mkdtempSync(join(process.cwd(), '.lore-read-root-'));
+    directories.push(directory);
+    const checkout = join(directory, 'checkout');
+    mkdirSync(join(checkout, 'src'), { recursive: true });
+    writeFileSync(join(checkout, 'src', 'shared.ts'), 'shared\n');
+    execFileSync('git', ['-C', checkout, 'init', '-q', '-b', 'main']);
+    execFileSync('git', ['-C', checkout, 'add', 'src/shared.ts']);
+    execFileSync('git', ['-C', checkout, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'shared']);
+
+    const db = openPromotedTestDb(':memory:');
+    db.prepare("INSERT INTO index_runs (id, mode, root_dir, branch, layer, generation) VALUES ('main-run', 'build', '/old/repo', 'main', 'baseline', 0)").run();
+    db.prepare("INSERT INTO files (id, path, branch, language, source) VALUES (1, '/outside/src/shared.ts', 'main', 'typescript', 'shared')").run();
+    const read = adaptReadIndex(db, { checkoutRoot: checkout });
+    try {
+      await expect(read.git.blame({ path: '/outside/src/shared.ts', line: 1, branch: 'main' }))
+        .rejects.toThrow(/outside the recorded root or checkout/);
+      const directPath = join(checkout, 'src', 'shared.ts');
+      db.prepare("INSERT INTO files (id, path, branch, language, source) VALUES (2, ?, 'main', 'typescript', 'shared')").run(directPath);
+      expect(await read.git.blame({ path: directPath, line: 1, branch: 'main' }))
+        .toMatchObject({ path: directPath, lines: [{ text: 'shared' }] });
+      db.prepare('DELETE FROM files WHERE id = 2').run();
+      db.prepare("DELETE FROM index_runs WHERE id = 'main-run'").run();
+      db.prepare("INSERT INTO index_runs (id, mode, root_dir, branch, layer, generation) VALUES ('feature-run', 'build', '/old/feature', 'feature', 'baseline', 0)").run();
+      const result = await read.git.blame({ path: '/outside/src/shared.ts', line: 1, branch: 'main' });
+      expect(result).toMatchObject({ path: '/outside/src/shared.ts', lines: [{ text: 'shared' }] });
     } finally { read.close(); db.close(); }
   });
 });

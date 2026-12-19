@@ -45,6 +45,7 @@ export function createLore(options: LoreOptions): Lore {
       ...(overrides?.searchObserver && { searchObserver: overrides.searchObserver }),
       ...((overrides?.logger ?? logger) && { logger: overrides?.logger ?? logger }),
       ...(overrides?.checkoutRoot && { checkoutRoot: overrides.checkoutRoot }),
+      ...(overrides?.searchCache && { searchCache: overrides.searchCache }),
     };
   };
 
