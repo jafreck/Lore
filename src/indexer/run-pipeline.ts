@@ -96,6 +96,7 @@ export interface RunIndexPipelineParams {
     owned: boolean;
   };
   onValidationReport: (report: IndexHealthReport) => void;
+  onRunStarted?: (runId: string) => void;
 }
 
 /**
@@ -162,6 +163,7 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
       headSha,
       config: buildRunConfigSnapshot(params),
     });
+    params.onRunStarted?.(runId);
 
     const pipeline = createIndexPipeline();
     context = createPipelineContext({

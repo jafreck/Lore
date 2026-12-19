@@ -3,7 +3,7 @@ import { IndexBuilder } from '../indexer/index.js';
 import { openReadOnly } from '../db/read-only.js';
 import { resolveIndexBranch } from '../indexer/refresh.js';
 import { LoreRuntime } from '../runtime.js';
-import { existsSync, realpathSync, statSync } from 'node:fs';
+import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import type {
   IndexPublication, IndexService, IndexServiceOptions, Lore, LoreOptions, ReadIndexOptions,
@@ -12,32 +12,23 @@ import type {
 import { createGitIngestionService } from './git-ingestion.js';
 import { openReadIndex } from './read-index.js';
 import { repoPath } from './keys.js';
-import { discoverCompilationDatabase, ensureCompilationDatabase } from '../scip/compdb.js';
+import { discoverCompilationDatabase, ensureCompilationDatabase, isCompilationDatabaseUsableForScip } from '../scip/compdb.js';
 import { discoverProjectUnits } from '../discovery/units.js';
 import { walkFiles } from '../discovery/walker.js';
 import { resolveScipScope } from '../scip/scope.js';
 import { resolveIndexExecutionPolicy } from '../execution-policy.js';
 import type { ResponseFileLimits } from '../scip/compdb.js';
 
-function latestRun(dbPath: string, branch: string): { id: string; mode: string } | undefined {
-  if (!existsSync(dbPath) || statSync(dbPath).size === 0) return undefined;
-  const db = openReadOnly(dbPath);
-  try {
-    return db.prepare('SELECT id, mode FROM index_runs WHERE branch = ? ORDER BY rowid DESC LIMIT 1')
-      .get(branch) as { id: string; mode: string } | undefined;
-  } finally { db.close(); }
-}
-
-function publication(dbPath: string, branch: string, mode: 'build' | 'update' | 'rebuild'): IndexPublication {
+function publication(dbPath: string, runId: string): IndexPublication {
   const db = openReadOnly(dbPath);
   try {
     const row = db.prepare(
       `SELECT id, mode, branch, layer, generation, status, fallback_degraded
-         FROM index_runs WHERE branch = ? AND mode = ? ORDER BY rowid DESC LIMIT 1`,
-    ).get(branch, mode) as { id: string; mode: string; branch: string; layer: string; generation: number;
+         FROM index_runs WHERE id = ?`,
+    ).get(runId) as { id: string; mode: string; branch: string; layer: string; generation: number;
       status: string; fallback_degraded: number } | undefined;
     if (!row || (row.status !== 'succeeded' && row.status !== 'degraded')) {
-      throw new Error(`Index run did not publish a successful ${mode} result for ${branch}`);
+      throw new Error(`Index run ${runId} did not publish successfully`);
     }
     const common: Pick<IndexPublication, 'runId' | 'branch' | 'status' | 'fallbackDegraded'> = {
       runId: row.id, branch: row.branch, status: row.status,
@@ -55,34 +46,40 @@ function createIndexAdapter(
   options: IndexServiceOptions & { execution?: LoreOptions['execution'] },
 ): IndexService {
   const builder = new IndexBuilder(dbPath, workspace, embedder, options);
-  const branch = () => resolveIndexBranch(workspace);
-  const published = (mode: 'build' | 'update' | 'rebuild'): IndexPublication => {
-    const result = publication(dbPath, branch(), mode);
+  const published = (runId: string | undefined): IndexPublication => {
+    if (!runId) throw new Error('Index operation did not start a run');
+    const result = publication(dbPath, runId);
     const report = builder.lastValidationReport;
     return report ? { ...result, validation: report } : result;
   };
   return {
     resolveConfiguration: () => builder.resolveConfiguration(),
-    async build(opts) { await builder.build(opts); return published('build'); },
+    async build(opts) {
+      let runId: string | undefined;
+      await builder.build({ ...opts, onRunStarted: id => { runId = id; } });
+      return published(runId);
+    },
     async update(paths, opts) {
+      let runId: string | undefined;
       const absolute = paths.map(path => {
         const key = repoPath(workspace.rootDir, path);
         if (key === '.') throw new Error('Update paths must identify files inside the repository');
         return resolve(realpathSync(workspace.rootDir), key);
       });
-      await builder.update(absolute, opts);
-      return published('update');
+      await builder.update(absolute, { ...opts, onRunStarted: id => { runId = id; } });
+      return published(runId);
     },
-    async rebuild(opts) { await builder.baselineRebuild(opts); return published('rebuild'); },
+    async rebuild(opts) {
+      let runId: string | undefined;
+      await builder.baselineRebuild({ ...opts, onRunStarted: id => { runId = id; } });
+      return published(runId);
+    },
     async refresh(opts) {
-      const before = latestRun(dbPath, branch());
-      const changedPaths = await builder.refresh(opts);
-      const after = latestRun(dbPath, branch());
-      const mode = after?.mode;
+      let runId: string | undefined;
+      const changedPaths = await builder.refresh({ ...opts, onRunStarted: id => { runId = id; } });
       return {
         changedPaths,
-        publication: after && after.id !== before?.id && (mode === 'build' || mode === 'update')
-          ? published(mode) : null,
+        publication: runId ? published(runId) : null,
       };
     },
   };
@@ -124,6 +121,10 @@ function createWorkspaceAdapter(
         root = matched.absRootPath;
       }
       if (opts?.ensure) {
+        const existing = discoverCompilationDatabase(root, undefined, {
+          approvedExternalRoots: policy.allowedCwdRoots, responseFileLimits,
+        });
+        if (isCompilationDatabaseUsableForScip(existing.database)) return existing;
         if (!policy.allowBuildExecution) throw new Error('Compilation database generation requires an explicit host build grant');
         const result = await ensureCompilationDatabase(root, undefined, undefined, {
           allowBuildExecution: true, approvedExternalRoots: policy.allowedCwdRoots,

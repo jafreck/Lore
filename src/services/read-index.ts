@@ -100,7 +100,7 @@ function runReport(db: Database.Database, runId: string) {
   const run = db.prepare('SELECT * FROM index_runs WHERE id = ?').get(runId) as {
     id: string; mode: string; root_dir: string; branch: string; layer: string; generation: number;
     started_at: number; completed_at: number | null; status: string; fallback_degraded: number;
-    error: string | null; config_json: string | null;
+    error: string | null; config_json: string | null; head_sha: string | null;
   } | undefined;
   if (!run) return undefined;
   const providers = db.prepare('SELECT * FROM indexer_runs WHERE run_id = ? ORDER BY id')
@@ -110,7 +110,7 @@ function runReport(db: Database.Database, runId: string) {
     id: run.id, mode: run.mode, rootDir: run.root_dir, branch: run.branch, layer: run.layer,
     generation: run.generation, startedAt: run.started_at, completedAt: run.completed_at,
     status: run.status, fallbackDegraded: run.fallback_degraded === 1, error: run.error,
-    config: json(run.config_json),
+    config: json(run.config_json), headSha: run.head_sha,
   };
   const mapped: IndexerRunInfo[] = providers.map(row => ({
     provider: String(row.provider), indexer: String(row.indexer),

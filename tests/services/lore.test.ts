@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
@@ -21,6 +21,7 @@ it('constructs lazy services and keeps read handles separate from borrowed resou
       indexing: { scip: false, lsp: false, validation: false, embeddings: false },
       providers: { embedding: provider },
     });
+
     expect(existsSync(dbPath)).toBe(false);
     expect(lore.runtime.started).toBe(false);
     expect(() => lore.openRead()).toThrow();
@@ -37,4 +38,26 @@ it('constructs lazy services and keeps read handles separate from borrowed resou
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+it('reports exact invocations under concurrent builds and no publication for unchanged refresh', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'lore-publication-'));
+  try {
+    const file = join(root, 'source.ts');
+    writeFileSync(file, 'export const value = 1;\n');
+    const lore = createLore({
+      dbPath: join(root, 'index.db'),
+      workspace: { rootDir: root, branch: 'main' },
+      indexing: { scip: false, lsp: false, validation: false },
+    });
+    const [first, second] = await Promise.all([lore.index.build(), lore.index.build()]);
+    expect(first.runId).not.toBe(second.runId);
+    expect(second.generation).toBe(first.generation + 1);
+    expect(await lore.index.refresh()).toEqual({ changedPaths: [], publication: null });
+    writeFileSync(file, 'export const value = 2;\n');
+    const refresh = await lore.index.refresh();
+    expect(refresh.changedPaths).toEqual([realpathSync(file)]);
+    expect(refresh.publication).toMatchObject({ kind: 'overlay', generation: 0 });
+    await lore.close();
+  } finally { rmSync(root, { recursive: true, force: true }); }
 });

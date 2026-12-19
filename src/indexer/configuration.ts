@@ -21,7 +21,11 @@ export interface IndexBuilderOptions {
   responseFileLimits?: Partial<ResponseFileLimits>;
 }
 
-export interface IndexBuilderRunOptions { signal?: AbortSignal }
+export interface IndexBuilderRunOptions {
+  signal?: AbortSignal;
+  /** @internal Observe the exact run belonging to this invocation. */
+  onRunStarted?: (runId: string) => void;
+}
 
 export interface ResolvedIndexBuilderConfiguration {
   lsp: EffectiveLspSettings | null;
