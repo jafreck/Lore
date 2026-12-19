@@ -245,6 +245,8 @@ describe('documentation contracts', () => {
     expect(architecture).toContain('GraphStore');
     expect(architecture).toContain('sole stage state contract');
     expect(architecture).toContain('DerivedIndexService');
+    expect(architecture).toContain('createDerivedIndexService()');
+    expect(architecture).toContain('service.indexes');
     expect(architecture).toContain('WriteResolutionService');
     expect(readme).toMatch(/old\s+vectors inert/u);
     expect(executionTrust).toContain('DerivedIndexService');
@@ -334,6 +336,8 @@ describe('documentation contracts', () => {
     expectTypeOf<StageContext>().not.toHaveProperty('db');
     expectTypeOf<RunCoordinator>().toHaveProperty('run');
     expectTypeOf<DerivedIndexService>().toHaveProperty('applyOverlay');
+    expectTypeOf<DerivedIndexService>().toHaveProperty('indexes');
+    expectTypeOf<DerivedIndexService>().not.toHaveProperty('index');
     expectTypeOf<ScipProvider>().toHaveProperty('baseline');
     expectTypeOf<LspProvider>().toHaveProperty('extract');
     expectTypeOf<IndexPublication>().toHaveProperty('runId');

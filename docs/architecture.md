@@ -329,7 +329,10 @@ Baseline validation is also outside the list.
 
 `DerivedIndexService` (`src/indexer/derived-indexes.ts`) composes reverse
 dependencies, metrics, embeddings, and FTS behind the same branch/generation
-and overlay invalidation inputs. Stages are thin adapters to that service.
+and overlay invalidation inputs. The concrete class is `DerivedIndexService`;
+`createDerivedIndexService()` constructs it. Stages are thin adapters that
+select individual indexes through `service.indexes` rather than a separate
+name-lookup method.
 Candidate writes use distinct baseline IDs without clearing active rows; cleanup
 is explicit and retryable. On overlays without an embedding provider, old
 vectors remain inert and effective-symbol joins hide them. `WriteResolutionService`
