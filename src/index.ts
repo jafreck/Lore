@@ -17,6 +17,7 @@ export type {
   IndexBuilderRunOptions,
   ResolvedIndexBuilderConfiguration,
 } from './indexer/index.js';
+export type * from './services/contracts.js';
 export {
   resolveIndexExecutionPolicy,
   resolveApprovedCommandCwd,
