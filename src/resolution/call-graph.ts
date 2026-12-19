@@ -39,7 +39,8 @@ export class WriteResolutionService {
   }
 
   reconcileTargets(branch?: string): ReturnType<typeof reconcileEffectiveTargets> {
-    return reconcileEffectiveTargets(this.db, branch);
+    const work = (): ReturnType<typeof reconcileEffectiveTargets> => reconcileEffectiveTargets(this.db, branch);
+    return this.transaction ? this.transaction(work) : this.db.transaction(work)();
   }
 }
 

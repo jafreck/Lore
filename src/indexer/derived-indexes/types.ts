@@ -70,10 +70,11 @@ export function deleteRowsByIds(
   }
 }
 
-function symbolRow(db: Database.Database, id: number): { file_id: number; branch: string } | undefined {
+function symbolRow(db: Database.Database, id: number): { file_id: number; branch: string; effective: number } | undefined {
   return db
-    .prepare('SELECT s.file_id, f.branch FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.id = ?')
-    .get(id) as { file_id: number; branch: string } | undefined;
+    .prepare(`SELECT s.file_id, f.branch, EXISTS (SELECT 1 FROM effective_symbols current WHERE current.id = s.id) AS effective
+              FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.id = ?`)
+    .get(id) as { file_id: number; branch: string; effective: number } | undefined;
 }
 
 function resolveSymbolIds(
@@ -94,6 +95,7 @@ function resolveSymbolIds(
     const external = options.resolveSymbolKey?.(key);
     if (external !== undefined && Number.isSafeInteger(external) && external > 0) {
       const row = symbolRow(db, external);
+      if (key.kind === 'local' && row?.effective) continue;
       if (!row || row.branch === branch) ids.add(external);
       continue;
     }
@@ -117,6 +119,7 @@ function resolveSymbolIds(
       's.name = ?',
       's.kind = ?',
       '((s.selection_line = ? AND s.selection_character = ?) OR (s.selection_line IS NULL AND s.start_line = ? AND (s.start_character = ? OR (s.start_character IS NULL AND ? = 0))))',
+      'NOT EXISTS (SELECT 1 FROM effective_symbols current WHERE current.id = s.id)',
     ];
     const params: Array<string | number> = [
       branch,
@@ -142,18 +145,7 @@ function resolveSymbolIds(
     const rows = db
       .prepare(`SELECT s.id FROM symbols s JOIN files f ON f.id = s.file_id WHERE ${where.join(' AND ')} ORDER BY s.id`)
       .all(...params) as Array<{ id: number }>;
-    if (scope?.overlay && rows.length > 1) {
-      const effective = new Set(
-        (
-          db
-            .prepare(`SELECT id FROM effective_symbols WHERE id IN (${rows.map(() => '?').join(', ')})`)
-            .all(...rows.map((row) => row.id)) as Array<{ id: number }>
-        ).map((row) => row.id),
-      );
-      for (const row of rows) if (!effective.has(row.id)) ids.add(row.id);
-    } else {
-      for (const row of rows) ids.add(row.id);
-    }
+    for (const row of rows) ids.add(row.id);
   }
   return [...ids];
 }

@@ -98,4 +98,43 @@ describe('WriteResolutionService', () => {
     expect(db.prepare('SELECT callee_id, resolution_method FROM symbol_refs WHERE call_line = 1').get())
       .toEqual({ callee_id: stable, resolution_method: 'scip_definition' });
   });
+
+  it('runs target reconciliation through an injected transaction', () => {
+    const a = file('/repo/src/a.ts');
+    file('/repo/src/b.ts');
+    const caller = symbol(a, 'caller');
+    db.prepare(
+      "INSERT INTO symbol_refs (caller_id, file_id, callee_name, call_line, resolution_method, definition_path, layer, generation) VALUES (?, ?, 'target', 0, 'overlay_stale', '/repo/src/b.ts', 'baseline', 1)",
+    ).run(caller, a);
+    const calls = vi.fn();
+    const transaction = <T>(work: () => T): T => {
+      calls();
+      return db.transaction(() => {
+        expect(db.inTransaction).toBe(true);
+        return work();
+      })();
+    };
+
+    const result = new WriteResolutionService(db, transaction).reconcileTargets('main');
+
+    expect(calls).toHaveBeenCalledOnce();
+    expect(result.symbolRefsRequeued).toBe(1);
+    expect(db.prepare('SELECT resolution_method FROM symbol_refs').get()).toEqual({ resolution_method: 'unresolved' });
+  });
+
+  it('uses a database transaction for target reconciliation when none is injected', () => {
+    const a = file('/repo/src/a.ts');
+    file('/repo/src/b.ts');
+    const caller = symbol(a, 'caller');
+    db.prepare(
+      "INSERT INTO symbol_refs (caller_id, file_id, callee_name, call_line, resolution_method, definition_path, layer, generation) VALUES (?, ?, 'target', 0, 'overlay_stale', '/repo/src/b.ts', 'baseline', 1)",
+    ).run(caller, a);
+    const transaction = vi.spyOn(db, 'transaction');
+
+    const result = new WriteResolutionService(db).reconcileTargets('main');
+
+    expect(transaction).toHaveBeenCalledOnce();
+    expect(result.symbolRefsRequeued).toBe(1);
+    expect(db.prepare('SELECT resolution_method FROM symbol_refs').get()).toEqual({ resolution_method: 'unresolved' });
+  });
 });

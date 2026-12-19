@@ -219,6 +219,54 @@ describe('SqlDerivedIndexService', () => {
     expect(db.prepare('SELECT rowid FROM symbol_embeddings_hashes WHERE rowid = ?').get(old)).toBeUndefined();
   });
 
+  it('does not invalidate a sole effective local-key match in an overlay', async () => {
+    const a = file('/repo/a.ts');
+    const live = symbol(a, 'live');
+    const embedded: string[] = [];
+    const service = createDerivedIndexService(db, { rootDir: '/repo', embedder: embedder(embedded) });
+    await service.rebuild(baseline());
+
+    await service.applyOverlay(overlay({ stale: [local('a.ts', 'live')] }));
+
+    expect(fts()).toEqual([{ rowid: live, name: 'live' }]);
+    expect(metrics().map((row) => row.symbol_id)).toEqual([live]);
+    expect(vectorIds()).toEqual([live]);
+    expect(db.prepare('SELECT rowid FROM symbol_embeddings_hashes').all()).toEqual([{ rowid: live }]);
+    expect(embedded).toHaveLength(1);
+  });
+
+  it('does not invalidate an effective ID returned by a local-key resolver', async () => {
+    const a = file('/repo/a.ts');
+    const live = symbol(a, 'live');
+    const service = createDerivedIndexService(db, {
+      rootDir: '/repo',
+      embedder: embedder(),
+      resolveSymbolKey: (key) => key.kind === 'local' ? live : undefined,
+    });
+    await service.rebuild(baseline());
+
+    await service.applyOverlay(overlay({ stale: [local('a.ts', 'live')] }));
+
+    expect(fts()).toEqual([{ rowid: live, name: 'live' }]);
+    expect(metrics().map((row) => row.symbol_id)).toEqual([live]);
+    expect(vectorIds()).toEqual([live]);
+  });
+
+  it('does not clean a sole effective local-key match from an overlay generation', async () => {
+    const a = file('/repo/a.ts', { layer: 'overlay', generation: 0 });
+    const live = symbol(a, 'live', { layer: 'overlay', generation: 0 });
+    db.prepare("INSERT INTO dirty_files (path, branch, overlay_gen) VALUES ('/repo/a.ts', 'main', 0)").run();
+    const service = createDerivedIndexService(db, { rootDir: '/repo', embedder: embedder() });
+    await service.applyOverlay(overlay({ changed: ['/repo/a.ts'] }));
+
+    service.cleanup({ branch: 'main', generation: 0, staleSymbols: [local('a.ts', 'live')] });
+
+    expect(fts()).toEqual([{ rowid: live, name: 'live' }]);
+    expect(metrics().map((row) => row.symbol_id)).toEqual([live]);
+    expect(vectorIds()).toEqual([live]);
+    expect(db.prepare('SELECT rowid FROM symbol_embeddings_hashes').all()).toEqual([{ rowid: live }]);
+  });
+
   it('cleans a failed candidate and retries cleanup without deleting promoted or other-branch indexes', async () => {
     const a = file('/repo/a.ts');
     const old = symbol(a, 'old');
