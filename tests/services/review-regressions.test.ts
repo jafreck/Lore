@@ -94,6 +94,32 @@ it('prefers the longest checkout suffix when no branch root was recorded', async
   }
 });
 
+it('does not use another branch root when checkout suffix matching is needed', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'lore-service-branch-suffix-'));
+  const db = openDb(':memory:');
+  try {
+    mkdirSync(join(root, 'src'));
+    writeFileSync(join(root, 'example.ts'), 'root copy\n');
+    writeFileSync(join(root, 'src', 'example.ts'), 'nested copy\n');
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    execFileSync('git', ['add', '.'], { cwd: root });
+    execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'initial'], { cwd: root });
+    const persisted = '/outside/src/example.ts';
+    db.prepare("INSERT INTO baseline_generations (branch, generation) VALUES ('feature', 1)").run();
+    db.prepare("INSERT INTO index_runs (id, mode, root_dir, branch, layer, generation, status) VALUES ('main-run', 'build', '/outside/src', 'main', 'baseline', 1, 'succeeded')")
+      .run();
+    db.prepare("INSERT INTO files (path, branch, language, source, layer, generation) VALUES (?, 'feature', 'typescript', 'nested copy', 'baseline', 1)")
+      .run(persisted);
+    const read = adaptReadIndex(db, { checkoutRoot: root });
+    const result = await read.git.blame({ path: persisted, line: 1, branch: 'feature' });
+    expect(result.path).toBe(persisted);
+    expect(result.lines[0]?.text).toBe('nested copy');
+  } finally {
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it('honors direct checkout paths nested under a recorded root', async () => {
   const root = mkdtempSync(join(tmpdir(), 'lore-service-nested-checkout-'));
   const checkout = join(root, 'nested');
