@@ -310,6 +310,7 @@ export class IndexBuilder {
       rootDir: this.walkerConfig.rootDir,
       scipScope: this.options.scipScope,
       walkerConfig: this.walkerConfig,
+      branch: this.resolveBranch(),
       policy: typeof policy === 'string' ? { profile: policy } : policy,
     });
   }

@@ -7,7 +7,7 @@
  */
 
 import type Database from 'better-sqlite3';
-import { getLoreMeta } from '../db/meta.js';
+import { getBranchRevision } from '../db/meta.js';
 import { readOverlayStructuralGaps } from '../db/queries/files.js';
 import type {
   CoverageMetrics,
@@ -497,12 +497,14 @@ export function applyCandidateProvenance(
   provenance: IndexHealthReport['provenance'],
   options: ValidateIndexOptions,
 ): void {
-  if (options.candidateGeneration === undefined) return;
-  provenance.promotedGeneration = options.candidateGeneration;
+  if (options.candidateGeneration !== undefined) {
+    provenance.promotedGeneration = options.candidateGeneration;
+  }
   if (!options.candidateRunId || !options.candidateRunStatus) return;
 
   for (const run of [provenance.latestRun, provenance.latestBaselineRun]) {
     if (run?.id !== options.candidateRunId) continue;
+    if (options.candidateGeneration === undefined) provenance.promotedGeneration = run.generation;
     run.status = options.candidateRunStatus;
     run.completedAt = options.candidateRunCompletedAt ?? Math.floor(Date.now() / 1000);
     run.fallbackDegraded = options.candidateFallbackDegraded ?? run.fallbackDegraded;
@@ -510,10 +512,34 @@ export function applyCandidateProvenance(
   }
 }
 
+export function readCandidateBranch(
+  db: Database.Database,
+  generation: number | undefined,
+  runId: string | undefined,
+): string | undefined {
+  if (runId !== undefined) {
+    const row = db.prepare(
+      `SELECT branch FROM index_runs WHERE id = ? AND layer = 'baseline'
+       ${generation !== undefined ? 'AND generation = ?' : ''}`,
+    ).get(...(generation !== undefined ? [runId, generation] : [runId])) as { branch: string } | undefined;
+    return row?.branch;
+  }
+  if (generation === undefined) return undefined;
+  const rows = db.prepare(
+    `SELECT branch FROM (
+       SELECT branch FROM index_runs WHERE layer = 'baseline' AND generation = ?
+       UNION
+       SELECT branch FROM branch_revisions WHERE pending_generation = ?
+     ) ORDER BY branch LIMIT 2`,
+  ).all(generation, generation) as Array<{ branch: string }>;
+  return rows.length === 1 ? rows[0]!.branch : undefined;
+}
+
 export function readFreshness(
   db: Database.Database,
   branch: string | undefined,
   candidateGeneration?: number,
+  candidateRunId?: string,
 ): IndexHealthReport['freshness'] {
   const branchClause = branch !== undefined ? 'AND f.branch = ?' : '';
   const queryArgs = branch !== undefined ? [branch] : [];
@@ -549,7 +575,10 @@ export function readFreshness(
      ${branch !== undefined ? 'WHERE branch = ?' : ''}`,
   ).get(...queryArgs) as { count: number; oldest: number | null };
   const now = Math.floor(Date.now() / 1000);
-  const pendingRaw = getLoreMeta(db, 'generation_pending');
+  const revision = branch !== undefined ? getBranchRevision(db, branch) : undefined;
+  const baselineHeadSha = candidateGeneration !== undefined || candidateRunId !== undefined
+    ? readCandidateHeadSha(db, branch, candidateGeneration, candidateRunId)
+    : revision?.baselineHeadSha ?? null;
   const overlayGaps = readOverlayStructuralGaps(db, branch);
   return {
     source: latest.latest === null ? 'empty' : dirty.count > 0 ? 'mixed' : 'baseline',
@@ -561,18 +590,20 @@ export function readFreshness(
     overlaySymbolLessFiles: overlayGaps.total,
     overlaySymbolLessPaths: overlayGaps.paths,
     oldestDirtyAt: dirty.oldest,
-    pendingGeneration: pendingRaw !== undefined && Number.isFinite(Number(pendingRaw))
-      ? Number(pendingRaw)
-      : null,
-    baselineHeadSha: getLoreMeta(db, 'baseline_head_sha') ?? null,
-    overlayHeadSha: getLoreMeta(db, 'overlay_head_sha') ?? null,
+    pendingGeneration: revision?.pendingGeneration ?? null,
+    baselineHeadSha,
+    overlayHeadSha: revision?.overlayHeadSha ?? null,
   };
 }
 
 export function readOnlyBranch(db: Database.Database): string | undefined {
-  const rows = db.prepare('SELECT DISTINCT branch FROM effective_files ORDER BY branch LIMIT 2')
-    .all() as Array<{ branch: string }>;
-  return rows.length === 1 ? rows[0]!.branch : undefined;
+  for (const table of ['effective_files', 'baseline_generations', 'branch_revisions']) {
+    const rows = db.prepare(
+      `SELECT DISTINCT branch FROM ${table} ORDER BY branch LIMIT 2`,
+    ).all() as Array<{ branch: string }>;
+    if (rows.length > 0) return rows.length === 1 ? rows[0]!.branch : undefined;
+  }
+  return undefined;
 }
 
 // ─── Aggregations & helpers ───────────────────────────────────────────────────
@@ -812,6 +843,33 @@ function readLatestIndexRun(
     .get(...params) as IndexRunDbRow | undefined;
 }
 
+function readCandidateHeadSha(
+  db: Database.Database,
+  branch: string | undefined,
+  generation: number | undefined,
+  runId: string | undefined,
+): string | null {
+  const conditions = ["layer = 'baseline'"];
+  const params: (string | number)[] = [];
+  if (branch !== undefined) {
+    conditions.push('branch = ?');
+    params.push(branch);
+  }
+  if (generation !== undefined) {
+    conditions.push('generation = ?');
+    params.push(generation);
+  }
+  if (runId !== undefined) {
+    conditions.push('id = ?');
+    params.push(runId);
+  }
+  const row = db.prepare(
+    `SELECT head_sha FROM index_runs WHERE ${conditions.join(' AND ')}
+     ORDER BY started_at DESC, rowid DESC LIMIT 1`,
+  ).get(...params) as { head_sha: string | null } | undefined;
+  return row?.head_sha ?? null;
+}
+
 interface IndexRunDbRow {
   id: string;
   mode: string;
@@ -819,6 +877,7 @@ interface IndexRunDbRow {
   branch: string;
   layer: string;
   generation: number;
+  head_sha: string | null;
   started_at: number;
   completed_at: number | null;
   status: string;
@@ -854,6 +913,7 @@ function mapIndexRun(row: IndexRunDbRow): IndexRunInfo {
     branch: row.branch,
     layer: row.layer,
     generation: row.generation,
+    headSha: row.head_sha,
     startedAt: row.started_at,
     completedAt: row.completed_at,
     status: row.status,

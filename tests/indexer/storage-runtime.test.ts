@@ -145,8 +145,8 @@ describe('atomic baseline storage', () => {
         "SELECT COUNT(*) AS count FROM files WHERE layer = 'baseline'",
       ).get()).toEqual({ count: 1 });
       expect(db.prepare(
-        "SELECT value FROM lore_meta WHERE key = 'generation_pending'",
-      ).get()).toBeUndefined();
+        "SELECT pending_generation FROM branch_revisions WHERE branch = 'HEAD'",
+      ).get()).toEqual({ pending_generation: null });
     } finally {
       db.close();
     }

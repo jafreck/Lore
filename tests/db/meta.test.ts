@@ -9,7 +9,11 @@ import {
   assertWriterGeneration,
   claimWriterGeneration,
   getWriterGeneration,
+  getBranchRevision,
   reserveBaselineGeneration,
+  clearPendingBaselineGeneration,
+  setBranchBaselineRevision,
+  setBranchOverlayRevision,
   LORE_META_INDEX_CHECKPOINT,
   LORE_META_LAST_HEAD_SHA,
   LORE_META_GENERATION,
@@ -129,13 +133,53 @@ describe('meta', () => {
 
     it('allocates baseline generations monotonically across branches', () => {
       const main = reserveBaselineGeneration(db, 'main');
+      expect(getBranchRevision(db, 'main').pendingGeneration).toBe(main);
       db.prepare(
         'INSERT INTO baseline_generations (branch, generation) VALUES (?, ?)',
       ).run('main', main);
+      clearPendingBaselineGeneration(db, 'main', main);
       const feature = reserveBaselineGeneration(db, 'feature');
 
       expect(main).toBe(1);
       expect(feature).toBe(2);
+      expect(getBranchRevision(db, 'main').pendingGeneration).toBeNull();
+      expect(getBranchRevision(db, 'feature').pendingGeneration).toBe(feature);
+      expect(getLoreMeta(db, LORE_META_GENERATION_SEQUENCE)).toBe(String(feature));
+    });
+
+    it('isolates pending state and preserves global generation and embedding identity', () => {
+      setLoreMeta(db, LORE_META_GENERATION_PENDING, '99');
+      setLoreMeta(db, LORE_META_LAST_HEAD_SHA, 'other-sha');
+      setLoreMeta(db, LORE_META_BASELINE_HEAD_SHA, 'global-baseline');
+      setLoreMeta(db, LORE_META_OVERLAY_HEAD_SHA, 'global-overlay');
+      setLoreMeta(db, 'embedding_model', 'global-model');
+      setLoreMeta(db, 'embedding_dims', '4');
+      setBranchBaselineRevision(db, 'main', 'main-sha');
+      setBranchOverlayRevision(db, 'main', 'main-overlay');
+      setBranchBaselineRevision(db, 'feature', 'feature-sha');
+      const main = reserveBaselineGeneration(db, 'main');
+      const feature = reserveBaselineGeneration(db, 'feature');
+
+      expect(main).toBe(1);
+      expect(feature).toBe(2);
+      expect(getBranchRevision(db, 'main')).toEqual({
+        branch: 'main', baselineHeadSha: 'main-sha', overlayHeadSha: 'main-overlay', pendingGeneration: main,
+      });
+      expect(getBranchRevision(db, 'feature')).toEqual({
+        branch: 'feature', baselineHeadSha: 'feature-sha', overlayHeadSha: null, pendingGeneration: feature,
+      });
+      expect(getBranchRevision(db, 'unknown')).toEqual({
+        branch: 'unknown', baselineHeadSha: null, overlayHeadSha: null, pendingGeneration: null,
+      });
+      clearPendingBaselineGeneration(db, 'main', feature);
+      expect(getBranchRevision(db, 'main').pendingGeneration).toBe(main);
+      clearPendingBaselineGeneration(db, 'feature', feature);
+      expect(getBranchRevision(db, 'feature').pendingGeneration).toBeNull();
+      expect(getBranchRevision(db, 'main').pendingGeneration).toBe(main);
+      expect(getLoreMeta(db, LORE_META_GENERATION_PENDING)).toBe('99');
+      expect(getLoreMeta(db, LORE_META_GENERATION_SEQUENCE)).toBe(String(feature));
+      expect(getLoreMeta(db, 'embedding_model')).toBe('global-model');
+      expect(getLoreMeta(db, 'embedding_dims')).toBe('4');
     });
   });
 

@@ -184,6 +184,19 @@ describe('documentation contracts', () => {
     }
   });
 
+  it('documents branch revision ownership and global compatibility', () => {
+    for (const content of [readme, architecture]) {
+      expect(content).toContain('branch_revisions');
+      expect(content).toContain('index_runs.head_sha');
+      expect(content).toMatch(/generation[\s\S]{0,50}global/iu);
+      expect(content).toMatch(/embedding model[\s\S]{0,50}database-global/iu);
+    }
+    expect(readme).toContain('getFreshness(db, branch?)');
+    expect(readme).toContain('`new_branch`');
+    expect(architecture).toContain('last_known_head_sha');
+    expect(executionTrust).toContain('failed candidates');
+  });
+
   it('keeps key MCP input and limitation docs aligned with tool definitions', () => {
     const modules = buildToolModules();
     const definitions = new Map(modules.map((module) => [module.def.name, module.def]));

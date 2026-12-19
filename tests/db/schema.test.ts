@@ -16,8 +16,7 @@ import {
 } from '../../src/db/index-runs.js';
 import {
   claimWriterGeneration,
-  getLoreMeta,
-  LORE_META_GENERATION_PENDING,
+  getBranchRevision,
   reserveBaselineGeneration,
   WriterLeaseFenceError,
 } from '../../src/db/meta.js';
@@ -72,6 +71,7 @@ describe('openDb', () => {
     expect(names).toContain('symbol_metrics');
     expect(names).toContain('lore_meta');
     expect(names).toContain('baseline_generations');
+    expect(names).toContain('branch_revisions');
     expect(names).toContain('index_runs');
     expect(names).toContain('indexer_runs');
     expect(names).toContain('commits');
@@ -95,6 +95,25 @@ describe('openDb', () => {
       requiredVersion: CURRENT_LORE_SCHEMA_VERSION,
       missing: [],
     });
+  });
+
+  it('records nullable attempt HEADs and branch revision state', () => {
+    db = openDb(':memory:');
+    const columns = db.prepare('PRAGMA table_info(branch_revisions)').all() as Array<{ name: string; pk: number; notnull: number }>;
+    expect(columns).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'branch', pk: 1, notnull: 1 }),
+      expect.objectContaining({ name: 'baseline_head_sha', notnull: 0 }),
+      expect.objectContaining({ name: 'overlay_head_sha', notnull: 0 }),
+      expect.objectContaining({ name: 'pending_generation', notnull: 0 }),
+    ]));
+    const run = beginIndexRun(db, {
+      mode: 'update', rootDir: '/repo', branch: '', layer: 'overlay', generation: 0,
+    });
+    expect(db.prepare('SELECT head_sha FROM index_runs WHERE id = ?').get(run))
+      .toEqual({ head_sha: null });
+    expect(db.prepare('PRAGMA table_info(index_runs)').all()).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: 'head_sha', notnull: 0 }),
+    ]));
   });
 
   it('rejects a non-empty non-Lore database before changing journal mode (B1)', () => {
@@ -448,12 +467,12 @@ describe('openDb', () => {
     const writer2 = claimWriterGeneration(db);
     expect(() => cleanupFailedBaselineGeneration(db, 'main', failedGen, writer1))
       .toThrow(WriterLeaseFenceError);
-    expect(getLoreMeta(db, LORE_META_GENERATION_PENDING)).toBe(String(failedGen));
+    expect(getBranchRevision(db, 'main').pendingGeneration).toBe(failedGen);
     expect(db.prepare('SELECT unit_key FROM project_units WHERE generation = ?').all(failedGen))
       .toEqual([{ unit_key: 'api' }]);
 
     cleanupFailedBaselineGeneration(db, 'main', failedGen, writer2);
-    expect(getLoreMeta(db, LORE_META_GENERATION_PENDING)).toBeUndefined();
+    expect(getBranchRevision(db, 'main').pendingGeneration).toBeNull();
     expect(db.prepare('SELECT unit_key FROM project_units WHERE generation = ?').all(failedGen))
       .toEqual([]);
   });

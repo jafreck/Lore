@@ -159,7 +159,15 @@ Lore uses SQLite schema v1 (single alpha schema, no in-place migrations).
 `lore_meta.schema_version` and SQLite `user_version` must both be present and
 agree. Writable opens initialize empty databases directly at v1 and reject any
 non-empty incompatible database before mutating journal mode or on-disk state.
-Rebuild incompatible databases with `lore index`.
+This includes databases missing the branch revision table or run HEAD column;
+rebuild incompatible databases into a new database with `lore index`.
+
+`branch_revisions` stores baseline/overlay checkout HEADs and pending baseline
+generations per branch; `index_runs.head_sha` records attempts, including
+failures and non-Git runs (`null`). Generation allocation remains global, and
+embedding model/dimensions are database-global: changing models requires a new
+database. HEAD is an observed revision, not proof that snapshots match a clean
+Git commit.
 
 `lore doctor` (alias `lore validate`) and `lore mcp` open the database
 read-only. Incompatible databases report `SCHEMA_MISSING`, `SCHEMA_OUTDATED`,
@@ -267,7 +275,7 @@ Additional package entry points and helpers:
   HTTP on `127.0.0.1` backed by a shared read-only DB connection. Import these
   from `@jafreck/lore/mcp`, not the package root.
 - **Read-only queries**: `@jafreck/lore/db/read-only` (`openReadOnly`,
-  `getFreshness`) and query helpers from `@jafreck/lore` (`listFiles`,
+  `getFreshness(db, branch?)`, global by default) and query helpers from `@jafreck/lore` (`listFiles`,
   `listSymbols`, `listResolvedEdges`, `listTypeRefs`,
   `listSymbolRelationships`).
 - **Transport-independent operations**: `@jafreck/lore` and
@@ -375,6 +383,9 @@ a `freshness` object (`source`, `baseline_age_s`, `dirty_file_count`,
 last two report snapshots in the effective overlay with no structural symbols;
 deleted paths are not snapshots. `lore doctor` reports the same branch-scoped
 coverage as `freshness.overlaySymbolLessFiles` and `overlaySymbolLessPaths`.
+MCP freshness scopes to an explicit `branch`, or to `new_branch` for
+`lore_diff`; without one it remains a global aggregate. Empty state maps to
+the legacy `baseline` source value.
 
 Key behavior and limits:
 

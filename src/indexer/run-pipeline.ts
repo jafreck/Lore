@@ -13,6 +13,7 @@ import { openDb, type Database } from '../db/schema.js';
 import {
   clearPendingBaselineGeneration,
   reserveBaselineGeneration,
+  setBranchOverlayRevision,
   setLoreMeta,
   LORE_META_LAST_HEAD_SHA,
 } from '../db/meta.js';
@@ -135,9 +136,7 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
 
     // ── Mode-specific setup ────────────────────────────────────────────────
     const rebuildStartedAt = Math.floor(Date.now() / 1000);
-    const baselineHeadSha = baselineRun
-      ? readGitValue(walkerConfig.rootDir, ['rev-parse', 'HEAD'])
-      : undefined;
+    const headSha = readGitValue(walkerConfig.rootDir, ['rev-parse', 'HEAD']);
 
     if (baselineRun) {
       generation = reserveBaselineGeneration(db, branch, writerLease?.generation);
@@ -160,6 +159,7 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
       branch,
       layer,
       generation: generation!,
+      headSha,
       config: buildRunConfigSnapshot(params),
     });
 
@@ -207,11 +207,10 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
     stagingViewsInstalled = commitRunTransaction({
       db,
       branch,
-      rootDir: walkerConfig.rootDir,
       baselineRun,
       generation: generation!,
       rebuildStartedAt,
-      baselineHeadSha,
+      headSha,
       stagedMetadata: context.stagedMetadata,
       writerLease,
       runId,
@@ -273,11 +272,10 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
 function commitRunTransaction(params: {
   db: Database.Database;
   branch: string;
-  rootDir: string;
   baselineRun: boolean;
   generation: number;
   rebuildStartedAt: number;
-  baselineHeadSha: string | undefined;
+  headSha: string | undefined;
   stagedMetadata: PipelineContext['stagedMetadata'];
   writerLease: DbWriterLease | null;
   runId: string;
@@ -288,11 +286,10 @@ function commitRunTransaction(params: {
   const {
     db,
     branch,
-    rootDir,
     baselineRun,
     generation,
     rebuildStartedAt,
-    baselineHeadSha,
+    headSha,
     stagedMetadata,
     writerLease,
     runId,
@@ -307,16 +304,17 @@ function commitRunTransaction(params: {
       applyBaselinePromotion(db, branch, {
         newGeneration: generation,
         rebuildStartedAt,
-        headSha: baselineHeadSha,
+        headSha,
         stagedMetadata,
       }, writerLease?.generation);
-      if (baselineHeadSha) setLoreMeta(db, LORE_META_LAST_HEAD_SHA, baselineHeadSha);
+      if (headSha) setLoreMeta(db, LORE_META_LAST_HEAD_SHA, headSha);
       finishIndexRun(db, runId, { status: finalStatus, fallbackDegraded });
     }).immediate();
     return false;
   }
 
-  const headSha = readGitValue(rootDir, ['rev-parse', 'HEAD']);
+  writerLease?.assertCurrent(db);
+  setBranchOverlayRevision(db, branch, headSha ?? null);
   if (headSha) setLoreMeta(db, LORE_META_LAST_HEAD_SHA, headSha);
   finishIndexRun(db, runId, { status: finalStatus, fallbackDegraded });
   db.exec('COMMIT');
@@ -514,7 +512,7 @@ function rollbackFailedRun(input: {
   }
   if (baselineRun && generation !== undefined) {
     if (runId === undefined) {
-      try { clearPendingBaselineGeneration(db, generation); } catch { /* preserve original failure */ }
+      try { clearPendingBaselineGeneration(db, branch, generation); } catch { /* preserve original failure */ }
     } else {
       try {
         if (stagingViewsInstalled) {
@@ -523,7 +521,7 @@ function rollbackFailedRun(input: {
         }
         cleanupFailedBaselineGeneration(db, branch, generation, writerGeneration);
       } catch {
-        try { clearPendingBaselineGeneration(db, generation); } catch { /* preserve original failure */ }
+        try { clearPendingBaselineGeneration(db, branch, generation); } catch { /* preserve original failure */ }
       }
     }
   }

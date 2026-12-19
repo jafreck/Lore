@@ -10,6 +10,12 @@ import {
   finishIndexRun,
   recordIndexerRun,
 } from '../../src/db/index-runs.js';
+import {
+  reserveBaselineGeneration,
+  setBranchBaselineRevision,
+  setBranchOverlayRevision,
+  setLoreMeta,
+} from '../../src/db/meta.js';
 import { IndexBuilder } from '../../src/indexer/index.js';
 import { resolveEffectiveLspSettings } from '../../src/lsp/config.js';
 import { resolveEffectiveScipSettings } from '../../src/scip/config.js';
@@ -587,6 +593,76 @@ describe('validateIndex', () => {
       } finally {
         dropStagingEffectiveViews(db);
       }
+    } finally {
+      db.close();
+    }
+  });
+
+  it('scopes promoted revisions and pending state and reads candidate HEAD from its own run', () => {
+    const db = openDb(':memory:');
+    try {
+      db.prepare("INSERT INTO baseline_generations (branch, generation) VALUES ('main', 1), ('feature', 2)").run();
+      setBranchBaselineRevision(db, 'main', 'main-sha');
+      setBranchOverlayRevision(db, 'main', 'main-overlay');
+      setBranchBaselineRevision(db, 'feature', 'feature-sha');
+      setBranchOverlayRevision(db, 'feature', 'feature-overlay');
+      setLoreMeta(db, 'last_known_head_sha', 'wrong-last-sha');
+      setLoreMeta(db, 'baseline_head_sha', 'wrong-global-baseline');
+      setLoreMeta(db, 'overlay_head_sha', 'wrong-global-overlay');
+      setLoreMeta(db, 'generation_pending', '99');
+      db.prepare(
+        `INSERT INTO files (path, branch, language, layer, generation) VALUES
+         ('/repo/main.ts', 'main', 'typescript', 'baseline', 1),
+         ('/repo/feature.ts', 'feature', 'typescript', 'baseline', 2),
+         ('/repo/feature-overlay.ts', 'feature', 'typescript', 'overlay', 0)`,
+      ).run();
+      db.prepare("INSERT INTO dirty_files (path, branch) VALUES ('feature-overlay.ts', 'feature')").run();
+      const featurePending = reserveBaselineGeneration(db, 'feature');
+      const mainCandidate = reserveBaselineGeneration(db, 'main');
+      const failed = beginIndexRun(db, {
+        mode: 'rebuild', rootDir: '/repo', branch: 'main', layer: 'baseline',
+        generation: mainCandidate, headSha: 'main-candidate-sha',
+      });
+      finishIndexRun(db, failed, { status: 'failed', error: 'candidate failure' });
+      const featureRun = beginIndexRun(db, {
+        mode: 'rebuild', rootDir: '/repo', branch: 'feature', layer: 'baseline',
+        generation: featurePending, headSha: 'feature-candidate-sha',
+      });
+
+      const main = validateIndex(db, { branch: 'main', expectedHeadSha: 'main-sha' });
+      expect(main.freshness).toMatchObject({
+        baselineHeadSha: 'main-sha', overlayHeadSha: 'main-overlay',
+        dirtyFiles: 0, pendingGeneration: mainCandidate,
+      });
+      expect(main.provenance.latestBaselineRun?.headSha).toBe('main-candidate-sha');
+      expect(main.errors.some((issue) => issue.code === 'SOURCE_REVISION_MISMATCH')).toBe(false);
+      const feature = validateIndex(db, { branch: 'feature', expectedHeadSha: 'feature-sha' });
+      expect(feature.freshness).toMatchObject({
+        baselineHeadSha: 'feature-sha', overlayHeadSha: 'feature-overlay',
+        dirtyFiles: 1, pendingGeneration: featurePending,
+      });
+      expect(feature.provenance.latestBaselineRun?.headSha).toBe('feature-candidate-sha');
+      expect(feature.errors.some((issue) => issue.code === 'SOURCE_REVISION_MISMATCH')).toBe(false);
+      const mismatch = validateIndex(db, { branch: 'main', expectedHeadSha: 'feature-sha' });
+      expect(mismatch.errors).toContainEqual(expect.objectContaining({ code: 'SOURCE_REVISION_MISMATCH' }));
+
+      const candidate = validateIndex(db, {
+        branch: 'main', candidateGeneration: mainCandidate, candidateRunId: failed,
+        expectedHeadSha: 'main-candidate-sha',
+      });
+      expect(candidate.freshness.baselineHeadSha).toBe('main-candidate-sha');
+      expect(candidate.freshness.pendingGeneration).toBeNull();
+      expect(candidate.errors.some((issue) => issue.code === 'SOURCE_REVISION_MISMATCH')).toBe(false);
+      expect(validateIndex(db, {
+        branch: 'main', candidateGeneration: mainCandidate, expectedHeadSha: 'main-candidate-sha',
+      }).freshness.baselineHeadSha).toBe('main-candidate-sha');
+      expect(validateIndex(db, {
+        candidateGeneration: mainCandidate, candidateRunId: failed, expectedHeadSha: 'main-candidate-sha',
+      }).freshness.baselineHeadSha).toBe('main-candidate-sha');
+      expect(validateIndex(db, {
+        branch: 'main', candidateGeneration: mainCandidate, candidateRunId: featureRun,
+        expectedHeadSha: 'feature-candidate-sha',
+      }).freshness.baselineHeadSha).toBeNull();
     } finally {
       db.close();
     }

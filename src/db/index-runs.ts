@@ -26,6 +26,7 @@ export interface BeginIndexRunOptions {
   branch: string;
   layer: 'baseline' | 'overlay';
   generation: number;
+  headSha?: string | null;
   config?: unknown;
 }
 
@@ -63,8 +64,8 @@ export function beginIndexRun(
   const id = randomUUID();
   db.prepare(
     `INSERT INTO index_runs
-       (id, mode, root_dir, branch, layer, generation, started_at, status, config_json)
-     VALUES (?, ?, ?, ?, ?, ?, unixepoch(), 'running', ?)`,
+       (id, mode, root_dir, branch, layer, generation, head_sha, started_at, status, config_json)
+     VALUES (?, ?, ?, ?, ?, ?, ?, unixepoch(), 'running', ?)`,
   ).run(
     id,
     options.mode,
@@ -72,6 +73,7 @@ export function beginIndexRun(
     options.branch,
     options.layer,
     options.generation,
+    options.headSha ?? null,
     stringifyJson(options.config),
   );
   return id;

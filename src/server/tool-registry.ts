@@ -92,7 +92,12 @@ function loggedHandler<A>(
       // Inject freshness metadata into the response if result is an object.
       if (db && result && typeof result === 'object' && !Array.isArray(result)) {
         try {
-          (result as Record<string, unknown>).freshness = getFreshness(db);
+          const input = args && typeof args === 'object' ? args as Record<string, unknown> : {};
+          const branch = toolName === 'lore_diff' ? input.new_branch : input.branch;
+          (result as Record<string, unknown>).freshness = getFreshness(
+            db,
+            typeof branch === 'string' ? branch : undefined,
+          );
         } catch {
           // Freshness unavailable — skip silently.
         }
