@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
@@ -49,7 +49,7 @@ describe('LSP enrichment facts', () => {
   let coordinator: LspEnrichmentCoordinator;
 
   beforeEach(() => {
-    tmpDir = mkdtempSync(join(tmpdir(), 'lore-enrich-'));
+    tmpDir = realpathSync(mkdtempSync(join(tmpdir(), 'lore-enrich-')));
     db = openDb(':memory:');
     db.prepare(
       "INSERT INTO baseline_generations (branch, generation) VALUES ('main', 1)",

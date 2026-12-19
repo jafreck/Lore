@@ -78,10 +78,13 @@ export function getPipelineSourceReader(context: PipelineSourceContext): RunSour
   let reader = pipelineReaders.get(context.run);
   if (!reader) {
     const cache = context.sourceCache instanceof ByteBudgetLRU ? context.sourceCache : new ByteBudgetLRU();
-    if (cache !== context.sourceCache) for (const [path, source] of context.sourceCache) cache.set(path, source);
+    if (cache !== context.sourceCache) {
+      for (const [path, source] of context.sourceCache) cache.set(path, source);
+      context.sourceCache.clear();
+      context.sourceCache = cache;
+    }
     reader = new RunSourceReader(context.walkerConfig.rootDir, { branch: context.run.branch, cache });
     pipelineReaders.set(context.run, reader);
-    if (cache !== context.sourceCache) context.sourceCache = cache;
   }
   return reader;
 }
