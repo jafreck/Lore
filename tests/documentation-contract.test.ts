@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, expectTypeOf, it } from 'vitest';
@@ -285,7 +286,7 @@ describe('documentation contracts', () => {
     expect(executionTrust).toContain('indexing contracts, not');
   });
 
-  it('publishes working runtime and declaration targets for package consumers', async () => {
+  it('publishes working runtime and declaration targets for package consumers', () => {
     const exports = packageJson.exports as Record<string, { types: string; default: string }>;
     for (const entry of ['.', './queries', './indexing', './mcp', './db/read-only']) {
       expect(exports[entry]?.types).toMatch(/^\.\/dist\/.+\.d\.ts$/u);
@@ -293,18 +294,25 @@ describe('documentation contracts', () => {
       expect(existsSync(resolve(rootDir, exports[entry]!.types))).toBe(true);
       expect(existsSync(resolve(rootDir, exports[entry]!.default))).toBe(true);
     }
-    const root = await import('@jafreck/lore');
-    const queries = await import('@jafreck/lore/queries');
-    const mcp = await import('@jafreck/lore/mcp');
-    const database = await import('@jafreck/lore/db/read-only');
-    await import('@jafreck/lore/indexing');
-    expect(Reflect.get(root, 'createLore')).toBeTypeOf('function');
-    expect(Reflect.get(root, 'openReadIndex')).toBeTypeOf('function');
-    expect(Reflect.get(queries, 'openReadIndex')).toBe(Reflect.get(root, 'openReadIndex'));
-    expect(Reflect.get(mcp, 'createLoreMcpServer')).toBeTypeOf('function');
-    expect(Reflect.get(mcp, 'LoreHttpServer')).toBeTypeOf('function');
-    expect(Reflect.get(database, 'openReadOnly')).toBeTypeOf('function');
-    expect(Reflect.get(database, 'getFreshness')).toBeTypeOf('function');
+    const env = { ...process.env };
+    delete env.NODE_V8_COVERAGE;
+    const output = execFileSync(process.execPath, ['--input-type=module', '-e', `
+      import assert from 'node:assert/strict';
+      const root = await import('@jafreck/lore');
+      const queries = await import('@jafreck/lore/queries');
+      const mcp = await import('@jafreck/lore/mcp');
+      const database = await import('@jafreck/lore/db/read-only');
+      await import('@jafreck/lore/indexing');
+      assert.equal(typeof root.createLore, 'function');
+      assert.equal(typeof root.openReadIndex, 'function');
+      assert.equal(queries.openReadIndex, root.openReadIndex);
+      assert.equal(typeof mcp.createLoreMcpServer, 'function');
+      assert.equal(typeof mcp.LoreHttpServer, 'function');
+      assert.equal(typeof database.openReadOnly, 'function');
+      assert.equal(typeof database.getFreshness, 'function');
+      console.log('ok');
+    `], { cwd: rootDir, env, encoding: 'utf8', timeout: 15_000 });
+    expect(output.trim()).toBe('ok');
     expectTypeOf<PackageLore>().toHaveProperty('index');
     expectTypeOf<PackageReadIndex>().toHaveProperty('health');
     expectTypeOf<PackageIndexStage>().toHaveProperty('execute');
