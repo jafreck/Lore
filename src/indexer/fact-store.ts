@@ -228,9 +228,16 @@ export class SqliteFactStore implements FactStore {
   }
 
   apply(batch: FactBatch): void {
+    this.applyBatch(batch, batch.files?.length === 1 ? batch.files[0]!.file : undefined);
+  }
+
+  applyWithFallback(batch: FactBatch, fallback?: FileKey): void {
+    this.applyBatch(batch, fallback);
+  }
+
+  private applyBatch(batch: FactBatch, fallbackFile?: FileKey): void {
     this.validateBatchBranches(batch);
     for (const file of batch.files ?? []) this.writeSource(file);
-    const fallbackFile = batch.files?.length === 1 ? batch.files[0]!.file : undefined;
     const declarations = new Map<string, SymbolDeclaration>();
     for (const symbol of batch.symbols ?? []) declarations.set(symbolToken(symbol.key), symbol);
     const visiting = new Set<string>();
@@ -939,24 +946,26 @@ export function applyFactBatch(db: Database.Database, store: FactStore, batch: F
   const dispatch = edges.filter(edge => edge.kind === 'dispatch');
   const total = files.length + symbols.length + edges.length + imports.length + enrichments.length;
   const apply = (part: FactBatch): void => {
-    if (db.inTransaction) store.apply(part);
-    else db.transaction(() => store.apply(part))();
+    const write = (): void => {
+      if (store instanceof SqliteFactStore) store.applyWithFallback(part, files.length === 1 ? files[0]!.file : undefined);
+      else store.apply(part);
+    };
+    if (db.inTransaction) write();
+    else db.transaction(write)();
   };
   if (total <= 200) {
     if (total > 0) apply({ ...batch, ...(batch.edges && { edges: [...ordinaryEdges, ...dispatch] }) });
     return;
   }
-  const fallback = files.length === 1 ? files[0]!.file : undefined;
-  const normalized = fallback ? symbols.map(symbol => symbol.key.kind === 'provider' && !symbol.key.file
-    ? { ...symbol, key: { ...symbol.key, file: fallback } } : symbol) : symbols;
+  if (!(store instanceof SqliteFactStore)) { apply(batch); return; }
   if (files.length === 1) {
-    apply({ files, symbols: normalized.slice(0, 199) });
+    apply({ files, symbols: symbols.slice(0, 199) });
   } else {
     for (let offset = 0; offset < files.length; offset += 200) apply({ files: files.slice(offset, offset + 200) });
-    for (let offset = 0; offset < normalized.length; offset += 200) apply({ symbols: normalized.slice(offset, offset + 200) });
+    for (let offset = 0; offset < symbols.length; offset += 200) apply({ symbols: symbols.slice(offset, offset + 200) });
   }
   if (files.length === 1) {
-    for (let offset = 199; offset < normalized.length; offset += 200) apply({ symbols: normalized.slice(offset, offset + 200) });
+    for (let offset = 199; offset < symbols.length; offset += 200) apply({ symbols: symbols.slice(offset, offset + 200) });
   }
   for (let offset = 0; offset < ordinaryEdges.length; offset += 200) apply({ edges: ordinaryEdges.slice(offset, offset + 200) });
   for (let offset = 0; offset < dispatch.length; offset += 200) apply({ edges: dispatch.slice(offset, offset + 200) });

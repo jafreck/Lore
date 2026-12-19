@@ -89,6 +89,34 @@ describe('logical FactStore', () => {
     expect(db.prepare("SELECT COUNT(*) AS count FROM symbol_refs WHERE call_kind = 'virtual_dispatch'").get()).toEqual({ count: 205 });
   });
 
+  it('preserves unscoped provider identity across bounded batches and files', () => {
+    const a = key('a.ts');
+    const b = key('b.ts');
+    const caller = local(a, 'caller');
+    const global = provider(undefined, 'global');
+    const store = createFactStore(db, 'baseline', 1, { rootDir: dir, branch: 'main' });
+    const declarations = (file: FileKey, prefix: string) => Array.from({ length: 200 }, (_, index) => ({
+      key: local(file, `${prefix}${index}`, 'function', index + 1), name: `${prefix}${index}`, kind: 'function',
+      startLine: index + 1, endLine: index + 1,
+    }));
+    applyFactBatch(db, store, {
+      files: [{ file: a, language: 'typescript', source: 'a' }],
+      symbols: [{ key: caller, name: 'caller', kind: 'function', startLine: 0, endLine: 0 }, ...declarations(a, 'a'),
+        { key: global, name: 'global', kind: 'function', startLine: 0, endLine: 0 }],
+      edges: [{ kind: 'call', file: a, source: caller, target: { kind: 'symbol', key: global },
+        data: { targetName: 'global', line: 0, method: 'scip_definition' } }],
+    });
+    const id = store.symbolId(global);
+    applyFactBatch(db, store, {
+      files: [{ file: b, language: 'typescript', source: 'b' }],
+      symbols: [...declarations(b, 'b'), { key: global, name: 'global', kind: 'function', startLine: 0, endLine: 0 }],
+    });
+    expect(store.symbolId(global)).toBe(id);
+    expect(db.prepare("SELECT COUNT(*) AS count FROM symbols WHERE name = 'global'").get()).toEqual({ count: 1 });
+    expect(db.prepare('SELECT callee_id, resolution_method FROM symbol_refs').get())
+      .toEqual({ callee_id: id, resolution_method: 'scip_definition' });
+  });
+
   it('persists files, provider/local symbols, edges, imports, and enrichment without exposing numeric IDs', () => {
     const a = key('a.ts');
     const b = key('b.ts');
