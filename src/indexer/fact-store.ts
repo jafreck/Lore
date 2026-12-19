@@ -101,7 +101,7 @@ export class SqliteFactStore implements FactStore {
   private readonly pendingImports = new Map<string, Array<{ id: number; method: string }>>();
   private readonly pendingSymbolImports = new Map<string, SymbolImportPending[]>();
   private readonly pendingParents = new Map<string, ParentPending[]>();
-  private readonly pendingCalls = new Map<string, PendingCall[]>();
+  private readonly pendingCalls = new Map<string, Set<PendingCall>>();
   private readonly dispatch: DispatchFacts;
   private applying = 0;
   private flushing = false;
@@ -678,8 +678,8 @@ export class SqliteFactStore implements FactStore {
     const work = { edge, done: false };
     if (edge.source.kind === 'local') this.unresolvedLocalTokens.add(symbolToken(edge.source));
     for (const token of symbolDependencyTokens(edge.source)) {
-      const queue = this.pendingCalls.get(token) ?? [];
-      queue.push(work);
+      const queue = this.pendingCalls.get(token) ?? new Set<PendingCall>();
+      queue.add(work);
       this.pendingCalls.set(token, queue);
     }
   }
@@ -708,10 +708,8 @@ export class SqliteFactStore implements FactStore {
         if (work.edge.source.kind === 'local') this.unresolvedLocalTokens.delete(symbolToken(work.edge.source));
         for (const dependency of symbolDependencyTokens(work.edge.source)) {
           const queue = this.pendingCalls.get(dependency);
-          if (!queue) continue;
-          const remaining = queue.filter((item) => item !== work);
-          if (remaining.length > 0) this.pendingCalls.set(dependency, remaining);
-          else this.pendingCalls.delete(dependency);
+          queue?.delete(work);
+          if (queue?.size === 0) this.pendingCalls.delete(dependency);
         }
         this.writeCall(work.edge, source);
       }

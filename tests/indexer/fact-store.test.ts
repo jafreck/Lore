@@ -338,6 +338,51 @@ describe('logical FactStore', () => {
       .toEqual({ callee_id: store.symbolId(provider(file, 'concrete')) });
   });
 
+  it('drains large same-source call queues with constant work per call and no duplicate dependency visits', () => {
+    const file = key('a.ts');
+    const parent = local(file, 'Parent', 'class');
+    const child = local(file, 'child', 'method', 1, 0, parent);
+    const other = local(file, 'other', 'method', 2, 0, parent);
+    const store = createFactStore(db, 'baseline', 1, { rootDir: dir, branch: 'main' });
+    store.apply({
+      files: [{ file, language: 'typescript', source: 'a' }],
+      edges: [
+        ...Array.from({ length: 4_000 }, (_, line) => ({
+          kind: 'call' as const, file, source: child, target: { kind: 'external' as const, name: 'external' },
+          data: { targetName: 'external', line },
+        })),
+        { kind: 'call', file, source: other, target: { kind: 'external', name: 'external' },
+          data: { targetName: 'external', line: 4_000 } },
+      ],
+    });
+    const queue = (store as unknown as { pendingCalls: Map<string, Set<unknown>> }).pendingCalls;
+    let visits = 0;
+    const queueEntries = [...queue.entries()];
+    for (const [token, work] of queueEntries) {
+      if (!(work instanceof Set)) continue;
+      const iterator = work[Symbol.iterator].bind(work);
+      vi.spyOn(work, Symbol.iterator).mockImplementation(function* (): Generator<unknown, undefined, unknown> {
+        for (const item of iterator()) { visits++; yield item; }
+        return undefined;
+      });
+      expect(token).toEqual(expect.any(String));
+    }
+    const filters = vi.spyOn(Array.prototype, 'filter');
+    try {
+      store.apply({ symbols: [
+        { key: parent, name: 'Parent', kind: 'class', startLine: 0, endLine: 4 },
+        { key: child, name: 'child', kind: 'method', startLine: 1, endLine: 1 },
+      ] });
+      expect(visits).toBe(4_001);
+      expect(filters.mock.calls.length).toBeLessThan(20);
+    } finally { filters.mockRestore(); }
+    expect(db.prepare('SELECT COUNT(*) AS count FROM symbol_refs').get()).toEqual({ count: 4_000 });
+    expect([...queue.values()].reduce((count, work) => count + work.size, 0)).toBe(2);
+    store.apply({ symbols: [{ key: other, name: 'other', kind: 'method', startLine: 2, endLine: 2 }] });
+    expect(db.prepare('SELECT COUNT(*) AS count FROM symbol_refs').get()).toEqual({ count: 4_001 });
+    expect(queue.size).toBe(0);
+  });
+
   it('keeps ready dispatch mappings active for calls in later batches', () => {
     const file = key('a.ts');
     const caller = local(file, 'caller');
