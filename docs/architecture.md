@@ -231,6 +231,8 @@ is explicit and retryable. On overlays without an embedding provider, old
 vectors remain inert and effective-symbol joins hide them. `WriteResolutionService`
 (`src/resolution/call-graph.ts`) owns write-side symbol and import resolution;
 read-side graph traversal and queries remain separate.
+Promotion and failed-generation cleanup delegate derived row deletion to the
+service inside their fenced, 200-file transactions.
 
 The LSP extraction and enrichment stages use `lsp.supplementation.enabled`
 (default `true`) for baseline fallback/repair only. Disabling it leaves live

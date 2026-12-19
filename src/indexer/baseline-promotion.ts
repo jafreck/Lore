@@ -20,6 +20,7 @@ import {
   setLoreMeta,
   LORE_META_GENERATION,
 } from '../db/meta.js';
+import { createDerivedIndexService, sqliteSymbolKey } from './derived-indexes.js';
 
 export interface BaselinePromotionOptions {
   /** The new generation that was just written by the baseline rebuild. */
@@ -103,7 +104,7 @@ export function cleanupSupersededBaselineRows(
     db.transaction(() => {
       if (writerGeneration !== undefined) assertWriterGeneration(db, writerGeneration);
       assertPromotedGeneration(db, branch, promotedGeneration);
-      deleteDerivedSymbolRows(db, symbolIds);
+      cleanupDerivedSymbols(db, branch, promotedGeneration, symbolIds);
       db.prepare(`DELETE FROM files WHERE id IN (${placeholders})`).run(...fileIds);
     }).immediate();
   }
@@ -142,7 +143,7 @@ export function cleanupFailedBaselineGeneration(
     db.transaction(() => {
       if (writerGeneration !== undefined) assertWriterGeneration(db, writerGeneration);
       assertGenerationNotPromoted(db, branch, generation);
-      deleteDerivedSymbolRows(db, symbolIds);
+      cleanupDerivedSymbols(db, branch, generation, symbolIds);
       db.prepare(`DELETE FROM files WHERE id IN (${placeholders})`).run(...batch);
     }).immediate();
   }
@@ -184,25 +185,17 @@ function assertPromotedGeneration(
   }
 }
 
-function deleteDerivedSymbolRows(db: Database.Database, symbolIds: readonly number[]): void {
+function cleanupDerivedSymbols(
+  db: Database.Database,
+  branch: string,
+  generation: number,
+  symbolIds: readonly number[],
+): void {
+  // An empty file batch must not trigger generation-wide derived cleanup.
   if (symbolIds.length === 0) return;
-  const placeholders = symbolIds.map(() => '?').join(', ');
-  for (const table of [
-    'symbols_fts',
-    'symbol_embeddings',
-    'symbol_embeddings_hashes',
-  ]) {
-    const exists = db.prepare(
-      "SELECT 1 AS present FROM sqlite_master WHERE type = 'table' AND name = ?",
-    ).get(table) as { present: number } | undefined;
-    if (exists) {
-      try {
-        db.prepare(`DELETE FROM ${table} WHERE rowid IN (${placeholders})`).run(...symbolIds);
-      } catch {
-        // A connection that did not configure embeddings may not have loaded
-        // sqlite-vec. Orphan vectors are inert because searches join through
-        // effective_symbols; relational generation cleanup must still finish.
-      }
-    }
-  }
+  createDerivedIndexService(db, { transaction: (work) => work() }).cleanup({
+    branch,
+    generation,
+    staleSymbols: symbolIds.map(sqliteSymbolKey),
+  });
 }

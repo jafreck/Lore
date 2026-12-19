@@ -26,6 +26,8 @@ import {
   type DerivedStoreOptions,
 } from './derived-indexes/types.js';
 
+export { sqliteSymbolKey };
+
 export type DerivedIndexName = 'reverse-deps' | 'metrics' | 'embedding' | 'fts-refresh';
 
 export interface SqlDerivedIndexOptions extends Omit<DerivedStoreOptions, 'db' | 'metadata'> {
