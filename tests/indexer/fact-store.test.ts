@@ -426,6 +426,8 @@ describe('logical FactStore', () => {
     const caller = local(file, 'caller');
     const iface = local(file, 'iface', 'method', 1);
     const concrete = local(file, 'concrete', 'method', 2);
+    const dispatch = { kind: 'dispatch' as const, interfaceMethod: iface, concreteMethod: concrete,
+      data: { concreteName: 'concrete', concreteDefUri: null, concreteDefPath: null, concreteDefLine: null, concreteDefChar: null } };
     const store = createFactStore(db, 'baseline', 1, { rootDir: dir, branch: 'main' });
     store.apply({
       files: [{ file, language: 'typescript', source: 'a' }],
@@ -434,12 +436,14 @@ describe('logical FactStore', () => {
         { key: iface, name: 'iface', kind: 'method', startLine: 1, endLine: 1 },
         { key: concrete, name: 'concrete', kind: 'method', startLine: 2, endLine: 2 },
       ],
-      edges: [{ kind: 'dispatch', interfaceMethod: iface, concreteMethod: concrete,
-        data: { concreteName: 'concrete', concreteDefUri: null, concreteDefPath: null, concreteDefLine: null, concreteDefChar: null } }],
+      edges: [dispatch, dispatch],
     });
     for (const line of [10, 20]) {
-      store.apply({ edges: [{ kind: 'call', file, source: caller, target: { kind: 'symbol', key: iface },
-        data: { targetName: 'iface', line, method: 'scip_definition' } }] });
+      store.apply({ edges: [
+        ...(line === 20 ? [dispatch] : []),
+        { kind: 'call', file, source: caller, target: { kind: 'symbol', key: iface },
+          data: { targetName: 'iface', line, method: 'scip_definition' } },
+      ] });
     }
     expect(db.prepare("SELECT call_line FROM symbol_refs WHERE call_kind = 'virtual_dispatch' ORDER BY call_line").all())
       .toEqual([{ call_line: 10 }, { call_line: 20 }]);
