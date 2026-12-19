@@ -105,14 +105,17 @@ describe('FileDiscoveryStage', () => {
     it('shares the stage cache and discovers compilation data only once', async () => {
       const file = path.join(tmpDir, 'main.ts');
       fs.writeFileSync(file, 'source');
-      const ctx = makeContext({ sourceCache: new Map() });
+      const original = new Map([[file, 'source']]);
+      const ctx = makeContext({ sourceCache: original });
       const discovery = vi.spyOn(await import('../../src/scip/compdb.js'), 'discoverCompilationDatabase');
       try {
         await new FileDiscoveryStage().execute(ctx, 'build');
         expect(discovery).toHaveBeenCalledTimes(1);
         expect(ctx.sourceCache).toBeInstanceOf(ByteBudgetLRU);
+        expect(original.size).toBe(0);
         expect(getPipelineSourceReader(ctx).get(fileKey('main', repoPath(tmpDir, 'main.ts')))?.source).toBe('source');
         ctx.sourceCache.clear();
+        expect(original.size).toBe(0);
         expect(getPipelineSourceReader(ctx).currentBytesUsed).toBe(0);
       } finally { discovery.mockRestore(); }
     });
