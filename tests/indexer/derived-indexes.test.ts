@@ -270,6 +270,78 @@ describe('DerivedIndexService', () => {
     expect(vectorIds()).toEqual([other]);
   });
 
+  it.each([false, true])('keeps numeric invalidation exact while preserving hidden candidate indexes (logical key: %s)', async (logicalKey) => {
+    const activeA = file('/repo/a.ts');
+    const activeB = file('/repo/b.ts');
+    const active = symbol(activeA, 'same');
+    const sibling = symbol(activeA, 'sibling');
+    const activeTarget = symbol(activeB, 'target');
+    importFile(activeA, activeB);
+    ref(activeA, active, activeTarget);
+
+    const candidateA = file('/repo/a.ts', { generation: 2 });
+    const candidateB = file('/repo/b.ts', { generation: 2 });
+    const candidate = symbol(candidateA, 'same', { generation: 2 });
+    const candidateSibling = symbol(candidateA, 'candidateSibling', { generation: 2 });
+    const candidateTarget = symbol(candidateB, 'target', { generation: 2 });
+    importFile(candidateA, candidateB, 2);
+    ref(candidateA, candidate, candidateTarget, 2);
+
+    const service = createDerivedIndexService(db, { rootDir: '/repo', embedder: embedder() });
+    await service.rebuild(baseline());
+    await service.rebuild(baseline('main', 2));
+    expect(reverse()).toEqual([
+      { file_id: activeB, dependent_id: activeA, dep_kind: 'import' },
+      { file_id: activeB, dependent_id: activeA, dep_kind: 'ref' },
+      { file_id: candidateB, dependent_id: candidateA, dep_kind: 'import' },
+      { file_id: candidateB, dependent_id: candidateA, dep_kind: 'ref' },
+    ]);
+    db.prepare('DELETE FROM file_imports WHERE file_id = ?').run(activeA);
+    db.prepare('DELETE FROM symbol_refs WHERE file_id = ?').run(activeA);
+
+    const stale: SymbolKey[] = [sqliteSymbolKey(active)];
+    if (logicalKey) stale.push(local('a.ts', 'same'));
+    await service.applyOverlay(overlay({ stale }));
+
+    expect(fts().map((row) => row.rowid)).toEqual([sibling, activeTarget, candidate, candidateSibling, candidateTarget]);
+    expect(metrics().map((row) => row.symbol_id)).toEqual([sibling, activeTarget, candidate, candidateSibling, candidateTarget]);
+    expect(vectorIds()).toEqual([sibling, activeTarget, candidate, candidateSibling, candidateTarget]);
+    expect(derivedIds(db, 'symbol_embeddings_hashes')).toEqual([sibling, activeTarget, candidate, candidateSibling, candidateTarget]);
+    expect(reverse()).toEqual([
+      { file_id: candidateB, dependent_id: candidateA, dep_kind: 'import' },
+      { file_id: candidateB, dependent_id: candidateA, dep_kind: 'ref' },
+    ]);
+  });
+
+  it('expands explicit file mutations only through the promoted generation', async () => {
+    const activeA = file('/repo/a.ts');
+    const activeB = file('/repo/b.ts');
+    const active = symbol(activeA, 'active');
+    const activeTarget = symbol(activeB, 'target');
+    importFile(activeA, activeB);
+    ref(activeA, active, activeTarget);
+    const candidateA = file('/repo/a.ts', { generation: 2 });
+    const candidateB = file('/repo/b.ts', { generation: 2 });
+    const candidate = symbol(candidateA, 'candidate', { generation: 2 });
+    const candidateTarget = symbol(candidateB, 'target', { generation: 2 });
+    importFile(candidateA, candidateB, 2);
+    ref(candidateA, candidate, candidateTarget, 2);
+    const service = createDerivedIndexService(db, { rootDir: '/repo', embedder: embedder() });
+    await service.rebuild(baseline());
+    await service.rebuild(baseline('main', 2));
+    db.prepare("INSERT INTO dirty_files (path, branch, overlay_gen) VALUES ('/repo/a.ts', 'main', 0)").run();
+
+    await service.applyOverlay(overlay({ changed: ['/repo/a.ts'] }));
+
+    expect(fts().map((row) => row.rowid)).toEqual([activeTarget, candidate, candidateTarget]);
+    expect(metrics().map((row) => row.symbol_id)).toEqual([activeTarget, candidate, candidateTarget]);
+    expect(vectorIds()).toEqual([activeTarget, candidate, candidateTarget]);
+    expect(reverse()).toEqual([
+      { file_id: candidateB, dependent_id: candidateA, dep_kind: 'import' },
+      { file_id: candidateB, dependent_id: candidateA, dep_kind: 'ref' },
+    ]);
+  });
+
   it('does not clean a sole effective local-key match from an overlay generation', async () => {
     const a = file('/repo/a.ts', { layer: 'overlay', generation: 0 });
     const live = symbol(a, 'live', { layer: 'overlay', generation: 0 });
