@@ -3,16 +3,24 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createWorkspaceService } from '../../src/services/workspace.js';
 
-const { ensure } = vi.hoisted(() => ({ ensure: vi.fn() }));
-vi.mock('../../src/scip/compdb.js', async (importOriginal) => ({
-  ...await importOriginal<typeof import('../../src/scip/compdb.js')>(),
-  ensureCompilationDatabase: ensure,
-}));
+const { discover, ensure } = vi.hoisted(() => ({ discover: vi.fn(), ensure: vi.fn() }));
+vi.mock('../../src/scip/compdb.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../../src/scip/compdb.js')>();
+  return {
+    ...actual,
+    discoverCompilationDatabase: (...args: Parameters<typeof actual.discoverCompilationDatabase>) => {
+      discover(...args);
+      return actual.discoverCompilationDatabase(...args);
+    },
+    ensureCompilationDatabase: ensure,
+  };
+});
 
 let dir: string;
 
 beforeEach(() => {
   dir = realpathSync(mkdtempSync(join(process.cwd(), '.test-work-workspace-')));
+  discover.mockReset();
   ensure.mockReset();
   ensure.mockResolvedValue({ database: null, candidateDiagnostics: [] });
 });
@@ -91,5 +99,48 @@ describe('WorkspaceService', () => {
     await expect(granted.compilationDatabase(undefined, { signal: aborted })).rejects.toThrow('stopped');
     const denied = createWorkspaceService({ rootDir: root });
     await expect(denied.compilationDatabase(undefined, { ensure: true })).rejects.toThrow('explicit host build grant');
+  });
+
+  it('validates explicit units before compilation discovery and permits root fallbacks', async () => {
+    const root = join(dir, 'repo');
+    const unit = join(root, 'libs', 'core');
+    mkdirSync(unit, { recursive: true });
+    writeFileSync(join(unit, 'CMakeLists.txt'), 'project(core C)');
+    writeFileSync(join(unit, 'main.c'), 'int main(void) { return 0; }');
+    const workspace = createWorkspaceService({ rootDir: root }, { allowBuildExecution: true });
+    expect((await workspace.compilationDatabase('c-family:libs/core')).database).toBeNull();
+    expect(discover).toHaveBeenCalledOnce();
+    expect(discover.mock.calls[0]?.[0]).toBe(unit);
+    discover.mockClear();
+    await expect(workspace.compilationDatabase('c-family:missing', { ensure: true })).rejects.toThrow('Unknown project unit');
+    expect(discover).not.toHaveBeenCalled();
+    expect(ensure).not.toHaveBeenCalled();
+    await expect(workspace.compilationDatabase('c-family:../outside', { ensure: true })).rejects.toThrow('escapes repository root');
+    expect(discover).not.toHaveBeenCalled();
+    expect(ensure).not.toHaveBeenCalled();
+
+    const empty = join(dir, 'empty');
+    mkdirSync(empty);
+    const fallback = createWorkspaceService({ rootDir: empty });
+    for (const selector of [undefined, '.', 'c-family:.', 'c-family']) {
+      expect((await fallback.compilationDatabase(selector)).database).toBeNull();
+    }
+    expect(discover.mock.calls.map((call) => call[0])).toEqual([empty, empty, empty, empty]);
+  });
+
+  it('rejects ambiguous raw unit paths and resolves in-root symlink selectors canonically', async () => {
+    const root = join(dir, 'repo');
+    const unit = join(root, 'libs', 'core');
+    mkdirSync(unit, { recursive: true });
+    writeFileSync(join(unit, 'CMakeLists.txt'), 'project(core C)');
+    writeFileSync(join(unit, 'go.mod'), 'module example.com/core');
+    writeFileSync(join(unit, 'main.c'), 'int main(void) { return 0; }');
+    writeFileSync(join(unit, 'main.go'), 'package main');
+    symlinkSync(unit, join(root, 'alias'), 'dir');
+    const workspace = createWorkspaceService({ rootDir: root });
+    await expect(workspace.compilationDatabase('libs/core')).rejects.toThrow('Ambiguous project unit');
+    expect(discover).not.toHaveBeenCalled();
+    await workspace.compilationDatabase('c-family:alias');
+    expect(discover.mock.calls[0]?.[0]).toBe(unit);
   });
 });

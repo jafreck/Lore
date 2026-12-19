@@ -18,7 +18,10 @@ export function legacyFactStore(context: PipelineContext, writerFactory?: () => 
     if (context.stagePorts?.facts) return getPipelineFactStore(context);
     let store = legacyStores.get(context.run);
     if (!store) {
-      store = new SqliteFactStore(context.db, context.run.kind, context.run.generation, {
+      const promoted = context.run.kind === 'baseline' && context.run.generation === 0
+        ? context.db.prepare('SELECT generation FROM baseline_generations WHERE branch = ?').get(context.run.branch) as { generation: number } | undefined
+        : undefined;
+      store = new SqliteFactStore(context.db, context.run.kind, promoted?.generation ?? context.run.generation, {
         rootDir: context.walkerConfig.rootDir, branch: context.run.branch, legacyPaths: true, requeueTargets: true,
         unitRowIds: context.run.scope.unitRowIds,
         ...(context.run.kind === 'overlay' && {

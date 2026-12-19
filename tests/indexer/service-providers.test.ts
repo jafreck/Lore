@@ -68,3 +68,14 @@ it('preserves core order when a custom plan replaces every default stage', async
     await lore.close();
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+it('rejects duplicate core overrides in a partial custom plan', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'lore-service-duplicate-plan-'));
+  try {
+    const stage = (name: string): IndexStage => ({ name, execute: async () => {} });
+    const lore = createLore({ dbPath: join(root, 'index.db'), workspace: { rootDir: root, branch: 'main' },
+      indexing: { scip: false, lsp: false, validation: false, plan: { entries: [stage('file-discovery'), stage('file-discovery')] } } });
+    await expect(lore.index.build()).rejects.toThrow('Duplicate pipeline stage: file-discovery');
+    await lore.close();
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

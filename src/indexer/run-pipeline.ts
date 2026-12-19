@@ -378,6 +378,11 @@ function createIndexPipeline(plan?: IndexPlan): IndexPipeline {
   if (!plan) return new IndexPipeline(stages);
   const core = new Set(stages.flatMap(stage => Array.isArray(stage) ? stage.map(item => item.name) : [stage.name]));
   const supplied = plan.entries.flatMap(entry => Array.isArray(entry) ? entry : [entry]);
+  const names = new Set<string>();
+  for (const stage of supplied) {
+    if (names.has(stage.name)) throw new Error(`Duplicate pipeline stage: ${stage.name}`);
+    names.add(stage.name);
+  }
   const replacements = new Map(supplied.filter(stage => core.has(stage.name)).map(stage => [stage.name, stage]));
   const single = (entry: IndexStage | readonly IndexStage[]): entry is IndexStage => 'name' in entry;
   const typed = (stage: IndexStage): IndexStage & { stageApi: 'typed' } => ({

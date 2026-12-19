@@ -67,6 +67,28 @@ describe('logical FactStore', () => {
     expect(db.prepare('SELECT COUNT(*) AS count FROM symbols').get()).toEqual({ count: 201 });
   });
 
+  it('materializes dispatch after all ordinary edge chunks', () => {
+    const a = key('a.ts');
+    const caller = local(a, 'caller');
+    const iface = local(a, 'iface', 'method', 1);
+    const concrete = local(a, 'concrete', 'method', 2);
+    const store = createFactStore(db, 'baseline', 1, { rootDir: dir, branch: 'main' });
+    store.apply({ files: [{ file: a, language: 'typescript', source: 'a' }], symbols: [
+      { key: caller, name: 'caller', kind: 'function', startLine: 0, endLine: 0 },
+      { key: iface, name: 'iface', kind: 'method', startLine: 1, endLine: 1 },
+      { key: concrete, name: 'concrete', kind: 'method', startLine: 2, endLine: 2 },
+    ] });
+    const calls = Array.from({ length: 205 }, (_, index) => ({
+      kind: 'call' as const, file: a, source: caller, target: { kind: 'symbol' as const, key: iface },
+      data: { targetName: 'iface', line: index, method: 'scip_definition' as const },
+    }));
+    applyFactBatch(db, store, { edges: [{
+      kind: 'dispatch', interfaceMethod: iface, concreteMethod: concrete,
+      data: { concreteName: 'concrete', concreteDefUri: null, concreteDefPath: null, concreteDefLine: null, concreteDefChar: null },
+    }, ...calls] });
+    expect(db.prepare("SELECT COUNT(*) AS count FROM symbol_refs WHERE call_kind = 'virtual_dispatch'").get()).toEqual({ count: 205 });
+  });
+
   it('persists files, provider/local symbols, edges, imports, and enrichment without exposing numeric IDs', () => {
     const a = key('a.ts');
     const b = key('b.ts');
@@ -156,6 +178,181 @@ describe('logical FactStore', () => {
     expect(store.symbolId(provider(file, 'caller'))).toEqual(expect.any(Number));
     expect(db.prepare('SELECT callee_id, resolution_method FROM symbol_refs').get()).toEqual({ callee_id: null, resolution_method: 'external_definition' });
     expect(db.prepare('SELECT resolved_id, resolution_method FROM file_imports').get()).toEqual({ resolved_id: null, resolution_method: 'external_definition' });
+  });
+
+  it('uses effective baseline symbols only for lookup, never for overlay writes', () => {
+    const file = key('a.ts');
+    const symbol = local(file, 'same', 'function', 2, 4);
+    const baseline = createFactStore(db, 'baseline', 1, { rootDir: dir, branch: 'main' });
+    baseline.apply({
+      files: [{ file, language: 'typescript', source: 'old' }],
+      symbols: [{ key: symbol, name: 'same', kind: 'function', startLine: 2, startCharacter: 4, endLine: 2,
+        endCharacter: 8, signature: 'baseline', resolvedTypeSignature: 'baseline' }],
+    });
+    db.prepare("INSERT INTO baseline_generations (branch, generation) VALUES ('main', 1)").run();
+    const baselineFile = baseline.fileId(file)!;
+    const baselineSymbol = baseline.symbolId(symbol)!;
+    const overlay = createFactStore(db, 'overlay', 0, { rootDir: dir, branch: 'main' });
+    expect(overlay.symbolId(symbol)).toBe(baselineSymbol);
+    new IndexWriter(db, 'overlay', 0).file({ path: join(dir, 'a.ts'), branch: 'main', language: 'typescript', source: 'manual' });
+    expect(overlay.symbolId(symbol)).toBe(baselineSymbol);
+    overlay.apply({ enrichments: [{ key: symbol, data: { resolvedTypeSignature: 'overlay', definition: { path: file.path } } }] });
+    overlay.reconcileSymbolSpan(baselineSymbol, { startLine: 2, startCharacter: 4, endLine: 9, endCharacter: 10 });
+    expect(() => overlay.numericSymbol(baselineFile, { name: 'wrong', kind: 'function', startLine: 0, endLine: 0 }))
+      .toThrow('current layer/generation');
+    expect(db.prepare('SELECT start_line, end_line, resolved_type_signature, definition_path FROM symbols WHERE id = ?').get(baselineSymbol))
+      .toEqual({ start_line: 2, end_line: 2, resolved_type_signature: 'baseline', definition_path: null });
+
+    overlay.apply({ files: [{ file, language: 'typescript', source: 'new' }],
+      symbols: [{ key: symbol, name: 'same', kind: 'function', startLine: 2, startCharacter: 4, endLine: 6,
+        endCharacter: 10, signature: 'overlay' }] });
+    const overlaySymbol = overlay.symbolId(symbol)!;
+    expect(overlaySymbol).not.toBe(baselineSymbol);
+    expect(db.prepare('SELECT layer, generation, end_line, resolved_type_signature FROM symbols WHERE id = ?').get(overlaySymbol))
+      .toEqual({ layer: 'overlay', generation: 0, end_line: 6, resolved_type_signature: 'overlay' });
+    expect(db.prepare('SELECT end_line, resolved_type_signature FROM symbols WHERE id = ?').get(baselineSymbol))
+      .toEqual({ end_line: 2, resolved_type_signature: 'baseline' });
+  });
+
+  it('defaults logical selection coordinates without replacing explicit nulls', () => {
+    const file = key('a.ts');
+    const implicit = local(file, 'implicit', 'function', 7, 9);
+    const explicit = local(file, 'explicit', 'function', 8, 10);
+    const store = createFactStore(db, 'baseline', 1, { rootDir: dir, branch: 'main' });
+    store.apply({
+      files: [{ file, language: 'typescript', source: 'a' }],
+      symbols: [
+        { key: implicit, name: 'implicit', kind: 'function', startLine: 7, endLine: 7 },
+        { key: explicit, name: 'explicit', kind: 'function', startLine: 8, endLine: 8, selectionLine: null, selectionCharacter: null },
+      ],
+    });
+    expect(db.prepare('SELECT selection_line, selection_character FROM symbols WHERE name = ?').get('implicit'))
+      .toEqual({ selection_line: 7, selection_character: 9 });
+    expect(db.prepare('SELECT selection_line, selection_character FROM symbols WHERE name = ?').get('explicit'))
+      .toEqual({ selection_line: null, selection_character: null });
+  });
+
+  it('retracts unscoped provider targets and parents when a second candidate makes them ambiguous', () => {
+    const a = key('a.ts');
+    const b = key('b.ts');
+    const callerFile = key('caller.ts');
+    const caller = local(callerFile, 'caller');
+    const child = local(callerFile, 'child', 'method', 1, 0);
+    const global = provider(undefined, 'duplicate');
+    const store = createFactStore(db, 'baseline', 1, { rootDir: dir, branch: 'main' });
+    store.apply({
+      files: [{ file: a, language: 'typescript', source: 'a' }, { file: b, language: 'typescript', source: 'b' },
+        { file: callerFile, language: 'typescript', source: 'caller' }],
+      symbols: [
+        { key: caller, name: 'caller', kind: 'function', startLine: 0, endLine: 0 },
+        { key: child, name: 'child', kind: 'method', startLine: 1, endLine: 1, parent: global },
+      ],
+      edges: [{ kind: 'call', file: callerFile, source: caller, target: { kind: 'symbol', key: global },
+        data: { targetName: 'duplicate', line: 0, method: 'scip_definition' } }],
+    });
+    store.apply({ symbols: [{ key: provider(a, 'duplicate'), name: 'first', kind: 'function', startLine: 0, endLine: 0 }] });
+    const first = store.symbolId(provider(a, 'duplicate'))!;
+    expect(db.prepare('SELECT callee_id FROM symbol_refs').get()).toEqual({ callee_id: first });
+    expect(db.prepare('SELECT parent_symbol_id FROM symbols WHERE name = ?').get('child')).toEqual({ parent_symbol_id: first });
+    store.apply({ symbols: [{ key: provider(b, 'duplicate'), name: 'second', kind: 'function', startLine: 0, endLine: 0 }] });
+    expect(store.symbolId(global)).toBeUndefined();
+    expect(db.prepare('SELECT callee_id, resolution_method FROM symbol_refs').get()).toEqual({ callee_id: null, resolution_method: 'unresolved' });
+    expect(db.prepare('SELECT parent_symbol_id FROM symbols WHERE name = ?').get('child')).toEqual({ parent_symbol_id: null });
+    expect(store.symbolId(provider(a, 'duplicate'))).toBe(first);
+    expect(store.symbolId(provider(b, 'duplicate'))).toEqual(expect.any(Number));
+  });
+
+  it('does not bind the first provider candidate when ambiguity is present in one batch', () => {
+    const a = key('a.ts');
+    const b = key('b.ts');
+    const caller = local(a, 'caller');
+    const child = local(a, 'child', 'method', 1, 0);
+    const global = provider(undefined, 'duplicate');
+    const store = createFactStore(db, 'baseline', 1, { rootDir: dir, branch: 'main' });
+    store.apply({
+      files: [{ file: a, language: 'typescript', source: 'a' }, { file: b, language: 'typescript', source: 'b' }],
+      symbols: [
+        { key: caller, name: 'caller', kind: 'function', startLine: 0, endLine: 0 },
+        { key: child, name: 'child', kind: 'method', startLine: 1, endLine: 1, parent: global },
+        { key: provider(a, 'duplicate'), name: 'first', kind: 'function', startLine: 2, endLine: 2 },
+        { key: provider(b, 'duplicate'), name: 'second', kind: 'function', startLine: 0, endLine: 0 },
+      ],
+      edges: [{ kind: 'call', file: a, source: caller, target: { kind: 'symbol', key: global },
+        data: { targetName: 'duplicate', line: 0, method: 'scip_definition' } }],
+    });
+    expect(store.symbolId(global)).toBeUndefined();
+    expect(db.prepare('SELECT callee_id, resolution_method FROM symbol_refs').get()).toEqual({ callee_id: null, resolution_method: 'unresolved' });
+    expect(db.prepare('SELECT parent_symbol_id FROM symbols WHERE name = ?').get('child')).toEqual({ parent_symbol_id: null });
+  });
+
+  it('queues unresolved provider import targets and revisits them when registrations become unique or ambiguous', () => {
+    const a = key('a.ts');
+    const b = key('b.ts');
+    const caller = key('caller.ts');
+    const store = createFactStore(db, 'baseline', 1, { rootDir: dir, branch: 'main' });
+    store.apply({
+      files: [{ file: a, language: 'typescript', source: 'a' }, { file: b, language: 'typescript', source: 'b' },
+        { file: caller, language: 'typescript', source: 'caller' }],
+      imports: [
+        { file: caller, raw: 'global', target: { kind: 'symbol', key: provider(undefined, 'duplicate') }, method: 'scip_definition' },
+        { file: caller, raw: 'scoped', target: { kind: 'symbol', key: provider(b, 'later') }, method: 'scip_definition' },
+      ],
+    });
+    expect(db.prepare('SELECT raw_import, resolved_id, resolution_method FROM file_imports ORDER BY id').all()).toEqual([
+      { raw_import: 'global', resolved_id: null, resolution_method: 'unresolved' },
+      { raw_import: 'scoped', resolved_id: null, resolution_method: 'unresolved' },
+    ]);
+    store.apply({ symbols: [{ key: provider(a, 'duplicate'), name: 'first', kind: 'function', startLine: 0, endLine: 0 }] });
+    expect(db.prepare("SELECT resolved_id, resolution_method FROM file_imports WHERE raw_import = 'global'").get())
+      .toEqual({ resolved_id: store.fileId(a), resolution_method: 'scip_definition' });
+    store.apply({ symbols: [{ key: provider(b, 'duplicate'), name: 'second', kind: 'function', startLine: 0, endLine: 0 },
+      { key: provider(b, 'later'), name: 'later', kind: 'function', startLine: 1, endLine: 1 }] });
+    expect(db.prepare("SELECT resolved_id, resolution_method FROM file_imports WHERE raw_import = 'global'").get())
+      .toEqual({ resolved_id: null, resolution_method: 'unresolved' });
+    expect(db.prepare("SELECT resolved_id, resolution_method FROM file_imports WHERE raw_import = 'scoped'").get())
+      .toEqual({ resolved_id: store.fileId(b), resolution_method: 'scip_definition' });
+  });
+
+  it('rejects foreign branch keys across logical writes and lookups', () => {
+    const foreign = key('foreign.ts', 'feature');
+    const localForeign = local(foreign, 'foreign');
+    const main = key('main.ts');
+    const store = createFactStore(db, 'baseline', 1, { rootDir: dir, branch: 'main' });
+    expect(() => store.apply({ files: [{ file: main, language: 'typescript', source: 'main' },
+      { file: foreign, language: 'typescript', source: 'foreign' }] })).toThrow('branch mismatch');
+    expect(db.prepare('SELECT COUNT(*) AS count FROM files').get()).toEqual({ count: 0 });
+    expect(() => store.removeFile(foreign)).toThrow('branch mismatch');
+    expect(() => store.fileId(foreign)).toThrow('branch mismatch');
+    expect(() => store.symbolId(localForeign)).toThrow('branch mismatch');
+    expect(() => store.apply({ symbols: [{ key: localForeign, name: 'foreign', kind: 'function', startLine: 0, endLine: 0 }] }))
+      .toThrow('branch mismatch');
+    expect(() => store.effectiveUnits('feature', dir, [])).toThrow('branch mismatch');
+  });
+
+  it('canonicalizes enrichment paths through the repository root and rejects escapes', () => {
+    const root = join(dir, 'repo');
+    const alias = join(dir, 'alias');
+    mkdirSync(root);
+    symlinkSync(root, alias, 'dir');
+    writeFileSync(join(root, 'real.ts'), 'real');
+    symlinkSync(join(root, 'real.ts'), join(root, 'link.ts'));
+    const file = fileKey('main', repoPath(alias, 'real.ts'));
+    const symbol = local(file, 'symbol');
+    const store = createFactStore(db, 'baseline', 1, { rootDir: alias, branch: 'main' });
+    store.apply({ files: [{ file, language: 'typescript', source: 'real' }],
+      symbols: [{ key: symbol, name: 'symbol', kind: 'function', startLine: 0, endLine: 0 }],
+      edges: [{ kind: 'call', file, source: symbol, target: { kind: 'external', name: 'external' },
+        data: { targetName: 'external', line: 0 } }],
+      enrichments: [
+        { key: symbol, data: { definition: { path: 'link.ts' as FileKey['path'] } } },
+        { key: { file, kind: 'call', position: { line: 0, character: 0 }, occurrence: 0 },
+          data: { definition: { path: join(alias, 'link.ts') as FileKey['path'] } } },
+      ],
+    });
+    expect(db.prepare('SELECT definition_path FROM symbols').get()).toEqual({ definition_path: join(root, 'real.ts') });
+    expect(db.prepare('SELECT definition_path FROM symbol_refs').get()).toEqual({ definition_path: join(root, 'real.ts') });
+    expect(() => store.apply({ enrichments: [{ key: symbol, data: { definition: { path: '../outside.ts' as FileKey['path'] } } }] }))
+      .toThrow('escapes repository root');
   });
 
   it('owns replacement, deletion, stale logical IDs, and recreation without touching unchanged callers', () => {
