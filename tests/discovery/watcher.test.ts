@@ -85,6 +85,22 @@ describe('FileWatcher', () => {
       watcher.stop();
     });
 
+    it('notifies subscribers without waiting for a slow constructor callback', async () => {
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const watcher = new FileWatcher(walkerConfig, { onChanges: () => gate });
+      const listener = vi.fn();
+      watcher.subscribe(listener);
+      (watcher as any).pendingPaths.add('/tmp/src/file.ts');
+      const flushing = (watcher as any).flush();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(listener).toHaveBeenCalledOnce();
+      release();
+      await flushing;
+      watcher.stop();
+    });
+
     it('logs errors through LoreLogger without throwing when onChanges rejects', async () => {
       resetLogger();
       const logger = initLogger({ level: LogLevel.SILENT });

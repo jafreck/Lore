@@ -526,6 +526,12 @@ describe('LoreRuntime', () => {
       expect((runtime.refresher as any).scip).toBeUndefined();
       await runtime.shutdown();
     });
+
+    it('accepts null as an omitted logger', async () => {
+      const runtime = new LoreRuntime(makeConfig(), null);
+      await expect(runtime.start()).resolves.toBeUndefined();
+      await runtime.shutdown();
+    });
   });
 
   describe('installSignalHandlers double-signal', () => {

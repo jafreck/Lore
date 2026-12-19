@@ -118,9 +118,10 @@ export class FileWatcher {
       if (paths.length === 0) return;
 
       const listeners = [...(this.onChangesCb ? [this.onChangesCb] : []), ...this.subscribers];
-      for (const listener of listeners) {
-        try { await listener(paths); } catch (err) { this.log.error('FileWatcher', String(err)); }
-      }
+      const settled = await Promise.allSettled(listeners.map(listener => {
+        try { return Promise.resolve(listener(paths)); } catch (error) { return Promise.reject(error); }
+      }));
+      for (const result of settled) if (result.status === 'rejected') this.log.error('FileWatcher', String(result.reason));
     } finally {
       this.flushRunning = false;
       if (!this.stopped && this.pendingPaths.size > 0) {

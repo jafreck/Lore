@@ -190,9 +190,10 @@ export class FilePoller {
 
       if (changed.length > 0) {
         const listeners = [...(this.onChangesCb ? [this.onChangesCb] : []), ...this.subscribers];
-        for (const listener of listeners) {
-          try { await listener(changed); } catch (err) { this.log.error('FilePoller', String(err)); }
-        }
+        const settled = await Promise.allSettled(listeners.map(listener => {
+          try { return Promise.resolve(listener(changed)); } catch (error) { return Promise.reject(error); }
+        }));
+        for (const result of settled) if (result.status === 'rejected') this.log.error('FilePoller', String(result.reason));
       }
 
       this.log.indexing('FilePoller: poll cycle complete', {

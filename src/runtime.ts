@@ -115,18 +115,18 @@ export class LoreRuntime implements RuntimeService {
   private indexPromise: Promise<IndexService> | undefined;
   private readonly resources: RuntimeResources;
 
-  constructor(config: RuntimeConfig, logger?: LoreLogger, resources?: RuntimeResources);
+  constructor(config: RuntimeConfig, logger?: LoreLogger | null, resources?: RuntimeResources);
   constructor(config: RuntimeConfig, resources?: RuntimeResources);
   constructor(
     config: RuntimeConfig,
-    loggerOrResources?: LoreLogger | RuntimeResources,
+    loggerOrResources?: LoreLogger | RuntimeResources | null,
     resources: RuntimeResources = {},
   ) {
     this.config = config;
     const isLogger = loggerOrResources && typeof (loggerOrResources as LoreLogger).startup === 'function'
       && typeof (loggerOrResources as LoreLogger).indexing === 'function';
-    const isResources = loggerOrResources !== undefined && !isLogger;
-    this.log = isResources ? getLogger() : (loggerOrResources as LoreLogger | undefined) ?? getLogger();
+    const isResources = loggerOrResources != null && !isLogger;
+    this.log = isResources ? getLogger() : (loggerOrResources as LoreLogger | null | undefined) ?? getLogger();
     this.resources = isResources ? loggerOrResources as RuntimeResources : resources;
   }
 
