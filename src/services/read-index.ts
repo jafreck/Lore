@@ -19,10 +19,9 @@ import { traceCalls } from '../queries/trace.js';
 import { clearQueryEmbeddingCache } from '../embeddings/query-cache.js';
 import { resolveIndexedFile, resolveSymbolAnchor, toIndexedPathPrefix } from '../paths.js';
 import { validateIndex } from '../validation/index-health.js';
-import { readFreshness } from '../validation/queries.js';
+import { readFreshness, readRunReport } from '../validation/queries.js';
 import type { BlameArgs } from '../queries/types.js';
 import type { BlameHistoryResult, BlameOwnershipResult, BlameResult } from '../queries/blame.js';
-import type { IndexerRunInfo, IndexRunInfo } from '../validation/types.js';
 import type { CatalogService, GitService, ReadIndex, ReadIndexOptions, SymbolSelector } from './contracts.js';
 import { repoPath } from './keys.js';
 
@@ -110,35 +109,6 @@ function blameService(db: Database.Database, checkoutRoot?: string): GitService[
   return blame;
 }
 
-function runReport(db: Database.Database, runId: string) {
-  const run = db.prepare('SELECT * FROM index_runs WHERE id = ?').get(runId) as {
-    id: string; mode: string; root_dir: string; branch: string; layer: string; generation: number;
-    started_at: number; completed_at: number | null; status: string; fallback_degraded: number;
-    error: string | null; config_json: string | null; head_sha: string | null;
-  } | undefined;
-  if (!run) return undefined;
-  const providers = db.prepare('SELECT * FROM indexer_runs WHERE run_id = ? ORDER BY id')
-    .all(runId) as Array<Record<string, unknown>>;
-  const json = (value: unknown): unknown => typeof value === 'string' ? JSON.parse(value) : null;
-  const info: IndexRunInfo = {
-    id: run.id, mode: run.mode, rootDir: run.root_dir, branch: run.branch, layer: run.layer,
-    generation: run.generation, startedAt: run.started_at, completedAt: run.completed_at,
-    status: run.status, fallbackDegraded: run.fallback_degraded === 1, error: run.error,
-    config: json(run.config_json), headSha: run.head_sha,
-  };
-  const mapped: IndexerRunInfo[] = providers.map(row => ({
-    provider: String(row.provider), indexer: String(row.indexer),
-    languages: Array.isArray(json(row.languages_json)) ? json(row.languages_json) as string[] : [],
-    status: String(row.status), attempted: row.attempted === 1, fallback: row.fallback === 1,
-    files: row.files as number | null, symbols: row.symbols as number | null,
-    callRefs: row.call_refs as number | null, typeRefs: row.type_refs as number | null,
-    imports: row.imports as number | null, message: row.message as string | null,
-    details: json(row.details_json), runId, unitKey: row.unit_key as string | null,
-    unitRoot: row.unit_root as string | null,
-  }));
-  return { run: info, providers: mapped };
-}
-
 /** Adapt an existing borrowed connection without taking ownership of it. */
 export function adaptReadIndex(db: Database.Database, options: ReadIndexOptions = {}): ReadIndex {
   return {
@@ -168,7 +138,7 @@ export function adaptReadIndex(db: Database.Database, options: ReadIndexOptions 
         };
       },
       validate: opts => validateIndex(db, opts),
-      run: id => runReport(db, id),
+      run: id => readRunReport(db, id),
     },
     git: { history: args => getHistory(db, args, options.embedder), blame: blameService(db, options.checkoutRoot) },
     close() {},

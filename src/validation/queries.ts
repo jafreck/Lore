@@ -493,6 +493,18 @@ export function readProvenance(
   };
 }
 
+/** Read arbitrary run provenance without assuming it is the latest attempt. */
+export function readRunReport(
+  db: Database.Database,
+  runId: string,
+): { run: IndexRunInfo; providers: IndexerRunInfo[] } | undefined {
+  const run = db.prepare('SELECT * FROM index_runs WHERE id = ?').get(runId) as IndexRunDbRow | undefined;
+  if (!run) return undefined;
+  const providers = db.prepare('SELECT * FROM indexer_runs WHERE run_id = ? ORDER BY id')
+    .all(runId) as IndexerRunDbRow[];
+  return { run: mapIndexRun(run), providers: providers.map(mapIndexerRun) };
+}
+
 export function applyCandidateProvenance(
   provenance: IndexHealthReport['provenance'],
   options: ValidateIndexOptions,
