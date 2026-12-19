@@ -2,7 +2,8 @@ import { afterEach, describe, expect, it } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { IndexBuilder } from '../../src/indexer/index.js';
+import { createIndexService } from '../../src/indexer/service.js';
+import type { IndexService } from '../../src/services/contracts.js';
 import { DEFAULT_LSP_SERVER_REGISTRY } from '../../src/lsp/registry.js';
 import {
   loadScipIndexes,
@@ -23,10 +24,10 @@ function createRoot(): string {
   return root;
 }
 
-describe('IndexBuilder default settings', () => {
+describe('index service default settings', () => {
   it('enables SCIP/LSP requests but denies execution for programmatic callers by default', async () => {
     const root = createRoot();
-    const builder = new IndexBuilder(path.join(root, 'lore.db'), { rootDir: root });
+    const builder = createIndexService(path.join(root, 'lore.db'), { rootDir: root });
     const configuration = await builder.resolveConfiguration();
     expect(configuration.scip?.enabled).toBe(true);
     expect(configuration.scip?.allowIndexerExecution).toBe(false);
@@ -59,7 +60,7 @@ describe('IndexBuilder default settings', () => {
         },
       }),
     );
-    const builder = new IndexBuilder(path.join(root, 'lore.db'), { rootDir: root });
+    const builder = createIndexService(path.join(root, 'lore.db'), { rootDir: root });
     const configuration = await builder.resolveConfiguration();
     expect(configuration.scip?.timeoutMs).toBe(1234);
     expect(configuration.scip?.allowIndexerExecution).toBe(false);
@@ -94,7 +95,7 @@ describe('IndexBuilder default settings', () => {
 
   it('supports simple scip:false and lsp:false options', async () => {
     const root = createRoot();
-    const builder = new IndexBuilder(path.join(root, 'lore.db'), { rootDir: root }, undefined, {
+    const builder = createIndexService(path.join(root, 'lore.db'), { rootDir: root }, undefined, {
       scip: false,
       lsp: false,
     });
@@ -105,13 +106,13 @@ describe('IndexBuilder default settings', () => {
 
   it('preserves default C/C++ timeout provenance when effective settings are reused', async () => {
     const root = createRoot();
-    const first = await new IndexBuilder(
+    const first = await createIndexService(
       path.join(root, 'first.db'),
       { rootDir: root },
     ).resolveConfiguration();
     expect(first.scip?.timeoutMsExplicit).toBe(false);
 
-    const reused = await new IndexBuilder(
+    const reused = await createIndexService(
       path.join(root, 'second.db'),
       { rootDir: root },
       undefined,
@@ -119,7 +120,7 @@ describe('IndexBuilder default settings', () => {
     ).resolveConfiguration();
     expect(reused.scip?.timeoutMsExplicit).toBe(false);
 
-    const explicit = await new IndexBuilder(
+    const explicit = await createIndexService(
       path.join(root, 'third.db'),
       { rootDir: root },
       undefined,
@@ -130,7 +131,7 @@ describe('IndexBuilder default settings', () => {
 
   it('applies partial overrides when the host explicitly grants their capabilities', async () => {
     const root = createRoot();
-    const builder = new IndexBuilder(path.join(root, 'lore.db'), { rootDir: root }, undefined, {
+    const builder = createIndexService(path.join(root, 'lore.db'), { rootDir: root }, undefined, {
       scip: {
         timeoutMs: 9000,
         allowBuildExecution: true,
@@ -161,9 +162,9 @@ describe('IndexBuilder default settings', () => {
   it('defers malformed repository config errors until configuration/build time', async () => {
     const root = createRoot();
     fs.writeFileSync(path.join(root, '.lore.config'), '{not-json');
-    let builder: IndexBuilder | undefined;
+    let builder: IndexService | undefined;
     expect(() => {
-      builder = new IndexBuilder(path.join(root, 'lore.db'), { rootDir: root });
+      builder = createIndexService(path.join(root, 'lore.db'), { rootDir: root });
     }).not.toThrow();
     await expect(builder!.resolveConfiguration()).rejects.toThrow('Invalid .lore.config');
   });

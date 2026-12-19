@@ -42,14 +42,6 @@ export interface IndexBuilderOptions {
   responseFileLimits?: Partial<ResponseFileLimits>;
 }
 
-/** Per-call execution options for indexing operations. */
-export interface IndexBuilderRunOptions {
-  /** Cooperatively cancel this invocation between batches and active subprocesses. */
-  signal?: AbortSignal;
-  /** @internal Observe the exact run started by this invocation. */
-  onRunStarted?: (runId: string) => void;
-}
-
 export interface ResolvedIndexBuilderConfiguration {
   lsp: EffectiveLspSettings | null;
   scip: EffectiveScipSettings | null;

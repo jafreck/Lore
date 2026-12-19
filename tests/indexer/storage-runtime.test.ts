@@ -8,8 +8,9 @@ import {
   claimWriterGeneration,
   reserveBaselineGeneration,
 } from '../../src/db/meta.js';
-import { IndexBuilder } from '../../src/indexer/index.js';
+import { createIndexService } from '../../src/indexer/service.js';
 import { IndexPipeline } from '../../src/indexer/pipeline.js';
+import type { IndexService } from '../../src/services/contracts.js';
 import {
   applyBaselinePromotion,
   cleanupSupersededBaselineRows,
@@ -33,8 +34,8 @@ afterEach(() => {
   fs.rmSync(rootDir, { recursive: true, force: true });
 });
 
-function createBuilder(walkerOverrides: Record<string, unknown> = {}): IndexBuilder {
-  return new IndexBuilder(
+function createBuilder(walkerOverrides: Record<string, unknown> = {}): IndexService {
+  return createIndexService(
     dbPath,
     { rootDir, ...walkerOverrides },
     undefined,
@@ -117,7 +118,7 @@ describe('atomic baseline storage', () => {
       throw new Error('injected post-pipeline failure');
     });
 
-    const failedBuild = builder.baselineRebuild();
+    const failedBuild = builder.rebuild();
     await stagedPromise;
 
     const reader = openReadOnly(dbPath);
@@ -193,7 +194,7 @@ describe('atomic baseline storage', () => {
       await releasePromise;
     });
 
-    const staleWriter = builder.baselineRebuild();
+    const staleWriter = builder.rebuild();
     await stagedPromise;
 
     // Simulate process B reclaiming process A's stale filesystem lease. The
@@ -263,7 +264,7 @@ describe('refresh diffing', () => {
     fs.writeFileSync(changed, 'export const changed = 2;\n');
     fs.rmSync(deleted);
 
-    await expect(builder.refresh()).resolves.toEqual([changed, deleted].sort());
+    await expect(builder.refresh()).resolves.toMatchObject({ changedPaths: [changed, deleted].sort() });
 
     const db = openDb(dbPath);
     try {
@@ -294,12 +295,12 @@ describe('refresh diffing', () => {
 
     fs.writeFileSync(included, 'export const included = 2;\n');
     fs.writeFileSync(excluded, 'export const ignored = 2;\n');
-    await expect(builder.refresh()).resolves.toEqual([included]);
+    await expect(builder.refresh()).resolves.toMatchObject({ changedPaths: [included] });
   });
 });
 
 describe('database-scoped writer queue', () => {
-  it('serializes complete runs from separate IndexBuilder instances', async () => {
+  it('serializes complete runs from separate index service instances', async () => {
     write('src/a.ts', 'export const value = 1;\n');
     const first = createBuilder();
     const second = createBuilder();

@@ -20,7 +20,7 @@ import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
 import { openDb } from '../../src/db/schema.js';
-import { IndexBuilder } from '../../src/indexer/index.js';
+import { createIndexService } from '../../src/indexer/service.js';
 import { initLogger, LogLevel, resetLogger } from '../../src/logger.js';
 import {
   DEFAULT_SCIP_CONCURRENCY,
@@ -100,7 +100,7 @@ describe('SCIP pipeline smoke', () => {
         const dbPath = path.join(tmpDir, `${lang}.db`);
 
         // indexDir is relative to rootDir; ../scip-indexes from the project dir
-        const builder = new IndexBuilder(dbPath, { rootDir: projectDir } as any, undefined, {
+        const builder = createIndexService(dbPath, { rootDir: projectDir } as any, undefined, {
           scip: makeScipSettings(isolatedIndexDir(lang, projectDir, tmpDir)),
           execution: { allowedCwdRoots: [tmpDir] },
         });
@@ -128,7 +128,7 @@ describe('SCIP pipeline smoke', () => {
       it('resolves cross-file call references', async () => {
         const dbPath = path.join(tmpDir, `${lang}-refs.db`);
 
-        const builder = new IndexBuilder(dbPath, { rootDir: projectDir } as any, undefined, {
+        const builder = createIndexService(dbPath, { rootDir: projectDir } as any, undefined, {
           scip: makeScipSettings(isolatedIndexDir(lang, projectDir, tmpDir)),
           execution: { allowedCwdRoots: [tmpDir] },
         });
@@ -152,7 +152,7 @@ describe('SCIP pipeline smoke', () => {
       it('produces type references', async () => {
         const dbPath = path.join(tmpDir, `${lang}-types.db`);
 
-        const builder = new IndexBuilder(dbPath, { rootDir: projectDir } as any, undefined, {
+        const builder = createIndexService(dbPath, { rootDir: projectDir } as any, undefined, {
           scip: makeScipSettings(isolatedIndexDir(lang, projectDir, tmpDir)),
           execution: { allowedCwdRoots: [tmpDir] },
         });
@@ -172,7 +172,7 @@ describe('SCIP pipeline smoke', () => {
       it('MCP tools return results for SCIP-indexed symbols', async () => {
         const dbPath = path.join(tmpDir, `${lang}-mcp.db`);
 
-        const builder = new IndexBuilder(dbPath, { rootDir: projectDir } as any, undefined, {
+        const builder = createIndexService(dbPath, { rootDir: projectDir } as any, undefined, {
           scip: makeScipSettings(isolatedIndexDir(lang, projectDir, tmpDir)),
           execution: { allowedCwdRoots: [tmpDir] },
         });

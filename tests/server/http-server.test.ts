@@ -3,7 +3,7 @@ import http from 'node:http';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { IndexBuilder } from '../../src/index.js';
+import { createLore } from '../../src/index.js';
 import { LoreHttpServer } from '../../src/server/mcp.js';
 
 let tempDir: string;
@@ -66,8 +66,8 @@ beforeAll(async () => {
   const srcDir = join(tempDir, 'src');
   dbPath = join(tempDir, 'lore.db');
   await writeFile(join(tempDir, 'hello.ts'), 'export function greet(): string { return "hi"; }\n', 'utf8');
-  const builder = new IndexBuilder(dbPath, { rootDir: tempDir }, undefined, { lsp: false, scip: false });
-  await builder.build();
+  const lore = createLore({ dbPath, workspace: { rootDir: tempDir }, indexing: { lsp: false, scip: false } });
+  await lore.index.build();
   void srcDir;
 });
 

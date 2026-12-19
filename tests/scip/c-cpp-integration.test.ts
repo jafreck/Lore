@@ -11,7 +11,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { openDb } from '../../src/db/schema.js';
-import { IndexBuilder } from '../../src/indexer/index.js';
+import { createIndexService } from '../../src/indexer/service.js';
 import { initLogger, LogLevel, resetLogger } from '../../src/logger.js';
 import { resolveEffectiveLspSettings } from '../../src/lsp/config.js';
 import { discoverCompilationDatabase } from '../../src/scip/compdb.js';
@@ -55,12 +55,13 @@ describe.runIf(ENABLED && findScipClang() !== null)('native compiler diagnostics
         directory: rootDir, file: path.join(rootDir, 'main.c'),
         arguments: ['clang', '-c', path.join(rootDir, 'main.c')],
       }]));
-      const builder = new IndexBuilder(path.join(rootDir, 'lore.db'), { rootDir, branch: 'main' }, undefined, {
+      const builder = createIndexService(path.join(rootDir, 'lore.db'), { rootDir, branch: 'main' }, undefined, {
         scip: true, scipScope: { languages: ['c'] }, lsp: false, embeddings: false,
         execution: { allowSubprocessExecution: true }, validation: 'migration-grade',
       });
-      await expect(builder.build()).rejects.toBeInstanceOf(IndexValidationError);
-      const report = builder.lastValidationReport!;
+      const failure = await builder.build().catch((error: unknown) => error);
+      expect(failure).toBeInstanceOf(IndexValidationError);
+      const report = (failure as IndexValidationError).report;
       expect(report.errors).toContainEqual(expect.objectContaining({ code: 'SCIP_COMPILER_ERRORS' }));
       expect(report.provenance.indexers).toContainEqual(expect.objectContaining({
         provider: 'scip', indexer: 'scip-clang', status: 'failed',
@@ -269,7 +270,7 @@ describe('scip-clang external repository integration matrix', () => {
 
       try {
         const clang = scipClangCommand(state.scipClangPath);
-        const builder = new IndexBuilder(dbPath, {
+        const builder = createIndexService(dbPath, {
           rootDir: state.rootDir,
           includeGlobs: SOURCE_GLOBS,
         }, undefined, {

@@ -3,9 +3,8 @@ import type { WalkerConfig } from '../discovery/walker.js';
 import type { EmbeddingProvider } from '../embeddings/embedder.js';
 import type { ResponseFileLimits } from '../scip/compdb.js';
 import type { ResolvedScipScope } from '../scip/scope.js';
-import type { IndexPublication, IndexRequest, RunCoordinator } from '../services/contracts.js';
-import type { IndexHealthReport } from '../validation/index-health.js';
-import type { IndexBuilderRunOptions, ResolvedIndexBuilderConfiguration } from './configuration.js';
+import type { IndexPublication, IndexRequest, IndexRunOptions, RunCoordinator } from '../services/contracts.js';
+import type { ResolvedIndexBuilderConfiguration } from './configuration.js';
 import { runIndexPipeline } from './run-pipeline.js';
 import { withDbWriter, type DbWriterLease } from './writer-queue.js';
 
@@ -24,41 +23,35 @@ interface IndexRunCoordinatorOptions {
   pipelineTimeoutMs?: number;
   signal?: AbortSignal;
   resolveRunEmbedder(db: Database.Database): { provider: EmbeddingProvider | null; owned: boolean };
-  onOperationStarted?(): void;
-  onRunStarted?(runId: string): void;
-  onValidationReport(report: IndexHealthReport): void;
 }
 
 /** Internal session for a refresh that hashes and conditionally runs under one lease. */
 export interface IndexCoordinatorWriter {
   inspect<T>(operation: (db: Database.Database) => T | Promise<T>): Promise<T>;
-  run(request: IndexRequest, options?: IndexBuilderRunOptions, prepared?: IndexRunPreparation): Promise<IndexPublication>;
+  run(request: IndexRequest, options?: IndexRunOptions, prepared?: IndexRunPreparation): Promise<IndexPublication>;
 }
 
 /** One logical writer operation, including publication and failure cleanup. */
 export class IndexRunCoordinator implements RunCoordinator {
   constructor(private readonly options: IndexRunCoordinatorOptions) {}
 
-  run(request: IndexRequest, options?: IndexBuilderRunOptions): Promise<IndexPublication> {
+  run(request: IndexRequest, options?: IndexRunOptions): Promise<IndexPublication> {
     return this.withWriter((writer) => writer.run(request, options));
   }
 
   withWriter<T>(operation: (writer: IndexCoordinatorWriter) => Promise<T>): Promise<T> {
-    return withDbWriter(this.options.dbPath, (lease) => {
-      this.options.onOperationStarted?.();
-      return operation({
-        inspect: async (inspect) => {
-          const db = openDb(this.options.dbPath);
-          try {
-            lease?.assertCurrent(db);
-            return await inspect(db);
-          } finally {
-            db.close();
-          }
-        },
-        run: (request, options, prepared) => this.runWithLease(request, lease, options, prepared),
-      });
-    });
+    return withDbWriter(this.options.dbPath, (lease) => operation({
+      inspect: async (inspect) => {
+        const db = openDb(this.options.dbPath);
+        try {
+          lease?.assertCurrent(db);
+          return await inspect(db);
+        } finally {
+          db.close();
+        }
+      },
+      run: (request, options, prepared) => this.runWithLease(request, lease, options, prepared),
+    }));
   }
 
   combineSignals(callSignal?: AbortSignal): AbortSignal | undefined {
@@ -75,7 +68,7 @@ export class IndexRunCoordinator implements RunCoordinator {
   private async runWithLease(
     request: IndexRequest,
     writerLease: DbWriterLease | null,
-    options?: IndexBuilderRunOptions,
+    options?: IndexRunOptions,
     prepared?: IndexRunPreparation,
   ): Promise<IndexPublication> {
     const runSignal = this.combineSignals(options?.signal);
@@ -87,9 +80,7 @@ export class IndexRunCoordinator implements RunCoordinator {
       dbPath: this.options.dbPath,
       walkerConfig: this.options.walkerConfig,
       branch,
-      mode: request.mode === 'update'
-        ? { kind: 'update', changedFiles: [...request.paths] }
-        : { kind: request.mode },
+      request: request.mode === 'update' ? { ...request, paths: [...request.paths] } : request,
       configuration,
       scipScope,
       history: this.options.history,
@@ -98,11 +89,6 @@ export class IndexRunCoordinator implements RunCoordinator {
       runSignal,
       writerLease,
       resolveRunEmbedder: (db) => this.options.resolveRunEmbedder(db),
-      onRunStarted: (runId) => {
-        this.options.onRunStarted?.(runId);
-        options?.onRunStarted?.(runId);
-      },
-      onValidationReport: (report) => this.options.onValidationReport(report),
     });
   }
 }
