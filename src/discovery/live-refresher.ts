@@ -3,34 +3,40 @@
  *
  * Coordinates live index refreshes from a change source (`FileWatcher` or
  * `FilePoller`), owning:
- *   - Serialized overlay updates via `IndexBuilder.update()`
+ *   - Serialized overlay updates via `IndexService.update()`
  *   - Failed-path retry queue with automatic retry scheduling
  *   - Deferred SCIP baseline rebuilds after a quiet period (including retry
  *     scheduling when a baseline rebuild fails)
  *   - Structured logging via `LoreLogger`
  */
 
-import { IndexBuilder } from '../indexer/index.js';
 import type { EmbeddingProvider } from '../embeddings/embedder.js';
 import type { EffectiveLspSettings } from '../lsp/config.js';
 import type { EffectiveScipSettings } from '../scip/config.js';
 import type { IndexExecutionOptions } from '../execution-policy.js';
 import type { ResponseFileLimits } from '../scip/compdb.js';
 import { getLogger, type LoreLogger } from '../logger.js';
+import { createRuntimeIndexService, type IndexService } from '../runtime-index-service.js';
 import type { WalkerConfig } from './walker.js';
 import { FileWatcher } from './watcher.js';
 import { FilePoller } from './poller.js';
 
 export interface ChangeSource {
-  start(): void;
-  stop(): void;
+  start(): void | Promise<void>;
+  stop(): void | Promise<void>;
+  /** Optional event wiring for preconstructed sources; factories receive a callback directly. */
+  onChanges?: (paths: string[]) => void | Promise<void>;
+  subscribe?(onChanges: (paths: string[]) => void | Promise<void>): void | (() => void);
 }
 
 export interface LiveRefresherOptions {
   /** Change-detection mode: `'watch'` (fs events) or `'poll'` (interval scan). */
   mode: 'watch' | 'poll';
-  dbPath: string;
-  walkerConfig: WalkerConfig;
+  dbPath?: string;
+  walkerConfig?: WalkerConfig;
+  /** Shared index service. The refresher never constructs a builder per event. */
+  indexService?: IndexService;
+  createIndexService?: () => IndexService | Promise<IndexService>;
   embedder?: EmbeddingProvider;
   embeddings?: boolean;
   history?: boolean | { depth?: number; all?: boolean };
@@ -51,12 +57,14 @@ export interface LiveRefresherOptions {
    */
   scipQuietPeriodMs?: number;
   logger?: LoreLogger;
-  /** Optional hook overriding `IndexBuilder.update()` (useful in tests). */
+  /** Optional hook overriding `IndexService.update()` (useful in tests). */
   onUpdate?: (changedFiles: string[]) => Promise<void>;
-  /** Optional hook overriding `IndexBuilder.baselineRebuild()` (useful in tests). */
+  /** Optional hook overriding `IndexService.rebuild()` (useful in tests). */
   onBaselineRebuild?: () => Promise<void>;
   /** Optional custom change source factory (useful in tests). */
   createSource?: (onChanges: (paths: string[]) => Promise<void>) => ChangeSource;
+  /** A preconstructed change source; `onChanges` or `subscribe` can receive events. */
+  changeSource?: ChangeSource;
 }
 
 export class LiveRefresher {
@@ -66,6 +74,10 @@ export class LiveRefresher {
   private readonly scipQuietPeriodMs: number;
   private readonly retryDelayMs: number;
   private readonly source: ChangeSource;
+  private readonly handleSourceChanges = (paths: string[]) => this.handleChanges(paths);
+  private unsubscribeSource?: () => void;
+  private indexService?: IndexService;
+  private indexPromise?: Promise<IndexService>;
 
   private readonly pendingPaths = new Set<string>();
   private readonly pathsSinceLastScip = new Set<string>();
@@ -81,36 +93,42 @@ export class LiveRefresher {
     this.scip = options.scip?.enabled ? options.scip : undefined;
     this.scipQuietPeriodMs = options.scipQuietPeriodMs ?? 10_000;
     this.retryDelayMs = options.retryDelayMs ?? 1_000;
+    this.indexService = options.indexService;
 
-    const handleChanges = (paths: string[]) => this.handleChanges(paths);
-    if (options.createSource) {
-      this.source = options.createSource(handleChanges);
+    if (options.changeSource) {
+      this.source = options.changeSource;
+    } else if (options.createSource) {
+      this.source = options.createSource(this.handleSourceChanges);
+    } else if (!options.walkerConfig) {
+      throw new Error('LiveRefresher requires a walker configuration or a change source');
     } else if (options.mode === 'watch') {
       this.source = new FileWatcher(options.walkerConfig, {
         debounceMs: options.debounceMs,
-        onChanges: handleChanges,
+        onChanges: this.handleSourceChanges,
         logger: this.log,
       });
     } else {
       this.source = new FilePoller(options.walkerConfig, {
         intervalMs: options.intervalMs,
         dbPath: options.dbPath,
-        onChanges: handleChanges,
+        onChanges: this.handleSourceChanges,
         logger: this.log,
       });
     }
   }
 
   /** Start listening for file changes. */
-  start(): void {
+  start(): void | Promise<void> {
     this.stopped = false;
-    this.source.start();
+    if (this.options.changeSource) this.attachChangeSource();
+    return this.source.start();
   }
 
   /** Stop listening and cancel all pending retry / SCIP rebuild timers. */
-  stop(): void {
+  stop(): void | Promise<void> {
     this.stopped = true;
-    this.source.stop();
+    this.unsubscribeSource?.();
+    this.unsubscribeSource = undefined;
     if (this.retryTimer !== null) {
       clearTimeout(this.retryTimer);
       this.retryTimer = null;
@@ -119,6 +137,50 @@ export class LiveRefresher {
       clearTimeout(this.scipTimer);
       this.scipTimer = null;
     }
+    return this.source.stop();
+  }
+
+  private attachChangeSource(): void {
+    if (this.unsubscribeSource) return;
+    if (typeof this.source.subscribe === 'function') {
+      const unsubscribe = this.source.subscribe(this.handleSourceChanges);
+      this.unsubscribeSource = typeof unsubscribe === 'function' ? unsubscribe : () => {};
+    } else if ('onChanges' in this.source) {
+      const previous = this.source.onChanges;
+      this.source.onChanges = this.handleSourceChanges;
+      this.unsubscribeSource = () => {
+        if (this.source.onChanges === this.handleSourceChanges) this.source.onChanges = previous;
+      };
+    }
+  }
+
+  private async getIndexService(): Promise<IndexService> {
+    if (this.indexService) return this.indexService;
+    if (this.indexPromise) return this.indexPromise;
+    if (this.options.createIndexService) {
+      this.indexPromise = Promise.resolve().then(() => this.options.createIndexService!());
+    } else {
+      if (!this.options.dbPath || !this.options.walkerConfig) {
+        throw new Error('LiveRefresher requires an index service or a database and walker configuration');
+      }
+      const { dbPath, walkerConfig } = this.options;
+      this.indexPromise = createRuntimeIndexService(dbPath, walkerConfig, this.options.embedder, {
+        history: this.options.history ?? false,
+        ...(this.options.embeddings !== undefined && { embeddings: this.options.embeddings }),
+        lsp: this.options.lsp ?? false,
+        scip: this.options.scip ?? false,
+        execution: this.options.execution,
+        responseFileLimits: this.options.responseFileLimits,
+      });
+    }
+    this.indexPromise = this.indexPromise.then((index) => {
+      this.indexService = index;
+      return index;
+    }).catch((error) => {
+      this.indexPromise = undefined;
+      throw error;
+    });
+    return this.indexPromise;
   }
 
   /** Submit a batch of changed paths for overlay refresh and deferred SCIP rebuild. */
@@ -148,20 +210,8 @@ export class LiveRefresher {
           if (this.options.onUpdate) {
             await this.options.onUpdate(batch);
           } else {
-            const builder = new IndexBuilder(
-              this.options.dbPath,
-              this.options.walkerConfig,
-              this.options.embedder,
-              {
-                history: this.options.history ?? false,
-                ...(this.options.embeddings !== undefined && { embeddings: this.options.embeddings }),
-                lsp: this.options.lsp ?? false,
-                scip: false,
-                execution: this.options.execution,
-                responseFileLimits: this.options.responseFileLimits,
-              },
-            );
-            await builder.update(batch);
+            const index = await this.getIndexService();
+            await index.update(batch);
           }
           if (this.scip && this.scipQuietPeriodMs > 0) {
             this.accumulateScip(batch);
@@ -235,20 +285,8 @@ export class LiveRefresher {
       if (this.options.onBaselineRebuild) {
         await this.options.onBaselineRebuild();
       } else {
-        const builder = new IndexBuilder(
-          this.options.dbPath,
-          this.options.walkerConfig,
-          this.options.embedder,
-          {
-            history: this.options.history ?? false,
-            ...(this.options.embeddings !== undefined && { embeddings: this.options.embeddings }),
-            lsp: this.options.lsp ?? false,
-            scip: this.scip!,
-            execution: this.options.execution,
-            responseFileLimits: this.options.responseFileLimits,
-          },
-        );
-        await builder.baselineRebuild();
+        const index = await this.getIndexService();
+        await index.rebuild();
       }
       this.log.indexing('live-refresher: baseline rebuild complete', {
         mode: this.options.mode,

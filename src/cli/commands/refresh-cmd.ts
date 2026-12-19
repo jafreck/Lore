@@ -32,22 +32,19 @@ export async function runRefreshCommand(args: string[], log: LoreLogger): Promis
     : (parsedArgs.has('--embeddings') || commonOptions.embeddingModel !== undefined ? true : undefined);
   const walkerConfig = walkerConfigFromArgs(parsedArgs, rootDir);
 
-  // Build an optional long-lived embedder for watch/poll modes.
-  const { IndexBuilder } = await import('../../indexer/index.js');
-  const builder = new IndexBuilder(dbPath, walkerConfig, undefined, {
+  const { createRuntimeIndexService, LoreRuntime } = await import('../../runtime.js');
+  const indexing = {
     ...commonOptions,
     ...(embeddingPreference !== undefined && { embeddings: embeddingPreference }),
-  });
+  };
 
   if (watchMode || pollMode) {
-    const configuration = await builder.resolveConfiguration();
-    const { LoreRuntime } = await import('../../runtime.js');
     const runtime = new LoreRuntime({
       dbPath,
       rootDir,
       walkerConfig,
-      lsp: configuration.lsp,
-      scip: configuration.scip,
+      createIndexService: (path, walker, embedder, defaults) =>
+        createRuntimeIndexService(path, walker, embedder, { ...defaults, ...indexing }),
       execution: commonOptions.execution,
       history: commonOptions.history ?? false,
       ...(embeddingPreference !== undefined && { embeddings: embeddingPreference }),
@@ -61,7 +58,8 @@ export async function runRefreshCommand(args: string[], log: LoreLogger): Promis
     // Manual refresh: hash persisted effective files and update only actual
     // creations, content changes, and deletions. An uninitialized database is
     // reconciled through the same atomic full-build path.
-    await builder.refresh();
+    const index = await createRuntimeIndexService(dbPath, walkerConfig, undefined, indexing);
+    await index.refresh();
 
     process.stderr.write(
       JSON.stringify({ level: 'info', source: 'cli', message: 'refresh complete', rootDir }) + '\n',

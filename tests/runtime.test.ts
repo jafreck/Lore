@@ -6,6 +6,10 @@ import { LoreRuntime, type RuntimeConfig } from '../src/runtime.js';
 import { installRuntimeSignalHandlers } from '../src/cli/signals.js';
 import { initLogger, LogLevel, resetLogger } from '../src/logger.js';
 import { openDb } from '../src/db/schema.js';
+import { IndexBuilder } from '../src/indexer/index.js';
+import type { EmbeddingProvider } from '../src/embeddings/embedder.js';
+import type { IndexPublication, IndexService } from '../src/services/contracts.js';
+import { resolveIndexExecutionPolicy } from '../src/execution-policy.js';
 
 // ── Hoisted mock fns (available inside vi.mock factories) ────────────────────
 const mocks = vi.hoisted(() => ({
@@ -63,6 +67,34 @@ function makeConfig(overrides?: Partial<RuntimeConfig>): RuntimeConfig {
     history: false,
     refreshMode: 'none',
     ...overrides,
+  };
+}
+
+const baseline: IndexPublication = {
+  kind: 'baseline', runId: 'run', branch: 'main', generation: 1, status: 'succeeded', fallbackDegraded: false,
+};
+
+function makeIndexService(overrides?: Partial<IndexService>): IndexService {
+  return {
+    resolveConfiguration: vi.fn().mockResolvedValue({
+      lsp: null, scip: null, scipScope: null, units: null,
+      execution: resolveIndexExecutionPolicy(), validation: null,
+    }),
+    build: vi.fn().mockResolvedValue(baseline),
+    update: vi.fn().mockResolvedValue({ ...baseline, kind: 'overlay', generation: 0 }),
+    rebuild: vi.fn().mockResolvedValue(baseline),
+    refresh: vi.fn().mockResolvedValue({ changedPaths: [], publication: null }),
+    ...overrides,
+  };
+}
+
+function makeBorrowedProvider(): EmbeddingProvider {
+  return {
+    modelName: 'borrowed',
+    dims: 2,
+    init: vi.fn().mockResolvedValue(undefined),
+    embed: vi.fn().mockResolvedValue([]),
+    dispose: vi.fn().mockResolvedValue(undefined),
   };
 }
 
@@ -347,6 +379,105 @@ describe('LoreRuntime', () => {
 
       await expect(runtime.shutdown()).resolves.not.toThrow();
       expect(runtime.embedder).toBeUndefined();
+    });
+  });
+
+  describe('injected composition', () => {
+    it('uses one injected index service and wires a preconstructed change source', async () => {
+      const indexService = makeIndexService();
+      let listener: ((paths: string[]) => void | Promise<void>) | undefined;
+      const unsubscribe = vi.fn();
+      const changeSource = {
+        start: vi.fn(),
+        stop: vi.fn(),
+        subscribe: vi.fn((callback: (paths: string[]) => void | Promise<void>) => {
+          listener = callback;
+          return unsubscribe;
+        }),
+      };
+      const runtime = new LoreRuntime(makeConfig({
+        refreshMode: 'watch',
+        indexService,
+        changeSource,
+        scipQuietPeriodMs: 0,
+      }));
+
+      await runtime.start();
+      expect(indexService.refresh).toHaveBeenCalledOnce();
+      expect(vi.mocked(indexService.refresh).mock.invocationCallOrder[0])
+        .toBeLessThan(changeSource.start.mock.invocationCallOrder[0]!);
+      expect(IndexBuilder).not.toHaveBeenCalled();
+
+      await listener!(['/repo/a.ts']);
+      expect(indexService.update).toHaveBeenCalledWith(['/repo/a.ts']);
+      await runtime.shutdown();
+      expect(unsubscribe).toHaveBeenCalledOnce();
+      expect(changeSource.stop).toHaveBeenCalledOnce();
+    });
+
+    it('forwards refresh timings and shares the index with a refresher factory', async () => {
+      const indexService = makeIndexService();
+      const source = { start: vi.fn(), stop: vi.fn() };
+      const refresher = { start: vi.fn(), stop: vi.fn() };
+      const createRefresher = vi.fn(() => refresher);
+      const runtime = new LoreRuntime(makeConfig({
+        refreshMode: 'poll',
+        indexService,
+        changeSource: source,
+        debounceMs: 15,
+        intervalMs: 25,
+        retryDelayMs: 35,
+        scipQuietPeriodMs: 45,
+        createRefresher,
+      }));
+
+      await runtime.start();
+      expect(createRefresher).toHaveBeenCalledWith(expect.objectContaining({
+        mode: 'poll', indexService, changeSource: source,
+        debounceMs: 15, intervalMs: 25, retryDelayMs: 35, scipQuietPeriodMs: 45,
+      }));
+      expect(refresher.start).toHaveBeenCalledOnce();
+      await runtime.shutdown();
+      expect(refresher.stop).toHaveBeenCalledOnce();
+    });
+
+    it('borrows an explicit provider, including when baseline startup fails', async () => {
+      const provider = makeBorrowedProvider();
+      const refresh = vi.fn().mockRejectedValueOnce(new Error('baseline failed'))
+        .mockResolvedValue({ changedPaths: [], publication: null });
+      const indexService = makeIndexService({ refresh });
+      const source = { start: vi.fn(), stop: vi.fn() };
+      const runtime = new LoreRuntime(makeConfig({
+        refreshMode: 'watch', indexService, embedder: provider, embeddingModel: 'ignored', changeSource: source,
+      }));
+
+      await expect(runtime.start()).rejects.toThrow('Cannot start watch refresh without a valid baseline: baseline failed');
+      expect(provider.dispose).not.toHaveBeenCalled();
+      expect(source.start).not.toHaveBeenCalled();
+      expect(runtime.started).toBe(false);
+
+      await runtime.start();
+      expect(runtime.embedder).toBe(provider);
+      await runtime.shutdown();
+      expect(provider.dispose).not.toHaveBeenCalled();
+      expect(mocks.embedderDispose).not.toHaveBeenCalled();
+    });
+
+    it('creates a service once through the resource factory', async () => {
+      const indexService = makeIndexService();
+      const createIndexService = vi.fn().mockResolvedValue(indexService);
+      const source = { start: vi.fn(), stop: vi.fn() };
+      const runtime = new LoreRuntime(makeConfig({
+        refreshMode: 'watch', createIndexService, changeSource: source,
+      }));
+      await runtime.start();
+      await runtime.shutdown();
+      await runtime.start();
+      await runtime.shutdown();
+
+      expect(createIndexService).toHaveBeenCalledOnce();
+      expect(indexService.refresh).toHaveBeenCalledTimes(2);
+      expect(IndexBuilder).not.toHaveBeenCalled();
     });
   });
 

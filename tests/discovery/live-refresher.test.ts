@@ -3,6 +3,8 @@ import { LiveRefresher, type LiveRefresherOptions, type ChangeSource } from '../
 import { IndexBuilder } from '../../src/indexer/index.js';
 import { initLogger, LogLevel, resetLogger } from '../../src/logger.js';
 import { effectiveScipSettings } from '../helpers/effective-settings.js';
+import type { IndexPublication, IndexService } from '../../src/services/contracts.js';
+import { resolveIndexExecutionPolicy } from '../../src/execution-policy.js';
 
 function makeOptions(overrides?: Partial<LiveRefresherOptions>): LiveRefresherOptions {
   return {
@@ -14,6 +16,24 @@ function makeOptions(overrides?: Partial<LiveRefresherOptions>): LiveRefresherOp
     retryDelayMs: 200,
     logger: initLogger({ level: LogLevel.SILENT }),
     createSource: () => ({ start: vi.fn(), stop: vi.fn() }),
+    ...overrides,
+  };
+}
+
+const baseline: IndexPublication = {
+  kind: 'baseline', runId: 'run', branch: 'main', generation: 1, status: 'succeeded', fallbackDegraded: false,
+};
+
+function makeIndexService(overrides?: Partial<IndexService>): IndexService {
+  return {
+    resolveConfiguration: vi.fn().mockResolvedValue({
+      lsp: null, scip: null, scipScope: null, units: null,
+      execution: resolveIndexExecutionPolicy(), validation: null,
+    }),
+    build: vi.fn().mockResolvedValue(baseline),
+    update: vi.fn().mockResolvedValue({ ...baseline, kind: 'overlay', generation: 0 }),
+    rebuild: vi.fn().mockResolvedValue(baseline),
+    refresh: vi.fn().mockResolvedValue({ changedPaths: [], publication: null }),
     ...overrides,
   };
 }
@@ -244,6 +264,86 @@ describe('LiveRefresher', () => {
     expect(seenOptions).toHaveLength(2);
     expect(seenOptions[0]).toMatchObject({ kind: 'update', lsp: false });
     expect(seenOptions[1]).toMatchObject({ kind: 'rebuild', lsp: false });
+    refresher.stop();
+  });
+
+  it('uses one injected index service for retries and deferred SCIP rebuilds', async () => {
+    const update = vi.fn()
+      .mockRejectedValueOnce(new Error('transient'))
+      .mockResolvedValue({ ...baseline, kind: 'overlay', generation: 0 });
+    const rebuild = vi.fn()
+      .mockRejectedValueOnce(new Error('rebuild failed'))
+      .mockResolvedValue(baseline);
+    const indexService = makeIndexService({ update, rebuild });
+    const refresher = new LiveRefresher(makeOptions({
+      indexService,
+      retryDelayMs: 50,
+      scipQuietPeriodMs: 100,
+    }));
+
+    await refresher.handleChanges(['/repo/a.ts']);
+    await vi.advanceTimersByTimeAsync(60);
+    expect(update).toHaveBeenCalledTimes(2);
+    expect(update).toHaveBeenNthCalledWith(2, ['/repo/a.ts']);
+    expect(rebuild).not.toHaveBeenCalled();
+
+    await vi.advanceTimersByTimeAsync(120);
+    expect(rebuild).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(120);
+    expect(rebuild).toHaveBeenCalledTimes(2);
+    expect(indexService.build).not.toHaveBeenCalled();
+    refresher.stop();
+  });
+
+  it('creates an injected service once for concurrent events', async () => {
+    const indexService = makeIndexService();
+    let release: (() => void) | undefined;
+    const ready = new Promise<void>((resolve) => { release = resolve; });
+    const createIndexService = vi.fn(async () => {
+      await ready;
+      return indexService;
+    });
+    const refresher = new LiveRefresher(makeOptions({
+      createIndexService,
+      scip: null,
+    }));
+
+    const first = refresher.handleChanges(['/repo/a.ts']);
+    const second = refresher.handleChanges(['/repo/b.ts']);
+    release!();
+    await Promise.all([first, second]);
+
+    expect(createIndexService).toHaveBeenCalledOnce();
+    expect(indexService.update).toHaveBeenCalledTimes(2);
+    expect(indexService.update).toHaveBeenNthCalledWith(1, ['/repo/a.ts']);
+    expect(indexService.update).toHaveBeenNthCalledWith(2, ['/repo/b.ts']);
+    refresher.stop();
+  });
+
+  it('reuses legacy overlay and baseline builders instead of constructing them per event', async () => {
+    const overlayBuilders: IndexBuilder[] = [];
+    const baselineBuilders: IndexBuilder[] = [];
+    vi.spyOn(IndexBuilder.prototype, 'update').mockImplementation(async function (this: IndexBuilder) {
+      overlayBuilders.push(this);
+      expect((this as any).options.scip).toBe(false);
+    });
+    vi.spyOn(IndexBuilder.prototype, 'baselineRebuild').mockImplementation(async function (this: IndexBuilder) {
+      baselineBuilders.push(this);
+      expect((this as any).options.scip?.enabled).toBe(true);
+    });
+    const refresher = new LiveRefresher(makeOptions({ scipQuietPeriodMs: 100 }));
+
+    await refresher.handleChanges(['/repo/a.ts']);
+    await refresher.handleChanges(['/repo/b.ts']);
+    await vi.advanceTimersByTimeAsync(120);
+    await refresher.handleChanges(['/repo/c.ts']);
+    await vi.advanceTimersByTimeAsync(120);
+
+    expect(overlayBuilders).toHaveLength(3);
+    expect(new Set(overlayBuilders).size).toBe(1);
+    expect(baselineBuilders).toHaveLength(2);
+    expect(new Set(baselineBuilders).size).toBe(1);
+    expect(baselineBuilders[0]).not.toBe(overlayBuilders[0]);
     refresher.stop();
   });
 });

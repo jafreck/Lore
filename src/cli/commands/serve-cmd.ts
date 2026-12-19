@@ -14,8 +14,9 @@ import {
   explicitScipEnabled,
   walkerConfigFromArgs,
 } from '../args.js';
-import type { ResolvedIndexBuilderConfiguration } from '../../indexer/index.js';
+import type { IndexService, ResolvedIndexConfiguration } from '../../services/contracts.js';
 import type { LoreLogger } from '../../logger.js';
+import { createRuntimeIndexService } from '../../runtime-index-service.js';
 import { installRuntimeSignalHandlers } from '../signals.js';
 
 export async function runServeCommand(args: string[], log: LoreLogger): Promise<void> {
@@ -48,17 +49,16 @@ export async function runServeCommand(args: string[], log: LoreLogger): Promise<
     throw new CliArgumentError('--root <dir> is required when configuring indexing providers for mcp');
   }
   const walkerConfig = walkerConfigFromArgs(parsedArgs, rootDir ?? '.');
-  let configuration: ResolvedIndexBuilderConfiguration | null = null;
-  let indexBuilder: import('../../indexer/index.js').IndexBuilder | null = null;
+  let configuration: ResolvedIndexConfiguration | null = null;
+  let indexService: IndexService | null = null;
   if (rootDir) {
     try {
-      const { IndexBuilder } = await import('../../indexer/index.js');
-      indexBuilder = new IndexBuilder(dbPath, walkerConfig, undefined, {
+      indexService = await createRuntimeIndexService(dbPath, walkerConfig, undefined, {
         execution,
         ...(lsp !== undefined && { lsp }),
         ...(scip !== undefined && { scip }),
       });
-      configuration = await indexBuilder.resolveConfiguration();
+      configuration = await indexService.resolveConfiguration();
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       console.error(`Error: ${message}\n`);
@@ -76,7 +76,7 @@ export async function runServeCommand(args: string[], log: LoreLogger): Promise<
     const { join } = await import('node:path');
     const dir = join(dbPath, '..');
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    await indexBuilder!.build();
+    await indexService!.build();
     log.startup('auto-index complete', { dbPath });
   } else if (!fs.existsSync(dbPath)) {
     console.error(`Error: database file not found: ${dbPath}\nProvide --root <dir> to auto-index, or create the DB first with \`lore index\`.\n`);
@@ -128,6 +128,15 @@ export async function runServeCommand(args: string[], log: LoreLogger): Promise<
     dbPath,
     rootDir: rootDir ?? '.',
     walkerConfig,
+    ...(indexService && (!(watchMode || pollMode) || !modelName) && { indexService }),
+    ...((watchMode || pollMode) && !!modelName && {
+      createIndexService: (path, walker, provider, defaults) =>
+        createRuntimeIndexService(path, walker, provider, {
+          ...defaults, execution,
+          ...(lsp !== undefined && { lsp }),
+          ...(scip !== undefined && { scip }),
+        }),
+    }),
     lsp: configuration?.lsp ?? null,
     scip: configuration?.scip ?? null,
     execution,
