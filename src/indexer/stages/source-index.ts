@@ -1,77 +1,55 @@
 /**
  * @module indexer/stages/file-discovery
  *
- * Pipeline stage: walk files and populate `context.run.scope.files` and `context.sourceCache`.
- *
- * Its responsibilities are:
- *
- * 1. Walk the project tree to discover source files.
- * 2. Read source file contents into `context.sourceCache` for downstream stages.
- * 3. Insert `files` rows for non-SCIP-sourced files.
- * 4. Handle file deletion in overlay (incremental update) mode.
- *
- * Structural extraction is handled by:
- * - `ScipIndexerStage` (baseline builds)
- * - `LspExtractionStage` (overlay/incremental updates)
+ * Walks the checkout through WorkspaceService, then persists unsourced
+ * snapshots and overlay invalidation through FactStore.
  */
 
-import * as fs from 'node:fs';
-import * as path from 'node:path';
-import * as crypto from 'node:crypto';
+import { resolve } from 'node:path';
+import { LORE_META_INDEX_CHECKPOINT } from '../../db/meta.js';
+import { recordIndexerRun } from '../../db/index-runs.js';
+import { detectLanguageForPath } from '../../discovery/walker.js';
+import type { CompdbDiscoveryResult } from '../../scip/compdb.js';
+import type { FileKey, SourceFact, WorkspaceFile, WorkspaceService } from '../../services/contracts.js';
+import { fileKey } from '../../services/keys.js';
 import {
-  throwIfPipelineCancelled,
+  canonicalWorkspaceRoot,
+  createWorkspaceService,
+  discoverWorkspaceUnits,
+  walkWorkspaceFiles,
+} from '../../services/workspace.js';
+import { getPipelineFactStore, type SqliteFactStore } from '../fact-store.js';
+import {
   setPipelineLoreMeta,
+  throwIfPipelineCancelled,
   type PipelineContext,
   type PipelineStage,
 } from '../pipeline.js';
-import { LORE_META_INDEX_CHECKPOINT } from '../../db/meta.js';
-import { recordIndexerRun } from '../../db/index-runs.js';
-import {
-  discoverProjectUnits,
-  persistProjectUnits,
-  type ProjectUnit,
-  type ProjectUnitTier,
-} from '../../discovery/units.js';
-import { walkFiles, detectLanguageForPath } from '../../discovery/walker.js';
-import { getLanguageEcosystem } from '../../languages/registry.js';
-import { discoverCompilationDatabase } from '../../scip/compdb.js';
-import { reconcileEffectiveTargets } from '../../resolution/effective-targets.js';
-import { lookupFileUnit } from './lsp-helpers.js';
-import { createFileDeleter } from './stage-helpers.js';
 import { getIndexRun, getOverlayDelta, setIndexUnits } from '../run-state.js';
-import { IndexWriter } from '../fact-writer.js';
-
-// ─── Stage implementation ────────────────────────────────────────────────────
+import { getPipelineSourceReader, type RunSourceReader } from '../source-reader.js';
 
 export class FileDiscoveryStage implements PipelineStage {
   readonly name = 'file-discovery';
 
   async execute(context: PipelineContext, mode: 'build' | 'update'): Promise<void> {
-    const db = context.db;
-    const rootDir = context.walkerConfig.rootDir;
+    const workspace = createWorkspaceService({
+      ...context.walkerConfig, branch: context.run.branch, units: context.unitsConfig,
+    }, { allowedCwdRoots: context.approvedExternalBuildRoots }, context.responseFileLimits);
+    const preloadedCompilation = context.compilationDatabasesByUnit !== undefined;
     if (context.compilationDatabasesByUnit === undefined) {
-      context.compilationDatabasesByUnit = new Map([[
-        'c-family:.',
-        discoverCompilationDatabase(rootDir, undefined, {
-          approvedExternalRoots: context.approvedExternalBuildRoots,
-          responseFileLimits: context.responseFileLimits,
-        }),
-      ]]);
+      const discovery = await workspace.compilationDatabase(undefined, { signal: context.signal });
+      context.compilationDatabasesByUnit = new Map([['c-family:.', discovery]]);
     }
-    const compdb = context.compilationDatabasesByUnit.get('c-family:.')
+    const compilation = context.compilationDatabasesByUnit.get('c-family:.')
       ?? context.compilationDatabasesByUnit.values().next().value;
-    const cFamilyOptions = {
-      rootDir,
-      compilationDatabase: compdb?.database ?? null,
-      sourceCache: context.sourceCache,
-    };
-
+    const facts = getPipelineFactStore(context);
+    const sources = getPipelineSourceReader(context);
     const stats = mode === 'update' && context.run.kind === 'overlay'
-      ? await executeOverlayDiscovery(context, cFamilyOptions)
-      : await executeBaselineDiscovery(context, cFamilyOptions);
+      ? await executeOverlayDiscovery(context, workspace, facts, sources, preloadedCompilation ? compilation : undefined)
+      : await executeBaselineDiscovery(context, workspace, facts, sources, preloadedCompilation ? compilation : undefined);
 
     if (context.runId) {
-      recordIndexerRun(db, {
+      recordIndexerRun(context.db, {
         runId: context.runId,
         provider: 'discovery',
         indexer: 'source-walker',
@@ -85,221 +63,98 @@ export class FileDiscoveryStage implements PipelineStage {
     }
   }
 
-  async dispose(): Promise<void> {
-    // No persistent resources
+  async dispose(): Promise<void> {}
+}
+
+interface DiscoveryStats { discoveredFiles: number; skippedScipFiles: number }
+
+async function scopedFiles(
+  context: PipelineContext,
+  workspace: WorkspaceService,
+  compilation?: CompdbDiscoveryResult,
+): Promise<WorkspaceFile[]> {
+  const selected = context.run.scope.selectedFiles;
+  if (selected) {
+    return selected.map((file) => ({
+      ...workspaceFile(workspace, context.run.branch, file.path, file.language),
+      ...(file.unit && { unit: file.unit }),
+    }));
   }
-}
-
-interface DiscoveryStats {
-  discoveredFiles: number;
-  skippedScipFiles: number;
-}
-
-function canonicalizeChangedPath(changedPath: string): string {
-  const requestedPath = path.resolve(changedPath);
-  try {
-    return fs.realpathSync(requestedPath);
-  } catch {
-    // Deleted paths cannot be canonicalized directly. Canonicalizing the
-    // containing directory still handles aliases such as /var → /private/var.
-    try {
-      return path.join(fs.realpathSync(path.dirname(requestedPath)), path.basename(requestedPath));
-    } catch {
-      return requestedPath;
-    }
+  if (compilation !== undefined) {
+    const walked = await walkWorkspaceFiles(context.walkerConfig, compilation.database);
+    return walked.map((file) => workspaceFile(workspace, context.run.branch, file.path, file.language));
   }
+  return (await workspace.snapshot({ signal: context.signal })).files.map((file) => ({ ...file }));
 }
 
-interface EffectiveProjectUnitRow {
-  id: number;
-  unit_key: string;
-  root_path: string;
-  ecosystem: string;
-  manifest_path: string | null;
-  tier: string;
+function workspaceFile(workspace: WorkspaceService, branch: string, input: string, language: string): WorkspaceFile {
+  const relative = workspace.repoPath(input);
+  const absolutePath = resolve(canonicalWorkspaceRoot(workspace.rootDir), relative);
+  return { path: absolutePath, absolutePath, language, key: fileKey(branch, relative) };
 }
 
-function canonicalizeRootDir(rootDir: string): string {
-  const abs = path.resolve(rootDir);
-  try {
-    return fs.realpathSync(abs);
-  } catch {
-    return abs;
-  }
-}
-
-function normalizeUnitRootPath(rootPath: string): string {
-  const trimmed = rootPath.replace(/^(\.\/)+/u, '').replace(/\/+$/u, '');
-  return trimmed === '' ? '.' : trimmed;
-}
-
-function matchEffectiveUnit(
-  absPath: string,
-  language: string,
-  canonicalRootDir: string,
-  effectiveUnits: readonly EffectiveProjectUnitRow[],
-): EffectiveProjectUnitRow | null {
-  if (effectiveUnits.length === 0) return null;
-  const relFile = path.relative(canonicalRootDir, absPath).split(path.sep).join('/');
-  if (relFile === '' || relFile === '..' || relFile.startsWith('../') || path.isAbsolute(relFile)) {
-    return null;
-  }
-  const ecosystem = getLanguageEcosystem(language);
-  const slash = relFile.lastIndexOf('/');
-  const relDir = slash === -1 ? '.' : relFile.slice(0, slash);
-
-  let best: EffectiveProjectUnitRow | null = null;
-  let bestDepth = -1;
-  for (const unit of effectiveUnits) {
-    if (unit.ecosystem !== ecosystem) continue;
-    const unitRoot = normalizeUnitRootPath(unit.root_path);
-    let depth = -1;
-    if (unitRoot === '.') {
-      depth = 0;
-    } else if (relDir === unitRoot || relDir.startsWith(`${unitRoot}/`)) {
-      depth = unitRoot.split('/').length;
-    }
-    if (depth > bestDepth) {
-      bestDepth = depth;
-      best = unit;
-    }
-  }
-  return best;
+function changedKey(workspace: WorkspaceService, branch: string, input: string): FileKey | undefined {
+  try { return fileKey(branch, workspace.repoPath(input)); } catch { return undefined; }
 }
 
 async function executeOverlayDiscovery(
   context: PipelineContext,
-  cFamilyOptions: Parameters<typeof walkFiles>[1],
+  workspace: WorkspaceService,
+  facts: SqliteFactStore,
+  sources: RunSourceReader,
+  compilation?: CompdbDiscoveryResult,
 ): Promise<DiscoveryStats> {
-  const { db, log } = context;
-  const { branch, kind: layer, generation } = context.run;
-  const canonicalRootDir = canonicalizeRootDir(context.walkerConfig.rootDir);
-  const effectiveUnits = db.prepare(
-    `SELECT id, unit_key, root_path, ecosystem, manifest_path, tier
-       FROM effective_project_units
-      WHERE branch = ?`,
-  ).all(branch) as EffectiveProjectUnitRow[];
-  const selectExistingFile = db.prepare(
-    'SELECT id FROM files WHERE path = ? AND branch = ? AND layer = ? AND generation = ?',
-  );
-  const selectEffectiveFile = db.prepare(
-    'SELECT id, last_hash FROM effective_files WHERE path = ? AND branch = ?',
-  );
-  const selectSymbolsForFile = db.prepare('SELECT id FROM symbols WHERE file_id = ?');
-  const markDirty = db.prepare(
-    'INSERT OR REPLACE INTO dirty_files (path, branch, dirty_since, overlay_gen) VALUES (?, ?, unixepoch(), ?)',
-  );
+  const { log } = context;
+  const { branch } = context.run;
+  const canonicalRootDir = canonicalWorkspaceRoot(workspace.rootDir);
+  const scoped = new Map((await scopedFiles(context, workspace, compilation)).map((file) => [file.absolutePath, file]));
+  const units = facts.effectiveUnits(branch, canonicalRootDir, [...scoped.values()]);
   const delta = getOverlayDelta(context);
-  const staleSink = (id: number): void => { delta.stale([id]); };
-  const deleteExistingFile = createFileDeleter(db, {
-    requeueTargets: true,
-    staleSymbolIds: staleSink,
-  });
-  const writer = new IndexWriter(db, layer, generation, { requeueTargets: true, staleSymbolIds: staleSink });
-  const markEffectiveSymbolsStale = (fileId: number): void => {
-    const staleSymbols = selectSymbolsForFile.all(fileId) as Array<{ id: number }>;
-    delta.stale(staleSymbols.map((symbol) => symbol.id));
-  };
-
-  const scopedFiles = new Map(
-    (getIndexRun(context).scope.selectedFiles ?? await walkFiles(context.walkerConfig, cFamilyOptions))
-      .map((file) => [file.path, file.language]),
-  );
-  const removeAndMarkDirty = (absPath: string, persistedId: number | undefined): void => {
-    if (persistedId !== undefined) markEffectiveSymbolsStale(persistedId);
-    const existing = selectExistingFile.get(absPath, branch, layer, generation) as { id: number } | undefined;
-    if (existing) deleteExistingFile(existing.id);
-    delta.affected(absPath);
-    markDirty.run(absPath, branch, generation);
-  };
-
-  const overlayUnitAssignments = new Map<string, { row: EffectiveProjectUnitRow; languages: Set<string>; files: string[] }>();
-  const overlayFileToUnitKey = new Map<string, string>();
+  const scipKnownPaths = sourcedPaths(context, workspace);
+  const writtenFiles: Array<{ path: string; language: string }> = [];
   let discoveredFiles = 0;
+
   for (const changedPath of delta.requestedPaths) {
     throwIfPipelineCancelled(context);
-    const absPath = canonicalizeChangedPath(changedPath);
-    const language = scopedFiles.get(absPath)
-      ?? detectLanguageForPath(absPath, context.walkerConfig);
-    const isInCurrentScope = scopedFiles.has(absPath);
-    const persisted = selectEffectiveFile.get(absPath, branch) as
-      | { id: number; last_hash: string | null }
-      | undefined;
-
-    if (getIndexRun(context).coverage.sourcedFiles.has(absPath)) continue;
+    const key = changedKey(workspace, branch, changedPath);
+    if (!key) continue;
+    const absPath = resolve(canonicalRootDir, key.path);
+    const language = scoped.get(absPath)?.language ?? detectLanguageForPath(absPath, context.walkerConfig);
+    const isInCurrentScope = scoped.has(absPath);
+    const persisted = facts.effectiveFile(key);
+    if (scipKnownPaths.has(absPath)) continue;
 
     if (!isInCurrentScope || !language) {
       if (!persisted) continue;
-      removeAndMarkDirty(absPath, persisted.id);
+      facts.removeFile(key);
+      delta.affected(absPath);
       continue;
     }
 
-    let source: string;
-    try {
-      source = fs.readFileSync(absPath, 'utf8');
-    } catch {
-      removeAndMarkDirty(absPath, persisted?.id);
+    const source = sources.get(key);
+    if (!source) {
+      facts.removeFile(key);
+      delta.affected(absPath);
       continue;
     }
+    if (persisted?.hash === source.hash) continue;
 
-    context.sourceCache.set(absPath, source);
-    const sizeBytes = Buffer.byteLength(source, 'utf8');
-    const hash = crypto.createHash('sha256').update(source).digest('hex');
-    if (persisted?.last_hash === hash) continue;
-
-    const existing = selectExistingFile.get(absPath, branch, layer, generation) as { id: number } | undefined;
-    if (persisted && persisted.id !== existing?.id) markEffectiveSymbolsStale(persisted.id);
-
-    const matchedUnit = matchEffectiveUnit(absPath, language, canonicalRootDir, effectiveUnits);
-    writer.replaceFile({ path: absPath, branch, language, source, sizeBytes, hash, unitId: matchedUnit?.id });
-    if (matchedUnit) {
-      let acc = overlayUnitAssignments.get(matchedUnit.unit_key);
-      if (!acc) {
-        acc = { row: matchedUnit, languages: new Set(), files: [] };
-        overlayUnitAssignments.set(matchedUnit.unit_key, acc);
-      }
-      acc.languages.add(language);
-      acc.files.push(absPath);
-      overlayFileToUnitKey.set(absPath, matchedUnit.unit_key);
-    }
+    const unit = units.units.fileToUnit.get(absPath);
+    facts.apply({ files: [{ file: key, language, source: source.source, hash: source.hash,
+      sizeBytes: source.sizeBytes, ...(unit && { unit: unit.id }) }] });
     delta.affected(absPath);
-    markDirty.run(absPath, branch, generation);
-
-    context.run.scope.files.push({ path: absPath, language });
     delta.changed(absPath);
+    context.run.scope.files.push({ ...scoped.get(absPath)!, ...(unit && { unit: unit.id }) });
+    writtenFiles.push({ path: absPath, language });
     discoveredFiles++;
   }
 
-  if (!context.run.scope.units && overlayUnitAssignments.size > 0) {
-    const units: ProjectUnit[] = [];
-    const unitById = new Map<string, ProjectUnit>();
-    for (const acc of overlayUnitAssignments.values()) {
-      const rootPath = normalizeUnitRootPath(acc.row.root_path);
-      const absRootPath = rootPath === '.'
-        ? canonicalRootDir
-        : canonicalizeRootDir(path.resolve(canonicalRootDir, rootPath));
-      const unit: ProjectUnit = {
-        id: acc.row.unit_key,
-        rootPath,
-        absRootPath,
-        ecosystem: acc.row.ecosystem,
-        languages: [...acc.languages].sort(),
-        manifestPath: acc.row.manifest_path,
-        tier: (acc.row.tier === 'best-effort' ? 'best-effort' : 'required') as ProjectUnitTier,
-        files: [...new Set(acc.files)].sort(),
-      };
-      units.push(unit);
-      unitById.set(unit.id, unit);
-    }
-    const fileToUnit = new Map<string, ProjectUnit>();
-    for (const [absPath, unitKey] of overlayFileToUnitKey) {
-      const unit = unitById.get(unitKey);
-      if (unit) fileToUnit.set(absPath, unit);
-    }
-    setIndexUnits(context, { units, fileToUnit, unitById });
+  if (!context.run.scope.units && writtenFiles.length > 0) {
+    const subset = facts.effectiveUnits(branch, canonicalRootDir, writtenFiles);
+    if (subset.units.units.length > 0) setIndexUnits(context, subset.units);
   }
 
-  const reconciliation = reconcileEffectiveTargets(db, branch);
+  const reconciliation = facts.reconcileTargets();
   log.indexing('file-discovery: overlay files processed', {
     files: context.run.scope.files.length,
     affectedPaths: delta.affectedPaths.size,
@@ -310,107 +165,69 @@ async function executeOverlayDiscovery(
 
 async function executeBaselineDiscovery(
   context: PipelineContext,
-  cFamilyOptions: Parameters<typeof walkFiles>[1],
+  workspace: WorkspaceService,
+  facts: SqliteFactStore,
+  sources: RunSourceReader,
+  compilation?: CompdbDiscoveryResult,
 ): Promise<DiscoveryStats> {
   const { db, log } = context;
-  const { branch, kind: layer, generation } = context.run;
-  const rootDir = context.walkerConfig.rootDir;
-  const writer = new IndexWriter(db, layer, generation, {
-    requeueTargets: true,
-  });
-
-  const allFiles = context.run.scope.selectedFiles ?? await walkFiles(context.walkerConfig, cFamilyOptions);
-  const normalizedWalked = allFiles.map((file) => ({
-    path: path.resolve(rootDir, file.path),
-    language: file.language,
-  }));
+  const { branch } = context.run;
+  const allFiles = await scopedFiles(context, workspace, compilation);
   const scope = getIndexRun(context).scope;
   if (!scope.units) {
-    setIndexUnits(context, discoverProjectUnits(rootDir, normalizedWalked, { config: context.unitsConfig }));
+    const units = discoverWorkspaceUnits(canonicalWorkspaceRoot(workspace.rootDir), allFiles, { config: context.unitsConfig });
+    setIndexUnits(context, units);
   }
-  if (!scope.unitRowIds) setIndexUnits(context, scope.units!, persistProjectUnits(db, branch, generation, scope.units!.units));
-  const fileToUnit = scope.units!.fileToUnit;
-  const unitRowIds = scope.unitRowIds!;
+  if (!scope.unitRowIds) setIndexUnits(context, scope.units!, facts.persistUnits(branch, scope.units!.units));
+
+  const scipKnownPaths = sourcedPaths(context, workspace);
 
   let filesProcessed = 0;
   let filesSkippedScip = 0;
-
-  const BATCH_SIZE = 200;
-  const batch: Array<{
-    absPath: string;
-    language: string;
-    source: string;
-    sizeBytes: number;
-    hash: string;
-    unitId: number | null;
-  }> = [];
-
+  const batchSize = 200;
+  const batch: Array<{ fact: SourceFact; file: WorkspaceFile }> = [];
   const processBatch = db.transaction((items: typeof batch) => {
-    for (const { absPath, language, source, sizeBytes, hash, unitId } of items) {
-      writer.replaceFile({ path: absPath, branch, language, source, sizeBytes, hash, unitId });
-      context.run.scope.files.push({ path: absPath, language });
+    facts.apply({ files: items.map((item) => item.fact) });
+    for (const item of items) {
+      context.run.scope.files.push(item.file);
       filesProcessed++;
     }
   });
 
-  // Build a canonical lookup set for SCIP-sourced files so symlinked roots
-  // (e.g. macOS /var/folders -> /private/var/folders) never produce duplicate rows.
-  const scipKnownPaths = new Set<string>();
-  const sourcedFiles = getIndexRun(context).coverage.sourcedFiles;
-  if (getIndexRun(context).coverage.sourcedFilesKnown) {
-    for (const p of sourcedFiles) {
-      scipKnownPaths.add(p);
-      try { scipKnownPaths.add(fs.realpathSync(p)); } catch { /* synthetic test path */ }
-    }
-  }
-
-  for (const file of normalizedWalked) {
-    const absPath = file.path;
-    if (scipKnownPaths.has(absPath)) {
+  for (const file of allFiles) {
+    if (scipKnownPaths.has(file.absolutePath)) {
       filesSkippedScip++;
       continue;
     }
-    try {
-      if (scipKnownPaths.size > 0 && scipKnownPaths.has(fs.realpathSync(absPath))) {
-        filesSkippedScip++;
-        continue;
-      }
-    } catch {
-      // Ignore realpath errors on synthetic/unreadable paths.
-    }
-
-    const language = file.language ?? detectLanguageForPath(absPath, context.walkerConfig);
-    if (!language) continue;
-
-    let source: string;
-    try {
-      source = fs.readFileSync(absPath, 'utf8');
-    } catch {
-      continue;
-    }
-
-    context.sourceCache.set(absPath, source);
-    const sizeBytes = Buffer.byteLength(source, 'utf8');
-    const hash = crypto.createHash('sha256').update(source).digest('hex');
-    const unit = lookupFileUnit(fileToUnit, absPath);
-    const unitId = unit ? (unitRowIds.get(unit.id) ?? null) : null;
-
-    batch.push({ absPath, language, source, sizeBytes, hash, unitId });
-    if (batch.length >= BATCH_SIZE) {
+    const source = sources.get(file.key);
+    if (!source) continue;
+    const unit = scope.units!.fileToUnit.get(file.absolutePath);
+    batch.push({
+      fact: { file: file.key, language: file.language, source: source.source, hash: source.hash,
+        sizeBytes: source.sizeBytes, ...(unit && { unit: unit.id }) },
+      file: { ...file, ...(unit && { unit: unit.id }) },
+    });
+    if (batch.length >= batchSize) {
       throwIfPipelineCancelled(context);
       processBatch(batch);
       batch.length = 0;
     }
   }
-
-  if (batch.length > 0) {
-    processBatch(batch);
-  }
+  if (batch.length > 0) processBatch(batch);
 
   setPipelineLoreMeta(context, LORE_META_INDEX_CHECKPOINT, new Date().toISOString());
-  log.indexing('file-discovery: build complete', {
-    filesProcessed,
-    filesSkippedScip,
-  });
+  log.indexing('file-discovery: build complete', { filesProcessed, filesSkippedScip });
   return { discoveredFiles: filesProcessed, skippedScipFiles: filesSkippedScip };
+}
+
+function sourcedPaths(context: PipelineContext, workspace: WorkspaceService): Set<string> {
+  const paths = new Set<string>();
+  const coverage = getIndexRun(context).coverage;
+  if (coverage.sourcedFilesKnown) {
+    for (const input of coverage.sourcedFiles) {
+      paths.add(input);
+      try { paths.add(resolve(canonicalWorkspaceRoot(workspace.rootDir), workspace.repoPath(input))); } catch { /* synthetic test path */ }
+    }
+  }
+  return paths;
 }

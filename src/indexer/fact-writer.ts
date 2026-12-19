@@ -2,7 +2,6 @@ import { createHash } from 'node:crypto';
 import type { Database } from '../db/schema.js';
 import { extractReturnType } from '../enrichment-types.js';
 import type { ResolutionMethod } from '../resolution/resolution-method.js';
-import { createFileDeleter, type FileDeleterOptions } from './stages/stage-helpers.js';
 
 export interface FileFact {
   path: string;
@@ -86,6 +85,43 @@ export interface VirtualDispatchMapping {
   concreteDefPath: string | null;
   concreteDefLine: number | null;
   concreteDefChar: number | null;
+}
+
+export interface FileDeleterOptions {
+  requeueTargets?: boolean;
+  staleSymbolIds?: (id: number) => void;
+}
+
+/** Low-level prepared deletion shared by logical and numeric fact adapters. */
+export function createFileDeleter(db: Database.Database, options: FileDeleterOptions = {}): (fileId: number) => void {
+  const selectSymbols = options.staleSymbolIds ? db.prepare('SELECT id FROM symbols WHERE file_id = ?') : null;
+  const deleteRelationships = db.prepare('DELETE FROM symbol_relationships WHERE file_id = ?');
+  const deleteTypes = db.prepare('DELETE FROM type_refs WHERE file_id = ?');
+  const clearCalls = db.prepare(options.requeueTargets
+    ? "UPDATE symbol_refs SET callee_id = NULL, resolution_method = 'unresolved' WHERE callee_id IN (SELECT id FROM symbols WHERE file_id = ?)"
+    : 'UPDATE symbol_refs SET callee_id = NULL WHERE callee_id IN (SELECT id FROM symbols WHERE file_id = ?)');
+  const clearTypes = db.prepare(options.requeueTargets
+    ? "UPDATE type_refs SET type_id = NULL, resolution_method = 'unresolved' WHERE type_id IN (SELECT id FROM symbols WHERE file_id = ?)"
+    : 'UPDATE type_refs SET type_id = NULL WHERE type_id IN (SELECT id FROM symbols WHERE file_id = ?)');
+  const clearRelationships = options.requeueTargets
+    ? db.prepare("UPDATE symbol_relationships SET target_symbol_id = NULL, resolution_method = 'unresolved' WHERE target_symbol_id IN (SELECT id FROM symbols WHERE file_id = ?)")
+    : null;
+  const deleteSymbols = db.prepare('DELETE FROM symbols WHERE file_id = ?');
+  const deleteImports = db.prepare('DELETE FROM file_imports WHERE file_id = ?');
+  const deleteFile = db.prepare('DELETE FROM files WHERE id = ?');
+  return (fileId) => {
+    if (selectSymbols && options.staleSymbolIds) {
+      for (const row of selectSymbols.all(fileId) as Array<{ id: number }>) options.staleSymbolIds(row.id);
+    }
+    deleteRelationships.run(fileId);
+    deleteTypes.run(fileId);
+    clearCalls.run(fileId);
+    clearTypes.run(fileId);
+    clearRelationships?.run(fileId);
+    deleteSymbols.run(fileId);
+    deleteImports.run(fileId);
+    deleteFile.run(fileId);
+  };
 }
 
 /** Prepared, provider-independent persistence for one generation. Transactions remain caller-owned. */
