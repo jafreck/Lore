@@ -79,7 +79,7 @@ class Workspace implements WorkspaceService {
       ...(units.fileToUnit.has(file.path) && { unit: units.fileToUnit.get(file.path)!.id }),
     }));
     const scipScope = this.options.scipScope
-      ? resolveScipScope(walker, this.options.scipScope, walked)
+      ? resolveScipScope(walker, this.options.scipScope, walked, units)
       : undefined;
     options?.signal?.throwIfAborted();
     return { rootDir, branch, files, units, ...(scipScope && { scipScope }) };

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { isAbsolute, relative, resolve, sep } from 'node:path';
 import fg from 'fast-glob';
-import { discoverProjectUnits } from '../discovery/units.js';
+import { discoverProjectUnits, type ResolvedProjectUnits, type UnitDiscoveryOptions } from '../discovery/units.js';
 import {
   DEFAULT_EXCLUDES,
   SUPPORTED_WALKER_LANGUAGES,
@@ -48,6 +48,12 @@ export interface ResolvedScipScope {
   languageCounts: Record<string, number>;
   unitCounts: Record<string, number>;
   scopeHash: string;
+}
+
+/** Reuse workspace unit ownership, or apply the same discovery policy directly. */
+export interface ScipScopeResolutionOptions {
+  units?: ResolvedProjectUnits;
+  unitConfig?: UnitDiscoveryOptions['config'];
 }
 
 function normalizeGlobs(globs: readonly string[] | undefined, defaults: string[]): string[] {
@@ -134,11 +140,12 @@ export function resolveScipScope(
   walkerConfig: WalkerConfig,
   scope: ScipScope,
   walkerFiles: readonly FileEntry[],
+  unitOptions?: ResolvedProjectUnits | ScipScopeResolutionOptions | UnitDiscoveryOptions,
 ): ResolvedScipScope {
   const rootDir = realpathSync(walkerConfig.rootDir);
   const requested = canonicalScopeRequest(scope);
   const matchedUnits = requested.units.length > 0
-    ? discoverProjectUnits(rootDir, walkerFiles).units.filter(
+    ? resolveScopeUnits(rootDir, walkerFiles, unitOptions).units.filter(
         (unit) => requested.units.includes(unit.id) || requested.units.includes(unit.rootPath),
       )
     : undefined;
@@ -218,6 +225,18 @@ export function resolveScipScope(
     unitCounts,
   };
   return { ...manifest, scopeHash: createHash('sha256').update(JSON.stringify(manifest)).digest('hex') };
+}
+
+function resolveScopeUnits(
+  rootDir: string,
+  files: readonly FileEntry[],
+  options?: ResolvedProjectUnits | ScipScopeResolutionOptions | UnitDiscoveryOptions,
+): ResolvedProjectUnits {
+  if (options && 'unitById' in options) return options;
+  if (options && 'units' in options && options.units) return options.units;
+  const config = options && 'unitConfig' in options ? options.unitConfig
+    : options && 'config' in options ? options.config : undefined;
+  return discoverProjectUnits(rootDir, files, { config });
 }
 
 export function filterCompilationDatabase(

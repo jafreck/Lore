@@ -102,6 +102,9 @@ export interface PipelineContext {
   /** Immutable scheduler-supplied control; legacy stages may continue to use signal/deadline. */
   control?: RunControl;
 
+  /** Coordinator-owned synchronous transaction for bounded fact writes. */
+  transaction?: <T>(work: () => T) => T;
+
   /** Host-injected structural providers; repository config cannot grant execution. */
   providers?: { scip?: ScipProvider; lsp?: LspProvider };
 
