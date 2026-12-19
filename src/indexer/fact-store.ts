@@ -1,7 +1,6 @@
 import { realpathSync } from 'node:fs';
-import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { relative, resolve, sep } from 'node:path';
 import type { Database } from '../db/schema.js';
-import { getLanguageEcosystem } from '../languages/registry.js';
 import { persistProjectUnits, type ProjectUnit, type ResolvedProjectUnits } from '../discovery/units.js';
 import { reconcileEffectiveTargets } from '../resolution/effective-targets.js';
 import type {
@@ -13,6 +12,13 @@ import {
   createFileDeleter, IndexWriter, type CallFact, type FileDeleterOptions, type FileFact, type ImportFact,
   type RelationshipFact, type SymbolFact, type TypeFact, type VirtualDispatchMapping,
 } from './fact-writer.js';
+import { DispatchFacts, type DispatchEdge } from './fact-store-dispatch.js';
+import { prepareFactSql } from './fact-store-sql.js';
+import { effectiveUnits } from './fact-store-units.js';
+import {
+  assertBranch, assertSymbolBranch, declarationKey, defaultSelection, fileToken, providerToken,
+  symbolDependencyTokens, symbolFile, symbolToken,
+} from './fact-store-keys.js';
 
 export type { FileDeleterOptions } from './fact-writer.js';
 
@@ -52,18 +58,8 @@ interface StoredSymbol {
   branch: string;
 }
 
-interface EffectiveUnit {
-  id: number;
-  unit_key: string;
-  root_path: string;
-  ecosystem: string;
-  manifest_path: string | null;
-  tier: string;
-}
-
 interface TargetPending {
-  table: 'symbol_refs' | 'type_refs' | 'symbol_relationships';
-  column: 'callee_id' | 'type_id' | 'target_symbol_id';
+  kind: EdgeKey['kind'];
   id: number;
   method: string;
   key: SymbolKey;
@@ -84,10 +80,7 @@ interface SymbolImportPending {
 }
 
 type CallEdge = Extract<EdgeFact, { kind: 'call' }>;
-type DispatchEdge = Extract<EdgeFact, { kind: 'dispatch' }>;
 interface PendingCall { edge: CallEdge; done: boolean }
-interface PendingDispatch { edge: DispatchEdge; interfaceId?: number; concreteId?: number }
-type SymbolResolver = (key: SymbolKey) => number | undefined;
 
 const MULTILINE_KINDS = new Set(['class', 'constructor', 'enum', 'function', 'interface', 'method', 'struct']);
 
@@ -95,60 +88,21 @@ const MULTILINE_KINDS = new Set(['class', 'constructor', 'enum', 'function', 'in
 export class SqliteFactStore implements FactStore {
   private readonly writer: IndexWriter;
   private readonly deleteFacts: (fileId: number) => void;
-  private readonly findFile;
-  private readonly findFileById;
-  private readonly findEffectiveFile;
-  private readonly findUnit;
-  private readonly findEffectiveUnit;
-  private readonly findEffectiveUnits;
-  private readonly findSymbol;
-  private readonly findLocalSymbol;
-  private readonly findOwnLocalSymbol;
-  private readonly findSymbolsForFile;
-  private readonly updateSymbolParent;
-  private readonly clearSymbolParent;
-  private readonly updateSymbolSpan;
-  private readonly updateSymbolCoordinates;
-  private readonly updateImportTarget;
-  private readonly markFileDirty;
-  private readonly findCall;
-  private readonly findType;
-  private readonly findRelationship;
-  private readonly updateCallTarget;
-  private readonly clearCallTarget;
-  private readonly updateTypeTarget;
-  private readonly clearTypeTarget;
-  private readonly updateRelationshipTarget;
-  private readonly clearRelationshipTarget;
-  private readonly clearImportTarget;
-  private readonly resetImportMethod;
-  private readonly updateSymbolSignature;
-  private readonly updateSymbolReturn;
-  private readonly updateSymbolDefinition;
-  private readonly updateCallSignature;
-  private readonly updateCallReturn;
-  private readonly updateCallDefinition;
-  private readonly updateTypeSignature;
-  private readonly updateTypeDefinition;
-  private readonly updateRelationshipDefinition;
+  private readonly sql;
 
-  private readonly providerFiles = new Map<string, Map<string, number>>();
   private readonly providerGlobal = new Map<string, Set<number>>();
-  private readonly providerKeysById = new Map<number, Map<string, SymbolKey>>();
+  private readonly providerKeysById = new Map<number, Set<string>>();
   /** Run-local identities also cover children whose parent is not yet resolvable. */
-  private readonly declarationIds = new Map<string, Set<number>>();
-  private readonly declarationKeysById = new Map<number, Map<string, SymbolKey>>();
+  private readonly declarationIds = new Map<string, number>();
+  private readonly declarationKeysById = new Map<number, Set<string>>();
   private readonly changedSymbolTokens = new Set<string>();
   private readonly unresolvedLocalTokens = new Set<string>();
-  private readonly edgeKeys = new Map<string, number>();
   private readonly pendingTargets = new Map<string, TargetPending[]>();
   private readonly pendingImports = new Map<string, Array<{ id: number; method: string }>>();
   private readonly pendingSymbolImports = new Map<string, SymbolImportPending[]>();
   private readonly pendingParents = new Map<string, ParentPending[]>();
-  private readonly pendingCalls = new Map<string, Set<PendingCall>>();
-  private readonly pendingDispatch = new Map<string, Set<PendingDispatch>>();
-  private readonly pendingDispatchBySymbolId = new Map<number, Set<PendingDispatch>>();
-  private readonly dispatches = new Map<string, PendingDispatch>();
+  private readonly pendingCalls = new Map<string, PendingCall[]>();
+  private readonly dispatch: DispatchFacts;
   private applying = 0;
   private flushing = false;
 
@@ -160,92 +114,12 @@ export class SqliteFactStore implements FactStore {
   ) {
     this.writer = new IndexWriter(db, layer, generation, { requeueTargets: options.requeueTargets ?? false });
     this.deleteFacts = createFileDeleter(db, { requeueTargets: options.requeueTargets ?? true });
-    this.findFile = db.prepare('SELECT id, last_hash FROM files WHERE path = ? AND branch = ? AND layer = ? AND generation = ?');
-    this.findFileById = db.prepare('SELECT branch, layer, generation FROM files WHERE id = ?');
-    this.findEffectiveFile = db.prepare('SELECT id, last_hash FROM effective_files WHERE path = ? AND branch = ?');
-    this.findUnit = db.prepare('SELECT id FROM project_units WHERE branch = ? AND unit_key = ? AND generation = ?');
-    this.findEffectiveUnit = db.prepare('SELECT id FROM effective_project_units WHERE branch = ? AND unit_key = ?');
-    this.findEffectiveUnits = db.prepare(
-      'SELECT id, unit_key, root_path, ecosystem, manifest_path, tier FROM effective_project_units WHERE branch = ?',
-    );
-    const symbolColumns = `s.id, s.file_id, s.name, s.kind, s.start_line, s.start_character, s.end_line, s.end_character,
-      s.selection_line, s.selection_character, s.parent_symbol_id, s.layer, s.generation,
-      f.layer AS file_layer, f.generation AS file_generation, f.path, f.branch`;
-    this.findSymbol = db.prepare(`SELECT ${symbolColumns} FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.id = ?`);
-    this.findSymbolsForFile = db.prepare(`SELECT ${symbolColumns} FROM symbols s JOIN files f ON f.id = s.file_id
-      WHERE s.file_id = ? ORDER BY s.id`);
-    this.findLocalSymbol = db.prepare(`SELECT s.id FROM symbols s WHERE s.file_id = ? AND s.name = ? AND s.kind = ?
-      AND COALESCE(s.selection_line, s.start_line) = ? AND COALESCE(s.selection_character, s.start_character, 0) = ?
-      AND s.parent_symbol_id IS ? ORDER BY s.id LIMIT 2`);
-    this.findOwnLocalSymbol = db.prepare(`SELECT s.id FROM symbols s WHERE s.file_id = ? AND s.name = ? AND s.kind = ?
-      AND COALESCE(s.selection_line, s.start_line) = ? AND COALESCE(s.selection_character, s.start_character, 0) = ?
-      AND s.parent_symbol_id IS ? AND s.layer = ? AND s.generation = ? ORDER BY s.id LIMIT 2`);
-    this.updateSymbolParent = db.prepare(`UPDATE symbols SET parent_symbol_id = ? WHERE id = ? AND parent_symbol_id IS NULL
-      AND layer = ? AND generation = ?`);
-    this.clearSymbolParent = db.prepare(`UPDATE symbols SET parent_symbol_id = NULL WHERE id = ? AND parent_symbol_id = ?
-      AND layer = ? AND generation = ?`);
-    this.updateSymbolSpan = db.prepare(`UPDATE symbols SET start_line = ?, start_character = COALESCE(?, start_character),
-      end_line = ?, end_character = COALESCE(?, end_character),
-      selection_line = COALESCE(selection_line, ?), selection_character = COALESCE(selection_character, ?)
-      WHERE id = ? AND layer = ? AND generation = ?`);
-    this.updateSymbolCoordinates = db.prepare(`UPDATE symbols SET start_character = COALESCE(start_character, ?),
-      end_character = COALESCE(end_character, ?), selection_line = COALESCE(selection_line, ?),
-      selection_character = COALESCE(selection_character, ?) WHERE id = ? AND layer = ? AND generation = ?`);
-    this.updateImportTarget = db.prepare(`UPDATE file_imports SET resolved_id = ?, resolution_method = ?
-      WHERE id = ? AND resolved_id IS NULL AND layer = ? AND generation = ?`);
-    this.clearImportTarget = db.prepare(`UPDATE file_imports SET resolved_id = NULL, resolution_method = 'unresolved'
-      WHERE id = ? AND resolved_id = ? AND layer = ? AND generation = ?`);
-    this.resetImportMethod = db.prepare(`UPDATE file_imports SET resolution_method = 'unresolved'
-      WHERE id = ? AND resolved_id IS NULL AND layer = ? AND generation = ?`);
-    this.markFileDirty = db.prepare('INSERT OR REPLACE INTO dirty_files (path, branch, dirty_since, overlay_gen) VALUES (?, ?, unixepoch(), ?)');
-    this.findCall = db.prepare(`SELECT id FROM symbol_refs WHERE file_id = @fileId AND (@positioned = 0 OR
-      (call_line = @line AND COALESCE(call_character, 0) = @character))
-      AND layer = @layer AND generation = @generation ORDER BY id LIMIT 1 OFFSET @occurrence`);
-    this.findType = db.prepare(`SELECT id FROM type_refs WHERE file_id = @fileId AND (@positioned = 0 OR
-      (ref_line = @line AND COALESCE(ref_character, 0) = @character))
-      AND layer = @layer AND generation = @generation ORDER BY id LIMIT 1 OFFSET @occurrence`);
-    this.findRelationship = db.prepare(`SELECT id FROM symbol_relationships WHERE file_id = @fileId AND (@positioned = 0 OR
-      (line = @line AND COALESCE(character, 0) = @character))
-      AND layer = @layer AND generation = @generation ORDER BY id LIMIT 1 OFFSET @occurrence`);
-    this.updateCallTarget = db.prepare(`UPDATE symbol_refs SET callee_id = ?, resolution_method = ?
-      WHERE id = ? AND callee_id IS NULL AND layer = ? AND generation = ?`);
-    this.clearCallTarget = db.prepare(`UPDATE symbol_refs SET callee_id = NULL, resolution_method = 'unresolved'
-      WHERE id = ? AND callee_id = ? AND layer = ? AND generation = ?`);
-    this.updateTypeTarget = db.prepare(`UPDATE type_refs SET type_id = ?, resolution_method = ?
-      WHERE id = ? AND type_id IS NULL AND layer = ? AND generation = ?`);
-    this.clearTypeTarget = db.prepare(`UPDATE type_refs SET type_id = NULL, resolution_method = 'unresolved'
-      WHERE id = ? AND type_id = ? AND layer = ? AND generation = ?`);
-    this.updateRelationshipTarget = db.prepare(`UPDATE symbol_relationships SET target_symbol_id = ?, resolution_method = ?
-      WHERE id = ? AND target_symbol_id IS NULL AND layer = ? AND generation = ?`);
-    this.clearRelationshipTarget = db.prepare(`UPDATE symbol_relationships SET target_symbol_id = NULL, resolution_method = 'unresolved'
-      WHERE id = ? AND target_symbol_id = ? AND layer = ? AND generation = ?`);
-    this.updateSymbolSignature = db.prepare('UPDATE symbols SET resolved_type_signature = ? WHERE id = ? AND layer = ? AND generation = ?');
-    this.updateSymbolReturn = db.prepare('UPDATE symbols SET resolved_return_type = ? WHERE id = ? AND layer = ? AND generation = ?');
-    this.updateSymbolDefinition = db.prepare(`UPDATE symbols SET definition_uri = CASE WHEN @uriSet THEN @uri ELSE definition_uri END,
-      definition_path = CASE WHEN @pathSet THEN @path ELSE definition_path END
-      WHERE id = @id AND layer = @layer AND generation = @generation`);
-    this.updateCallSignature = db.prepare('UPDATE symbol_refs SET resolved_type_signature = ? WHERE id = ? AND layer = ? AND generation = ?');
-    this.updateCallReturn = db.prepare('UPDATE symbol_refs SET resolved_return_type = ? WHERE id = ? AND layer = ? AND generation = ?');
-    this.updateCallDefinition = db.prepare(`UPDATE symbol_refs SET definition_uri = CASE WHEN @uriSet THEN @uri ELSE definition_uri END,
-      definition_path = CASE WHEN @pathSet THEN @path ELSE definition_path END, definition_line = CASE WHEN @positionSet THEN @line ELSE definition_line END,
-      definition_character = CASE WHEN @positionSet THEN @character ELSE definition_character END
-      WHERE id = @id AND layer = @layer AND generation = @generation`);
-    this.updateTypeSignature = db.prepare('UPDATE type_refs SET resolved_type_signature = ? WHERE id = ? AND layer = ? AND generation = ?');
-    this.updateTypeDefinition = db.prepare(`UPDATE type_refs SET definition_uri = CASE WHEN @uriSet THEN @uri ELSE definition_uri END,
-      definition_path = CASE WHEN @pathSet THEN @path ELSE definition_path END, definition_line = CASE WHEN @positionSet THEN @line ELSE definition_line END,
-      definition_character = CASE WHEN @positionSet THEN @character ELSE definition_character END
-      WHERE id = @id AND layer = @layer AND generation = @generation`);
-    this.updateRelationshipDefinition = db.prepare(`UPDATE symbol_relationships SET definition_uri = CASE WHEN @uriSet THEN @uri ELSE definition_uri END,
-      definition_path = CASE WHEN @pathSet THEN @path ELSE definition_path END, definition_line = CASE WHEN @positionSet THEN @line ELSE definition_line END,
-      definition_character = CASE WHEN @positionSet THEN @character ELSE definition_character END
-      WHERE id = @id AND layer = @layer AND generation = @generation`);
+    this.dispatch = new DispatchFacts(db);
+    this.sql = prepareFactSql(db);
   }
 
   apply(batch: FactBatch): void {
-    this.applyWithFallback(batch, batch.files?.length === 1 ? batch.files[0]!.file : undefined);
-  }
-
-  applyWithFallback(batch: FactBatch, fallbackFile?: FileKey): void {
+    const fallbackFile = batch.files?.length === 1 ? batch.files[0]!.file : undefined;
     this.applying++;
     try {
       this.applyBatch(batch, fallbackFile);
@@ -280,9 +154,8 @@ export class SqliteFactStore implements FactStore {
     const dispatch: VirtualDispatchMapping[] = [];
     for (const edge of batch.edges ?? []) {
       if (edge.kind === 'dispatch') {
-        const work = this.queueDispatch(edge);
-        const mapping = this.dispatchMapping(edge, key => key === edge.interfaceMethod ? work.interfaceId : work.concreteId);
-        if (mapping) dispatch.push(mapping);
+        const result = this.queueDispatch(edge);
+        if (result.mapping) dispatch.push(result.mapping);
       } else if (edge.kind === 'call') {
         this.writeCall(edge);
       } else if (edge.kind === 'type') {
@@ -298,11 +171,11 @@ export class SqliteFactStore implements FactStore {
 
   removeFile(file: FileKey): void {
     const absolutePath = this.absolutePath(file);
-    const existing = this.findFile.get(absolutePath, file.branch, this.layer, this.generation) as { id: number } | undefined;
+    const existing = this.sql.file.get(absolutePath, file.branch, this.layer, this.generation) as { id: number } | undefined;
     const effective = this.effectiveFile(file);
     if (this.layer === 'overlay' && effective && effective.id !== existing?.id) this.collectStale(effective.id);
     if (existing) this.deleteFileId(existing.id);
-    if (this.layer === 'overlay') this.markFileDirty.run(absolutePath, file.branch, this.generation);
+    if (this.layer === 'overlay') this.sql.dirty.run(absolutePath, file.branch, this.generation);
     this.flushChanged();
   }
 
@@ -314,13 +187,13 @@ export class SqliteFactStore implements FactStore {
   }
 
   effectiveFile(file: FileKey): { id: number; hash: string | null } | undefined {
-    const row = this.findEffectiveFile.get(this.absolutePath(file), file.branch) as { id: number; last_hash: string | null } | undefined;
+    const row = this.sql.effectiveFile.get(this.absolutePath(file), file.branch) as { id: number; last_hash: string | null } | undefined;
     return row && { id: row.id, hash: row.last_hash };
   }
 
   fileId(file: FileKey): number | undefined {
     const path = this.absolutePath(file);
-    const own = this.findFile.get(path, file.branch, this.layer, this.generation) as { id: number } | undefined;
+    const own = this.sql.file.get(path, file.branch, this.layer, this.generation) as { id: number } | undefined;
     if (own) return own.id;
     if (this.layer === 'overlay') return this.effectiveFile(file)?.id;
     return undefined;
@@ -338,25 +211,15 @@ export class SqliteFactStore implements FactStore {
 
   private findSymbolId(key: SymbolKey, ownOnly: boolean): number | undefined {
     const remembered = key.kind === 'local' ? this.declarationIds.get(symbolToken(key)) : undefined;
-    if (remembered) {
-      const live = [...remembered].filter((id) => {
-        const row = this.findSymbol.get(id) as StoredSymbol | undefined;
-        return row && this.isCurrentSymbol(row);
-      });
-      if (live.length === 1) return live[0];
-      if (live.length > 1) return undefined;
+    if (remembered !== undefined) {
+      const row = this.sql.symbol.get(remembered) as StoredSymbol | undefined;
+      if (row && this.isCurrentSymbol(row)) return remembered;
       this.declarationIds.delete(symbolToken(key));
     }
     if (key.kind === 'provider') {
-      if (key.file) {
-        const id = this.providerFiles.get(providerToken(key))?.get(fileToken(key.file));
-        const row = id === undefined ? undefined : this.findSymbol.get(id) as StoredSymbol | undefined;
-        if (row && (this.options.branch === undefined || row.branch === this.options.branch)
-          && (!ownOnly || this.isCurrentSymbol(row))) return row.id;
-      }
       const ids = this.providerGlobal.get(providerToken(key));
       const live = [...(ids ?? [])].filter((id) => {
-        const row = this.findSymbol.get(id) as StoredSymbol | undefined;
+        const row = this.sql.symbol.get(id) as StoredSymbol | undefined;
         return row && (!key.file || fileToken(this.keyForRow(row)) === fileToken(key.file))
           && (this.options.branch === undefined || row.branch === this.options.branch)
           && (!ownOnly || this.isCurrentSymbol(row));
@@ -369,13 +232,13 @@ export class SqliteFactStore implements FactStore {
     const parent = key.parent ? this.findSymbolId(key.parent, false) : null;
     if (key.parent && parent === undefined) return undefined;
     const matches = (ownOnly
-      ? this.findOwnLocalSymbol.all(fileId, key.name, key.symbolKind, key.selection.line, key.selection.character, parent, this.layer, this.generation)
-      : this.findLocalSymbol.all(fileId, key.name, key.symbolKind, key.selection.line, key.selection.character, parent)) as Array<{ id: number }>;
+      ? this.sql.ownLocal.all(fileId, key.name, key.symbolKind, key.selection.line, key.selection.character, parent, this.layer, this.generation)
+      : this.sql.local.all(fileId, key.name, key.symbolKind, key.selection.line, key.selection.character, parent)) as Array<{ id: number }>;
     if (matches.length === 1) return matches[0]!.id;
     if (matches.length === 0 && !ownOnly && this.layer === 'overlay') {
       const effective = this.effectiveFile(key.file);
       if (effective && effective.id !== fileId) {
-        const fallback = this.findLocalSymbol.all(effective.id, key.name, key.symbolKind, key.selection.line,
+        const fallback = this.sql.local.all(effective.id, key.name, key.symbolKind, key.selection.line,
           key.selection.character, parent) as Array<{ id: number }>;
         if (fallback.length === 1) return fallback[0]!.id;
       }
@@ -388,39 +251,7 @@ export class SqliteFactStore implements FactStore {
     units: ResolvedProjectUnits; unitRowIds: Map<string, number>;
   } {
     this.assertBranch(branch);
-    rootDir = realpathSync(rootDir);
-    const rows = this.findEffectiveUnits.all(branch) as EffectiveUnit[];
-    const assignments = new Map<string, { row: EffectiveUnit; languages: Set<string>; files: string[] }>();
-    const fileToUnitKey = new Map<string, string>();
-    for (const file of files) {
-      const matched = matchEffectiveUnit(file.path, file.language, rootDir, rows);
-      if (!matched) continue;
-      let acc = assignments.get(matched.unit_key);
-      if (!acc) {
-        acc = { row: matched, languages: new Set(), files: [] };
-        assignments.set(matched.unit_key, acc);
-      }
-      acc.languages.add(file.language);
-      acc.files.push(file.path);
-      fileToUnitKey.set(file.path, matched.unit_key);
-    }
-    const units: ProjectUnit[] = [];
-    const unitById = new Map<string, ProjectUnit>();
-    const unitRowIds = new Map<string, number>();
-    for (const { row, languages, files: unitFiles } of assignments.values()) {
-      const rootPath = normalizeUnitRootPath(row.root_path);
-      const unit: ProjectUnit = {
-        id: row.unit_key, rootPath, absRootPath: rootPath === '.' ? rootDir : resolve(rootDir, rootPath),
-        ecosystem: row.ecosystem, languages: [...languages].sort(), manifestPath: row.manifest_path,
-        tier: row.tier === 'best-effort' ? 'best-effort' : 'required', files: [...new Set(unitFiles)].sort(),
-      };
-      units.push(unit);
-      unitById.set(unit.id, unit);
-      unitRowIds.set(unit.id, row.id);
-    }
-    const fileToUnit = new Map<string, ProjectUnit>();
-    for (const [file, key] of fileToUnitKey) fileToUnit.set(file, unitById.get(key)!);
-    return { units: { units, unitById, fileToUnit }, unitRowIds };
+    return effectiveUnits(realpathSync(rootDir), files, this.sql.effectiveUnits.all(branch) as Parameters<typeof effectiveUnits>[2]);
   }
 
   persistUnits(branch: string, units: readonly ProjectUnit[]): Map<string, number> {
@@ -435,21 +266,21 @@ export class SqliteFactStore implements FactStore {
 
   numericReplaceFile(fact: FileFact): number {
     this.assertBranch(fact.branch);
-    const existing = this.findFile.get(fact.path, fact.branch, this.layer, this.generation) as { id: number } | undefined;
+    const existing = this.sql.file.get(fact.path, fact.branch, this.layer, this.generation) as { id: number } | undefined;
     if (existing) this.collectStale(existing.id);
     const id = this.writer.replaceFile(fact);
-    this.flushIfStandalone();
+    this.flushChanged();
     return id;
   }
 
   numericSymbol(fileId: number, fact: SymbolFact): number {
     this.assertOwnFileId(fileId);
     const id = this.writer.symbol(fileId, fact);
-    const row = this.findSymbol.get(id) as StoredSymbol | undefined;
+    const row = this.sql.symbol.get(id) as StoredSymbol | undefined;
     const key = row ? this.localKey(row) : undefined;
     if (key) {
       this.markSymbolChanged(key);
-      this.flushIfStandalone();
+      this.flushChanged();
     }
     return id;
   }
@@ -459,7 +290,7 @@ export class SqliteFactStore implements FactStore {
     const id = this.writer.call(fileId, fact);
     if (fact.targetId !== undefined && fact.targetId !== null) {
       this.notifyDispatchTarget(fact.targetId);
-      this.flushIfStandalone();
+      this.flushChanged();
     }
     return id;
   }
@@ -496,14 +327,11 @@ export class SqliteFactStore implements FactStore {
   }
 
   private assertBranch(branch: string): void {
-    if (this.options.branch !== undefined && branch !== this.options.branch) {
-      throw new Error(`File key branch mismatch: expected ${this.options.branch}, got ${branch}`);
-    }
+    assertBranch(branch, this.options.branch);
   }
 
   private assertSymbolBranch(key: SymbolKey): void {
-    if (key.file) this.assertBranch(key.file.branch);
-    if (key.kind === 'local' && key.parent) this.assertSymbolBranch(key.parent);
+    assertSymbolBranch(key, this.options.branch);
   }
 
   private assertTargetBranch(target?: Target): void {
@@ -539,7 +367,7 @@ export class SqliteFactStore implements FactStore {
   }
 
   private assertOwnFileId(fileId: number): void {
-    const file = this.findFileById.get(fileId) as { branch: string; layer: string; generation: number } | undefined;
+    const file = this.sql.fileById.get(fileId) as { branch: string; layer: string; generation: number } | undefined;
     if (!file || file.layer !== this.layer || file.generation !== this.generation
       || (this.options.branch !== undefined && file.branch !== this.options.branch)) {
       throw new Error(`Fact file ${fileId} does not belong to the current layer/generation`);
@@ -555,21 +383,21 @@ export class SqliteFactStore implements FactStore {
   private writeSource(fact: SourceFact): void {
     const file = fact.file;
     const path = this.absolutePath(file);
-    const own = this.findFile.get(path, file.branch, this.layer, this.generation) as { id: number } | undefined;
+    const own = this.sql.file.get(path, file.branch, this.layer, this.generation) as { id: number } | undefined;
     const effective = this.effectiveFile(file);
     if (this.layer === 'overlay' && effective && effective.id !== own?.id) this.collectStale(effective.id);
     if (own) this.deleteFileId(own.id);
     const unitId = fact.unit ? this.unitRowId(file.branch, fact.unit) : null;
     const id = this.numericFile({ path, branch: file.branch, language: fact.language, source: fact.source,
       hash: fact.hash, sizeBytes: fact.sizeBytes, unitId });
-    if (this.layer === 'overlay') this.markFileDirty.run(path, file.branch, this.generation);
+    if (this.layer === 'overlay') this.sql.dirty.run(path, file.branch, this.generation);
     this.flushImports(file, id);
   }
 
   private unitRowId(branch: string, key: string): number | null {
     const provided = this.options.unitRowIds?.get(key);
     if (provided !== undefined) return provided;
-    const row = (this.layer === 'overlay' ? this.findEffectiveUnit.get(branch, key) : this.findUnit.get(branch, key, this.generation)) as { id: number } | undefined;
+    const row = (this.layer === 'overlay' ? this.sql.effectiveUnit.get(branch, key) : this.sql.unit.get(branch, key, this.generation)) as { id: number } | undefined;
     return row?.id ?? null;
   }
 
@@ -581,71 +409,32 @@ export class SqliteFactStore implements FactStore {
   private collectStale(fileId: number): void {
     if (!this.options.staleSymbolIds && !this.options.staleSymbols
       && this.pendingTargets.size === 0 && this.pendingParents.size === 0 && this.pendingSymbolImports.size === 0
-      && this.pendingCalls.size === 0 && this.pendingDispatch.size === 0 && this.pendingDispatchBySymbolId.size === 0
-      && this.providerKeysById.size === 0) return;
-    const rows = this.findSymbolsForFile.all(fileId) as StoredSymbol[];
+      && this.pendingCalls.size === 0 && this.dispatch.size === 0 && this.providerKeysById.size === 0
+      && this.declarationKeysById.size === 0) return;
+    const rows = this.sql.symbolsForFile.all(fileId) as StoredSymbol[];
     for (const row of rows) {
       this.options.staleSymbolIds?.(row.id);
-      this.invalidatePendingSymbol(row.id);
+      for (const key of this.dispatch.invalidate(row.id)) {
+        this.markSymbolChanged(key);
+        if (key.kind === 'local') this.unresolvedLocalTokens.add(symbolToken(key));
+      }
       const local = this.localKey(row);
       if (local) {
         if (this.options.staleSymbols) this.options.staleSymbols({ id: row.id, key: local });
         this.markSymbolChanged(local);
       }
-      for (const key of this.declarationKeysById.get(row.id)?.values() ?? []) {
-        this.markSymbolChanged(key);
-        const token = symbolToken(key);
-        const ids = this.declarationIds.get(token);
-        ids?.delete(row.id);
-        if (ids?.size === 0) this.declarationIds.delete(token);
+      for (const token of this.declarationKeysById.get(row.id) ?? []) {
+        this.changedSymbolTokens.add(token);
+        if (this.declarationIds.get(token) === row.id) this.declarationIds.delete(token);
       }
       this.declarationKeysById.delete(row.id);
-      for (const key of this.providerKeysById.get(row.id)?.values() ?? []) {
-        this.markSymbolChanged(key);
-        if (key.kind === 'provider') {
-          const token = providerToken(key);
-          const ids = this.providerGlobal.get(token);
-          ids?.delete(row.id);
-          if (ids?.size === 0) this.providerGlobal.delete(token);
-          if (key.file) {
-            const files = this.providerFiles.get(token);
-            if (files?.get(fileToken(key.file)) === row.id) files.delete(fileToken(key.file));
-            if (files?.size === 0) this.providerFiles.delete(token);
-          }
-        }
+      for (const token of this.providerKeysById.get(row.id) ?? []) {
+        this.changedSymbolTokens.add(token);
+        const ids = this.providerGlobal.get(token);
+        ids?.delete(row.id);
+        if (ids?.size === 0) this.providerGlobal.delete(token);
       }
       this.providerKeysById.delete(row.id);
-    }
-  }
-
-  private invalidatePendingSymbol(id: number): void {
-    for (const work of [...(this.pendingDispatchBySymbolId.get(id) ?? [])]) {
-      if (work.interfaceId === id) {
-        this.cacheDispatchSymbol(work, 'interfaceId', undefined);
-        this.markSymbolChanged(work.edge.interfaceMethod);
-        if (work.edge.interfaceMethod.kind === 'local') this.unresolvedLocalTokens.add(symbolToken(work.edge.interfaceMethod));
-      }
-      if (work.concreteId === id) {
-        this.cacheDispatchSymbol(work, 'concreteId', undefined);
-        this.markSymbolChanged(work.edge.concreteMethod);
-        if (work.edge.concreteMethod.kind === 'local') this.unresolvedLocalTokens.add(symbolToken(work.edge.concreteMethod));
-      }
-    }
-  }
-
-  private cacheDispatchSymbol(work: PendingDispatch, field: 'interfaceId' | 'concreteId', id: number | undefined): void {
-    const previous = work[field];
-    if (previous === id) return;
-    work[field] = id;
-    if (previous !== undefined && work.interfaceId !== previous && work.concreteId !== previous) {
-      const works = this.pendingDispatchBySymbolId.get(previous);
-      works?.delete(work);
-      if (works?.size === 0) this.pendingDispatchBySymbolId.delete(previous);
-    }
-    if (id !== undefined) {
-      const works = this.pendingDispatchBySymbolId.get(id) ?? new Set<PendingDispatch>();
-      works.add(work);
-      this.pendingDispatchBySymbolId.set(id, works);
     }
   }
 
@@ -655,31 +444,20 @@ export class SqliteFactStore implements FactStore {
   }
 
   private notifyDispatchTarget(id: number): void {
-    const row = this.findSymbol.get(id) as StoredSymbol | undefined;
+    const row = this.sql.symbol.get(id) as StoredSymbol | undefined;
     if (!row) return;
     const local = this.localKey(row);
-    const keys = new Set<SymbolKey>([
-      ...(local ? [local] : []),
-      ...(this.declarationKeysById.get(id)?.values() ?? []),
-      ...(this.providerKeysById.get(id)?.values() ?? []),
-    ]);
     const tokens = new Set<string>();
-    for (const key of keys) {
-      tokens.add(symbolToken(key));
-      if (key.kind === 'provider') tokens.add(providerToken(key));
-    }
-    for (const token of tokens) {
-      if ([...(this.pendingDispatch.get(token) ?? [])].some((work) =>
-        symbolToken(work.edge.interfaceMethod) === token && work.concreteId !== undefined)) {
-        this.changedSymbolTokens.add(token);
-      }
-    }
+    if (local) tokens.add(symbolToken(local));
+    for (const token of this.declarationKeysById.get(id) ?? []) tokens.add(token);
+    for (const token of this.providerKeysById.get(id) ?? []) tokens.add(token);
+    for (const token of this.dispatch.notify([...tokens])) this.changedSymbolTokens.add(token);
   }
 
   private localKey(row: StoredSymbol, seen = new Set<number>()): SymbolKey | undefined {
     if (seen.has(row.id)) return undefined;
     const next = new Set(seen).add(row.id);
-    const parent = row.parent_symbol_id === null ? undefined : this.findSymbol.get(row.parent_symbol_id) as StoredSymbol | undefined;
+    const parent = row.parent_symbol_id === null ? undefined : this.sql.symbol.get(row.parent_symbol_id) as StoredSymbol | undefined;
     const parentKey = parent ? this.localKey(parent, next) : undefined;
     if (parent && !parentKey) return undefined;
     return {
@@ -700,14 +478,9 @@ export class SqliteFactStore implements FactStore {
     if (key.kind === 'provider') {
       const token = providerToken(key);
       let keys = this.providerKeysById.get(id);
-      if (!keys) { keys = new Map(); this.providerKeysById.set(id, keys); }
-      keys.set(symbolToken(key), key);
-      if (key.file) {
-        let files = this.providerFiles.get(token);
-        if (!files) { files = new Map(); this.providerFiles.set(token, files); }
-        if (files.get(fileToken(key.file)) !== id) changed = true;
-        files.set(fileToken(key.file), id);
-      }
+      if (!keys) { keys = new Set(); this.providerKeysById.set(id, keys); }
+      keys.add(token);
+      if (key.file) keys.add(symbolToken(key));
       let ids = this.providerGlobal.get(token);
       if (!ids) { ids = new Set(); this.providerGlobal.set(token, ids); }
       if (!ids.has(id)) changed = true;
@@ -718,14 +491,12 @@ export class SqliteFactStore implements FactStore {
 
   private rememberDeclaration(key: SymbolKey, id: number, original?: SymbolKey): void {
     if (key.kind !== 'local') return;
-    const keys = this.declarationKeysById.get(id) ?? new Map<string, SymbolKey>();
+    const keys = this.declarationKeysById.get(id) ?? new Set<string>();
     this.declarationKeysById.set(id, keys);
     for (const candidate of original ? [key, original] : [key]) {
       const token = symbolToken(candidate);
-      let ids = this.declarationIds.get(token);
-      if (!ids) { ids = new Set(); this.declarationIds.set(token, ids); }
-      ids.add(id);
-      keys.set(token, candidate);
+      this.declarationIds.set(token, id);
+      keys.add(token);
     }
   }
 
@@ -779,14 +550,14 @@ export class SqliteFactStore implements FactStore {
 
   /** Reconcile LSP spans without replacing authoritative multiline SCIP spans. */
   reconcileSymbolSpan(id: number, declaration: Pick<SymbolFact, 'startLine' | 'startCharacter' | 'endLine' | 'endCharacter' | 'selectionLine' | 'selectionCharacter'>): void {
-    const current = this.findSymbol.get(id) as StoredSymbol | undefined;
+    const current = this.sql.symbol.get(id) as StoredSymbol | undefined;
     if (!current || !this.isCurrentSymbol(current)) return;
     if (spanNeedsRepair(current)) {
-      this.updateSymbolSpan.run(declaration.startLine, declaration.startCharacter ?? null, declaration.endLine,
+      this.sql.span.run(declaration.startLine, declaration.startCharacter ?? null, declaration.endLine,
         declaration.endCharacter ?? null, declaration.selectionLine ?? null, declaration.selectionCharacter ?? null,
         id, this.layer, this.generation);
     } else {
-      this.updateSymbolCoordinates.run(declaration.startCharacter ?? null, declaration.endCharacter ?? null,
+      this.sql.coordinates.run(declaration.startCharacter ?? null, declaration.endCharacter ?? null,
         declaration.selectionLine ?? null, declaration.selectionCharacter ?? null, id, this.layer, this.generation);
     }
   }
@@ -803,7 +574,7 @@ export class SqliteFactStore implements FactStore {
     const id = this.numericCall(fileId, { ...edge.data, ...target.fact,
       definitionPath: normalizeDefinitionPath(target.fact.definitionPath, this.options.rootDir),
       callerId: source, targetId: target.id ?? null });
-    if (target.key) this.addPendingTarget(target.key, { table: 'symbol_refs', column: 'callee_id', id,
+    if (target.key) this.addPendingTarget(target.key, { kind: 'call', id,
       method: edge.data.method ?? 'unresolved', key: target.key, ...(target.id !== undefined && { boundId: target.id }) });
   }
 
@@ -815,7 +586,7 @@ export class SqliteFactStore implements FactStore {
     const id = this.numericType(fileId, { ...edge.data, ...target.fact,
       definitionPath: normalizeDefinitionPath(target.fact.definitionPath, this.options.rootDir),
       symbolId: source ?? null, targetId: target.id ?? null });
-    if (target.key) this.addPendingTarget(target.key, { table: 'type_refs', column: 'type_id', id,
+    if (target.key) this.addPendingTarget(target.key, { kind: 'type', id,
       method: edge.data.method ?? 'unresolved', key: target.key, ...(target.id !== undefined && { boundId: target.id }) });
   }
 
@@ -827,17 +598,8 @@ export class SqliteFactStore implements FactStore {
     const id = this.numericRelationship(fileId, { ...edge.data, ...target.fact,
       definitionPath: normalizeDefinitionPath(target.fact.definitionPath, this.options.rootDir),
       sourceId: source ?? null, targetId: target.id ?? null });
-    if (target.key) this.addPendingTarget(target.key, { table: 'symbol_relationships', column: 'target_symbol_id', id,
+    if (target.key) this.addPendingTarget(target.key, { kind: 'relationship', id,
       method: edge.data.method ?? 'unresolved', key: target.key, ...(target.id !== undefined && { boundId: target.id }) });
-  }
-
-  private dispatchMapping(edge: DispatchEdge, resolve: SymbolResolver = (key) => this.symbolId(key)): VirtualDispatchMapping | undefined {
-    this.assertSymbolBranch(edge.interfaceMethod);
-    this.assertSymbolBranch(edge.concreteMethod);
-    const interfaceMethodId = resolve(edge.interfaceMethod);
-    const concreteMethodId = resolve(edge.concreteMethod);
-    if (interfaceMethodId === undefined || concreteMethodId === undefined) return undefined;
-    return { ...edge.data, interfaceMethodId, concreteMethodId };
   }
 
   private writeImport(fact: NonNullable<FactBatch['imports']>[number]): void {
@@ -850,7 +612,7 @@ export class SqliteFactStore implements FactStore {
       if (fact.target.key.kind === 'provider') {
         symbolTarget = fact.target.key;
         const symbolId = this.symbolId(fact.target.key);
-        const row = symbolId === undefined ? undefined : this.findSymbol.get(symbolId) as StoredSymbol | undefined;
+        const row = symbolId === undefined ? undefined : this.sql.symbol.get(symbolId) as StoredSymbol | undefined;
         if (row) target = this.keyForRow(row);
       } else target = symbolFile(fact.target.key);
     } else if (fact.target?.kind === 'name' && fact.target.definition?.path) {
@@ -907,7 +669,7 @@ export class SqliteFactStore implements FactStore {
   private flushImports(file: FileKey, id: number): void {
     const token = fileToken(file);
     for (const pending of this.pendingImports.get(token) ?? []) {
-      this.updateImportTarget.run(id, pending.method, pending.id, this.layer, this.generation);
+      this.sql.importTarget.run(id, pending.method, pending.id, this.layer, this.generation);
     }
     this.pendingImports.delete(token);
   }
@@ -916,41 +678,23 @@ export class SqliteFactStore implements FactStore {
     const work = { edge, done: false };
     if (edge.source.kind === 'local') this.unresolvedLocalTokens.add(symbolToken(edge.source));
     for (const token of symbolDependencyTokens(edge.source)) {
-      const queue = this.pendingCalls.get(token) ?? new Set<PendingCall>();
-      queue.add(work);
+      const queue = this.pendingCalls.get(token) ?? [];
+      queue.push(work);
       this.pendingCalls.set(token, queue);
     }
   }
 
-  private queueDispatch(edge: DispatchEdge): PendingDispatch {
-    const token = JSON.stringify([symbolToken(edge.interfaceMethod), symbolToken(edge.concreteMethod)]);
-    const existing = this.dispatches.get(token);
-    if (existing) {
-      existing.edge = edge;
-      return existing;
-    }
-    const work: PendingDispatch = { edge };
-    this.dispatches.set(token, work);
-    this.cacheDispatchSymbol(work, 'interfaceId', this.symbolId(edge.interfaceMethod));
-    this.cacheDispatchSymbol(work, 'concreteId', this.symbolId(edge.concreteMethod));
-    if (edge.interfaceMethod.kind === 'local' && work.interfaceId === undefined) this.unresolvedLocalTokens.add(symbolToken(edge.interfaceMethod));
-    if (edge.concreteMethod.kind === 'local' && work.concreteId === undefined) this.unresolvedLocalTokens.add(symbolToken(edge.concreteMethod));
-    for (const token of new Set([
-      ...symbolDependencyTokens(edge.interfaceMethod), ...symbolDependencyTokens(edge.concreteMethod),
-    ])) {
-      const queue = this.pendingDispatch.get(token) ?? new Set<PendingDispatch>();
-      queue.add(work);
-      this.pendingDispatch.set(token, queue);
-    }
-    return work;
+  private queueDispatch(edge: DispatchEdge): { mapping?: VirtualDispatchMapping } {
+    this.assertSymbolBranch(edge.interfaceMethod);
+    this.assertSymbolBranch(edge.concreteMethod);
+    const result = this.dispatch.add(edge, (key) => this.symbolId(key));
+    for (const key of result.unresolved) if (key.kind === 'local') this.unresolvedLocalTokens.add(symbolToken(key));
+    return result;
   }
 
   private flushPending(changed: readonly string[]): void {
     const resolutions = new Map<string, number | undefined>();
-    const changedSet = new Set(changed);
-    const seenDispatch = new Set<PendingDispatch>();
-    const mappings: VirtualDispatchMapping[] = [];
-    const resolve: SymbolResolver = (key) => {
+    const resolve = (key: SymbolKey): number | undefined => {
       const token = symbolToken(key);
       if (!resolutions.has(token)) resolutions.set(token, this.symbolId(key));
       return resolutions.get(token);
@@ -964,46 +708,22 @@ export class SqliteFactStore implements FactStore {
         if (work.edge.source.kind === 'local') this.unresolvedLocalTokens.delete(symbolToken(work.edge.source));
         for (const dependency of symbolDependencyTokens(work.edge.source)) {
           const queue = this.pendingCalls.get(dependency);
-          queue?.delete(work);
-          if (queue?.size === 0) this.pendingCalls.delete(dependency);
+          if (!queue) continue;
+          const remaining = queue.filter((item) => item !== work);
+          if (remaining.length > 0) this.pendingCalls.set(dependency, remaining);
+          else this.pendingCalls.delete(dependency);
         }
         this.writeCall(work.edge, source);
       }
-      for (const work of [...(this.pendingDispatch.get(token) ?? [])]) {
-        if (seenDispatch.has(work)) continue;
-        seenDispatch.add(work);
-        const resolveDispatch: SymbolResolver = (key) => {
-          const token = symbolToken(key);
-          const affected = symbolDependencyTokens(key).some((dependency) => changedSet.has(dependency));
-          if (token === symbolToken(work.edge.interfaceMethod) && work.interfaceId !== undefined && !affected) {
-            if (this.findSymbol.get(work.interfaceId)) return work.interfaceId;
-            this.cacheDispatchSymbol(work, 'interfaceId', undefined);
-          }
-          if (token === symbolToken(work.edge.concreteMethod) && work.concreteId !== undefined && !affected) {
-            if (this.findSymbol.get(work.concreteId)) return work.concreteId;
-            this.cacheDispatchSymbol(work, 'concreteId', undefined);
-          }
-          const id = resolve(key);
-          if (key.kind === 'local') {
-            if (id === undefined) this.unresolvedLocalTokens.add(token);
-            else this.unresolvedLocalTokens.delete(token);
-          }
-          if (token === symbolToken(work.edge.interfaceMethod)) this.cacheDispatchSymbol(work, 'interfaceId', id);
-          if (token === symbolToken(work.edge.concreteMethod)) this.cacheDispatchSymbol(work, 'concreteId', id);
-          return id;
-        };
-        const mapping = this.dispatchMapping(work.edge, resolveDispatch);
-        if (!mapping) continue;
-        mappings.push(mapping);
-        if (work.edge.interfaceMethod.kind === 'local') this.unresolvedLocalTokens.delete(symbolToken(work.edge.interfaceMethod));
-        if (work.edge.concreteMethod.kind === 'local') this.unresolvedLocalTokens.delete(symbolToken(work.edge.concreteMethod));
-      }
     }
-    if (mappings.length > 0) this.virtualDispatch(mappings);
+    const dispatch = this.dispatch.flush(changed, resolve);
+    for (const key of dispatch.unresolved) if (key.kind === 'local') this.unresolvedLocalTokens.add(symbolToken(key));
+    for (const key of dispatch.resolved) if (key.kind === 'local') this.unresolvedLocalTokens.delete(symbolToken(key));
+    if (dispatch.mappings.length > 0) this.virtualDispatch(dispatch.mappings);
   }
 
   private flushChanged(): void {
-    if (this.flushing || this.changedSymbolTokens.size === 0) return;
+    if (this.applying > 0 || this.flushing || this.changedSymbolTokens.size === 0) return;
     this.flushing = true;
     try {
       while (this.changedSymbolTokens.size > 0) {
@@ -1014,10 +734,6 @@ export class SqliteFactStore implements FactStore {
     } finally {
       this.flushing = false;
     }
-  }
-
-  private flushIfStandalone(): void {
-    if (this.applying === 0) this.flushChanged();
   }
 
   /** Resolved global references stay tracked, but only changed keys are revisited. */
@@ -1037,36 +753,32 @@ export class SqliteFactStore implements FactStore {
       }
       for (const row of targets ?? []) {
         if (resolved !== undefined) {
-          const statement = row.table === 'symbol_refs' ? this.updateCallTarget
-            : row.table === 'type_refs' ? this.updateTypeTarget : this.updateRelationshipTarget;
-          statement.run(resolved, row.method, row.id, this.layer, this.generation);
+          this.sql.edges[row.kind].set.run(resolved, row.method, row.id, this.layer, this.generation);
           row.boundId = resolved;
         } else if (row.boundId !== undefined) {
-          const statement = row.table === 'symbol_refs' ? this.clearCallTarget
-            : row.table === 'type_refs' ? this.clearTypeTarget : this.clearRelationshipTarget;
-          statement.run(row.id, row.boundId, this.layer, this.generation);
+          this.sql.edges[row.kind].clear.run(row.id, row.boundId, this.layer, this.generation);
           row.boundId = undefined;
         }
       }
       for (const pending of parents ?? []) {
         if (resolved !== undefined) {
-          this.updateSymbolParent.run(resolved, pending.id, this.layer, this.generation);
+          this.sql.parent.run(resolved, pending.id, this.layer, this.generation);
           pending.boundId = resolved;
         } else if (pending.boundId !== undefined) {
-          this.clearSymbolParent.run(pending.id, pending.boundId, this.layer, this.generation);
+          this.sql.clearParent.run(pending.id, pending.boundId, this.layer, this.generation);
           pending.boundId = undefined;
         }
       }
       if (imports?.length) {
-        const row = resolved === undefined ? undefined : this.findSymbol.get(resolved) as StoredSymbol | undefined;
+        const row = resolved === undefined ? undefined : this.sql.symbol.get(resolved) as StoredSymbol | undefined;
         const target = row ? this.fileId(this.keyForRow(row)) : undefined;
         for (const pending of imports) {
           if (target !== undefined) {
-            this.updateImportTarget.run(target, pending.method, pending.id, this.layer, this.generation);
+            this.sql.importTarget.run(target, pending.method, pending.id, this.layer, this.generation);
             pending.boundId = target;
           } else if (pending.boundId !== undefined) {
-            this.clearImportTarget.run(pending.id, pending.boundId, this.layer, this.generation);
-            this.resetImportMethod.run(pending.id, this.layer, this.generation);
+            this.sql.clearImport.run(pending.id, pending.boundId, this.layer, this.generation);
+            this.sql.resetImport.run(pending.id, this.layer, this.generation);
             pending.boundId = undefined;
           }
         }
@@ -1081,57 +793,35 @@ export class SqliteFactStore implements FactStore {
   }
 
   private ownFileId(file: FileKey): number | undefined {
-    const row = this.findFile.get(this.absolutePath(file), file.branch, this.layer, this.generation) as { id: number } | undefined;
+    const row = this.sql.file.get(this.absolutePath(file), file.branch, this.layer, this.generation) as { id: number } | undefined;
     return row?.id;
   }
 
   private edgeId(key: EdgeKey): number | undefined {
     const fileId = this.ownFileId(key.file);
     if (fileId === undefined || !Number.isSafeInteger(key.occurrence) || key.occurrence < 0) return undefined;
-    if (key.providerId) {
-      const registered = this.edgeKeys.get(JSON.stringify(['provider', fileToken(key.file), key.kind, key.providerId]));
-      if (registered !== undefined) return registered;
-      if (!key.position) return undefined;
-    }
-    if (key.position) {
-      const registered = this.edgeKeys.get(JSON.stringify([edgeToken(key.file, key.kind, key.position), key.occurrence]));
-      if (registered !== undefined) return registered;
-    }
-    const statement = key.kind === 'call' ? this.findCall : key.kind === 'type' ? this.findType : this.findRelationship;
-    const row = statement.get({
+    if (key.providerId && !key.position) return undefined;
+    const row = this.sql.edges[key.kind].find.get({
       fileId, positioned: key.position ? 1 : 0, line: key.position?.line ?? null,
       character: key.position?.character ?? null, occurrence: key.occurrence, layer: this.layer, generation: this.generation,
     }) as { id: number } | undefined;
     return row?.id;
   }
 
-  registerEdgeKey(key: EdgeKey, id: number): void {
-    this.assertBranch(key.file.branch);
-    if (key.providerId) this.edgeKeys.set(JSON.stringify(['provider', fileToken(key.file), key.kind, key.providerId]), id);
-    if (key.position) this.edgeKeys.set(JSON.stringify([edgeToken(key.file, key.kind, key.position), key.occurrence]), id);
-  }
-
   private enrich(fact: EnrichmentFact): void {
     if (fact.key.kind === 'local' || fact.key.kind === 'provider') {
       const id = this.ownSymbolId(fact.key);
       if (id === undefined) return;
-      if (fact.data.resolvedTypeSignature !== undefined) this.updateSymbolSignature.run(fact.data.resolvedTypeSignature, id, this.layer, this.generation);
-      if (fact.data.resolvedReturnType !== undefined) this.updateSymbolReturn.run(fact.data.resolvedReturnType, id, this.layer, this.generation);
-      if (fact.data.definition) this.updateSymbolDefinition.run(definitionParams(id, fact.data.definition, this.layer, this.generation, this.options.rootDir));
+      if (fact.data.resolvedTypeSignature !== undefined) this.sql.symbolSignature.run(fact.data.resolvedTypeSignature, id, this.layer, this.generation);
+      if (fact.data.resolvedReturnType !== undefined) this.sql.symbolReturn.run(fact.data.resolvedReturnType, id, this.layer, this.generation);
+      if (fact.data.definition) this.sql.symbolDefinition.run(definitionParams(id, fact.data.definition, this.layer, this.generation, this.options.rootDir));
       return;
     }
     const id = this.edgeId(fact.key);
     if (id === undefined) return;
-    if (fact.key.kind === 'call') {
-      if (fact.data.resolvedTypeSignature !== undefined) this.updateCallSignature.run(fact.data.resolvedTypeSignature, id, this.layer, this.generation);
-      if (fact.data.resolvedReturnType !== undefined) this.updateCallReturn.run(fact.data.resolvedReturnType, id, this.layer, this.generation);
-      if (fact.data.definition) this.updateCallDefinition.run(definitionParams(id, fact.data.definition, this.layer, this.generation, this.options.rootDir));
-    } else if (fact.key.kind === 'type') {
-      if (fact.data.resolvedTypeSignature !== undefined) this.updateTypeSignature.run(fact.data.resolvedTypeSignature, id, this.layer, this.generation);
-      if (fact.data.definition) this.updateTypeDefinition.run(definitionParams(id, fact.data.definition, this.layer, this.generation, this.options.rootDir));
-    } else if (fact.data.definition) {
-      this.updateRelationshipDefinition.run(definitionParams(id, fact.data.definition, this.layer, this.generation, this.options.rootDir));
-    }
+    if (fact.key.kind === 'call' && fact.data.resolvedReturnType !== undefined) this.sql.callReturn.run(fact.data.resolvedReturnType, id, this.layer, this.generation);
+    if (fact.key.kind !== 'relationship' && fact.data.resolvedTypeSignature !== undefined) this.sql.edges[fact.key.kind].signature?.run(fact.data.resolvedTypeSignature, id, this.layer, this.generation);
+    if (fact.data.definition) this.sql.edges[fact.key.kind].definition.run(definitionParams(id, fact.data.definition, this.layer, this.generation, this.options.rootDir));
   }
 }
 
@@ -1159,49 +849,9 @@ export function getPipelineFactStore(context: PipelineFactContext): SqliteFactSt
   return store;
 }
 
-function fileToken(file: FileKey): string { return JSON.stringify([file.branch, file.path]); }
-function providerToken(key: Extract<SymbolKey, { kind: 'provider' }>): string { return JSON.stringify(['provider', key.provider, key.id]); }
-function symbolToken(key: SymbolKey): string {
-  if (key.kind === 'provider') return key.file ? JSON.stringify(['provider', key.provider, key.id, fileToken(key.file)]) : providerToken(key);
-  return JSON.stringify(['local', fileToken(key.file), key.name, key.symbolKind, key.selection.line, key.selection.character, key.parent ? symbolToken(key.parent) : null]);
-}
-function symbolDependencyTokens(key: SymbolKey): string[] {
-  const tokens = [symbolToken(key)];
-  if (key.kind === 'local' && key.parent) tokens.push(...symbolDependencyTokens(key.parent));
-  return tokens;
-}
-function symbolFile(key: SymbolKey): FileKey | undefined { return key.file; }
-function edgeToken(file: FileKey, kind: EdgeKey['kind'], position: { line: number; character: number }): string {
-  return JSON.stringify([fileToken(file), kind, position.line, position.character]);
-}
-
 function spanNeedsRepair(symbol: StoredSymbol): boolean {
   return symbol.start_line < 0 || symbol.end_line < symbol.start_line
     || (symbol.end_line === symbol.start_line && MULTILINE_KINDS.has(symbol.kind));
-}
-
-function normalizeUnitRootPath(rootPath: string): string {
-  const trimmed = rootPath.replace(/^(\.\/)+/u, '').replace(/\/+$/u, '');
-  return trimmed === '' ? '.' : trimmed;
-}
-
-function matchEffectiveUnit(path: string, language: string, rootDir: string, rows: readonly EffectiveUnit[]): EffectiveUnit | null {
-  const rel = relative(rootDir, path).split(sep).join('/');
-  if (rel === '' || rel === '..' || rel.startsWith('../') || isAbsolute(rel)) return null;
-  const ecosystem = getLanguageEcosystem(language);
-  const slash = rel.lastIndexOf('/');
-  const directory = slash === -1 ? '.' : rel.slice(0, slash);
-  let best: EffectiveUnit | null = null;
-  let bestDepth = -1;
-  for (const row of rows) {
-    if (row.ecosystem !== ecosystem) continue;
-    const root = normalizeUnitRootPath(row.root_path);
-    let depth = -1;
-    if (root === '.') depth = 0;
-    else if (directory === root || directory.startsWith(`${root}/`)) depth = root.split('/').length;
-    if (depth > bestDepth) { best = row; bestDepth = depth; }
-  }
-  return best;
 }
 
 function definitionParams(id: number, definition: NonNullable<EnrichmentFact['data']['definition']>, layer: string, generation: number, rootDir?: string): Record<string, unknown> {
@@ -1221,19 +871,4 @@ function normalizeDefinitionPath(path: string | null | undefined, rootDir?: stri
 
 function canonicalDefinitionPath(rootDir: string, path: string): string {
   return resolve(realpathSync(rootDir), repoPath(rootDir, path));
-}
-
-function defaultSelection(declaration: SymbolDeclaration): SymbolDeclaration {
-  if (declaration.key.kind !== 'local') return declaration;
-  return {
-    ...declaration,
-    selectionLine: declaration.selectionLine === undefined ? declaration.key.selection.line : declaration.selectionLine,
-    selectionCharacter: declaration.selectionCharacter === undefined ? declaration.key.selection.character : declaration.selectionCharacter,
-  };
-}
-
-function declarationKey(declaration: SymbolDeclaration, file?: FileKey): SymbolKey {
-  if (declaration.key.kind === 'local' && declaration.parent) return { ...declaration.key, parent: declaration.parent };
-  if (declaration.key.kind === 'provider' && !declaration.key.file && file) return { ...declaration.key, file };
-  return declaration.key;
 }

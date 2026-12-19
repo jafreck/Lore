@@ -35,7 +35,6 @@ export class FileDiscoveryStage implements PipelineStage {
     const workspace = createWorkspaceService({
       ...context.walkerConfig, branch: context.run.branch, units: context.unitsConfig,
     }, { allowedCwdRoots: context.approvedExternalBuildRoots }, context.responseFileLimits);
-    const preloadedCompilation = context.compilationDatabasesByUnit !== undefined;
     if (context.compilationDatabasesByUnit === undefined) {
       const discovery = await workspace.compilationDatabase(undefined, { signal: context.signal });
       context.compilationDatabasesByUnit = new Map([['c-family:.', discovery]]);
@@ -45,8 +44,8 @@ export class FileDiscoveryStage implements PipelineStage {
     const facts = getPipelineFactStore(context);
     const sources = getPipelineSourceReader(context);
     const stats = mode === 'update' && context.run.kind === 'overlay'
-      ? await executeOverlayDiscovery(context, workspace, facts, sources, preloadedCompilation ? compilation : undefined)
-      : await executeBaselineDiscovery(context, workspace, facts, sources, preloadedCompilation ? compilation : undefined);
+      ? await executeOverlayDiscovery(context, workspace, facts, sources, compilation)
+      : await executeBaselineDiscovery(context, workspace, facts, sources, compilation);
 
     if (context.runId) {
       recordIndexerRun(context.db, {
@@ -80,11 +79,8 @@ async function scopedFiles(
       ...(file.unit && { unit: file.unit }),
     }));
   }
-  if (compilation !== undefined) {
-    const walked = await walkWorkspaceFiles(context.walkerConfig, compilation.database);
-    return walked.map((file) => workspaceFile(workspace, context.run.branch, file.path, file.language));
-  }
-  return (await workspace.snapshot({ signal: context.signal })).files.map((file) => ({ ...file }));
+  const walked = await walkWorkspaceFiles(context.walkerConfig, compilation?.database ?? null);
+  return walked.map((file) => workspaceFile(workspace, context.run.branch, file.path, file.language));
 }
 
 function workspaceFile(workspace: WorkspaceService, branch: string, input: string, language: string): WorkspaceFile {

@@ -14,6 +14,9 @@ import { ReverseDepsStage } from '../../src/indexer/stages/reverse-deps.js';
 import type { PipelineContext } from '../../src/indexer/pipeline.js';
 import { resolveSymbolEdges } from '../../src/resolution/call-graph.js';
 import { initLogger, LogLevel, resetLogger } from '../../src/logger.js';
+import { getPipelineSourceReader } from '../../src/indexer/source-reader.js';
+import { ByteBudgetLRU } from '../../src/indexer/byte-budget-lru.js';
+import { fileKey, repoPath } from '../../src/services/keys.js';
 
 let tmpDir: string;
 let db: Database.Database;
@@ -97,6 +100,21 @@ describe('FileDiscoveryStage', () => {
       const row = db.prepare('SELECT size_bytes, last_hash FROM files WHERE path = ?').get(absPath) as { size_bytes: number; last_hash: string };
       expect(row.size_bytes).toBe(Buffer.byteLength(content, 'utf8'));
       expect(row.last_hash).toMatch(/^[0-9a-f]{64}$/);
+    });
+
+    it('shares the stage cache and discovers compilation data only once', async () => {
+      const file = path.join(tmpDir, 'main.ts');
+      fs.writeFileSync(file, 'source');
+      const ctx = makeContext({ sourceCache: new Map() });
+      const discovery = vi.spyOn(await import('../../src/scip/compdb.js'), 'discoverCompilationDatabase');
+      try {
+        await new FileDiscoveryStage().execute(ctx, 'build');
+        expect(discovery).toHaveBeenCalledTimes(1);
+        expect(ctx.sourceCache).toBeInstanceOf(ByteBudgetLRU);
+        expect(getPipelineSourceReader(ctx).get(fileKey('main', repoPath(tmpDir, 'main.ts')))?.source).toBe('source');
+        ctx.sourceCache.clear();
+        expect(getPipelineSourceReader(ctx).currentBytesUsed).toBe(0);
+      } finally { discovery.mockRestore(); }
     });
 
     it('saves index checkpoint in lore_meta', async () => {

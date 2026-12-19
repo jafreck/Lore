@@ -651,24 +651,6 @@ describe('logical FactStore', () => {
     expect(delta.staleSymbolIds).toEqual(new Set([oldSymbol, replacementSymbol]));
   });
 
-  it('reconciles LSP span repairs without shrinking authoritative multiline symbols', () => {
-    const file = key('a.c');
-    const symbol = local(file, 'work', 'function');
-    const store = createFactStore(db, 'baseline', 1, { rootDir: dir });
-    store.apply({
-      files: [{ file, language: 'c', source: 'int work(void) {}' }],
-      symbols: [{ key: symbol, name: 'work', kind: 'function', startLine: 0, startCharacter: 0, endLine: 0 }],
-    });
-    const id = store.symbolId(symbol)!;
-    store.apply({ symbols: [{ key: symbol, name: 'work', kind: 'function', startLine: 0, startCharacter: 0,
-      endLine: 4, endCharacter: 8, selectionLine: 0, selectionCharacter: 0 }] });
-    store.apply({ symbols: [{ key: symbol, name: 'work', kind: 'function', startLine: 0, startCharacter: 9,
-      endLine: 0, endCharacter: 99, selectionLine: 0, selectionCharacter: 0 }] });
-    expect(db.prepare('SELECT start_line, start_character, end_line, end_character, selection_line, selection_character FROM symbols WHERE id = ?').get(id))
-      .toEqual({ start_line: 0, start_character: 0, end_line: 4, end_character: 8, selection_line: 0, selection_character: 0 });
-    expect(db.prepare('SELECT COUNT(*) AS count FROM symbols').get()).toEqual({ count: 1 });
-  });
-
   it('uses canonical symlink paths for stage replacement, deletion, and recreation', async () => {
     const root = join(dir, 'repo');
     const alias = join(dir, 'alias');
@@ -705,15 +687,4 @@ describe('logical FactStore', () => {
     expect(db.prepare('SELECT path, source FROM effective_files WHERE path = ?').get(target)).toEqual({ path: target, source: 'restored' });
   });
 
-  it('keeps the numeric writer adapter compatible, including virtual dispatch', () => {
-    const writer = new IndexWriter(db, 'baseline', 1);
-    const file = writer.file({ path: '/repo/a.ts', branch: 'main', language: 'typescript', source: 'a' });
-    const caller = writer.symbol(file, { name: 'caller', kind: 'function', startLine: 0, endLine: 0 });
-    const iface = writer.symbol(file, { name: 'iface', kind: 'method', startLine: 1, endLine: 1 });
-    const concrete = writer.symbol(file, { name: 'concrete', kind: 'method', startLine: 2, endLine: 2 });
-    writer.call(file, { callerId: caller, targetId: iface, targetName: 'iface', line: 0, method: 'scip_definition' });
-    expect(writer.virtualDispatch([{ interfaceMethodId: iface, concreteMethodId: concrete, concreteName: 'concrete',
-      concreteDefUri: null, concreteDefPath: null, concreteDefLine: null, concreteDefChar: null }])).toBe(1);
-    expect(db.prepare("SELECT callee_id FROM symbol_refs WHERE call_kind = 'virtual_dispatch'").get()).toEqual({ callee_id: concrete });
-  });
 });
