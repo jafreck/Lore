@@ -409,4 +409,57 @@ describe('read index service composition', () => {
         .rejects.toThrow(/git blame failed/);
     } finally { read.close(); db.close(); }
   });
+
+  it('honors direct checkout paths nested under a recorded root before stripping that root', async () => {
+    const directory = mkdtempSync(join(process.cwd(), '.lore-read-nested-'));
+    directories.push(directory);
+    const checkout = join(directory, 'tests', 'fixtures', 'scip-projects', 'typescript');
+    const duplicate = join(checkout, 'tests', 'fixtures', 'scip-projects', 'typescript');
+    mkdirSync(duplicate, { recursive: true });
+    mkdirSync(join(checkout, 'outside'), { recursive: true });
+    writeFileSync(join(checkout, 'tsconfig.json'), 'direct copy\n');
+    writeFileSync(join(duplicate, 'tsconfig.json'), 'duplicated copy\n');
+    writeFileSync(join(checkout, 'outside', 'file.ts'), 'recorded copy\n');
+    execFileSync('git', ['-C', checkout, 'init', '-q', '-b', 'main']);
+    execFileSync('git', ['-C', checkout, 'add', '.']);
+    execFileSync('git', ['-C', checkout, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'nested']);
+
+    const directPath = join(checkout, 'tsconfig.json');
+    const outsidePath = join(directory, 'outside', 'file.ts');
+    const db = openPromotedTestDb(':memory:');
+    db.prepare("INSERT INTO index_runs (id, mode, root_dir, branch, layer, generation) VALUES ('main-run', 'build', ?, 'main', 'baseline', 0)").run(directory);
+    db.prepare(`INSERT INTO files (id, path, branch, language, source)
+      VALUES (1, ?, 'main', 'json', 'direct copy'), (2, ?, 'main', 'typescript', 'recorded copy')`).run(directPath, outsidePath);
+    const read = adaptReadIndex(db, { checkoutRoot: checkout });
+    try {
+      expect(await read.git.blame({ path: directPath, line: 1, branch: 'main' }))
+        .toMatchObject({ path: directPath, lines: [{ text: 'direct copy' }] });
+      expect(await read.git.blame({ path: outsidePath, line: 1, branch: 'main' }))
+        .toMatchObject({ path: outsidePath, lines: [{ text: 'recorded copy' }] });
+    } finally { read.close(); db.close(); }
+  });
+
+  it('honors lexical checkout symlink aliases for deleted working-tree paths', async () => {
+    const directory = mkdtempSync(join(process.cwd(), '.lore-read-alias-'));
+    directories.push(directory);
+    const checkout = join(directory, 'checkout');
+    const alias = join(directory, 'alias');
+    mkdirSync(checkout);
+    writeFileSync(join(checkout, 'tsconfig.json'), 'aliased copy\n');
+    execFileSync('git', ['-C', checkout, 'init', '-q', '-b', 'main']);
+    execFileSync('git', ['-C', checkout, 'add', 'tsconfig.json']);
+    execFileSync('git', ['-C', checkout, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'alias']);
+    symlinkSync(checkout, alias, 'dir');
+    rmSync(join(checkout, 'tsconfig.json'));
+
+    const persisted = join(alias, 'tsconfig.json');
+    const db = openPromotedTestDb(':memory:');
+    db.prepare("INSERT INTO index_runs (id, mode, root_dir, branch, layer, generation) VALUES ('main-run', 'build', ?, 'main', 'baseline', 0)").run(directory);
+    db.prepare("INSERT INTO files (id, path, branch, language, source) VALUES (1, ?, 'main', 'json', 'aliased copy')").run(persisted);
+    const read = adaptReadIndex(db, { checkoutRoot: alias });
+    try {
+      expect(await read.git.blame({ path: persisted, line: 1, branch: 'main' }))
+        .toMatchObject({ path: persisted, lines: [{ text: 'aliased copy' }] });
+    } finally { read.close(); db.close(); }
+  });
 });

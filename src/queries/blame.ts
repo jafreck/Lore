@@ -6,7 +6,7 @@
 
 import type { Database } from '../db/read-only.js';
 import { existsSync, lstatSync, realpathSync } from 'node:fs';
-import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { resolve } from 'node:path';
 import type { BlameArgs } from './types.js';
 import {
   enrichCommitsWithContext,
@@ -134,6 +134,10 @@ function checkoutPath(
   if (!isAbsoluteLikePath(persistedPath)) {
     return resolve(checkout, repoPath(checkout, toRepoRelativePath(persistedPath)));
   }
+  const direct = toRepoRelativePath(persistedPath, checkoutRoot);
+  if (!isAbsoluteLikePath(direct)) {
+    return resolve(checkout, repoPath(checkout, direct));
+  }
   if (recorded) {
     const relativePath = toRepoRelativePath(persistedPath, recorded);
     if (!isAbsoluteLikePath(relativePath)) {
@@ -141,10 +145,6 @@ function checkoutPath(
     }
   }
 
-  const direct = relative(checkout, persistedPath);
-  if (isAbsolute(persistedPath) && !isAbsolute(direct) && direct !== '..' && !direct.startsWith(`..${sep}`)) {
-    return resolve(checkout, repoPath(checkout, persistedPath));
-  }
   if (recorded) throw new Error(`Indexed path is outside the recorded root or checkout: ${persistedPath}`);
 
   const components = persistedPath.replace(/\\/gu, '/').split('/').filter(Boolean);
