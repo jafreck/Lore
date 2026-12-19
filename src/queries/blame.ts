@@ -6,7 +6,7 @@
 
 import type { Database } from '../db/read-only.js';
 import { existsSync, lstatSync, realpathSync } from 'node:fs';
-import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { resolve } from 'node:path';
 import type { BlameArgs } from './types.js';
 import {
   enrichCommitsWithContext,
@@ -31,7 +31,7 @@ import {
   type BlameRiskSignals,
 } from '../git/blame.js';
 import {
-  getIndexRootDir, resolveEffectiveRootDir, resolveIndexedFile, resolveSymbolRangeAnchor,
+  getIndexRootDir, isAbsoluteLikePath, resolveIndexedFile, resolveSymbolRangeAnchor,
   toIndexedPathPrefix, toRepoRelativePath,
 } from '../paths.js';
 import { repoPath } from '../services/keys.js';
@@ -131,16 +131,17 @@ function checkoutPath(
   if (!checkoutRoot) return persistedPath;
   const checkout = realpathSync(checkoutRoot);
   const recorded = getIndexRootDir(db, branch);
-  const inferred = recorded ?? resolveEffectiveRootDir(db, branch);
-  const relativePath = toRepoRelativePath(persistedPath, inferred);
-  if (!isAbsolute(relativePath)) {
-    const candidate = resolve(checkout, repoPath(checkout, relativePath));
-    if (recorded || existsSync(candidate)) return candidate;
-  } else {
-    const direct = relative(checkout, persistedPath);
-    if (!isAbsolute(direct) && direct !== '..' && !direct.startsWith(`..${sep}`)) {
-      return resolve(checkout, repoPath(checkout, persistedPath));
+  if (!isAbsoluteLikePath(persistedPath)) {
+    return resolve(checkout, repoPath(checkout, toRepoRelativePath(persistedPath)));
+  }
+  const direct = toRepoRelativePath(persistedPath, checkoutRoot);
+  if (!isAbsoluteLikePath(direct)) return resolve(checkout, repoPath(checkout, direct));
+  if (recorded) {
+    const relativePath = toRepoRelativePath(persistedPath, recorded);
+    if (!isAbsoluteLikePath(relativePath)) {
+      return resolve(checkout, repoPath(checkout, relativePath));
     }
+    throw new Error(`Indexed path is outside the recorded root or checkout: ${persistedPath}`);
   }
 
   const components = persistedPath.replace(/\\/gu, '/').split('/').filter(Boolean);
@@ -151,7 +152,6 @@ function checkoutPath(
     const contained = resolve(checkout, repoPath(checkout, candidate));
     if (existsSync(contained)) return contained;
   }
-  if (recorded) return resolve(checkout, repoPath(checkout, relativePath));
   throw new Error(`Cannot locate indexed path in checkout ${checkout}: ${persistedPath}`);
 }
 

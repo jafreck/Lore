@@ -70,6 +70,56 @@ it('relocates live blame to an explicit checkout without changing persisted resu
   }
 });
 
+it('prefers the longest checkout suffix when no branch root was recorded', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'lore-service-suffix-'));
+  const db = openDb(':memory:');
+  try {
+    mkdirSync(join(root, 'src'));
+    writeFileSync(join(root, 'example.ts'), 'root copy\n');
+    writeFileSync(join(root, 'src', 'example.ts'), 'nested copy\n');
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    execFileSync('git', ['add', '.'], { cwd: root });
+    execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'initial'], { cwd: root });
+    const persisted = '/outside/src/example.ts';
+    db.prepare("INSERT INTO baseline_generations (branch, generation) VALUES ('main', 1)").run();
+    db.prepare("INSERT INTO files (path, branch, language, source, layer, generation) VALUES (?, 'main', 'typescript', 'nested copy', 'baseline', 1)")
+      .run(persisted);
+    const read = adaptReadIndex(db, { checkoutRoot: root });
+    const result = await read.git.blame({ path: persisted, line: 1, branch: 'main' });
+    expect(result.path).toBe(persisted);
+    expect(result.lines[0]?.text).toBe('nested copy');
+  } finally {
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it('honors direct checkout paths nested under a recorded root', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'lore-service-nested-checkout-'));
+  const checkout = join(root, 'nested');
+  const persisted = join(checkout, 'example.ts');
+  const db = openDb(':memory:');
+  try {
+    mkdirSync(checkout);
+    writeFileSync(persisted, 'nested checkout\n');
+    execFileSync('git', ['init', '-q'], { cwd: checkout });
+    execFileSync('git', ['add', '.'], { cwd: checkout });
+    execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'initial'], { cwd: checkout });
+    db.prepare("INSERT INTO baseline_generations (branch, generation) VALUES ('main', 1)").run();
+    db.prepare("INSERT INTO index_runs (id, mode, root_dir, branch, layer, generation, status) VALUES ('root', 'build', ?, 'main', 'baseline', 1, 'succeeded')")
+      .run(root);
+    db.prepare("INSERT INTO files (path, branch, language, source, layer, generation) VALUES (?, 'main', 'typescript', 'nested checkout', 'baseline', 1)")
+      .run(persisted);
+    const read = adaptReadIndex(db, { checkoutRoot: checkout });
+    const result = await read.git.blame({ path: persisted, line: 1, branch: 'main' });
+    expect(result.path).toBe(persisted);
+    expect(result.lines[0]?.text).toBe('nested checkout');
+  } finally {
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it('isolates search caches per handle while preserving the legacy global reset', async () => {
   const db = openDb(':memory:');
   try {
