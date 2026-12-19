@@ -128,8 +128,7 @@ export function applyLegacyProviderBatch(context: PipelineContext, batch: Provid
   const structural = Boolean(batch.facts.files?.length || batch.facts.symbols?.length || batch.facts.edges?.length
     || batch.facts.imports?.length);
   if (structural || batch.facts.enrichments?.length) {
-    if (typeof context.db?.transaction === 'function') applyFactBatch(context.db, stage.facts, batch.facts);
-    else stage.facts.apply(batch.facts);
+    applyFactBatch(stage.facts, batch.facts, context.transaction);
   }
   if (structural && context.run.kind === 'overlay') stage.facts.reconcileTargets?.();
   for (const diagnostic of batch.diagnostics) stage.provenance.record(diagnostic);

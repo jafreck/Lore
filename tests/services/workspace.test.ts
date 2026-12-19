@@ -2,6 +2,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createWorkspaceService } from '../../src/services/workspace.js';
+import { resolveScipScope } from '../../src/scip/scope.js';
 
 const { discover, ensure } = vi.hoisted(() => ({ discover: vi.fn(), ensure: vi.fn() }));
 vi.mock('../../src/scip/compdb.js', async (importOriginal) => {
@@ -60,6 +61,33 @@ describe('WorkspaceService', () => {
     mkdirSync(outside);
     symlinkSync(outside, join(root, 'escape'), 'dir');
     expect(() => workspace.repoPath('escape/a.ts')).toThrow('symlink escapes repository root');
+  });
+
+  it('uses the same unit exclusion policy for snapshot units and SCIP scope counts', async () => {
+    const root = join(dir, 'repo');
+    const nested = join(root, 'packages', 'nested');
+    mkdirSync(nested, { recursive: true });
+    writeFileSync(join(root, 'package.json'), '{}');
+    writeFileSync(join(root, 'a.ts'), 'export const a = 1;');
+    writeFileSync(join(nested, 'package.json'), '{}');
+    writeFileSync(join(nested, 'b.ts'), 'export const b = 2;');
+    const scipScope = { units: ['js-ts:.', 'js-ts:packages/nested'] };
+    const included = await createWorkspaceService({ rootDir: root, branch: 'main', scipScope }).snapshot();
+    const excluded = await createWorkspaceService({
+      rootDir: root, branch: 'main', scipScope, units: { exclude: ['packages/nested'] },
+    }).snapshot();
+    expect(included.units.unitById.has('js-ts:packages/nested')).toBe(true);
+    expect(included.scipScope?.unitCounts).toEqual({ 'js-ts:.': 1, 'js-ts:packages/nested': 1 });
+    expect(excluded.units.unitById.has('js-ts:packages/nested')).toBe(false);
+    expect(excluded.units.fileToUnit.get(join(nested, 'b.ts'))?.id).toBe('js-ts:.');
+    expect(excluded.scipScope?.unitCounts).toEqual({ 'js-ts:.': 2 });
+    expect(excluded.scipScope?.effectiveFiles).toEqual([
+      { path: 'a.ts', language: 'typescript' }, { path: 'packages/nested/b.ts', language: 'typescript' },
+    ]);
+    expect(excluded.scipScope?.scopeHash).not.toBe(included.scipScope?.scopeHash);
+    expect(resolveScipScope({ rootDir: root }, scipScope, included.files, {
+      unitConfig: { exclude: ['packages/nested'] },
+    }).unitCounts).toEqual({ 'js-ts:.': 2 });
   });
 
   it('discovers unit compilation databases without granting subprocess execution', async () => {
