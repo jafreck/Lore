@@ -245,7 +245,7 @@ describe('documentation contracts', () => {
     expect(readme).toContain('search.clearCache()');
     expect(readme).toContain('checkoutRoot');
     expect(architecture).toContain('src/db/queries/graph.ts');
-    expect(architecture).toContain('adaptReadIndex()');
+    expect(architecture).toContain('openReadIndex()');
     expect(architecture).toContain('ReadIndex');
     expect(executionTrust).toContain('checkoutRoot');
   });

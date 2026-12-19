@@ -19,7 +19,7 @@ import type { ResolutionMethod } from '../resolution/resolution-method.js';
 import { resolveIndexedFile, resolveSymbolAnchor } from '../paths.js';
 import { GraphStore, type GraphEdge as StoredGraphEdge, type CompactGraphEdge as StoredCompactGraphEdge } from '../db/queries/graph.js';
 import { walkFrontiers } from './graph-traversal.js';
-import { embedQuery, type QueryEmbedding } from '../embeddings/query-cache.js';
+import { embedQuery } from '../embeddings/query-cache.js';
 
 // ─── Handler ──────────────────────────────────────────────────────────────────
 
@@ -112,16 +112,6 @@ export async function queryGraph(
   args: GraphArgs,
   embedder?: EmbeddingProvider,
 ): Promise<GraphResult> {
-  return queryGraphWithEmbedding(db, args, embedder, embedQuery);
-}
-
-/** Internal service seam; free-function callers retain the shared default cache. */
-export async function queryGraphWithEmbedding(
-  db: Database.Database,
-  args: GraphArgs,
-  embedder: EmbeddingProvider | undefined,
-  embed: QueryEmbedding,
-): Promise<GraphResult> {
   let effectiveArgs = args;
   if (
     args.mode === 'semantic'
@@ -130,7 +120,7 @@ export async function queryGraphWithEmbedding(
     && embedder
   ) {
     try {
-      const queryVector = await embed(embedder, args.query.trim());
+      const queryVector = await embedQuery(embedder, args.query.trim());
       if (queryVector) {
         effectiveArgs = { ...args, query_vector: queryVector };
       }

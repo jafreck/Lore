@@ -1,15 +1,12 @@
 /** Baseline LSP enrichment stage; process pooling and interpretation live in the provider. */
 import * as fs from 'node:fs';
 import type { PipelineContext, PipelineStage } from '../pipeline.js';
-import type { ProjectUnit } from '../../discovery/units.js';
 import type { LspProvider } from '../../services/contracts.js';
-import type { LspEnrichmentCoordinator } from '../../lsp/enrichment.js';
 import { getIndexRun } from '../run-state.js';
-import { DefaultLspProvider, enrichFiles } from '../providers/lsp.js';
+import { DefaultLspProvider } from '../providers/lsp.js';
 import {
-  applyLegacyProviderBatch, legacyFactStore, legacyProviderInput, legacyStructuralReader, legacyWorkspaceFile,
+  applyLegacyProviderBatch, legacyProviderInput, stageStructuralReader,
 } from './lsp-helpers.js';
-import type { ProviderInput } from '../../services/contracts.js';
 
 export class LspEnrichmentStage implements PipelineStage {
   readonly name = 'lsp-enrichment';
@@ -40,7 +37,7 @@ export class LspEnrichmentStage implements PipelineStage {
     await preCacheFiles(files, context.sourceCache);
     const input = {
       ...legacyProviderInput(context, files),
-      reader: context.stagePorts?.lspReader ?? legacyStructuralReader(context),
+      reader: stageStructuralReader(context),
     };
     if (provider) {
       applyLegacyProviderBatch(context, await provider.enrich(input));
@@ -69,24 +66,4 @@ async function preCacheFiles(files: readonly { path: string }[], cache: Map<stri
     })));
     for (const result of results) if (result.status === 'fulfilled') cache.set(result.value.path, result.value.source);
   }
-}
-
-/** Legacy compatibility entry for callers that already own a coordinator. */
-export async function enrichProjectRefs(
-  db: PipelineContext['db'], branch: string, files: Array<{ path: string; language: string }>,
-  coordinator: LspEnrichmentCoordinator, sourceCache?: Map<string, string>,
-  fileToUnit?: ReadonlyMap<string, ProjectUnit>,
-): Promise<void> {
-  if (files.length === 0) return;
-  const root = files[0]!.path.slice(0, files[0]!.path.lastIndexOf('/')) || '/';
-  const context = {
-    db, run: { kind: 'baseline', branch, generation: 1, scope: { files, ...(fileToUnit && {
-      units: { units: [...new Set(fileToUnit.values())], fileToUnit, unitById: new Map([...new Set(fileToUnit.values())].map(unit => [unit.id, unit])) },
-    }) } },
-    walkerConfig: { rootDir: root }, sourceCache, log: { indexing() {}, warn() {}, error() {} },
-  } as unknown as PipelineContext;
-  const input: ProviderInput = legacyProviderInput(context, files);
-  const facts = await enrichFiles(input, legacyStructuralReader(context, branch),
-    files.map(file => legacyWorkspaceFile(context, file)), coordinator);
-  if (facts.length > 0) legacyFactStore(context).apply({ enrichments: facts });
 }

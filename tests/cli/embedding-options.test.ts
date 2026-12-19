@@ -6,7 +6,7 @@ import type { LoreLogger } from '../../src/logger.js';
 const mocks = vi.hoisted(() => ({
   constructorArgs: [] as unknown[][],
   build: vi.fn().mockResolvedValue(undefined),
-  refresh: vi.fn().mockResolvedValue([]),
+  refresh: vi.fn().mockResolvedValue({ changedPaths: [], publication: null }),
 }));
 
 vi.mock('../../src/indexer/service.js', async (importOriginal) => ({

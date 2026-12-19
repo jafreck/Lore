@@ -1,14 +1,44 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { testPipelineContext } from '../helpers/pipeline-context.js';
 import { IndexPipeline } from '../../src/indexer/pipeline.js';
-import type { PipelineContext, PipelineStage } from '../../src/indexer/pipeline.js';
+import type { IndexStage, RunControl, StageContext } from '../../src/services/contracts.js';
 import { initLogger, LogLevel, resetLogger } from '../../src/logger.js';
 
-/** Factory for a mock stage. */
+function control(signal?: AbortSignal, deadlineAt?: number): RunControl {
+  return {
+    signal, deadlineAt,
+    checkpoint() {
+      if (signal?.aborted) {
+        const reason = signal.reason;
+        throw reason instanceof Error ? reason : new Error('Indexing cancelled');
+      }
+      if (deadlineAt !== undefined && Date.now() >= deadlineAt) throw new Error('Indexing deadline exceeded');
+    },
+  };
+}
+
+function context(): StageContext {
+  return {
+    run: { id: 'run', mode: 'build', layer: 'baseline', branch: 'main', generation: 1 },
+    scope: { files: [] },
+    coverage: { sourcedFiles: new Set(), sourcedFilesKnown: false, coveredLanguages: new Set(), enrichedFiles: new Set() },
+    control: control(),
+    workspace: { rootDir: process.cwd(), snapshot: async () => ({
+      rootDir: process.cwd(), branch: 'main', files: [], units: { units: [], fileToUnit: new Map(), unitById: new Map() },
+    }), repoPath: input => input as never, compilationDatabase: async () => ({ database: null, candidates: [] }) },
+    sources: { get: () => undefined },
+    facts: { apply() {}, removeFile() {}, reconcileTargets: () => ({
+      symbolRefsRequeued: 0, typeRefsRequeued: 0, relationshipsRequeued: 0, symbolRefsInvalidated: 0,
+      typeRefsInvalidated: 0, relationshipsInvalidated: 0, importsRemapped: 0, importsInvalidated: 0,
+    }) },
+    provenance: { record() {}, metadata() {} },
+    log: initLogger({ level: LogLevel.SILENT }),
+  };
+}
+
 function mockStage(name: string, opts?: {
-  executeFn?: (ctx: PipelineContext, mode: 'build' | 'update') => Promise<void>;
+  executeFn?: (ctx: StageContext) => Promise<void>;
   disposeFn?: () => Promise<void>;
-}): PipelineStage {
+}): IndexStage {
   return {
     name,
     execute: opts?.executeFn ?? vi.fn(async () => {}),
@@ -17,98 +47,53 @@ function mockStage(name: string, opts?: {
 }
 
 describe('IndexPipeline', () => {
-  let ctx: PipelineContext;
+  let ctx: StageContext;
 
   beforeEach(() => {
     resetLogger();
-    const log = initLogger({ level: LogLevel.SILENT });
-    ctx = testPipelineContext({
-      db: {} as any,
-      dbPath: ':memory:',
-      walkerConfig: { rootDir: '/tmp/test' } as any,
-      branch: 'main',
-      lsp: null,
-      scip: null,
-      embedder: null,
-      log,
-      files: [],
-      history: false,
-      staleSymbolIds: [],
-      changedSourcePaths: [],
-      sourceCache: new Map(),
-      layer: 'baseline',
-      generation: 1,
-    });
+    ctx = context();
   });
 
   it('executes stages sequentially in order', async () => {
     const order: string[] = [];
-    const s1 = mockStage('stage-1', {
-      executeFn: async () => { order.push('s1'); },
-    });
-    const s2 = mockStage('stage-2', {
-      executeFn: async () => { order.push('s2'); },
-    });
-    const s3 = mockStage('stage-3', {
-      executeFn: async () => { order.push('s3'); },
-    });
-
-    const pipeline = new IndexPipeline([s1, s2, s3]);
-    await pipeline.run(ctx, 'build');
-
+    const stages = ['s1', 's2', 's3'].map(name => mockStage(name, {
+      executeFn: async () => { order.push(name); },
+    }));
+    await new IndexPipeline(stages).run(ctx);
     expect(order).toEqual(['s1', 's2', 's3']);
   });
 
   it('runs parallel groups concurrently', async () => {
     const starts: string[] = [];
     const ends: string[] = [];
-
-    const makeDelayed = (name: string, ms: number): PipelineStage =>
-      mockStage(name, {
-        executeFn: async () => {
-          starts.push(name);
-          await new Promise(r => setTimeout(r, ms));
-          ends.push(name);
-        },
-      });
-
-    const a = makeDelayed('a', 10);
-    const b = makeDelayed('b', 10);
-
-    const pipeline = new IndexPipeline([[a, b]]);
-    await pipeline.run(ctx, 'build');
-
-    // Both should have started before either finished
-    expect(starts).toContain('a');
-    expect(starts).toContain('b');
-    expect(ends).toContain('a');
-    expect(ends).toContain('b');
+    const delayed = (name: string): IndexStage => mockStage(name, {
+      executeFn: async () => {
+        starts.push(name);
+        await new Promise(resolve => setTimeout(resolve, 10));
+        ends.push(name);
+      },
+    });
+    await new IndexPipeline([[delayed('a'), delayed('b')]]).run(ctx);
+    expect(starts).toEqual(['a', 'b']);
+    expect(ends).toEqual(['a', 'b']);
   });
 
   it('calls dispose() on all stages even after failure', async () => {
     const disposeA = vi.fn(async () => {});
     const disposeB = vi.fn(async () => {});
-
-    const a = mockStage('a', {
-      executeFn: async () => { throw new Error('boom'); },
-      disposeFn: disposeA,
-    });
+    const a = mockStage('a', { executeFn: async () => { throw new Error('boom'); }, disposeFn: disposeA });
     const b = mockStage('b', { disposeFn: disposeB });
-
-    const pipeline = new IndexPipeline([a, b]);
-    await expect(pipeline.run(ctx, 'build')).rejects.toThrow('boom');
-
-    expect(disposeA).toHaveBeenCalled();
-    expect(disposeB).toHaveBeenCalled();
+    await expect(new IndexPipeline([a, b]).run(ctx)).rejects.toThrow('boom');
+    expect(disposeA).toHaveBeenCalledOnce();
+    expect(disposeB).toHaveBeenCalledOnce();
   });
 
   it('waits for parallel peers to settle before disposing after a stage failure', async () => {
     const events: string[] = [];
     let releasePeer!: () => void;
-    const peerBlocked = new Promise<void>((resolve) => { releasePeer = resolve; });
+    const blocked = new Promise<void>(resolve => { releasePeer = resolve; });
     let peerStarted!: () => void;
-    const peerStartedPromise = new Promise<void>((resolve) => { peerStarted = resolve; });
-
+    const started = new Promise<void>(resolve => { peerStarted = resolve; });
     const failing = mockStage('failing', {
       executeFn: async () => { throw new Error('parallel failure'); },
       disposeFn: async () => { events.push('dispose-failing'); },
@@ -117,17 +102,15 @@ describe('IndexPipeline', () => {
       executeFn: async () => {
         events.push('peer-started');
         peerStarted();
-        await peerBlocked;
+        await blocked;
         events.push('peer-settled');
       },
       disposeFn: async () => { events.push('dispose-peer'); },
     });
-
-    const run = new IndexPipeline([[failing, peer]]).run(ctx, 'build');
-    await peerStartedPromise;
+    const run = new IndexPipeline([[failing, peer]]).run(ctx);
+    await started;
     await Promise.resolve();
     expect(events).toEqual(['peer-started']);
-
     releasePeer();
     await expect(run).rejects.toThrow('parallel failure');
     expect(events.indexOf('peer-settled')).toBeLessThan(events.indexOf('dispose-failing'));
@@ -135,25 +118,20 @@ describe('IndexPipeline', () => {
   });
 
   it('handles stages without dispose()', async () => {
-    const stage: PipelineStage = {
-      name: 'no-dispose',
-      execute: vi.fn(async () => {}),
-      // no dispose
-    };
-
-    const pipeline = new IndexPipeline([stage]);
-    await pipeline.run(ctx, 'build');
-    expect(stage.execute).toHaveBeenCalled();
+    const stage: IndexStage = { name: 'no-dispose', execute: vi.fn(async () => {}) };
+    await new IndexPipeline([stage]).run(ctx);
+    expect(stage.execute).toHaveBeenCalledOnce();
   });
 
-  it('passes context and mode to execute()', async () => {
-    const executeFn = vi.fn(async () => {});
-    const stage = mockStage('check-args', { executeFn });
-
-    const pipeline = new IndexPipeline([stage]);
-    await pipeline.run(ctx, 'update');
-
-    expect(executeFn).toHaveBeenCalledWith(ctx, 'update');
+  it('passes only typed context, regardless of declared parameter count', async () => {
+    const execute = vi.fn(async (..._args: [StageContext, unknown?]) => {});
+    const stage: IndexStage = { name: 'check-args', execute };
+    ctx = { ...ctx, run: { id: 'run', mode: 'update', layer: 'overlay', branch: 'main', generation: 0 } };
+    await new IndexPipeline([stage]).run(ctx);
+    expect(execute).toHaveBeenCalledOnce();
+    expect(execute.mock.calls[0]).toHaveLength(1);
+    expect(execute.mock.calls[0]?.[0].run.mode).toBe('update');
+    expect(Object.isFrozen(execute.mock.calls[0]?.[0].control)).toBe(true);
   });
 
   it('stops before the next stage when the run signal is already aborted', async () => {
@@ -161,46 +139,38 @@ describe('IndexPipeline', () => {
     const disposeFn = vi.fn(async () => {});
     const controller = new AbortController();
     controller.abort(new Error('cancelled by test'));
-    ctx.signal = controller.signal;
-
+    ctx = { ...ctx, control: control(controller.signal) };
     const pipeline = new IndexPipeline([mockStage('cancelled', { executeFn, disposeFn })]);
-    await expect(pipeline.run(ctx, 'build')).rejects.toThrow('cancelled by test');
+    await expect(pipeline.run(ctx)).rejects.toThrow('cancelled by test');
     expect(executeFn).not.toHaveBeenCalled();
     expect(disposeFn).toHaveBeenCalledOnce();
   });
 
   it('enforces an absolute pipeline deadline without timing-sensitive waits', async () => {
     const executeFn = vi.fn(async () => {});
-    ctx.deadlineAt = Date.now() - 1;
-
-    const pipeline = new IndexPipeline([mockStage('expired', { executeFn })]);
-    await expect(pipeline.run(ctx, 'build')).rejects.toThrow('deadline exceeded');
+    ctx = { ...ctx, control: control(undefined, Date.now() - 1) };
+    await expect(new IndexPipeline([mockStage('expired', { executeFn })]).run(ctx)).rejects.toThrow('deadline exceeded');
     expect(executeFn).not.toHaveBeenCalled();
   });
 
-  describe('stageNames', () => {
-    it('returns flat list of stage names', () => {
-      const a = mockStage('alpha');
-      const b = mockStage('beta');
-      const c = mockStage('gamma');
-
-      const pipeline = new IndexPipeline([a, [b, c]]);
-      expect(pipeline.stageNames).toEqual(['alpha', 'beta', 'gamma']);
-    });
-
-    it('returns empty list for empty pipeline', () => {
-      const pipeline = new IndexPipeline([]);
-      expect(pipeline.stageNames).toEqual([]);
-    });
+  it('returns flat stage names, including an empty pipeline', () => {
+    const a = mockStage('alpha');
+    const b = mockStage('beta');
+    const c = mockStage('gamma');
+    expect(new IndexPipeline([a, [b, c]]).stageNames).toEqual(['alpha', 'beta', 'gamma']);
+    expect(new IndexPipeline([]).stageNames).toEqual([]);
   });
 
-  it('silently catches dispose() errors', async () => {
-    const stage = mockStage('bad-dispose', {
-      disposeFn: async () => { throw new Error('dispose failed'); },
-    });
-
+  it('reports disposal failures without masking execution failures', async () => {
+    const cleanup = new Error('dispose failed');
+    const stage = mockStage('bad-dispose', { disposeFn: async () => { throw cleanup; } });
     const pipeline = new IndexPipeline([stage]);
-    // Should not throw
-    await pipeline.run(ctx, 'build');
+    await expect(pipeline.run(ctx)).rejects.toMatchObject({ message: 'Pipeline cleanup failed', errors: [cleanup] });
+    expect(pipeline.cleanupErrors).toEqual([{ stage: 'bad-dispose', error: cleanup }]);
+    const primary = new Error('execution failed');
+    const failed = new IndexPipeline([mockStage('both', {
+      executeFn: async () => { throw primary; }, disposeFn: async () => { throw cleanup; },
+    })]);
+    await expect(failed.run(ctx)).rejects.toMatchObject({ message: primary.message, cause: primary, errors: [primary, cleanup] });
   });
 });

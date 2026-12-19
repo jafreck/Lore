@@ -8,8 +8,9 @@ import {
   claimWriterGeneration,
   reserveBaselineGeneration,
 } from '../../src/db/meta.js';
-import { IndexBuilder } from '../../src/indexer/index.js';
+import { createIndexService } from '../../src/indexer/service.js';
 import { IndexPipeline } from '../../src/indexer/pipeline.js';
+import type { IndexService } from '../../src/services/contracts.js';
 import {
   applyBaselinePromotion,
   cleanupSupersededBaselineRows,
@@ -33,8 +34,8 @@ afterEach(() => {
   fs.rmSync(rootDir, { recursive: true, force: true });
 });
 
-function createBuilder(walkerOverrides: Record<string, unknown> = {}): IndexBuilder {
-  return new IndexBuilder(
+function createBuilder(walkerOverrides: Record<string, unknown> = {}): IndexService {
+  return createIndexService(
     dbPath,
     { rootDir, ...walkerOverrides },
     undefined,
@@ -73,8 +74,8 @@ describe('atomic baseline storage', () => {
     const stagedPromise = new Promise<void>((resolve) => { staged = resolve; });
     let release!: () => void;
     const releasePromise = new Promise<void>((resolve) => { release = resolve; });
-    vi.spyOn(IndexPipeline.prototype, 'run').mockImplementationOnce(async function (this: IndexPipeline, context, mode) {
-      await originalRun.call(this, context, mode);
+    vi.spyOn(IndexPipeline.prototype, 'run').mockImplementationOnce(async function (this: IndexPipeline, context) {
+      await originalRun.call(this, context);
       staged();
       await releasePromise;
     });
@@ -110,14 +111,14 @@ describe('atomic baseline storage', () => {
     const stagedPromise = new Promise<void>((resolve) => { staged = resolve; });
     let release!: () => void;
     const releasePromise = new Promise<void>((resolve) => { release = resolve; });
-    vi.spyOn(IndexPipeline.prototype, 'run').mockImplementationOnce(async function (this: IndexPipeline, context, mode) {
-      await originalRun.call(this, context, mode);
+    vi.spyOn(IndexPipeline.prototype, 'run').mockImplementationOnce(async function (this: IndexPipeline, context) {
+      await originalRun.call(this, context);
       staged();
       await releasePromise;
       throw new Error('injected post-pipeline failure');
     });
 
-    const failedBuild = builder.baselineRebuild();
+    const failedBuild = builder.rebuild();
     await stagedPromise;
 
     const reader = openReadOnly(dbPath);
@@ -186,14 +187,14 @@ describe('atomic baseline storage', () => {
     let release!: () => void;
     const releasePromise = new Promise<void>((resolve) => { release = resolve; });
     let staleGeneration = 0;
-    vi.spyOn(IndexPipeline.prototype, 'run').mockImplementationOnce(async function (this: IndexPipeline, context, mode) {
-      await originalRun.call(this, context, mode);
+    vi.spyOn(IndexPipeline.prototype, 'run').mockImplementationOnce(async function (this: IndexPipeline, context) {
+      await originalRun.call(this, context);
       staleGeneration = context.run.generation;
       staged();
       await releasePromise;
     });
 
-    const staleWriter = builder.baselineRebuild();
+    const staleWriter = builder.rebuild();
     await stagedPromise;
 
     // Simulate process B reclaiming process A's stale filesystem lease. The
@@ -263,7 +264,7 @@ describe('refresh diffing', () => {
     fs.writeFileSync(changed, 'export const changed = 2;\n');
     fs.rmSync(deleted);
 
-    await expect(builder.refresh()).resolves.toEqual([changed, deleted].sort());
+    await expect(builder.refresh()).resolves.toMatchObject({ changedPaths: [changed, deleted].sort() });
 
     const db = openDb(dbPath);
     try {
@@ -294,24 +295,24 @@ describe('refresh diffing', () => {
 
     fs.writeFileSync(included, 'export const included = 2;\n');
     fs.writeFileSync(excluded, 'export const ignored = 2;\n');
-    await expect(builder.refresh()).resolves.toEqual([included]);
+    await expect(builder.refresh()).resolves.toMatchObject({ changedPaths: [included] });
   });
 });
 
 describe('database-scoped writer queue', () => {
-  it('serializes complete runs from separate IndexBuilder instances', async () => {
+  it('serializes complete runs from separate index service instances', async () => {
     write('src/a.ts', 'export const value = 1;\n');
     const first = createBuilder();
     const second = createBuilder();
     const originalRun = IndexPipeline.prototype.run;
     let active = 0;
     let maxActive = 0;
-    vi.spyOn(IndexPipeline.prototype, 'run').mockImplementation(async function (this: IndexPipeline, context, mode) {
+    vi.spyOn(IndexPipeline.prototype, 'run').mockImplementation(async function (this: IndexPipeline, context) {
       active++;
       maxActive = Math.max(maxActive, active);
       await new Promise<void>((resolve) => setImmediate(resolve));
       try {
-        await originalRun.call(this, context, mode);
+        await originalRun.call(this, context);
       } finally {
         active--;
       }

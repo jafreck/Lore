@@ -37,15 +37,22 @@ export interface SqlDerivedIndexOptions extends Omit<DerivedStoreOptions, 'db' |
 interface BuiltInIndex {
   name: DerivedIndexName;
   rebuild(input: BaselineDerivedInput): Promise<void>;
-  applyOverlay(input: OverlayDerivedInput, invalidation: DerivedInvalidation): Promise<void>;
+  applyOverlay(input: OverlayDerivedInput, invalidation?: DerivedInvalidation): Promise<void>;
+  cleanup(input: GenerationCleanup, invalidation?: DerivedInvalidation): void;
+}
+
+interface IndexOperations {
+  rebuild(input: BaselineDerivedInput): void | Promise<void>;
+  overlay(input: OverlayDerivedInput, invalidation: DerivedInvalidation): void | Promise<void>;
   cleanup(invalidation: DerivedInvalidation): void;
 }
 
 /** SQL-backed derived index adapter; the coordinator owns outer publication transactions. */
-export class SqlDerivedIndexService implements DerivedIndexServiceContract {
-  readonly indexes: readonly DerivedIndex[];
+export class DerivedIndexService implements DerivedIndexServiceContract {
   private readonly options: DerivedStoreOptions;
   private readonly builtIns: readonly BuiltInIndex[];
+
+  get indexes(): readonly DerivedIndex[] { return this.builtIns; }
 
   constructor(db: Database.Database, options: SqlDerivedIndexOptions = {}) {
     this.options = {
@@ -53,115 +60,81 @@ export class SqlDerivedIndexService implements DerivedIndexServiceContract {
       db,
       metadata: options.metadata ?? ((key, value) => setLoreMeta(db, key, value)),
     };
-    const transaction = this.transaction.bind(this);
+    const transaction = <T>(work: () => T): T => this.options.transaction
+      ? this.options.transaction(work) : db.transaction(work)();
     this.builtIns = [
-      {
-        name: 'reverse-deps',
-        rebuild: async (input) => {
-          transaction(() => rebuildReverseDeps(db, input));
-        },
-        applyOverlay: async (input, invalidation) => {
-          transaction(() => refreshOverlayReverseDeps(db, input, invalidation));
-        },
-        cleanup: (invalidation) => {
-          transaction(() => cleanupReverseDeps(db, invalidation.staleFileIds));
-        },
-      },
-      {
-        name: 'metrics',
-        rebuild: async (input) => {
-          transaction(() => rebuildMetrics(db, input, options.rootDir));
-        },
-        applyOverlay: async (input, invalidation) => {
-          transaction(() => refreshOverlayMetrics(db, input, invalidation, options.rootDir));
-        },
-        cleanup: (invalidation) => {
-          transaction(() => deleteMetricRows(db, invalidation.staleSymbolIds));
-        },
-      },
-      {
-        name: 'embedding',
+      this.define('reverse-deps', {
+        rebuild: (input) => transaction(() => rebuildReverseDeps(db, input)),
+        overlay: (input, invalidation) => transaction(() => refreshOverlayReverseDeps(db, input, invalidation)),
+        cleanup: (invalidation) => transaction(() => cleanupReverseDeps(db, invalidation.affectedFileIds)),
+      }),
+      this.define('metrics', {
+        rebuild: (input) => transaction(() => rebuildMetrics(db, input, options.rootDir)),
+        overlay: (input, invalidation) => transaction(() => refreshOverlayMetrics(db, input, invalidation, options.rootDir)),
+        cleanup: (invalidation) => transaction(() => deleteMetricRows(db, invalidation.staleSymbolIds)),
+      }),
+      this.define('embedding', {
         rebuild: (input) => refreshEmbeddings(this.options, input),
-        applyOverlay: (input, invalidation) => refreshEmbeddings(this.options, input, invalidation),
-        cleanup: (invalidation) => {
-          transaction(() => deleteSymbolEmbeddings(db, invalidation.staleSymbolIds, true));
-        },
-      },
-      {
-        name: 'fts-refresh',
-        rebuild: async (input) => {
-          transaction(() => rebuildFts(db, input));
-        },
-        applyOverlay: async (input, invalidation) => {
-          transaction(() => refreshOverlayFts(db, input, invalidation));
-        },
-        cleanup: (invalidation) => {
-          transaction(() => deleteFtsRows(db, invalidation.staleSymbolIds));
-        },
-      },
+        overlay: (input, invalidation) => refreshEmbeddings(this.options, input, invalidation),
+        cleanup: (invalidation) => transaction(() => deleteSymbolEmbeddings(db, invalidation.staleSymbolIds, true)),
+      }),
+      this.define('fts-refresh', {
+        rebuild: (input) => transaction(() => rebuildFts(db, input)),
+        overlay: (input, invalidation) => transaction(() => refreshOverlayFts(db, input, invalidation)),
+        cleanup: (invalidation) => transaction(() => deleteFtsRows(db, invalidation.staleSymbolIds)),
+      }),
     ];
-    this.indexes = this.builtIns.map((index) => ({
-      name: index.name,
+  }
+
+  private define(name: DerivedIndexName, operations: IndexOperations): BuiltInIndex {
+    return {
+      name,
       rebuild: async (input) => {
         input.control.checkpoint();
-        await index.rebuild(input);
+        await operations.rebuild(input);
       },
-      applyOverlay: async (input) => {
+      applyOverlay: async (input, invalidation) => {
         input.control.checkpoint();
-        if (index.name === 'embedding' && !this.options.embedder) return;
-        await index.applyOverlay(input, overlayInvalidation(this.options, input));
+        if (name === 'embedding' && !this.options.embedder) return;
+        await operations.overlay(input, invalidation ?? overlayInvalidation(this.options, input));
       },
-      cleanup: (input) => {
-        index.cleanup(cleanupInvalidation(this.options, input));
+      cleanup: (input, invalidation) => {
+        operations.cleanup(invalidation ?? cleanupInvalidation(this.options, input));
       },
-    }));
+    };
   }
 
   async rebuild(input: BaselineDerivedInput): Promise<void> {
-    for (const index of this.indexes) await index.rebuild(input);
+    for (const index of this.builtIns) await index.rebuild(input);
   }
 
   async applyOverlay(input: OverlayDerivedInput): Promise<void> {
     input.control.checkpoint();
     const invalidation = overlayInvalidation(this.options, input);
     for (const index of this.builtIns) {
-      input.control.checkpoint();
-      if (index.name === 'embedding' && !this.options.embedder) continue;
       await index.applyOverlay(input, invalidation);
     }
   }
 
   cleanup(input: GenerationCleanup): void {
     const invalidation = cleanupInvalidation(this.options, input);
-    for (const index of this.builtIns) index.cleanup(invalidation);
-  }
-
-  index(name: DerivedIndexName): DerivedIndex {
-    const index = this.indexes.find((entry) => entry.name === name);
-    if (!index) throw new Error(`Unknown derived index: ${name}`);
-    return index;
-  }
-
-  private transaction<T>(work: () => T): T {
-    return this.options.transaction ? this.options.transaction(work) : this.options.db.transaction(work)();
+    for (const index of this.builtIns) index.cleanup(input, invalidation);
   }
 }
-
-export { SqlDerivedIndexService as DerivedIndexService };
 
 export function createDerivedIndexService(
   db: Database.Database,
   options: SqlDerivedIndexOptions = {},
-): SqlDerivedIndexService {
-  return new SqlDerivedIndexService(db, options);
+): DerivedIndexService {
+  return new DerivedIndexService(db, options);
 }
 
-const pipelineServices = new WeakMap<PipelineContext, SqlDerivedIndexService>();
+const pipelineServices = new WeakMap<PipelineContext, DerivedIndexService>();
 
-function pipelineService(context: PipelineContext): SqlDerivedIndexService {
+function pipelineService(context: PipelineContext): DerivedIndexService {
   const existing = pipelineServices.get(context);
   if (existing) return existing;
-  const service = new SqlDerivedIndexService(context.db, {
+  const service = new DerivedIndexService(context.db, {
     rootDir: context.walkerConfig.rootDir,
     embedder: context.embedder,
     history: context.history,
@@ -172,30 +145,6 @@ function pipelineService(context: PipelineContext): SqlDerivedIndexService {
   return service;
 }
 
-function pipelineControl(context: PipelineContext): RunControl {
-  return {
-    signal: context.signal,
-    deadlineAt: context.deadlineAt,
-    checkpoint: () => throwIfPipelineCancelled(context),
-  };
-}
-
-function pipelineSources(context: PipelineContext): BaselineDerivedInput['sources'] {
-  return {
-    get(key) {
-      const absolute = resolve(context.walkerConfig.rootDir, key.path);
-      const source = context.sourceCache.get(absolute) ?? context.sourceCache.get(key.path);
-      if (source === undefined) return undefined;
-      return {
-        key,
-        source,
-        hash: createHash('sha256').update(source).digest('hex'),
-        sizeBytes: Buffer.byteLength(source, 'utf8'),
-      };
-    },
-  };
-}
-
 /** Adapt one legacy stage without duplicating its index implementation or invalidation. */
 export async function executeDerivedStage(
   context: PipelineContext,
@@ -204,10 +153,23 @@ export async function executeDerivedStage(
 ): Promise<void> {
   if (name === 'embedding' && !context.embedder) return;
   const service = pipelineService(context);
-  const sources = pipelineSources(context);
-  const control = pipelineControl(context);
+  const index = service.indexes.find((entry) => entry.name === name);
+  if (!index) throw new Error(`Unknown derived index: ${name}`);
+  const sources: BaselineDerivedInput['sources'] = {
+    get(key) {
+      const absolute = resolve(context.walkerConfig.rootDir, key.path);
+      const source = context.sourceCache.get(absolute) ?? context.sourceCache.get(key.path);
+      if (source === undefined) return undefined;
+      return { key, source, hash: createHash('sha256').update(source).digest('hex'), sizeBytes: Buffer.byteLength(source, 'utf8') };
+    },
+  };
+  const control: RunControl = {
+    signal: context.signal,
+    deadlineAt: context.deadlineAt,
+    checkpoint: () => throwIfPipelineCancelled(context),
+  };
   if (mode === 'build' || context.run.kind === 'baseline') {
-    await service.index(name).rebuild({
+    await index.rebuild({
       branch: context.run.branch,
       generation: context.run.generation,
       sources,
@@ -222,7 +184,7 @@ export async function executeDerivedStage(
     affectedPaths: delta.affectedPaths,
     staleSymbols: [...delta.staleSymbols, ...[...delta.staleSymbolIds].map(sqliteSymbolKey)],
   };
-  await service.index(name).applyOverlay({
+  await index.applyOverlay({
     branch: context.run.branch,
     delta: logical,
     sources,

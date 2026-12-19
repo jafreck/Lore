@@ -6,7 +6,6 @@ import { LoreRuntime, type RuntimeConfig } from '../src/runtime.js';
 import { installRuntimeSignalHandlers } from '../src/cli/signals.js';
 import { initLogger, LogLevel, resetLogger } from '../src/logger.js';
 import { openDb } from '../src/db/schema.js';
-import { IndexBuilder } from '../src/indexer/index.js';
 import type { EmbeddingProvider } from '../src/embeddings/embedder.js';
 import type { IndexPublication, IndexService } from '../src/services/contracts.js';
 import { resolveIndexExecutionPolicy } from '../src/execution-policy.js';
@@ -17,7 +16,7 @@ const mocks = vi.hoisted(() => ({
   watcherStop: vi.fn(),
   pollerStart: vi.fn(),
   pollerStop: vi.fn(),
-  indexBuilderRefresh: vi.fn().mockResolvedValue([]),
+  indexBuilderRefresh: vi.fn().mockResolvedValue({ changedPaths: [], publication: null }),
   indexBuilderUpdate: vi.fn().mockResolvedValue(undefined),
   indexBuilderBaselineRebuild: vi.fn().mockResolvedValue(undefined),
   embedderDispose: vi.fn().mockResolvedValue(undefined),
@@ -38,12 +37,12 @@ vi.mock('../src/discovery/poller.js', () => ({
   }),
 }));
 
-vi.mock('../src/indexer/index.js', () => ({
-  IndexBuilder: vi.fn().mockImplementation(function (this: any) {
-    this.refresh = mocks.indexBuilderRefresh;
-    this.update = mocks.indexBuilderUpdate;
-    this.baselineRebuild = mocks.indexBuilderBaselineRebuild;
-  }),
+vi.mock('../src/indexer/service.js', () => ({
+  createIndexService: vi.fn().mockImplementation(() => ({
+    refresh: mocks.indexBuilderRefresh,
+    update: mocks.indexBuilderUpdate,
+    rebuild: mocks.indexBuilderBaselineRebuild,
+  })),
 }));
 
 vi.mock('../src/embeddings/embedder.js', () => ({
@@ -413,8 +412,6 @@ describe('LoreRuntime', () => {
       expect(indexService.refresh).toHaveBeenCalledOnce();
       expect(vi.mocked(indexService.refresh).mock.invocationCallOrder[0])
         .toBeLessThan(changeSource.start.mock.invocationCallOrder[0]!);
-      expect(IndexBuilder).not.toHaveBeenCalled();
-
       await listener!(['/repo/a.ts']);
       expect(indexService.update).toHaveBeenCalledWith(['/repo/a.ts']);
       await runtime.shutdown();
@@ -488,7 +485,6 @@ describe('LoreRuntime', () => {
       expect(createIndexService).toHaveBeenCalledWith('/tmp/test-lore.db', { rootDir: '/tmp/test-project' },
         undefined, expect.objectContaining({ embeddings: false, responseFileLimits, lsp: false }));
       expect(indexService.refresh).toHaveBeenCalledTimes(2);
-      expect(IndexBuilder).not.toHaveBeenCalled();
     });
 
     it('recreates factory-owned index services when an owned embedder is replaced', async () => {

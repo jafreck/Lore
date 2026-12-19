@@ -5,7 +5,7 @@
  */
 
 import type Database from 'better-sqlite3';
-import { appendFileScope, clampLimit, escapeLikeWildcards, fileScope, type FileScope } from './helpers.js';
+import { appendFileScope, clampLimit, escapeLikeWildcards, fileScope, MAX_RESULT_LIMIT, type FileScope } from './helpers.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -91,8 +91,12 @@ export function listFiles(db: Database.Database, limit?: number, branch?: string
 
 export function listFilesByScope(
   db: Database.Database,
-  options: FileScope & { limit?: number; offset?: number } = {},
+  options: FileScope & { limit?: number; offset?: number; cap?: boolean } = {},
 ): FileRow[] {
+  const limit = options.limit === undefined ? 1000 : Math.floor(options.limit);
+  const offset = Math.max(0, options.offset ?? 0);
+  const cap = options.cap ?? true;
+  if (limit === 0 || (cap && limit < 0)) return [];
   const where: string[] = [];
   const params: Array<string | number> = [];
   appendFileScope(where, params, 'f', options);
@@ -100,7 +104,16 @@ export function listFilesByScope(
     `SELECT f.id, f.path, f.branch, f.language, f.size_bytes, f.last_hash, f.indexed_at
        FROM effective_files f ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
       ORDER BY f.path, f.branch LIMIT ? OFFSET ?`,
-  ).all(...params, clampLimit(options.limit), options.offset ?? 0) as FileRow[];
+  ).all(...params, cap ? clampLimit(Math.min(limit, MAX_RESULT_LIMIT)) : limit, offset) as FileRow[];
+}
+
+/** Apply catalog scope, including a path prefix, to one effective file. */
+export function fileMatchesScope(db: Database.Database, id: number, scope: FileScope): boolean {
+  const file = getFileById(db, id, scope.branch);
+  if (!file || (scope.language !== undefined && file.language !== scope.language)) return false;
+  if (scope.unit !== undefined && !fileMatchesUnit(db, file.id, scope.unit)) return false;
+  if (scope.pathPrefix !== undefined && !file.path.startsWith(scope.pathPrefix)) return false;
+  return true;
 }
 
 /** True when an effective file belongs to a logical project unit. */

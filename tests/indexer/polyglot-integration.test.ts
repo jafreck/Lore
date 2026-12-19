@@ -15,7 +15,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { openDb } from '../../src/db/schema.js';
-import { IndexBuilder } from '../../src/indexer/index.js';
+import { createIndexService } from '../../src/indexer/service.js';
 import { initLogger, LogLevel, resetLogger } from '../../src/logger.js';
 import { DEFAULT_SCIP_INDEXER_REGISTRY, resolveScipIndexerRegistry } from '../../src/scip/registry.js';
 import { getDefaultLspServerRegistry, resolveLspServerRegistry } from '../../src/lsp/registry.js';
@@ -54,7 +54,7 @@ describe.runIf(ENABLED)('real-binary polyglot integration', () => {
 
   async function ensureBaselineBuilt(): Promise<void> {
     if (baselineBuilt) return;
-    const builder = new IndexBuilder(
+    const builder = createIndexService(
       dbPath,
       { rootDir: workDir, branch: 'main' },
       undefined,
@@ -360,7 +360,7 @@ describe.runIf(ENABLED)('real-binary polyglot integration', () => {
   }, 180_000);
 
   it.runIf(hasTsScip)('supports host-scoped --scip-scope-unit indexing', async () => {
-    const builder = new IndexBuilder(
+    const builder = createIndexService(
       scopedDbPath,
       { rootDir: workDir, branch: 'main' },
       undefined,
@@ -404,7 +404,7 @@ describe.runIf(ENABLED)('real-binary polyglot integration', () => {
       );
     }
 
-    const builder = new IndexBuilder(
+    const builder = createIndexService(
       dbPath,
       { rootDir: workDir, branch: 'main' },
       undefined,

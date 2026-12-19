@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { IndexBuilder, IndexValidationError, loadCompilationDatabase, openReadOnly, validateIndex } from '../../dist/index.js';
+import { createLore, IndexValidationError, loadCompilationDatabase, openReadOnly, validateIndex } from '../../dist/index.js';
 
 assert(process.argv[2] && process.argv[3], 'Usage: node tests/scip/verify-zstd-scope.mjs <isolated-zstd-root> <db-path>');
 const rootDir = realpathSync(resolve(process.argv[2]));
@@ -46,13 +46,16 @@ const validation = {
   requiredSymbols: [createContext, createContextAdvanced],
   requiredCalls: [{ caller: createContext, callee: createContextAdvanced, resolutionMethod: 'scip_definition' }],
 };
-const builder = new IndexBuilder(dbPath, walkerConfig, undefined, {
-  scip: true, scipScope, lsp: false, embeddings: false,
-  execution: { allowSubprocessExecution: true }, validation,
+const lore = createLore({
+  dbPath, workspace: { ...walkerConfig, scipScope },
+  indexing: { scip: true, lsp: false, embeddings: false, validation },
+  execution: { allowSubprocessExecution: true },
 });
-assert.equal((await builder.resolveConfiguration()).lsp, null);
+const index = lore.index;
+assert.equal((await index.resolveConfiguration()).lsp, null);
+let publication;
 try {
-  await builder.build();
+  publication = await index.build();
 } catch (error) {
   if (error instanceof IndexValidationError) {
     writeFileSync(`${dbPath}.report.json`, `${JSON.stringify(error.report, null, 2)}\n`);
@@ -68,7 +71,7 @@ const report = validateIndex(dbPath, { rootDir, walkerConfig, scipScope, ...vali
 writeFileSync(`${dbPath}.report.json`, `${JSON.stringify(report, null, 2)}\n`);
 assert.equal(report.ok, true, JSON.stringify(report.errors));
 assert.equal(report.provenance.latestBaselineRun.fallbackDegraded, false);
-assert.equal(report.provenance.scipScope.scopeHash, builder.lastValidationReport.provenance.scipScope.scopeHash);
+assert.equal(report.provenance.scipScope.scopeHash, publication.validation.provenance.scipScope.scopeHash);
 assert(report.provenance.indexers.filter(row => row.provider === 'lsp').every(row => !row.attempted));
 assert(report.provenance.indexers.some(row => row.provider === 'scip' && row.indexer.includes('scip-clang') && row.status === 'succeeded'));
 assert(!report.provenance.indexers.some(row => row.indexer.includes('scip-python') && row.attempted));
