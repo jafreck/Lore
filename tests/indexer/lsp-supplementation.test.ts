@@ -1,32 +1,19 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { openDb, type Database } from '../../src/db/schema.js';
+import { describe, expect, it } from 'vitest';
 import {
   findDuplicateSupplement,
-  planBaselineLspSupplementation,
+  planLspSupplementation,
   stableMatchSymbols,
   type ExistingSupplementSymbol,
   type IncomingSupplementSymbol,
-} from '../../src/indexer/stages/lsp-supplementation.js';
+  type LspPlanningFileState,
+} from '../../src/indexer/providers/lsp-planning.js';
 
-function insertFile(db: Database.Database, id: number, path: string, language: string): void {
-  db.prepare(
-    `INSERT INTO files (id, path, branch, language, source, layer, generation)
-     VALUES (?, ?, 'main', ?, '', 'baseline', 1)`,
-  ).run(id, path, language);
-}
-
-function insertSymbol(
-  db: Database.Database,
-  fileId: number,
-  name: string,
+function symbol(
   kind: string,
   startLine: number,
   endLine: number,
-): void {
-  db.prepare(
-    `INSERT INTO symbols (file_id, name, kind, start_line, end_line, layer, generation)
-     VALUES (?, ?, ?, ?, ?, 'baseline', 1)`,
-  ).run(fileId, name, kind, startLine, endLine);
+): LspPlanningFileState['symbols'][number] {
+  return { kind, range: { startLine, endLine } };
 }
 
 function existing(overrides: Partial<ExistingSupplementSymbol>): ExistingSupplementSymbol {
@@ -65,30 +52,8 @@ function incoming(overrides: Partial<IncomingSupplementSymbol>): IncomingSupplem
   };
 }
 
-describe('planBaselineLspSupplementation', () => {
-  let db: Database.Database;
-
-  beforeEach(() => {
-    db = openDb(':memory:');
-    db.prepare(
-      "INSERT INTO baseline_generations (branch, generation) VALUES ('main', 1)",
-    ).run();
-  });
-
-  afterEach(() => {
-    db.close();
-  });
-
+describe('planLspSupplementation', () => {
   it('selects unsourced, zero-symbol, and degenerate C files without rescanning healthy or non-C SCIP files', () => {
-    insertFile(db, 1, '/repo/healthy.cpp', 'cpp');
-    insertSymbol(db, 1, 'healthy', 'function', 1, 8);
-    insertFile(db, 2, '/repo/empty.h', 'c');
-    insertFile(db, 3, '/repo/degenerate.c', 'c');
-    insertSymbol(db, 3, 'broken', 'function', 4, 4);
-    insertFile(db, 4, '/repo/covered.ts', 'typescript');
-    insertSymbol(db, 4, 'covered', 'function', 2, 2);
-    insertFile(db, 5, '/repo/fallback.py', 'python');
-
     const files = [
       { path: '/repo/healthy.cpp', language: 'cpp' },
       { path: '/repo/empty.h', language: 'c' },
@@ -96,8 +61,15 @@ describe('planBaselineLspSupplementation', () => {
       { path: '/repo/covered.ts', language: 'typescript' },
       { path: '/repo/fallback.py', language: 'python' },
     ];
+    const states = new Map<string, LspPlanningFileState>([
+      ['/repo/healthy.cpp', { symbols: [symbol('function', 1, 8)] }],
+      ['/repo/empty.h', { symbols: [] }],
+      ['/repo/degenerate.c', { symbols: [symbol('function', 4, 4)] }],
+      ['/repo/covered.ts', { symbols: [symbol('function', 2, 2)] }],
+      ['/repo/fallback.py', { symbols: [] }],
+    ]);
     const sourced = new Set(files.slice(0, 4).map((file) => file.path));
-    const plan = planBaselineLspSupplementation(db, 'main', files, sourced, {
+    const plan = planLspSupplementation(files, states, sourced, {
       maxFiles: 20,
       fileConcurrency: 3,
       strict: false,
@@ -113,14 +85,13 @@ describe('planBaselineLspSupplementation', () => {
   });
 
   it('caps deterministically and reports an incomplete plan', () => {
-    insertFile(db, 1, '/repo/b.py', 'python');
-    insertFile(db, 2, '/repo/a.py', 'python');
     const files = [
       { path: '/repo/b.py', language: 'python' },
       { path: '/repo/a.py', language: 'python' },
     ];
+    const states = new Map<string, LspPlanningFileState>(files.map(file => [file.path, { symbols: [] }]));
 
-    const plan = planBaselineLspSupplementation(db, 'main', files, new Set(), {
+    const plan = planLspSupplementation(files, states, new Set(), {
       maxFiles: 1,
       fileConcurrency: 2,
       strict: false,
@@ -131,36 +102,6 @@ describe('planBaselineLspSupplementation', () => {
     expect(plan.complete).toBe(false);
   });
 
-  it('keeps selected and skipped numeric IDs scoped to the requested baseline branch', () => {
-    insertFile(db, 1, '/repo/a.py', 'python');
-    insertFile(db, 2, '/repo/b.py', 'python');
-    db.prepare("INSERT INTO baseline_generations (branch, generation) VALUES ('feature', 1)").run();
-    db.prepare(
-      "INSERT INTO files (id, path, branch, language, source, layer, generation) VALUES (?, ?, 'feature', 'python', '', 'baseline', 1)",
-    ).run(3, '/repo/a.py');
-    db.prepare(
-      "INSERT INTO files (id, path, branch, language, source, layer, generation) VALUES (?, ?, 'feature', 'python', '', 'baseline', 1)",
-    ).run(4, '/repo/feature.py');
-    const files = [
-      { path: '/repo/a.py', language: 'python' },
-      { path: '/repo/b.py', language: 'python' },
-      { path: '/repo/feature.py', language: 'python' },
-    ];
-
-    const main = planBaselineLspSupplementation(db, 'main', files, new Set(), {
-      maxFiles: 1, fileConcurrency: 2, strict: false,
-    });
-    expect(main.files.map((file) => [file.path, file.fileId])).toEqual([['/repo/a.py', 1]]);
-    expect(main.skippedFiles.map((file) => [file.path, file.fileId])).toEqual([['/repo/b.py', 2]]);
-    expect(main.eligibleFiles).toBe(2);
-
-    const feature = planBaselineLspSupplementation(db, 'feature', files, new Set(), {
-      maxFiles: 2, fileConcurrency: 2, strict: false,
-    });
-    expect(feature.files.map((file) => [file.path, file.fileId])).toEqual([
-      ['/repo/a.py', 3], ['/repo/feature.py', 4],
-    ]);
-  });
 });
 
 describe('stableMatchSymbols', () => {

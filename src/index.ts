@@ -11,12 +11,6 @@
  */
 
 // ── Indexing API ──────────────────────────────────────────────────────────────
-export { IndexBuilder } from './indexer/index.js';
-export type {
-  IndexBuilderOptions,
-  IndexBuilderRunOptions,
-  ResolvedIndexBuilderConfiguration,
-} from './indexer/index.js';
 export type * from './services/contracts.js';
 export { createLore } from './services/lore.js';
 export { openReadIndex } from './services/read-index.js';
@@ -204,20 +198,6 @@ export type {
 
 // ── Pipeline (composable indexing stages) ─────────────────────────────────────
 export { IndexPipeline } from './indexer/pipeline.js';
-export type { PipelineContext, PipelineStage } from './indexer/pipeline.js';
-export { OverlayDelta, createIndexRun } from './indexer/run-state.js';
-export type { IndexRun, IndexScope, ProviderCoverage } from './indexer/run-state.js';
-export { IndexWriter } from './indexer/fact-writer.js';
-export type { FileFact, SymbolFact, CallFact, TypeFact, RelationshipFact, ImportFact } from './indexer/fact-writer.js';
-export {
-  ScipIndexerStage,
-  FileDiscoveryStage,
-  ImportResolutionStage,
-  LspEnrichmentStage,
-  MetricsStage,
-  EmbeddingStage,
-} from './indexer/stages/index.js';
-
 
 // ── Runtime ───────────────────────────────────────────────────────────────────
 export { LoreRuntime } from './runtime.js';

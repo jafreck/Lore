@@ -22,7 +22,7 @@ import { semanticSearchSymbols, type SemanticSymbolRow } from '../db/queries/sem
 import type { EmbeddingProvider } from '../embeddings/embedder.js';
 import { presentSymbolSpan } from '../source-coordinates.js';
 import { toIndexedPathPrefix } from '../paths.js';
-import { clearQueryEmbeddingCache, embedQuery, type QueryEmbedding } from '../embeddings/query-cache.js';
+import { clearQueryEmbeddingCache, embedQuery } from '../embeddings/query-cache.js';
 
 export { clearQueryEmbeddingCache };
 
@@ -260,10 +260,9 @@ async function semanticSearch(
   embedder: EmbeddingProvider,
   branch?: string,
   filters?: SymbolSearchFilters,
-  embed: QueryEmbedding = embedQuery,
 ): Promise<SearchResultItem[] | null> {
   try {
-    const queryVec = await embed(embedder, query);
+    const queryVec = await embedQuery(embedder, query);
     if (!queryVec) return null;
 
     const rows = semanticSearchSymbols(db, {
@@ -327,17 +326,6 @@ export async function searchSymbols(
   embedder?: EmbeddingProvider,
   observer?: SearchObserver,
 ): Promise<SearchResult> {
-  return searchSymbolsWithEmbedding(db, args, embedder, observer, embedQuery);
-}
-
-/** Internal service seam; free-function callers retain the shared default cache. */
-export async function searchSymbolsWithEmbedding(
-  db: Database.Database,
-  args: SearchArgs,
-  embedder: EmbeddingProvider | undefined,
-  observer: SearchObserver | undefined,
-  embed: QueryEmbedding,
-): Promise<SearchResult> {
   const start = Date.now();
   const limit = args.limit ?? 20;
   const mode = args.mode ?? 'structural';
@@ -359,7 +347,7 @@ export async function searchSymbolsWithEmbedding(
     // No query-time embedder available — callers can detect this degradation.
     result = { results: structural, mode_used: 'structural (no query-time embedder)' };
   } else {
-    let semantic = await semanticSearch(db, args.query, limit, embedder, args.branch, filters, embed);
+    let semantic = await semanticSearch(db, args.query, limit, embedder, args.branch, filters);
     // Defense-in-depth: vec0 KNN may return candidates outside the requested scope.
     semantic = postFilterSemanticResults(semantic, args.branch, filters);
 

@@ -16,16 +16,20 @@ import type { IndexExecutionOptions } from './execution-policy.js';
 import type { WalkerConfig } from './discovery/walker.js';
 import type { ResponseFileLimits } from './scip/compdb.js';
 import type { ChangeSource, LiveRefresherOptions } from './discovery/live-refresher.js';
+import { createIndexService, type IndexServiceFactoryOptions } from './indexer/service.js';
 import type {
   IndexService, RuntimeService,
 } from './services/contracts.js';
 import { getLogger, type LoreLogger } from './logger.js';
-import { createRuntimeIndexService, type RuntimeIndexServiceFactory } from './runtime-index-service.js';
-
-export { createRuntimeIndexService } from './runtime-index-service.js';
-export type { RuntimeIndexOptions, RuntimeIndexServiceFactory } from './runtime-index-service.js';
 
 // ─── RuntimeConfig ────────────────────────────────────────────────────────────
+
+export type RuntimeIndexServiceFactory = (
+  dbPath: string,
+  walkerConfig: WalkerConfig,
+  embedder?: EmbeddingProvider,
+  options?: IndexServiceFactoryOptions,
+) => IndexService | Promise<IndexService>;
 
 /** Immutable bag of settings collected from CLI flags / programmatic callers. */
 export interface RuntimeConfig {
@@ -66,17 +70,8 @@ export interface RuntimeConfig {
   scipQuietPeriodMs?: number;
   createIndexService?: RuntimeIndexServiceFactory;
   createEmbedder?: (model: string) => EmbeddingProvider | Promise<EmbeddingProvider>;
-  createRefresher?: (options: LiveRefresherOptions) => Refresher | Promise<Refresher>;
-  createChangeSource?: (onChanges: (paths: string[]) => Promise<void>) => ChangeSource;
-}
-
-/** Optional runtime resources, also accepted directly on `RuntimeConfig`. */
-export interface RuntimeResources {
-  indexService?: IndexService;
-  embedder?: EmbeddingProvider;
-  changeSource?: ChangeSource;
-  createIndexService?: RuntimeIndexServiceFactory;
-  createEmbedder?: (model: string) => EmbeddingProvider | Promise<EmbeddingProvider>;
+  /** Whether the runtime owns providers returned by `createEmbedder`; defaults to true. */
+  ownsCreatedEmbedder?: boolean;
   createRefresher?: (options: LiveRefresherOptions) => Refresher | Promise<Refresher>;
   createChangeSource?: (onChanges: (paths: string[]) => Promise<void>) => ChangeSource;
 }
@@ -112,22 +107,11 @@ export class LoreRuntime implements RuntimeService {
   private _started = false;
   private _startPromise: Promise<void> | null = null;
   private indexService: IndexService | undefined;
-  private indexPromise: Promise<IndexService> | undefined;
-  private readonly resources: RuntimeResources;
+  private indexEmbedder: EmbeddingProvider | undefined;
 
-  constructor(config: RuntimeConfig, logger?: LoreLogger | null, resources?: RuntimeResources);
-  constructor(config: RuntimeConfig, resources?: RuntimeResources);
-  constructor(
-    config: RuntimeConfig,
-    loggerOrResources?: LoreLogger | RuntimeResources | null,
-    resources: RuntimeResources = {},
-  ) {
+  constructor(config: RuntimeConfig, logger?: LoreLogger | null) {
     this.config = config;
-    const isLogger = loggerOrResources && typeof (loggerOrResources as LoreLogger).startup === 'function'
-      && typeof (loggerOrResources as LoreLogger).indexing === 'function';
-    const isResources = loggerOrResources != null && !isLogger;
-    this.log = isResources ? getLogger() : (loggerOrResources as LoreLogger | null | undefined) ?? getLogger();
-    this.resources = isResources ? loggerOrResources as RuntimeResources : resources;
+    this.log = logger ?? getLogger();
   }
 
   // ─── Accessors ─────────────────────────────────────────────────────────────
@@ -162,7 +146,7 @@ export class LoreRuntime implements RuntimeService {
 
   private async startResources(): Promise<void> {
     // ── Embedder ─────────────────────────────────────────────────────────────
-    const borrowed = this.config.embedder ?? this.resources.embedder;
+    const borrowed = this.config.embedder;
     if (borrowed) {
       this._embedder = borrowed;
     } else {
@@ -176,14 +160,14 @@ export class LoreRuntime implements RuntimeService {
       }
       if (embeddingModel) {
         try {
-          const createEmbedder = this.config.createEmbedder ?? this.resources.createEmbedder;
+          const createEmbedder = this.config.createEmbedder;
           if (createEmbedder) {
             this._embedder = await createEmbedder(embeddingModel);
           } else {
             const { LazyEmbeddingProvider } = await import('./embeddings/embedder.js');
             this._embedder = new LazyEmbeddingProvider(embeddingModel);
           }
-          this.ownsEmbedder = true;
+          this.ownsEmbedder = this.config.ownsCreatedEmbedder ?? true;
           this.log.startup('embedding model configured (lazy — loads on first use)', {
             embeddingModel,
             embeddingReady: false,
@@ -204,14 +188,10 @@ export class LoreRuntime implements RuntimeService {
     const refreshMode = this.config.refreshMode ?? 'none';
     if (refreshMode === 'watch' || refreshMode === 'poll') {
       let index: IndexService;
-      let settings: { lsp?: EffectiveLspSettings | null; scip?: EffectiveScipSettings | null } | undefined;
+      let scip: EffectiveScipSettings | null | undefined;
       try {
         index = await this.getIndexService();
-        settings = this.config.indexService || this.resources.indexService
-          || this.config.createIndexService || this.resources.createIndexService
-          || this.config.lsp === undefined || this.config.scip === undefined
-          ? await this.resolveServiceSettings(index)
-          : undefined;
+        scip = await this.resolveScip(index);
       } catch (error) {
         await this.disposeOwnedEmbedder();
         this._started = false;
@@ -233,23 +213,17 @@ export class LoreRuntime implements RuntimeService {
           mode: refreshMode,
           dbPath: this.config.dbPath,
           walkerConfig: this.config.walkerConfig,
-          indexService: index!,
-          embedder: this._embedder ?? undefined,
-          history: this.config.history,
-          ...(this.config.embeddings !== undefined && { embeddings: this.config.embeddings }),
-          execution: this.config.execution,
-          responseFileLimits: this.config.responseFileLimits,
-          lsp: this.config.lsp !== undefined ? this.config.lsp : settings?.lsp ?? null,
-          scip: this.config.scip !== undefined ? this.config.scip : settings?.scip ?? null,
+          indexService: index,
+          scip,
           debounceMs: this.config.debounceMs,
           intervalMs: this.config.intervalMs,
           retryDelayMs: this.config.retryDelayMs,
           scipQuietPeriodMs: this.config.scipQuietPeriodMs,
-          changeSource: this.config.changeSource ?? this.resources.changeSource,
-          createSource: this.config.createChangeSource ?? this.resources.createChangeSource,
+          changeSource: this.config.changeSource,
+          createSource: this.config.createChangeSource,
           logger: this.log,
         };
-        const createRefresher = this.config.createRefresher ?? this.resources.createRefresher;
+        const createRefresher = this.config.createRefresher;
         const refresher = createRefresher
           ? await createRefresher(refresherOptions)
           : new LiveRefresher(refresherOptions);
@@ -271,26 +245,16 @@ export class LoreRuntime implements RuntimeService {
     }
   }
 
-  private async resolveServiceSettings(index: IndexService): Promise<{
-    lsp?: EffectiveLspSettings | null;
-    scip?: EffectiveScipSettings | null;
-  }> {
-    if ((this.config.lsp !== undefined && this.config.lsp !== null)
-      && (this.config.scip !== undefined && this.config.scip !== null)) return {};
-    if (typeof index.resolveConfiguration !== 'function') return {};
-    return index.resolveConfiguration();
+  private async resolveScip(index: IndexService): Promise<EffectiveScipSettings | null | undefined> {
+    if (this.config.scip !== undefined) return this.config.scip;
+    if (typeof index.resolveConfiguration !== 'function') return undefined;
+    return (await index.resolveConfiguration()).scip;
   }
 
-  private getIndexService(): Promise<IndexService> {
-    if (this.indexService) return Promise.resolve(this.indexService);
-    if (this.indexPromise) return this.indexPromise;
-    const supplied = this.config.indexService ?? this.resources.indexService;
-    if (supplied) {
-      this.indexService = supplied;
-      return Promise.resolve(supplied);
-    }
-    const factory = this.config.createIndexService ?? this.resources.createIndexService ?? createRuntimeIndexService;
-    this.indexPromise = Promise.resolve(factory(
+  private async getIndexService(): Promise<IndexService> {
+    if (this.indexService && (this.config.indexService || this.indexEmbedder === (this._embedder ?? undefined))) return this.indexService;
+    const factory = this.config.createIndexService ?? createIndexService;
+    const index = this.config.indexService ?? await factory(
       this.config.dbPath,
       this.config.walkerConfig,
       this._embedder ?? undefined,
@@ -303,14 +267,10 @@ export class LoreRuntime implements RuntimeService {
         execution: this.config.execution,
         responseFileLimits: this.config.responseFileLimits,
       },
-    )).then((index) => {
-      this.indexService = index;
-      return index;
-    }).catch((error) => {
-      this.indexPromise = undefined;
-      throw error;
-    });
-    return this.indexPromise;
+    );
+    this.indexService = index;
+    this.indexEmbedder = this._embedder ?? undefined;
+    return index;
   }
 
   /**
@@ -338,9 +298,8 @@ export class LoreRuntime implements RuntimeService {
   private async disposeOwnedEmbedder(): Promise<void> {
     if (this.ownsEmbedder && this._embedder) {
       try { await this._embedder.dispose(); } catch { /* best-effort */ }
-      if (!this.config.indexService && !this.resources.indexService) {
+      if (!this.config.indexService) {
         this.indexService = undefined;
-        this.indexPromise = undefined;
       }
     }
     this._embedder = null;

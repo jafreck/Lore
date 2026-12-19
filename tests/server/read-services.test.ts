@@ -7,10 +7,11 @@ import { getFreshness } from '../../src/db/read-only.js';
 import { openPromotedTestDb } from '../helpers/promotedDb.js';
 import { LoreLogger, LogLevel } from '../../src/logger.js';
 import type { Freshness, ReadIndex } from '../../src/services/contracts.js';
-import { adaptReadIndex, openReadIndex } from '../../src/services/read-index.js';
+import { openReadIndex } from '../../src/services/read-index.js';
+import { readIndexForTest } from '../helpers/read-index.js';
 import { createLoreMcpServer } from '../../src/server/server.js';
 import { LoreHttpServer } from '../../src/server/http-server.js';
-import { adaptLegacyToolModule, buildToolModules, registerTools, type ToolModule } from '../../src/server/tool-registry.js';
+import { buildToolModules, registerTools, type ToolDependencies, type ToolModule } from '../../src/server/tool-registry.js';
 
 const directories: string[] = [];
 
@@ -40,9 +41,37 @@ function capturedTools(read: ReadIndex) {
 }
 
 describe('MCP read-service wiring', () => {
+  it('rejects raw databases with actionable ReadIndex guidance', async () => {
+    const db = openDb(':memory:');
+    try {
+      await expect(createLoreMcpServer(db as unknown as ReadIndex))
+        .rejects.toThrow('ReadIndex required; use openReadIndex()');
+      await expect(createLoreMcpServer(undefined as unknown as ReadIndex))
+        .rejects.toThrow('ReadIndex required; use openReadIndex()');
+    } finally { db.close(); }
+  });
+
+  it('rejects missing tool read dependencies before registering any modules', () => {
+    const db = openDb(':memory:');
+    const server = { tool: vi.fn() } as unknown as McpServer;
+    const factory = vi.fn(() => () => ({}));
+    const module: ToolModule = { def: { name: 'custom', description: 'custom', inputSchema: {} }, handlerFactory: factory };
+    const logger = new LoreLogger({ level: LogLevel.SILENT });
+    try {
+      expect(() => registerTools(server, [module], { logger } as ToolDependencies))
+        .toThrow('ReadIndex required; use openReadIndex()');
+      expect(() => registerTools(server, [module], { db, logger } as unknown as ToolDependencies))
+        .toThrow('ReadIndex required; use openReadIndex()');
+      expect(() => registerTools(server, [], { logger } as ToolDependencies))
+        .toThrow('ReadIndex required; use openReadIndex()');
+      expect(factory).not.toHaveBeenCalled();
+      expect(server.tool).not.toHaveBeenCalled();
+    } finally { db.close(); }
+  });
+
   it('routes all 13 built-ins through ReadIndex and preserves legacy JSON freshness', async () => {
     const db = openPromotedTestDb(':memory:');
-    const read = adaptReadIndex(db);
+    const read = readIndexForTest(db);
     const architecture = vi.spyOn(read.architecture, 'analyze').mockReturnValue({ mode: 'overview' } as never);
     const cohesion = vi.spyOn(read.architecture, 'cohesion').mockReturnValue({ directories: [] });
     const structure = vi.spyOn(read.architecture, 'structure').mockReturnValue({});
@@ -85,8 +114,7 @@ describe('MCP read-service wiring', () => {
       for (const spy of [architecture, cohesion, structure, metrics, snippet, diff, edges, trace, dependents, lookup, search, history, blame]) {
         expect(spy).toHaveBeenCalledOnce();
       }
-      expect(health).toHaveBeenCalledWith({ branch: 'main' });
-      expect(health).toHaveBeenCalledWith({ branch: 'feature' });
+      expect(health).not.toHaveBeenCalled();
       expect(JSON.parse(diffResponse.content[0]!.text).freshness).toEqual({
         source: 'baseline', baseline_age_s: 0, dirty_file_count: 0, overlay_symbol_less_files: 0,
         overlay_symbol_less_paths: [],
@@ -97,38 +125,53 @@ describe('MCP read-service wiring', () => {
 
   it('uses exact legacy freshness for composed handles, including dirty deletions and effective baseline age', async () => {
     const db = openPromotedTestDb(':memory:');
-    const read = adaptReadIndex(db);
     try {
       db.prepare("INSERT INTO files (id, path, branch, language, indexed_at) VALUES (1, '/repo/hidden.ts', 'main', 'typescript', ?)").run(Math.floor(Date.now() / 1000) - 120);
       db.prepare("INSERT INTO dirty_files (path, branch) VALUES ('/repo/hidden.ts', 'main'), ('/repo/deleted.ts', 'feature')").run();
+      const read = readIndexForTest(db);
       const calls = capturedTools({ ...read });
       const parse = async (args: unknown) => JSON.parse((await calls.get('lore_lookup')!(args)).content[0]!.text);
       expect(read.health.freshness({ branch: 'main' }).baselineAgeSeconds).toBeGreaterThanOrEqual(120);
       expect((await parse({ kind: 'file', query: '', branch: 'main' })).freshness).toEqual(getFreshness(db, 'main'));
       expect((await parse({ kind: 'file', query: '', branch: 'main' })).freshness).toMatchObject({ source: 'mixed', baseline_age_s: 0, dirty_file_count: 1 });
       expect((await parse({ kind: 'file', query: '' })).freshness).toEqual(getFreshness(db));
-    } finally { read.close(); db.close(); }
+    } finally { db.close(); }
   });
 
-  it('accepts read and legacy DB overloads and keeps legacy custom tool registration explicit', async () => {
+  it('maps service freshness for independently supplied ReadIndex implementations', async () => {
     const db = openPromotedTestDb(':memory:');
-    const read = adaptReadIndex(db);
+    const original = readIndexForTest(db);
+    const read: ReadIndex = {
+      catalog: { ...original.catalog }, graph: { ...original.graph }, search: { ...original.search },
+      architecture: { ...original.architecture }, git: { ...original.git },
+      health: { ...original.health, freshness: (scope) => freshness(scope?.branch) },
+      close: () => {},
+    };
+    try {
+      const calls = capturedTools(read);
+      const result = await calls.get('lore_lookup')!({ kind: 'file', query: '', branch: 'feature' });
+      expect(JSON.parse(result.content[0]!.text).freshness).toEqual({
+        source: 'mixed', baseline_age_s: 0, dirty_file_count: 3,
+        overlay_symbol_less_files: 1, overlay_symbol_less_paths: ['src/a.ts'],
+      });
+    } finally { original.close(); db.close(); }
+  });
+
+  it('accepts ReadIndex and registers custom tools through read services', async () => {
+    const db = openPromotedTestDb(':memory:');
+    const read = readIndexForTest(db);
     try {
       const fromRead = await createLoreMcpServer(read);
-      const fromDb = await createLoreMcpServer(db);
       await fromRead.close();
-      await fromDb.close();
       expect(db.prepare('SELECT 1 AS ok').get()).toEqual({ ok: 1 });
-      const module: ToolModule = adaptLegacyToolModule({
-        def: { name: 'legacy', description: 'legacy', inputSchema: {} },
-        handlerFactory: (deps) => () => deps.db.prepare('SELECT 1 AS ok').get(),
-      });
+      const module: ToolModule = {
+        def: { name: 'custom', description: 'custom', inputSchema: {} },
+        handlerFactory: (deps) => () => deps.read.health.schema().status,
+      };
       const logger = new LoreLogger({ level: LogLevel.SILENT });
       const mock = { tool: vi.fn() } as unknown as McpServer;
       registerTools(mock, [module], { read, logger });
       expect(mock.tool).toHaveBeenCalledOnce();
-      registerTools(mock, [module], { db, logger });
-      expect(mock.tool).toHaveBeenCalledTimes(2);
     } finally { read.close(); db.close(); }
   });
 

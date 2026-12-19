@@ -3,18 +3,16 @@
  *
  * Single-source tool registration. Each MCP tool module exports a `toolDef`
  * with its name, description, and direct Zod `inputSchema` shape, plus a
- * legacy `handler(db, args, ...)`. Built-ins are wired to `ReadIndex` in the
- * registry; legacy custom modules can use an explicit adapter. The registry wires all 13 tool modules into the
- * `McpServer` with a standard `loggedHandler` wrapper.
+ * `handler(db, args, ...)` query adapter. Built-ins are wired to `ReadIndex`;
+ * the registry registers all 13 with a standard `loggedHandler` wrapper.
  */
 
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { ZodType } from 'zod';
-import { getFreshness, type Database } from '../db/read-only.js';
-import type { EmbeddingProvider } from '../embeddings/embedder.js';
+import { getFreshness } from '../db/read-only.js';
 import type { LoreLogger } from '../logger.js';
 import type { Freshness, ReadIndex } from '../services/contracts.js';
-import { adaptReadIndex, getReadIndexDatabase } from '../services/read-index.js';
+import { getReadIndexResources } from '../services/read-index.js';
 import * as architecture from './tools/architecture.js';
 import * as blame from './tools/blame.js';
 import * as cohesion from './tools/cohesion.js';
@@ -46,69 +44,41 @@ export interface ToolDefinition {
  * Descriptor registered with the tool registry.
  *
  * `handlerFactory` is a function that produces the concrete handler from the
- * shared session dependencies (db, embedder, etc.).
+ * shared session dependencies.
  */
 export interface ToolModule {
   def: ToolDefinition;
   handlerFactory: (deps: ToolDependencies) => (args: unknown) => unknown | Promise<unknown>;
 }
 
-export interface ServiceToolDependencies {
+export interface ToolDependencies {
   read: ReadIndex;
   logger: LoreLogger;
   searchObserver?: SearchObserver;
-  db?: Database.Database;
-  embedder?: EmbeddingProvider;
 }
 
-/** Legacy custom handlers retain raw access when explicitly adapted. */
-export interface LegacyToolDependencies {
-  db: Database.Database;
-  logger: LoreLogger;
-  embedder?: EmbeddingProvider;
-  searchObserver?: SearchObserver;
-  read?: ReadIndex;
-}
-
-export interface LegacyToolModule {
-  def: ToolDefinition;
-  handlerFactory: (deps: LegacyToolDependencies) => (args: unknown) => unknown | Promise<unknown>;
-}
-
-/** Adapt a custom handler that explicitly needs the legacy raw SQLite dependency. */
-export function adaptLegacyToolModule(module: LegacyToolModule): ToolModule {
-  return {
-    def: module.def,
-    handlerFactory: (deps) => {
-      const db = deps.db ?? (deps.read ? getReadIndexDatabase(deps.read) : undefined);
-      if (!db) throw new Error(`Legacy tool "${module.def.name}" requires a database-backed ReadIndex or legacy dependencies.`);
-      return module.handlerFactory({ ...deps, db });
-    },
-  };
+export function requireReadIndex(read: unknown): asserts read is ReadIndex {
+  const candidate = read as Partial<ReadIndex> | null | undefined;
+  if (!candidate || typeof candidate !== 'object'
+    || [candidate.catalog, candidate.graph, candidate.search, candidate.architecture, candidate.health, candidate.git]
+      .some(service => !service || typeof service !== 'object')
+    || typeof candidate.health?.schema !== 'function'
+    || typeof candidate.close !== 'function') {
+    throw new Error('ReadIndex required; use openReadIndex()');
+  }
 }
 
 function createToolModule<A>(
   def: ToolDefinition,
-  factory: (deps: ServiceToolDependencies) => (args: A) => unknown | Promise<unknown>,
+  factory: (deps: ToolDependencies) => (args: A) => unknown | Promise<unknown>,
 ): ToolModule {
   return {
     def,
     handlerFactory: (deps) => {
-      const fn = factory(serviceDependencies(deps));
+      const fn = factory(deps);
       return (args) => fn(args as A);
     },
   };
-}
-
-/** Dependencies that handler factories may draw from. */
-export type ToolDependencies = ServiceToolDependencies | LegacyToolDependencies;
-
-function serviceDependencies(deps: ToolDependencies): ServiceToolDependencies {
-  if (deps.read) return { ...deps, read: deps.read };
-  if (!deps.db) throw new Error('Tool registration requires a ReadIndex or a legacy database.');
-  return { ...deps, db: deps.db, read: adaptReadIndex(deps.db, {
-    embedder: deps.embedder, searchObserver: deps.searchObserver, logger: deps.logger,
-  }) };
 }
 
 // ─── Logged handler wrapper ───────────────────────────────────────────────────
@@ -122,7 +92,7 @@ function freshnessBranch(tool: string, args: unknown, result: unknown): string |
   return undefined;
 }
 
-function legacyFreshness(freshness: Freshness): Record<string, unknown> {
+function serviceFreshness(freshness: Freshness): Record<string, unknown> {
   return {
     source: freshness.dirtyFiles > 0 ? 'mixed' : freshness.source === 'empty' ? 'baseline' : freshness.source,
     baseline_age_s: freshness.baselineAgeSeconds ?? 0,
@@ -130,6 +100,12 @@ function legacyFreshness(freshness: Freshness): Record<string, unknown> {
     overlay_symbol_less_files: freshness.overlaySymbolLessFiles,
     overlay_symbol_less_paths: freshness.overlaySymbolLessPaths,
   };
+}
+
+function toolFreshness(read: ReadIndex, branch?: string): ReturnType<typeof getFreshness> | Record<string, unknown> | undefined {
+  const db = getReadIndexResources(read)?.db;
+  if (db) return getFreshness(db, branch);
+  return serviceFreshness(read.health.freshness(branch === undefined ? undefined : { branch }));
 }
 
 /**
@@ -152,15 +128,10 @@ function loggedHandler<A>(
       if (read && result && typeof result === 'object' && !Array.isArray(result)) {
         const objectResult = result;
         const branch = freshnessBranch(toolName, args, objectResult);
-        let freshness: ReturnType<typeof getFreshness> | Record<string, unknown> | undefined;
         try {
-          freshness = legacyFreshness(read.health.freshness(branch === undefined ? undefined : { branch }));
-        } catch { /* Fall back to the legacy database adapter when available. */ }
-        const db = getReadIndexDatabase(read);
-        if (db) {
-          try { freshness = getFreshness(db, branch); } catch { /* Freshness unavailable. */ }
-        }
-        if (freshness) result = { ...objectResult, freshness };
+          const freshness = toolFreshness(read, branch);
+          if (freshness) result = { ...objectResult, freshness };
+        } catch { /* Freshness unavailable. */ }
       }
 
       log.toolCall({
@@ -194,14 +165,14 @@ export function registerTools(
   modules: ToolModule[],
   deps: ToolDependencies,
 ): void {
-  const normalized = serviceDependencies(deps);
+  requireReadIndex(deps?.read);
   for (const mod of modules) {
-    const handler = mod.handlerFactory(normalized);
+    const handler = mod.handlerFactory(deps);
     server.tool(
       mod.def.name,
       mod.def.description,
       mod.def.inputSchema,
-      loggedHandler(mod.def.name, handler, deps.logger, normalized.read),
+      loggedHandler(mod.def.name, handler, deps.logger, deps.read),
     );
   }
 }

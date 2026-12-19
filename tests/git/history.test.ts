@@ -4,7 +4,8 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 import { execSync } from 'node:child_process';
 import { openDb } from '../../src/db/schema.js';
-import { createGitIngestionService, ingestGitHistory } from '../../src/git/history.js';
+import { ingestGitHistory } from '../../src/git/history.js';
+import { createGitIngestionService } from '../../src/services/git-ingestion.js';
 
 let tmpDir: string;
 
@@ -191,7 +192,7 @@ describe('GitIngestionService', () => {
     git('commit -m "second"');
 
     const dbPath = path.join(tmpDir, 'lore.db');
-    const service = createGitIngestionService({ dbPath, rootDir: tmpDir });
+    const service = createGitIngestionService(dbPath, tmpDir);
     expect(Object.keys(service).sort()).toEqual(['ingest', 'installHooks']);
     await service.ingest({ depth: 1 });
 
@@ -208,9 +209,10 @@ describe('GitIngestionService', () => {
     const rootDir = path.join(tmpDir, 'nested');
     fs.mkdirSync(rootDir);
     const dbPath = path.join(rootDir, 'index.db');
-    const service = createGitIngestionService({ dbPath, rootDir, repoRoot: tmpDir });
+    const service = createGitIngestionService(dbPath, rootDir);
 
     const result = service.installHooks({
+      repoRoot: tmpDir,
       includeHistory: true,
       loreCommand: ['/opt/node', '/opt/lore/cli.js'],
     });

@@ -33,7 +33,7 @@ export async function runIndexCommand(args: string[], _log: LoreLogger): Promise
   const validation = validationPolicyFromArgs(parsedArgs, { includeScope: true });
   const walkerConfig = walkerConfigFromArgs(parsedArgs, rootDir);
 
-  const { createRuntimeIndexService } = await import('../../runtime.js');
+  const { createIndexService } = await import('../../indexer/service.js');
 
   // Create an embedding provider when embeddings are enabled.
   let embedder: import('../../embeddings/embedder.js').EmbeddingProvider | undefined;
@@ -43,7 +43,7 @@ export async function runIndexCommand(args: string[], _log: LoreLogger): Promise
   }
 
   try {
-    const index = await createRuntimeIndexService(dbPath, walkerConfig, embedder, {
+    const index = createIndexService(dbPath, walkerConfig, embedder, {
       ...commonOptions,
       scipScope: scipScopeFromArgs(parsedArgs),
       embeddings: embeddingsEnabled,

@@ -16,8 +16,8 @@ import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/
 import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
 import type { EmbeddingProvider } from '../embeddings/embedder.js';
 import { LoreLogger, type LoreLoggerOptions } from '../logger.js';
-import type { ReadIndex } from '../services/contracts.js';
-import { openReadIndex, type ReadIndexRuntimeOptions } from '../services/read-index.js';
+import type { ReadIndex, ReadIndexOptions } from '../services/contracts.js';
+import { openReadIndex } from '../services/read-index.js';
 import { createLoreMcpServer, type LoreServerOptions } from './server.js';
 import type { SearchObserver } from './tools/search.js';
 
@@ -35,7 +35,7 @@ export interface LoreHttpServerOptions {
   /** Database path for the object-options constructor. */
   dbPath?: string;
   /** Options for the shared caller-owned ReadIndex composition. */
-  readOptions?: ReadIndexRuntimeOptions;
+  readOptions?: ReadIndexOptions;
   /** Optional HTTP-owned file logger; injected readOptions.logger remains borrowed. */
   loggerOptions?: LoreLoggerOptions;
   /** TCP port to bind on `127.0.0.1`. Default: `0` (OS-assigned ephemeral port). */
@@ -86,7 +86,7 @@ export class LoreHttpServer {
   private readonly embedder: EmbeddingProvider | undefined;
   private readonly searchObserver: SearchObserver | undefined;
   private readonly loreLoggerOpts: LoreLoggerOptions | undefined;
-  private readonly readOptions: ReadIndexRuntimeOptions;
+  private readonly readOptions: ReadIndexOptions;
   private readonly options: Required<Omit<LoreHttpServerOptions, 'dbPath' | 'readOptions' | 'loggerOptions'>>;
   private loreLogger: LoreLogger | undefined;
   private activeLogger: LoreLogger | undefined;

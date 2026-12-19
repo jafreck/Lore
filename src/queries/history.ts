@@ -21,7 +21,7 @@ import {
 } from '../db/queries/commits.js';
 import type { EmbeddingProvider } from '../embeddings/embedder.js';
 import { getIndexRootDir, isAbsoluteLikePath, toRepoRelativePath } from '../paths.js';
-import { embedQuery, type QueryEmbedding } from '../embeddings/query-cache.js';
+import { embedQuery } from '../embeddings/query-cache.js';
 
 // ─── Handler ──────────────────────────────────────────────────────────────────
 
@@ -44,16 +44,6 @@ export async function getHistory(
   db: Database.Database,
   args: HistoryArgs,
   embedder?: EmbeddingProvider,
-): Promise<HistoryResult> {
-  return getHistoryWithEmbedding(db, args, embedder, embedQuery);
-}
-
-/** Internal service seam; free-function callers retain the shared default cache. */
-export async function getHistoryWithEmbedding(
-  db: Database.Database,
-  args: HistoryArgs,
-  embedder: EmbeddingProvider | undefined,
-  embed: QueryEmbedding,
 ): Promise<HistoryResult> {
   const limit = clampLimit(args.limit, DEFAULT_LIMIT, MAX_LIMIT);
 
@@ -120,7 +110,7 @@ export async function getHistoryWithEmbedding(
         return { mode: 'semantic', mode_used: 'recent (fallback: no embeddings)', results: rows, count: rows.length };
       }
       try {
-        const queryVector = await embed(embedder, query);
+        const queryVector = await embedQuery(embedder, query);
         if (!queryVector) {
           const rows = listRecentCommits(db, limit);
           return { mode: 'semantic', mode_used: 'recent (fallback: empty embedding)', results: rows, count: rows.length };

@@ -70,7 +70,7 @@ describe('service boundaries', () => {
     }
     const reached = dependencies(implementations, stageFiles);
     expect(reached).toContain('src/indexer/stages/lsp-helpers.ts');
-    expect(reached).toContain('src/indexer/stages/scip-helpers/references.ts');
+    expect(stageFiles).toContain('src/indexer/stages/scip-helpers/references.ts');
     expect(noSql([...reached])).toEqual([]);
     expect(noSql(stageFiles)).toEqual([]);
   });

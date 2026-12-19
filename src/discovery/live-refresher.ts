@@ -10,16 +10,15 @@
  *   - Structured logging via `LoreLogger`
  */
 
-import type { EmbeddingProvider } from '../embeddings/embedder.js';
-import type { EffectiveLspSettings } from '../lsp/config.js';
 import type { EffectiveScipSettings } from '../scip/config.js';
-import type { IndexExecutionOptions } from '../execution-policy.js';
-import type { ResponseFileLimits } from '../scip/compdb.js';
 import { getLogger, type LoreLogger } from '../logger.js';
-import { createRuntimeIndexService, type IndexService } from '../runtime-index-service.js';
+import type { DefaultIndexService } from '../indexer/service.js';
 import type { WalkerConfig } from './walker.js';
 import { FileWatcher } from './watcher.js';
 import { FilePoller } from './poller.js';
+
+type LiveIndexService = Pick<DefaultIndexService,
+  'resolveConfiguration' | 'build' | 'update' | 'rebuild' | 'refresh'>;
 
 export interface ChangeSource {
   start(): void | Promise<void>;
@@ -35,15 +34,9 @@ export interface LiveRefresherOptions {
   dbPath?: string;
   walkerConfig?: WalkerConfig;
   /** Shared index service. The refresher never constructs a builder per event. */
-  indexService?: IndexService;
-  createIndexService?: () => IndexService | Promise<IndexService>;
-  embedder?: EmbeddingProvider;
-  embeddings?: boolean;
-  history?: boolean | { depth?: number; all?: boolean };
-  lsp?: EffectiveLspSettings | null;
+  indexService?: LiveIndexService;
+  createIndexService?: () => LiveIndexService | Promise<LiveIndexService>;
   scip?: EffectiveScipSettings | null;
-  execution?: IndexExecutionOptions;
-  responseFileLimits?: Partial<ResponseFileLimits>;
   /** Debounce window for watch mode in milliseconds. Defaults to 300. */
   debounceMs?: number;
   /** Polling interval for poll mode in milliseconds. Defaults to 5000. */
@@ -57,10 +50,6 @@ export interface LiveRefresherOptions {
    */
   scipQuietPeriodMs?: number;
   logger?: LoreLogger;
-  /** Optional hook overriding `IndexService.update()` (useful in tests). */
-  onUpdate?: (changedFiles: string[]) => Promise<void>;
-  /** Optional hook overriding `IndexService.rebuild()` (useful in tests). */
-  onBaselineRebuild?: () => Promise<void>;
   /** Optional custom change source factory (useful in tests). */
   createSource?: (onChanges: (paths: string[]) => Promise<void>) => ChangeSource;
   /** A preconstructed change source; `onChanges` or `subscribe` can receive events. */
@@ -76,8 +65,8 @@ export class LiveRefresher {
   private readonly source: ChangeSource;
   private readonly handleSourceChanges = (paths: string[]) => this.handleChanges(paths);
   private unsubscribeSource?: () => void;
-  private indexService?: IndexService;
-  private indexPromise?: Promise<IndexService>;
+  private indexService?: LiveIndexService;
+  private indexPromise?: Promise<LiveIndexService>;
 
   private readonly pendingPaths = new Set<string>();
   private readonly pathsSinceLastScip = new Set<string>();
@@ -94,6 +83,9 @@ export class LiveRefresher {
     this.scipQuietPeriodMs = options.scipQuietPeriodMs ?? 10_000;
     this.retryDelayMs = options.retryDelayMs ?? 1_000;
     this.indexService = options.indexService;
+    if (!this.indexService && !options.createIndexService) {
+      throw new Error('LiveRefresher requires an index service or factory');
+    }
 
     if (options.changeSource) {
       this.source = options.changeSource;
@@ -154,26 +146,10 @@ export class LiveRefresher {
     }
   }
 
-  private async getIndexService(): Promise<IndexService> {
-    if (this.indexService) return this.indexService;
+  private getIndexService(): Promise<LiveIndexService> {
+    if (this.indexService) return Promise.resolve(this.indexService);
     if (this.indexPromise) return this.indexPromise;
-    if (this.options.createIndexService) {
-      this.indexPromise = Promise.resolve().then(() => this.options.createIndexService!());
-    } else {
-      if (!this.options.dbPath || !this.options.walkerConfig) {
-        throw new Error('LiveRefresher requires an index service or a database and walker configuration');
-      }
-      const { dbPath, walkerConfig } = this.options;
-      this.indexPromise = createRuntimeIndexService(dbPath, walkerConfig, this.options.embedder, {
-        history: this.options.history ?? false,
-        ...(this.options.embeddings !== undefined && { embeddings: this.options.embeddings }),
-        lsp: this.options.lsp ?? false,
-        scip: this.options.scip ?? false,
-        execution: this.options.execution,
-        responseFileLimits: this.options.responseFileLimits,
-      });
-    }
-    this.indexPromise = this.indexPromise.then((index) => {
+    this.indexPromise = Promise.resolve().then(() => this.options.createIndexService!()).then((index) => {
       this.indexService = index;
       return index;
     }).catch((error) => {
@@ -207,12 +183,8 @@ export class LiveRefresher {
 
         let errorCount = 0;
         try {
-          if (this.options.onUpdate) {
-            await this.options.onUpdate(batch);
-          } else {
-            const index = await this.getIndexService();
-            await index.update(batch);
-          }
+          const index = this.indexService ?? await this.getIndexService();
+          await index.update(batch);
           if (this.scip && this.scipQuietPeriodMs > 0) {
             this.accumulateScip(batch);
           }
@@ -282,12 +254,8 @@ export class LiveRefresher {
 
     this.scipRunning = true;
     try {
-      if (this.options.onBaselineRebuild) {
-        await this.options.onBaselineRebuild();
-      } else {
-        const index = await this.getIndexService();
-        await index.rebuild();
-      }
+      const index = this.indexService ?? await this.getIndexService();
+      await index.rebuild();
       this.log.indexing('live-refresher: baseline rebuild complete', {
         mode: this.options.mode,
         files: paths.length,

@@ -94,33 +94,35 @@ export async function runServeCommand(args: string[], log: LoreLogger): Promise<
 
   const { openReadOnly } = await import('../../db/read-only.js');
   const { assertLoreSchemaCompatible } = await import('../../db/schema-info.js');
+  const { openReadIndex } = await import('../../services/read-index.js');
   const { createLoreMcpServer } = await import('../../server/server.js');
   const { getLoreMeta } = await import('../../db/meta.js');
 
   const db = openReadOnly(dbPath);
+  let totalFiles: number;
+  let totalSymbols: number;
+  let totalEdges = 0;
+  let commitCount: number | undefined;
+  let modelName: string | undefined;
   try {
     assertLoreSchemaCompatible(db, 'Lore MCP server');
-  } catch (error) {
+    // These exact global counts and persisted model are not exposed by ReadIndex.
+    totalFiles = (db.prepare('SELECT COUNT(*) AS cnt FROM effective_files').get() as { cnt: number }).cnt;
+    totalSymbols = (db.prepare('SELECT COUNT(*) AS cnt FROM effective_symbols').get() as { cnt: number }).cnt;
+    try {
+      totalEdges = (db.prepare('SELECT COUNT(*) AS cnt FROM effective_symbol_refs').get() as { cnt: number }).cnt;
+    } catch { /* table may not exist */ }
+    try {
+      commitCount = (db.prepare('SELECT COUNT(*) AS cnt FROM commits').get() as { cnt: number }).cnt;
+    } catch { /* commits table may not exist */ }
+    modelName = getLoreMeta(db, 'embedding_model');
+  } finally {
     db.close();
-    throw error;
   }
-
-  // Gather DB stats for startup log
-  const totalFiles = (db.prepare('SELECT COUNT(*) AS cnt FROM effective_files').get() as { cnt: number }).cnt;
-  const totalSymbols = (db.prepare('SELECT COUNT(*) AS cnt FROM effective_symbols').get() as { cnt: number }).cnt;
-  let totalEdges = 0;
-  try {
-    totalEdges = (db.prepare('SELECT COUNT(*) AS cnt FROM effective_symbol_refs').get() as { cnt: number }).cnt;
-  } catch { /* table may not exist */ }
-  let commitCount: number | undefined;
-  try {
-    commitCount = (db.prepare('SELECT COUNT(*) AS cnt FROM commits').get() as { cnt: number }).cnt;
-  } catch { /* commits table may not exist */ }
   const dbSizeBytes = fs.existsSync(dbPath) ? fs.statSync(dbPath).size : undefined;
 
   // Build optional embedder from model recorded at index time.
   let embedder: import('../../embeddings/embedder.js').EmbeddingProvider | undefined;
-  const modelName = getLoreMeta(db, 'embedding_model') as string | undefined;
 
   // ── Optional live-index watcher/poller (shares the same embedder) ────
   const { LoreRuntime } = await import('../../runtime.js');
@@ -163,7 +165,6 @@ export async function runServeCommand(args: string[], log: LoreLogger): Promise<
   const port = parsedArgs.int('--port') ?? 0;
 
   if (httpMode) {
-    db.close();
     const { LoreHttpServer } = await import('../../server/http-server.js');
     const httpServer = new LoreHttpServer(dbPath, embedder, undefined, undefined, { port });
     await httpServer.start();
@@ -175,10 +176,15 @@ export async function runServeCommand(args: string[], log: LoreLogger): Promise<
     return;
   }
 
-  const server = await createLoreMcpServer(db, embedder, { logger: log });
-
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
+  const read = openReadIndex(dbPath, { embedder, logger: log });
+  try {
+    const server = await createLoreMcpServer(read, { logger: log });
+    const transport = new StdioServerTransport();
+    await server.connect(transport);
+  } catch (error) {
+    read.close();
+    throw error;
+  }
 
   log.startup('mcp server ready', { transport: 'stdio' });
 

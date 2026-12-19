@@ -12,9 +12,9 @@ import {
   type IndexHealthReport,
 } from '../../validation/index-health.js';
 import type { LoreLogger } from '../../logger.js';
-import type { ReadIndex, ReadIndexOptions } from '../../services/contracts.js';
 import type { ValidateIndexOptions } from '../../validation/types.js';
 import { LoreSchemaCompatibilityError } from '../../db/schema-info.js';
+import { openReadIndex } from '../../services/read-index.js';
 
 export async function runDoctorCommand(
   args: string[],
@@ -56,23 +56,17 @@ export async function runDoctorCommand(
   return report;
 }
 
-async function validateDoctorIndex(dbPath: string, options: ValidateIndexOptions): Promise<IndexHealthReport> {
-  const queries = await import('../../queries/index.js') as typeof import('../../queries/index.js') & {
-    openReadIndex?: (path: string, options?: ReadIndexOptions) => ReadIndex;
-  };
-  if (queries.openReadIndex) {
-    let read: ReadIndex;
-    try {
-      read = queries.openReadIndex(dbPath);
-    } catch (error) {
-      if (!(error instanceof LoreSchemaCompatibilityError)) throw error;
-      return validateIndex(dbPath, options);
-    }
-    try {
-      return read.health.validate(options);
-    } finally {
-      read.close();
-    }
+function validateDoctorIndex(dbPath: string, options: ValidateIndexOptions): IndexHealthReport {
+  let read: ReturnType<typeof openReadIndex>;
+  try {
+    read = openReadIndex(dbPath);
+  } catch (error) {
+    if (!(error instanceof LoreSchemaCompatibilityError)) throw error;
+    return validateIndex(dbPath, options);
   }
-  return validateIndex(dbPath, options);
+  try {
+    return read.health.validate(options);
+  } finally {
+    read.close();
+  }
 }
