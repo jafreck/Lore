@@ -15,8 +15,8 @@ documentation corpus or dependency crawler).
   `LspExtractionStage` → `ImportResolutionStage` →
   [`LspEnrichmentStage` + `git-history`] → `symbol-resolution` →
   `ReverseDepsStage` → `MetricsStage` → `EmbeddingStage` → `FtsRefreshStage`.
-- Baseline validation and generation promotion run in `IndexBuilder` after the
-  stage pipeline; promotion is not an active pipeline stage.
+- Baseline validation and generation promotion run in `IndexRunCoordinator`
+  after the stage pipeline; promotion is not an active pipeline stage.
 - SCIP is the primary baseline structural source and does not run for overlay
   updates. LSP extracts changed-file overlays and runs bounded baseline
   supplementation for non-SCIP-sourced files plus SCIP-sourced C/C++ files with
@@ -27,7 +27,7 @@ documentation corpus or dependency crawler).
   views. Keep candidate generations hidden until validation succeeds.
 - Public query paths read effective state. When overlays replace targets,
   reconcile stored file IDs and requeue symbol targets before resolution.
-- `IndexBuilder` and `FileDiscoveryStage` canonicalize symlinked roots; MCP
+- `IndexService` and `FileDiscoveryStage` canonicalize symlinked roots; MCP
   tools normalize repo-relative and absolute paths through
   `src/server/path-resolution.ts` using `index_runs.root_dir`.
 - `createLoreMcpServer()` and `LoreHttpServer` open read-only SQLite

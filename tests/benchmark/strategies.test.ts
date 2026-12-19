@@ -66,7 +66,7 @@ describe('buildControlStrategy', () => {
       {
         toolName: 'grep_search',
         args: { pattern: 'openDb' },
-        result: 'src/indexer/index.ts:42:  const db = openDb(this.dbPath);',
+        result: 'src/indexer/run-pipeline.ts:111:  const db = openDb(dbPath);',
         durationMs: 10,
         timestamp: Date.now(),
       },

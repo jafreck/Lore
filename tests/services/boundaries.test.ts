@@ -135,10 +135,6 @@ describe('service boundaries', () => {
     const publicEntry = source('src/index.ts');
     expect(publicEntry).toContain('createLore');
     expect(publicEntry).toContain('openReadIndex');
-    if (publicEntry.includes("from './indexer/index.js'")) {
-      expect(publicEntry).toMatch(/\bexport\s+\{\s*IndexBuilder\s*\}/u);
-    } else {
-      expect(publicEntry).not.toMatch(/\bexport\s+(?:type\s+)?\{[^}]*\bIndexBuilder\b[^}]*\}/u);
-    }
+    expect(publicEntry).not.toMatch(/\bexport\s+(?:type\s+)?\{[^}]*\bIndexBuilder\b[^}]*\}/u);
   });
 });

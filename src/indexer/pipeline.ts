@@ -1,8 +1,7 @@
 /**
  * @module indexer/pipeline
  *
- * `IndexPipeline` decomposes the monolithic `IndexBuilder.build()` /
- * `IndexBuilder.update()` into ordered, testable stages.
+ * `IndexPipeline` decomposes indexing into ordered, testable stages.
  *
  * ## Stage ordering (data-dependency chain)
  *
@@ -22,7 +21,7 @@
  *
  * LSP enrichment is optional and precedes resolution of every still-unresolved
  * effective edge. Baseline validation and atomic generation promotion are
- * performed by `IndexBuilder` only after all pipeline stages succeed.
+ * performed by the run coordinator only after all pipeline stages succeed.
  */
 
 import type { Database } from '../db/schema.js';
