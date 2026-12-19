@@ -134,7 +134,7 @@ function checkoutPath(
   if (!isAbsoluteLikePath(persistedPath)) {
     return resolve(checkout, repoPath(checkout, toRepoRelativePath(persistedPath)));
   }
-  const direct = toRepoRelativePath(persistedPath, checkoutRoot);
+  const direct = toRepoRelativePath(persistedPath, resolve(checkoutRoot));
   if (!isAbsoluteLikePath(direct)) {
     return resolve(checkout, repoPath(checkout, direct));
   }

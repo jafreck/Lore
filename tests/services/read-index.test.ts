@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, relative } from 'node:path';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { openPromotedTestDb } from '../helpers/promotedDb.js';
 import { openDb, type Database } from '../../src/db/schema.js';
@@ -456,7 +456,7 @@ describe('read index service composition', () => {
     const db = openPromotedTestDb(':memory:');
     db.prepare("INSERT INTO index_runs (id, mode, root_dir, branch, layer, generation) VALUES ('main-run', 'build', ?, 'main', 'baseline', 0)").run(directory);
     db.prepare("INSERT INTO files (id, path, branch, language, source) VALUES (1, ?, 'main', 'json', 'aliased copy')").run(persisted);
-    const read = adaptReadIndex(db, { checkoutRoot: alias });
+    const read = adaptReadIndex(db, { checkoutRoot: relative(process.cwd(), alias) });
     try {
       expect(await read.git.blame({ path: persisted, line: 1, branch: 'main' }))
         .toMatchObject({ path: persisted, lines: [{ text: 'aliased copy' }] });
