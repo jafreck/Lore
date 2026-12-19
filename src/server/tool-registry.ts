@@ -57,6 +57,17 @@ export interface ToolDependencies {
   searchObserver?: SearchObserver;
 }
 
+export function requireReadIndex(read: unknown): asserts read is ReadIndex {
+  const candidate = read as Partial<ReadIndex> | null | undefined;
+  if (!candidate || typeof candidate !== 'object'
+    || [candidate.catalog, candidate.graph, candidate.search, candidate.architecture, candidate.health, candidate.git]
+      .some(service => !service || typeof service !== 'object')
+    || typeof candidate.health?.schema !== 'function'
+    || typeof candidate.close !== 'function') {
+    throw new Error('ReadIndex required; use openReadIndex()');
+  }
+}
+
 function createToolModule<A>(
   def: ToolDefinition,
   factory: (deps: ToolDependencies) => (args: A) => unknown | Promise<unknown>,
@@ -154,6 +165,7 @@ export function registerTools(
   modules: ToolModule[],
   deps: ToolDependencies,
 ): void {
+  requireReadIndex(deps?.read);
   for (const mod of modules) {
     const handler = mod.handlerFactory(deps);
     server.tool(

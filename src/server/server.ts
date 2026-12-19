@@ -26,7 +26,7 @@ import type { ReadIndex } from '../services/contracts.js';
 import { getReadIndexResources } from '../services/read-index.js';
 import { LORE_VERSION } from '../validation/fingerprint.js';
 import type { SearchObserver } from './tools/search.js';
-import { buildToolModules, registerTools } from './tool-registry.js';
+import { buildToolModules, registerTools, requireReadIndex } from './tool-registry.js';
 
 export { registerTools } from './tool-registry.js';
 export type { ToolDependencies, ToolModule, ToolDefinition } from './tool-registry.js';
@@ -61,6 +61,7 @@ export async function createLoreMcpServer(
   read: ReadIndex,
   options?: LoreServerOptions,
 ): Promise<McpServer> {
+  requireReadIndex(read);
   const inspection = read.health.schema();
   if (inspection.status !== 'current') throw new LoreSchemaCompatibilityError(inspection, 'Lore MCP server');
   const log = options?.logger ?? getReadIndexResources(read)?.logger ?? getLogger();

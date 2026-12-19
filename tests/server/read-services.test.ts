@@ -11,7 +11,7 @@ import { openReadIndex } from '../../src/services/read-index.js';
 import { readIndexForTest } from '../helpers/read-index.js';
 import { createLoreMcpServer } from '../../src/server/server.js';
 import { LoreHttpServer } from '../../src/server/http-server.js';
-import { buildToolModules, registerTools, type ToolModule } from '../../src/server/tool-registry.js';
+import { buildToolModules, registerTools, type ToolDependencies, type ToolModule } from '../../src/server/tool-registry.js';
 
 const directories: string[] = [];
 
@@ -41,6 +41,34 @@ function capturedTools(read: ReadIndex) {
 }
 
 describe('MCP read-service wiring', () => {
+  it('rejects raw databases with actionable ReadIndex guidance', async () => {
+    const db = openDb(':memory:');
+    try {
+      await expect(createLoreMcpServer(db as unknown as ReadIndex))
+        .rejects.toThrow('ReadIndex required; use openReadIndex()');
+      await expect(createLoreMcpServer(undefined as unknown as ReadIndex))
+        .rejects.toThrow('ReadIndex required; use openReadIndex()');
+    } finally { db.close(); }
+  });
+
+  it('rejects missing tool read dependencies before registering any modules', () => {
+    const db = openDb(':memory:');
+    const server = { tool: vi.fn() } as unknown as McpServer;
+    const factory = vi.fn(() => () => ({}));
+    const module: ToolModule = { def: { name: 'custom', description: 'custom', inputSchema: {} }, handlerFactory: factory };
+    const logger = new LoreLogger({ level: LogLevel.SILENT });
+    try {
+      expect(() => registerTools(server, [module], { logger } as ToolDependencies))
+        .toThrow('ReadIndex required; use openReadIndex()');
+      expect(() => registerTools(server, [module], { db, logger } as unknown as ToolDependencies))
+        .toThrow('ReadIndex required; use openReadIndex()');
+      expect(() => registerTools(server, [], { logger } as ToolDependencies))
+        .toThrow('ReadIndex required; use openReadIndex()');
+      expect(factory).not.toHaveBeenCalled();
+      expect(server.tool).not.toHaveBeenCalled();
+    } finally { db.close(); }
+  });
+
   it('routes all 13 built-ins through ReadIndex and preserves legacy JSON freshness', async () => {
     const db = openPromotedTestDb(':memory:');
     const read = readIndexForTest(db);
