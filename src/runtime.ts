@@ -107,6 +107,7 @@ export class LoreRuntime implements RuntimeService {
   private _started = false;
   private _startPromise: Promise<void> | null = null;
   private indexService: IndexService | undefined;
+  private indexEmbedder: EmbeddingProvider | undefined;
 
   constructor(config: RuntimeConfig, logger?: LoreLogger | null) {
     this.config = config;
@@ -251,7 +252,7 @@ export class LoreRuntime implements RuntimeService {
   }
 
   private async getIndexService(): Promise<IndexService> {
-    if (this.indexService) return this.indexService;
+    if (this.indexService && (this.config.indexService || this.indexEmbedder === (this._embedder ?? undefined))) return this.indexService;
     const factory = this.config.createIndexService ?? createIndexService;
     const index = this.config.indexService ?? await factory(
       this.config.dbPath,
@@ -268,6 +269,7 @@ export class LoreRuntime implements RuntimeService {
       },
     );
     this.indexService = index;
+    this.indexEmbedder = this._embedder ?? undefined;
     return index;
   }
 

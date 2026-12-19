@@ -511,6 +511,27 @@ describe('LoreRuntime', () => {
       expect(providers[1]!.dispose).toHaveBeenCalledOnce();
     });
 
+    it('recreates factory-owned index services when a borrowed embedder changes', async () => {
+      const providers = [makeBorrowedProvider(), makeBorrowedProvider()];
+      const services = [makeIndexService(), makeIndexService()];
+      const createEmbedder = vi.fn().mockResolvedValueOnce(providers[0]).mockResolvedValueOnce(providers[1]);
+      const createIndexService = vi.fn().mockResolvedValueOnce(services[0]).mockResolvedValueOnce(services[1]);
+      const source = { start: vi.fn(), stop: vi.fn() };
+      const runtime = new LoreRuntime(makeConfig({
+        refreshMode: 'watch', embeddingModel: 'borrowed', ownsCreatedEmbedder: false,
+        createEmbedder, createIndexService, changeSource: source,
+      }));
+      await runtime.start();
+      await runtime.shutdown();
+      await runtime.start();
+      await runtime.shutdown();
+      expect(createIndexService).toHaveBeenCalledTimes(2);
+      expect(createIndexService.mock.calls[0]?.[2]).toBe(providers[0]);
+      expect(createIndexService.mock.calls[1]?.[2]).toBe(providers[1]);
+      expect(providers[0]!.dispose).not.toHaveBeenCalled();
+      expect(providers[1]!.dispose).not.toHaveBeenCalled();
+    });
+
     it('keeps an injected index service across restarts while replacing its runtime-owned embedder', async () => {
       const providers = [makeBorrowedProvider(), makeBorrowedProvider()];
       const indexService = makeIndexService();
