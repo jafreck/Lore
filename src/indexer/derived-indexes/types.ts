@@ -33,6 +33,22 @@ export interface DerivedInvalidation {
   staleFileIds: number[];
 }
 
+interface SymbolScope {
+  generation: number;
+  promoted: boolean;
+  overlay?: boolean;
+}
+
+interface StoredSymbolScope {
+  file_id: number;
+  branch: string;
+  effective: number;
+  file_layer: string;
+  file_generation: number;
+  symbol_layer: string;
+  symbol_generation: number;
+}
+
 /** Internal bridge for legacy numeric invalidation after a fact row was deleted. */
 export function sqliteSymbolKey(id: number): SymbolKey {
   return { kind: 'provider', provider: SQLITE_SYMBOL_PROVIDER, id: String(id) };
@@ -70,11 +86,37 @@ export function deleteRowsByIds(
   }
 }
 
-function symbolRow(db: Database.Database, id: number): { file_id: number; branch: string; effective: number } | undefined {
+function symbolRow(db: Database.Database, id: number): StoredSymbolScope | undefined {
   return db
-    .prepare(`SELECT s.file_id, f.branch, EXISTS (SELECT 1 FROM effective_symbols current WHERE current.id = s.id) AS effective
+    .prepare(`SELECT s.file_id, f.branch, f.layer AS file_layer, f.generation AS file_generation,
+                     s.layer AS symbol_layer, s.generation AS symbol_generation,
+                     EXISTS (SELECT 1 FROM effective_symbols current WHERE current.id = s.id) AS effective
               FROM symbols s JOIN files f ON f.id = s.file_id WHERE s.id = ?`)
-    .get(id) as { file_id: number; branch: string; effective: number } | undefined;
+    .get(id) as StoredSymbolScope | undefined;
+}
+
+function matchesCleanupScope(row: StoredSymbolScope, scope?: SymbolScope): boolean {
+  if (!scope || scope.overlay) return true;
+  if (row.file_layer !== row.symbol_layer || row.file_generation !== row.symbol_generation) return false;
+  if (scope.promoted) {
+    return row.file_layer === 'overlay'
+      ? row.file_generation === 0
+      : row.file_layer === 'baseline' && row.file_generation < scope.generation;
+  }
+  return scope.generation === 0
+    ? row.file_layer === 'overlay' && row.file_generation === 0
+    : row.file_layer === 'baseline' && row.file_generation === scope.generation;
+}
+
+function cleanupScopePredicate(alias: 'f' | 's', scope: SymbolScope): { sql: string; params: number[] } {
+  if (scope.promoted) {
+    return {
+      sql: `((${alias}.layer = 'overlay' AND ${alias}.generation = 0) OR (${alias}.layer = 'baseline' AND ${alias}.generation < ?))`,
+      params: [scope.generation],
+    };
+  }
+  if (scope.generation === 0) return { sql: `${alias}.layer = 'overlay' AND ${alias}.generation = 0`, params: [] };
+  return { sql: `${alias}.layer = 'baseline' AND ${alias}.generation = ?`, params: [scope.generation] };
 }
 
 function resolveSymbolIds(
@@ -82,7 +124,7 @@ function resolveSymbolIds(
   keys: readonly SymbolKey[],
   branch: string,
   options: Pick<DerivedStoreOptions, 'rootDir' | 'resolveSymbolKey'>,
-  scope?: { generation: number; promoted: boolean; overlay?: boolean },
+  scope?: SymbolScope,
   seen = new Set<SymbolKey>(),
 ): number[] {
   const ids = new Set<number>();
@@ -103,9 +145,15 @@ function resolveSymbolIds(
     const external = options.resolveSymbolKey?.(key);
     if (external !== undefined && Number.isSafeInteger(external) && external > 0) {
       const row = symbolRow(db, external);
-      if (row?.effective) continue;
-      if (!row || row.branch === branch) ids.add(external);
-      continue;
+      if (row && row.branch === branch && !row.effective && matchesCleanupScope(row, scope)) {
+        ids.add(external);
+        continue;
+      }
+      if (!row && (!scope || scope.overlay)) {
+        ids.add(external);
+        continue;
+      }
+      if (key.kind === 'provider') continue;
     }
     if (key.kind === 'provider') continue;
 
@@ -136,10 +184,10 @@ function resolveSymbolIds(
       params.push(...parentIds);
     }
     if (scope && !scope.overlay) {
-      if (scope.promoted) where.push("(f.layer = 'overlay' OR (f.layer = 'baseline' AND f.generation < ?))");
-      else if (scope.generation === 0) where.push("f.layer = 'overlay'");
-      else where.push("f.layer = 'baseline' AND f.generation = ?");
-      if (scope.promoted || scope.generation !== 0) params.push(scope.generation);
+      const fileScope = cleanupScopePredicate('f', scope);
+      const symbolScope = cleanupScopePredicate('s', scope);
+      where.push(fileScope.sql, symbolScope.sql, 's.layer = f.layer', 's.generation = f.generation');
+      params.push(...fileScope.params, ...symbolScope.params);
     }
     const rows = db
       .prepare(`SELECT s.id FROM symbols s JOIN files f ON f.id = s.file_id WHERE ${where.join(' AND ')} ORDER BY s.id`)
@@ -239,16 +287,12 @@ export function cleanupInvalidation(options: DerivedStoreOptions, input: Generat
     }
     return { staleSymbolIds: [...stale], staleFileIds: [...files], changedPaths: [], affectedPaths: [] };
   }
-  const predicate = scope.promoted
-    ? "(f.layer = 'overlay' OR (f.layer = 'baseline' AND f.generation < ?))"
-    : input.generation === 0
-      ? "f.layer = 'overlay'"
-      : "f.layer = 'baseline' AND f.generation = ?";
-  const params = scope.promoted || input.generation !== 0 ? [input.branch, input.generation] : [input.branch];
+  const fileScope = cleanupScopePredicate('f', scope);
+  const params = [input.branch, ...fileScope.params];
   const rows = options.db
     .prepare(
       `SELECT f.id AS file_id, s.id AS symbol_id FROM files f LEFT JOIN symbols s ON s.file_id = f.id
-      WHERE f.branch = ? AND ${predicate}`,
+      WHERE f.branch = ? AND ${fileScope.sql}`,
     )
     .all(...params) as Array<{ file_id: number; symbol_id: number | null }>;
   for (const row of rows) {

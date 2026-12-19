@@ -4,6 +4,7 @@ import type { EmbeddingProvider } from '../../src/embeddings/embedder.js';
 import { createDerivedIndexService, executeDerivedStage, SqlDerivedIndexService } from '../../src/indexer/derived-indexes.js';
 import { sqliteSymbolKey } from '../../src/indexer/derived-indexes/types.js';
 import { getOverlayDelta } from '../../src/indexer/run-state.js';
+import { installStagingEffectiveViews } from '../../src/indexer/staging-views.js';
 import { getLogger } from '../../src/logger.js';
 import type {
   BaselineDerivedInput, OverlayDeltaRead, OverlayDerivedInput, RepoPath, SourceReader, SymbolKey,
@@ -400,6 +401,84 @@ describe('SqlDerivedIndexService', () => {
     expect(metrics().map((row) => row.symbol_id)).toEqual([second]);
     expect(vectorIds()).toEqual([second]);
     expect(db.prepare('SELECT rowid FROM symbol_embeddings_hashes WHERE rowid = ?').get(first)).toBeUndefined();
+  });
+
+  it.each([
+    ['hidden', false],
+    ['effective', true],
+  ] as const)('falls back to generation-scoped local cleanup when the resolver returns a %s future ID', async (_label, effective) => {
+    const first = symbol(file('/repo/a.ts'), 'same');
+    const target = symbol(file('/repo/a.ts', { generation: 2 }), 'same', { generation: 2 });
+    const future = symbol(file('/repo/a.ts', { generation: 3 }), 'same', { generation: 3 });
+    const service = createDerivedIndexService(db, {
+      rootDir: '/repo', embedder: embedder(), resolveSymbolKey: () => future,
+    });
+    await service.rebuild(baseline('main', 1));
+    await service.rebuild(baseline('main', 2));
+    await service.rebuild(baseline('main', 3));
+    if (effective) installStagingEffectiveViews(db, 'main', 3);
+    expect(db.prepare("SELECT generation FROM baseline_generations WHERE branch = 'main'").get())
+      .toEqual({ generation: 1 });
+    expect(db.prepare('SELECT id FROM effective_symbols WHERE name = ?').get('same'))
+      .toEqual({ id: effective ? future : first });
+
+    service.cleanup({ branch: 'main', generation: 2, staleSymbols: [local('a.ts', 'same')] });
+
+    expect(fts().map((row) => row.rowid)).toEqual([first, future]);
+    expect(metrics().map((row) => row.symbol_id)).toEqual([first, future]);
+    expect(vectorIds()).toEqual([first, future]);
+    expect(db.prepare('SELECT rowid FROM symbol_embeddings_hashes ORDER BY rowid').all())
+      .toEqual([{ rowid: first }, { rowid: future }]);
+    expect(db.prepare('SELECT id FROM symbols WHERE id = ?').get(target)).toEqual({ id: target });
+  });
+
+  it.each(['symbol generation', 'file generation', 'symbol layer'] as const)(
+    'rejects resolver IDs with an out-of-scope %s and falls back to the matching local row',
+    async (mismatch) => {
+      const first = symbol(file('/repo/a.ts'), 'same');
+      const targetFile = file('/repo/a.ts', { generation: 2 });
+      const target = symbol(targetFile, 'same', { generation: 2 });
+      const futureFile = file('/repo/a.ts', { generation: 3 });
+      const wrong = mismatch === 'file generation'
+        ? symbol(futureFile, 'same', { generation: 2 })
+        : mismatch === 'symbol layer'
+          ? symbol(targetFile, 'same', { layer: 'overlay', generation: 0 })
+          : symbol(targetFile, 'same', { generation: 3 });
+      const service = createDerivedIndexService(db, {
+        rootDir: '/repo', embedder: embedder(), resolveSymbolKey: () => wrong,
+      });
+      await service.rebuild(baseline('main', 1));
+      await service.rebuild(baseline('main', 2));
+      await service.rebuild(baseline('main', 3));
+
+      service.cleanup({ branch: 'main', generation: 2, staleSymbols: [local('a.ts', 'same')] });
+
+      expect(fts().map((row) => row.rowid)).toEqual([first, wrong]);
+      expect(metrics().map((row) => row.symbol_id)).toEqual([first, wrong]);
+      expect(vectorIds()).toEqual([first, wrong]);
+      expect(db.prepare('SELECT rowid FROM symbol_embeddings_hashes WHERE rowid = ?').get(target)).toBeUndefined();
+    },
+  );
+
+  it('skips out-of-scope resolver-backed provider IDs but keeps explicit numeric bridges exempt', async () => {
+    const first = symbol(file('/repo/a.ts'), 'first');
+    const target = symbol(file('/repo/a.ts', { generation: 2 }), 'target', { generation: 2 });
+    const future = symbol(file('/repo/a.ts', { generation: 3 }), 'future', { generation: 3 });
+    const providerKey: SymbolKey = { kind: 'provider', provider: 'scip', id: 'future' };
+    const service = createDerivedIndexService(db, { embedder: embedder(), resolveSymbolKey: () => future });
+    await service.rebuild(baseline('main', 1));
+    await service.rebuild(baseline('main', 2));
+    await service.rebuild(baseline('main', 3));
+
+    service.cleanup({ branch: 'main', generation: 2, staleSymbols: [providerKey] });
+    expect(fts().map((row) => row.rowid)).toEqual([first, target, future]);
+    expect(metrics().map((row) => row.symbol_id)).toEqual([first, target, future]);
+    expect(vectorIds()).toEqual([first, target, future]);
+
+    service.cleanup({ branch: 'main', generation: 2, staleSymbols: [sqliteSymbolKey(future)] });
+    expect(fts().map((row) => row.rowid)).toEqual([first, target]);
+    expect(metrics().map((row) => row.symbol_id)).toEqual([first, target]);
+    expect(vectorIds()).toEqual([first, target]);
   });
 
   it('uses bounded adapter transactions and checkpoints instead of an async baseline transaction', async () => {
