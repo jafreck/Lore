@@ -1,361 +1,92 @@
-/**
- * @module indexer/stages/lsp-enrichment
- *
- * Pipeline stage: enrich symbols, symbol_refs, type_refs, and
- * symbol_relationships with LSP-derived metadata (definition_path,
- * definition_line, resolved_type_signature, etc.).
- *
- * ## Data written
- *
- * - `symbols.resolved_type_signature`, `resolved_return_type`,
- *   `definition_uri`, `definition_path`
- * - `symbol_refs.resolved_type_signature`, `resolved_return_type`,
- *   `definition_uri`, `definition_path`, `definition_line`, `definition_character`
- * - `type_refs.resolved_type_signature`, `definition_uri`,
- *   `definition_path`, `definition_line`, `definition_character`
- * - `symbol_relationships.definition_uri`, `definition_path`,
- *   `definition_line`, `definition_character`
- *
- * ## Data dependency
- *
- * **Must run before `ResolutionStage`.**  The resolution stage reads
- * `definition_path` / `definition_line` columns populated here to perform
- * LSP-based containment resolution.
- */
-
+/** Baseline LSP enrichment stage; process pooling and interpretation live in the provider. */
 import * as fs from 'node:fs';
 import type { PipelineContext, PipelineStage } from '../pipeline.js';
-import type { Database } from '../../db/schema.js';
 import type { ProjectUnit } from '../../discovery/units.js';
-import { LspEnrichmentCoordinator } from '../../lsp/enrichment.js';
+import type { LspProvider } from '../../services/contracts.js';
+import type { LspEnrichmentCoordinator } from '../../lsp/enrichment.js';
 import { getIndexRun } from '../run-state.js';
+import { DefaultLspProvider, enrichFiles } from '../providers/lsp.js';
 import {
-  groupFilesByLspServer,
-  lookupFileUnit,
-  mapWithConcurrency,
+  applyLegacyProviderBatch, legacyFactStore, legacyProviderInput, legacyStructuralReader, legacyWorkspaceFile,
 } from './lsp-helpers.js';
+import type { ProviderInput } from '../../services/contracts.js';
 
-/** Number of files enriched concurrently per LSP request batch. */
-const FILE_CONCURRENCY = 3;
-
-/**
- * Enriches indexed artefacts with LSP-derived metadata.
- *
- * Manages the lifecycle of an `LspEnrichmentCoordinator` per pipeline run.
- * The coordinator is started during `execute()` and disposed in `dispose()`.
- */
 export class LspEnrichmentStage implements PipelineStage {
   readonly name = 'lsp-enrichment';
+  readonly reads = ['files', 'symbols', 'edges', 'coverage', 'sources'];
+  readonly writes = ['enrichment'];
 
-  private coordinator: LspEnrichmentCoordinator | null = null;
+  private ownedProvider: DefaultLspProvider | null = null;
+
+  constructor(private readonly provider?: LspProvider) {}
 
   async execute(context: PipelineContext, _mode: 'build' | 'update'): Promise<void> {
-    if (!context.lsp?.enabled || context.run.scope.files.length === 0 || context.run.kind === 'overlay'
-      || context.lsp.supplementation.enabled === false) {
+    const provider = this.provider ?? context.providers?.lsp;
+    if ((!provider && !context.lsp?.enabled) || context.run.scope.files.length === 0 || context.run.kind === 'overlay'
+      || (!provider && context.lsp?.supplementation.enabled === false)) {
       context.sourceCache.clear();
       return;
     }
-
-    // In baseline builds, SCIP is primary. LSP still enriches files in
-    // languages that SCIP did not source or cover.
     const coverage = getIndexRun(context).coverage;
-    const nonScipFiles = context.run.scope.files.filter((file) => {
+    const files = context.run.scope.files.filter(file => {
       if (coverage.enrichedFiles.has(file.path)) return false;
       if (coverage.sourcedFilesKnown) return !coverage.sourcedFiles.has(file.path);
       return !coverage.coveredLanguages.has(file.language);
     });
-    if (nonScipFiles.length === 0) {
+    if (files.length === 0) {
       context.sourceCache.clear();
       return;
     }
-
-    const coordinator = new LspEnrichmentCoordinator(context.lsp, context.walkerConfig.rootDir);
-    this.coordinator = coordinator;
-    await preCacheFiles(nonScipFiles, context.sourceCache);
-
-    const fileToUnit = getIndexRun(context).scope.units?.fileToUnit;
-    const groups = groupFilesByLspServer(nonScipFiles, coordinator, fileToUnit);
-    await mapWithConcurrency(
-      groups,
-      context.lsp.maxConcurrentServers,
-      async (group) => {
-        const unitOptions = group.unit
-          ? { unitRoot: group.unit.absRootPath, unitKey: group.unit.id }
-          : undefined;
-        try {
-          await coordinator.start(
-            new Set(group.files.map((file) => file.language)),
-            unitOptions,
-          );
-          await enrichProjectRefs(
-            context.db,
-            context.run.branch,
-            group.files,
-            coordinator,
-            context.sourceCache,
-            fileToUnit,
-          );
-        } finally {
-          await coordinator.disposeUnitServer(group.language, group.unit?.absRootPath);
-        }
-      },
-    );
-    // sourceCache is no longer needed — release memory.
+    await preCacheFiles(files, context.sourceCache);
+    const input = {
+      ...legacyProviderInput(context, files),
+      reader: context.stagePorts?.lspReader ?? legacyStructuralReader(context),
+    };
+    if (provider) {
+      applyLegacyProviderBatch(context, await provider.enrich(input));
+    } else {
+      const adapter = this.ownedProvider ??= new DefaultLspProvider({ settings: context.lsp, log: context.log });
+      applyLegacyProviderBatch(context, await adapter.enrich(input));
+    }
     context.sourceCache.clear();
   }
 
   async dispose(): Promise<void> {
-    if (this.coordinator) {
-      await this.coordinator.dispose();
-      this.coordinator = null;
+    if (this.ownedProvider) {
+      const provider = this.ownedProvider;
+      this.ownedProvider = null;
+      await provider.dispose();
     }
   }
 }
 
-// ─── Cache pre-population ──────────────────────────────────────────────────────
-
-/**
- * Pre-populate `sourceCache` for any files not already cached, using async
- * I/O batched in groups of 50 to avoid blocking the event loop.
- */
-async function preCacheFiles(
-  files: Array<{ path: string; language: string }>,
-  sourceCache: Map<string, string> | undefined,
-): Promise<void> {
-  if (!sourceCache) return;
-  const uncachedFiles = files.filter(f => !sourceCache.has(f.path));
-  if (uncachedFiles.length === 0) return;
-  const BATCH_SIZE = 50;
-  for (let i = 0; i < uncachedFiles.length; i += BATCH_SIZE) {
-    const batch = uncachedFiles.slice(i, i + BATCH_SIZE);
-    const results = await Promise.allSettled(
-      batch.map(async (f) => {
-        const content = await fs.promises.readFile(f.path, 'utf8');
-        return { path: f.path, content };
-      }),
-    );
-    for (const r of results) {
-      if (r.status === 'fulfilled') {
-        sourceCache.set(r.value.path, r.value.content);
-      }
-    }
+async function preCacheFiles(files: readonly { path: string }[], cache: Map<string, string> | undefined): Promise<void> {
+  if (!cache) return;
+  const uncached = files.filter(file => !cache.has(file.path));
+  for (let offset = 0; offset < uncached.length; offset += 50) {
+    const results = await Promise.allSettled(uncached.slice(offset, offset + 50).map(async file => ({
+      path: file.path, source: await fs.promises.readFile(file.path, 'utf8'),
+    })));
+    for (const result of results) if (result.status === 'fulfilled') cache.set(result.value.path, result.value.source);
   }
 }
 
-// ─── Enrichment logic ─────────────────────────────────────────────────────────────────
-
-/**
- * Enrich symbols, call refs, type refs, and relationships for every file in
- * the context with LSP-derived metadata.
- */
+/** Legacy compatibility entry for callers that already own a coordinator. */
 export async function enrichProjectRefs(
-  db: Database.Database,
-  branch: string,
-  files: Array<{ path: string; language: string }>,
-  coordinator: LspEnrichmentCoordinator,
-  sourceCache?: Map<string, string>,
+  db: PipelineContext['db'], branch: string, files: Array<{ path: string; language: string }>,
+  coordinator: LspEnrichmentCoordinator, sourceCache?: Map<string, string>,
   fileToUnit?: ReadonlyMap<string, ProjectUnit>,
 ): Promise<void> {
-
-  const selectSymbols = db.prepare(
-    `SELECT s.id, s.name, s.signature,
-            COALESCE(s.selection_line, s.start_line) AS query_line,
-            COALESCE(s.selection_character, s.start_character, 0) AS query_character
-    FROM effective_symbols s
-    JOIN effective_files f ON f.id = s.file_id
-     WHERE f.path = ? AND f.branch = ?
-     ORDER BY s.id`,
-  );
-  const selectCallRefs = db.prepare(
-    `SELECT sr.id, sr.call_line, sr.call_character
-    FROM effective_symbol_refs sr
-    JOIN effective_symbols s ON s.id = sr.caller_id
-    JOIN effective_files f ON f.id = s.file_id
-     WHERE f.path = ? AND f.branch = ?
-     ORDER BY sr.id`,
-  );
-  const selectTypeRefs = db.prepare(
-    `SELECT tr.id, tr.ref_line, tr.ref_character
-    FROM effective_type_refs tr
-    JOIN effective_files f ON f.id = tr.file_id
-     WHERE f.path = ? AND f.branch = ?
-     ORDER BY tr.id`,
-  );
-  const selectRelationships = db.prepare(
-    `SELECT sr.id, sr.line, sr.character
-    FROM effective_symbol_relationships sr
-    JOIN effective_files f ON f.id = sr.file_id
-     WHERE f.path = ? AND f.branch = ? AND sr.line IS NOT NULL
-     ORDER BY sr.id`,
-  );
-  const updateSymbol = db.prepare(
-    `UPDATE symbols
-     SET resolved_type_signature = ?, resolved_return_type = ?, definition_uri = ?, definition_path = ?
-     WHERE id = ?`,
-  );
-  const updateCallRef = db.prepare(
-    `UPDATE symbol_refs
-     SET resolved_type_signature = ?, resolved_return_type = ?, definition_uri = ?, definition_path = ?, definition_line = ?, definition_character = ?
-     WHERE id = ?`,
-  );
-  const updateTypeRef = db.prepare(
-    `UPDATE type_refs
-     SET resolved_type_signature = ?, definition_uri = ?, definition_path = ?, definition_line = ?, definition_character = ?
-     WHERE id = ?`,
-  );
-  const updateRelationship = db.prepare(
-    `UPDATE symbol_relationships
-     SET definition_uri = ?, definition_path = ?, definition_line = ?, definition_character = ?
-     WHERE id = ?`,
-  );
-
-  interface TaggedTarget {
-    table: 'symbol' | 'callRef' | 'typeRef' | 'relationship';
-    rowId: number;
-    line: number;
-    character: number;
-    name?: string;
-    signature?: string | null;
-  }
-
-  const runInTransaction = db.transaction((updates: Array<() => void>) => {
-    for (const fn of updates) fn();
-  });
-
-  async function processFile(file: { path: string; language: string }): Promise<Array<() => void>> {
-    if (!file || !fs.existsSync(file.path)) return [];
-    let source: string;
-    const cached = sourceCache?.get(file.path);
-    if (cached !== undefined) {
-      source = cached;
-    } else {
-      try {
-        source = fs.readFileSync(file.path, 'utf8');
-      } catch {
-        return [];
-      }
-    }
-
-    const tagged: TaggedTarget[] = [];
-
-    const symbols = selectSymbols.all(file.path, branch) as Array<{
-      id: number;
-      name: string;
-      signature: string | null;
-      query_line: number;
-      query_character: number;
-    }>;
-    for (const s of symbols) {
-      tagged.push({
-        table: 'symbol',
-        rowId: s.id,
-        line: s.query_line,
-        character: s.query_character,
-        name: s.name,
-        signature: s.signature,
-      });
-    }
-
-    const callRefs = selectCallRefs.all(file.path, branch) as Array<{
-      id: number;
-      call_line: number;
-      call_character: number | null;
-    }>;
-    for (const cr of callRefs) {
-      tagged.push({ table: 'callRef', rowId: cr.id, line: cr.call_line, character: cr.call_character ?? 0 });
-    }
-
-    const typeRefs = selectTypeRefs.all(file.path, branch) as Array<{
-      id: number;
-      ref_line: number;
-      ref_character: number | null;
-    }>;
-    for (const tr of typeRefs) {
-      tagged.push({ table: 'typeRef', rowId: tr.id, line: tr.ref_line, character: tr.ref_character ?? 0 });
-    }
-
-    const relationships = selectRelationships.all(file.path, branch) as Array<{
-      id: number;
-      line: number;
-      character: number | null;
-    }>;
-    for (const r of relationships) {
-      tagged.push({ table: 'relationship', rowId: r.id, line: r.line, character: r.character ?? 0 });
-    }
-
-    if (tagged.length === 0) return [];
-
-    const unit = lookupFileUnit(fileToUnit, file.path);
-    const metadata = await coordinator.enrich({
-      filePath: file.path,
-      language: file.language,
-      source,
-      targets: tagged.map(t => ({ line: t.line, character: t.character })),
-      ...(unit && { unitRoot: unit.absRootPath, unitKey: unit.id }),
-    });
-
-    const updates: Array<() => void> = [];
-    for (let i = 0; i < tagged.length; i++) {
-      const tag = tagged[i]!;
-      const m = metadata[i];
-      if (!m) continue;
-      switch (tag.table) {
-        case 'symbol':
-          updates.push(() => {
-            updateSymbol.run(
-              m.resolvedTypeSignature,
-              m.resolvedReturnType,
-              m.definitionUri,
-              m.definitionPath,
-              tag.rowId,
-            );
-          });
-          break;
-        case 'callRef':
-          updates.push(() => {
-            updateCallRef.run(
-              m.resolvedTypeSignature,
-              m.resolvedReturnType,
-              m.definitionUri,
-              m.definitionPath,
-              m.definitionLine,
-              m.definitionCharacter,
-              tag.rowId,
-            );
-          });
-          break;
-        case 'typeRef':
-          updates.push(() => {
-            updateTypeRef.run(
-              m.resolvedTypeSignature,
-              m.definitionUri,
-              m.definitionPath,
-              m.definitionLine,
-              m.definitionCharacter,
-              tag.rowId,
-            );
-          });
-          break;
-        case 'relationship':
-          updates.push(() => {
-            updateRelationship.run(
-              m.definitionUri,
-              m.definitionPath,
-              m.definitionLine,
-              m.definitionCharacter,
-              tag.rowId,
-            );
-          });
-          break;
-      }
-    }
-    return updates;
-  }
-
-  for (let i = 0; i < files.length; i += FILE_CONCURRENCY) {
-    const batch = files.slice(i, i + FILE_CONCURRENCY);
-    const batchResults = await Promise.all(batch.map(file => processFile(file)));
-    const allUpdates = batchResults.flat();
-    if (allUpdates.length > 0) runInTransaction(allUpdates);
-  }
+  if (files.length === 0) return;
+  const root = files[0]!.path.slice(0, files[0]!.path.lastIndexOf('/')) || '/';
+  const context = {
+    db, run: { kind: 'baseline', branch, generation: 1, scope: { files, ...(fileToUnit && {
+      units: { units: [...new Set(fileToUnit.values())], fileToUnit, unitById: new Map([...new Set(fileToUnit.values())].map(unit => [unit.id, unit])) },
+    }) } },
+    walkerConfig: { rootDir: root }, sourceCache, log: { indexing() {}, warn() {}, error() {} },
+  } as unknown as PipelineContext;
+  const input: ProviderInput = legacyProviderInput(context, files);
+  const facts = await enrichFiles(input, legacyStructuralReader(context, branch),
+    files.map(file => legacyWorkspaceFile(context, file)), coordinator);
+  if (facts.length > 0) legacyFactStore(context).apply({ enrichments: facts });
 }

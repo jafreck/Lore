@@ -1,5 +1,5 @@
 import type { DocumentSymbol } from '../../lsp/client.js';
-import type { IncomingSupplementSymbol } from './lsp-supplementation.js';
+import type { IncomingSupplementSymbol } from '../providers/lsp-planning.js';
 
 export interface PreprocessorMacro {
   name: string;
