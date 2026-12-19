@@ -86,7 +86,7 @@ interface SymbolImportPending {
 type CallEdge = Extract<EdgeFact, { kind: 'call' }>;
 type DispatchEdge = Extract<EdgeFact, { kind: 'dispatch' }>;
 interface PendingCall { edge: CallEdge; done: boolean }
-interface PendingDispatch { edge: DispatchEdge; done: boolean; interfaceId?: number; concreteId?: number }
+interface PendingDispatch { edge: DispatchEdge; interfaceId?: number; concreteId?: number }
 type SymbolResolver = (key: SymbolKey) => number | undefined;
 
 const MULTILINE_KINDS = new Set(['class', 'constructor', 'enum', 'function', 'interface', 'method', 'struct']);
@@ -148,6 +148,8 @@ export class SqliteFactStore implements FactStore {
   private readonly pendingCalls = new Map<string, Set<PendingCall>>();
   private readonly pendingDispatch = new Map<string, Set<PendingDispatch>>();
   private readonly pendingDispatchBySymbolId = new Map<number, Set<PendingDispatch>>();
+  private applying = 0;
+  private flushing = false;
 
   constructor(
     private readonly db: Database.Database,
@@ -239,9 +241,22 @@ export class SqliteFactStore implements FactStore {
   }
 
   apply(batch: FactBatch): void {
+    this.applyWithFallback(batch, batch.files?.length === 1 ? batch.files[0]!.file : undefined);
+  }
+
+  applyWithFallback(batch: FactBatch, fallbackFile?: FileKey): void {
+    this.applying++;
+    try {
+      this.applyBatch(batch, fallbackFile);
+    } finally {
+      this.applying--;
+      if (this.applying === 0) this.flushChanged();
+    }
+  }
+
+  private applyBatch(batch: FactBatch, fallbackFile?: FileKey): void {
     this.validateBatchBranches(batch);
     for (const file of batch.files ?? []) this.writeSource(file);
-    const fallbackFile = batch.files?.length === 1 ? batch.files[0]!.file : undefined;
     const declarations = new Map<string, SymbolDeclaration>();
     for (const symbol of batch.symbols ?? []) declarations.set(symbolToken(declarationKey(symbol, fallbackFile)), symbol);
     const visiting = new Set<string>();
@@ -261,12 +276,12 @@ export class SqliteFactStore implements FactStore {
       if (declarations.has(symbolToken(declarationKey(symbol, fallbackFile)))) write(symbol);
     }
 
-    const dispatch: Array<{ edge: DispatchEdge; mapping: VirtualDispatchMapping }> = [];
+    const dispatch: VirtualDispatchMapping[] = [];
     for (const edge of batch.edges ?? []) {
       if (edge.kind === 'dispatch') {
-        const mapping = this.dispatchMapping(edge);
-        if (mapping) dispatch.push({ edge, mapping });
-        else this.queueDispatch(edge);
+        const work = this.queueDispatch(edge);
+        const mapping = this.dispatchMapping(edge, key => key === edge.interfaceMethod ? work.interfaceId : work.concreteId);
+        if (mapping) dispatch.push(mapping);
       } else if (edge.kind === 'call') {
         this.writeCall(edge);
       } else if (edge.kind === 'type') {
@@ -275,12 +290,9 @@ export class SqliteFactStore implements FactStore {
         this.writeRelationship(edge);
       }
     }
-    for (const entry of dispatch) {
-      if (this.virtualDispatch([entry.mapping]) === 0) this.queueDispatch(entry.edge);
-    }
+    if (dispatch.length > 0) this.virtualDispatch(dispatch);
     for (const fact of batch.imports ?? []) this.writeImport(fact);
     for (const fact of batch.enrichments ?? []) this.enrich(fact);
-    this.flushChanged();
   }
 
   removeFile(file: FileKey): void {
@@ -425,7 +437,7 @@ export class SqliteFactStore implements FactStore {
     const existing = this.findFile.get(fact.path, fact.branch, this.layer, this.generation) as { id: number } | undefined;
     if (existing) this.collectStale(existing.id);
     const id = this.writer.replaceFile(fact);
-    this.flushChanged();
+    this.flushIfStandalone();
     return id;
   }
 
@@ -436,7 +448,7 @@ export class SqliteFactStore implements FactStore {
     const key = row ? this.localKey(row) : undefined;
     if (key) {
       this.markSymbolChanged(key);
-      this.flushChanged();
+      this.flushIfStandalone();
     }
     return id;
   }
@@ -446,7 +458,7 @@ export class SqliteFactStore implements FactStore {
     const id = this.writer.call(fileId, fact);
     if (fact.targetId !== undefined && fact.targetId !== null) {
       this.notifyDispatchTarget(fact.targetId);
-      this.flushChanged();
+      this.flushIfStandalone();
     }
     return id;
   }
@@ -634,11 +646,6 @@ export class SqliteFactStore implements FactStore {
       works.add(work);
       this.pendingDispatchBySymbolId.set(id, works);
     }
-  }
-
-  private forgetPendingDispatch(work: PendingDispatch): void {
-    this.cacheDispatchSymbol(work, 'interfaceId', undefined);
-    this.cacheDispatchSymbol(work, 'concreteId', undefined);
   }
 
   private markSymbolChanged(key: SymbolKey): void {
@@ -914,8 +921,8 @@ export class SqliteFactStore implements FactStore {
     }
   }
 
-  private queueDispatch(edge: DispatchEdge): void {
-    const work: PendingDispatch = { edge, done: false };
+  private queueDispatch(edge: DispatchEdge): PendingDispatch {
+    const work: PendingDispatch = { edge };
     this.cacheDispatchSymbol(work, 'interfaceId', this.symbolId(edge.interfaceMethod));
     this.cacheDispatchSymbol(work, 'concreteId', this.symbolId(edge.concreteMethod));
     if (edge.interfaceMethod.kind === 'local' && work.interfaceId === undefined) this.unresolvedLocalTokens.add(symbolToken(edge.interfaceMethod));
@@ -927,11 +934,14 @@ export class SqliteFactStore implements FactStore {
       queue.add(work);
       this.pendingDispatch.set(token, queue);
     }
+    return work;
   }
 
   private flushPending(changed: readonly string[]): void {
     const resolutions = new Map<string, number | undefined>();
     const changedSet = new Set(changed);
+    const seenDispatch = new Set<PendingDispatch>();
+    const mappings: VirtualDispatchMapping[] = [];
     const resolve: SymbolResolver = (key) => {
       const token = symbolToken(key);
       if (!resolutions.has(token)) resolutions.set(token, this.symbolId(key));
@@ -952,7 +962,8 @@ export class SqliteFactStore implements FactStore {
         this.writeCall(work.edge, source);
       }
       for (const work of [...(this.pendingDispatch.get(token) ?? [])]) {
-        if (work.done) continue;
+        if (seenDispatch.has(work)) continue;
+        seenDispatch.add(work);
         const resolveDispatch: SymbolResolver = (key) => {
           const token = symbolToken(key);
           const affected = symbolDependencyTokens(key).some((dependency) => changedSet.has(dependency));
@@ -974,27 +985,31 @@ export class SqliteFactStore implements FactStore {
           return id;
         };
         const mapping = this.dispatchMapping(work.edge, resolveDispatch);
-        if (!mapping || this.virtualDispatch([mapping]) === 0) continue;
-        work.done = true;
-        this.forgetPendingDispatch(work);
+        if (!mapping) continue;
+        mappings.push(mapping);
         if (work.edge.interfaceMethod.kind === 'local') this.unresolvedLocalTokens.delete(symbolToken(work.edge.interfaceMethod));
         if (work.edge.concreteMethod.kind === 'local') this.unresolvedLocalTokens.delete(symbolToken(work.edge.concreteMethod));
-        for (const dependency of new Set([
-          ...symbolDependencyTokens(work.edge.interfaceMethod), ...symbolDependencyTokens(work.edge.concreteMethod),
-        ])) {
-          const queue = this.pendingDispatch.get(dependency);
-          queue?.delete(work);
-          if (queue?.size === 0) this.pendingDispatch.delete(dependency);
-        }
       }
     }
+    if (mappings.length > 0) this.virtualDispatch(mappings);
   }
 
   private flushChanged(): void {
-    if (this.changedSymbolTokens.size === 0) return;
-    const changed = [...this.changedSymbolTokens];
-    this.flushAllPending();
-    this.flushPending(changed);
+    if (this.flushing || this.changedSymbolTokens.size === 0) return;
+    this.flushing = true;
+    try {
+      while (this.changedSymbolTokens.size > 0) {
+        const changed = [...this.changedSymbolTokens];
+        this.flushAllPending();
+        this.flushPending(changed);
+      }
+    } finally {
+      this.flushing = false;
+    }
+  }
+
+  private flushIfStandalone(): void {
+    if (this.applying === 0) this.flushChanged();
   }
 
   /** Resolved global references stay tracked, but only changed keys are revisited. */
