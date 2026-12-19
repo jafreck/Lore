@@ -1,7 +1,7 @@
 /**
  * @module benchmark/indexer
  *
- * Builds a Lore index for a benchmark repo using the IndexBuilder API.
+ * Builds a Lore index for a benchmark repo using the indexing service.
  *
  * Indexing mode controls SCIP/LSP settings:
  *
@@ -15,7 +15,7 @@
  */
 
 import { join, resolve } from 'node:path';
-import { IndexBuilder } from '../../../src/indexer/index.js';
+import { createIndexService } from '../../../src/indexer/service.js';
 import { LazyEmbeddingProvider } from '../../../src/embeddings/embedder.js';
 import { resolveEffectiveScipSettings } from '../../../src/scip/config.js';
 import { resolveEffectiveLspSettings } from '../../../src/lsp/config.js';
@@ -65,7 +65,7 @@ export async function indexRepo(
   const start = performance.now();
 
   try {
-    const builder = new IndexBuilder(dbPath, walkerConfig, embedder, {
+    const builder = createIndexService(dbPath, walkerConfig, embedder, {
       history: { depth: historyDepth },
       scip,
       lsp,

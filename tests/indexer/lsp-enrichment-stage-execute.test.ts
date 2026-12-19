@@ -6,7 +6,7 @@
  */
 import { vi, describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { testPipelineContext } from '../helpers/pipeline-context.js';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { openDb, type Database } from '../../src/db/schema.js';
@@ -23,6 +23,8 @@ const mockEnrich = vi.fn<
 const mockStart = vi.fn<(languages: Iterable<string>) => Promise<void>>().mockResolvedValue(undefined);
 const mockDispose = vi.fn().mockResolvedValue(undefined);
 const mockDisposeUnitServer = vi.fn().mockResolvedValue(undefined);
+let db: Database.Database;
+let tmpDir: string;
 
 vi.mock('../../src/lsp/enrichment.js', () => ({
   LspEnrichmentCoordinator: vi.fn().mockImplementation(function (this: any) {
@@ -42,7 +44,7 @@ import { LspEnrichmentCoordinator } from '../../src/lsp/enrichment.js';
 
 function makeContext(overrides: Record<string, unknown> = {}): any {
   return testPipelineContext({
-    db: null as any,
+    db,
     branch: 'main',
     lsp: {
       enabled: true,
@@ -52,7 +54,7 @@ function makeContext(overrides: Record<string, unknown> = {}): any {
       supplementation: { maxFiles: 500, fileConcurrency: 4, strict: false },
     },
     files: [],
-    walkerConfig: { rootDir: '/tmp' },
+    walkerConfig: { rootDir: tmpDir },
     sourceCache: new Map<string, string>(),
     layer: 'overlay' as const,
     generation: 1,
@@ -100,11 +102,8 @@ function insertCallRef(
 // ── Tests ───────────────────────────────────────────────────────────────────────
 
 describe('LspEnrichmentStage.execute', () => {
-  let db: Database.Database;
-  let tmpDir: string;
-
   beforeEach(() => {
-    tmpDir = mkdtempSync(join(tmpdir(), 'lore-stage-exec-'));
+    tmpDir = realpathSync(mkdtempSync(join(tmpdir(), 'lore-stage-exec-')));
     db = openDb(':memory:');
     db.prepare(
       "INSERT INTO baseline_generations (branch, generation) VALUES ('main', 1)",
@@ -130,8 +129,8 @@ describe('LspEnrichmentStage.execute', () => {
         db,
         layer: 'baseline',
         files: [
-          { path: '/tmp/a.ts', language: 'typescript' },
-          { path: '/tmp/b.ts', language: 'typescript' },
+          { path: join(tmpDir, 'a.ts'), language: 'typescript' },
+          { path: join(tmpDir, 'b.ts'), language: 'typescript' },
         ],
         sourceCache,
         scipSourcedLanguages: new Set(['typescript']),
@@ -150,7 +149,7 @@ describe('LspEnrichmentStage.execute', () => {
         db,
         layer: 'baseline',
         files: [
-          { path: '/tmp/a.ts', language: 'typescript' },
+          { path: join(tmpDir, 'a.ts'), language: 'typescript' },
         ],
         sourceCache,
         scipCoveredLanguages: new Set(['typescript']),

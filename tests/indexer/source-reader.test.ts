@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { fileKey, repoPath } from '../../src/services/keys.js';
 import { createSourceReader } from '../../src/indexer/source-reader.js';
+import { ByteBudgetLRU } from '../../src/indexer/byte-budget-lru.js';
 
 let dir: string;
 
@@ -16,7 +17,7 @@ describe('run-bound SourceReader', () => {
     const alias = join(dir, 'alias');
     symlinkSync(root, alias, 'dir');
     const path = join(root, 'a.ts');
-    const legacy = new Map<string, string>();
+    const legacy = new ByteBudgetLRU();
     writeFileSync(path, '€');
     const reader = createSourceReader(alias, { branch: 'main', cache: legacy });
     const key = fileKey('main', repoPath(alias, path));
@@ -43,6 +44,20 @@ describe('run-bound SourceReader', () => {
     reader.set(a, 'oversized');
     expect(reader.currentBytesUsed).toBe(9);
     expect(reader.get(a)?.source).toBe('oversized');
+  });
+
+  it('shares a single bounded cache and releases both snapshots and stage sources on clear', () => {
+    const key = fileKey('main', repoPath(dir, 'a.ts'));
+    const cache = new ByteBudgetLRU(4);
+    const reader = createSourceReader(dir, { branch: 'main', cache });
+    reader.set(key, 'seed');
+    expect(cache.get(join(dir, 'a.ts'))).toBe('seed');
+    cache.set(join(dir, 'a.ts'), 'new');
+    expect(reader.get(key)?.source).toBe('new');
+    reader.clear();
+    expect(cache.size).toBe(0);
+    expect(reader.currentBytesUsed).toBe(0);
+    expect(reader.get(key)).toBeUndefined();
   });
 
   it('does not read symlinks escaping the workspace', () => {

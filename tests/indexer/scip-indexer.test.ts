@@ -5,14 +5,14 @@ import * as path from 'node:path';
 import * as os from 'node:os';
 import { LORE_META_SCIP_C_CPP_REPRODUCIBILITY } from '../../src/db/meta.js';
 import { createLoreScipTsconfig } from '../../src/indexer/stages/scip-helpers/process.js';
+import { ScipIndexerStage } from '../../src/indexer/stages/scip-indexer.js';
 import {
-  ScipIndexerStage,
   buildInternalPrefixes,
   isExternalSymbol,
   buildSymbolDefinitionMap,
   buildContainmentIndex,
   findContainingSymbol,
-} from '../../src/indexer/stages/scip-indexer.js';
+} from '../../src/indexer/stages/scip-helpers/references.js';
 import type { PipelineContext } from '../../src/indexer/pipeline.js';
 import { buildScipIndexBuffer, SymbolRole } from '../helpers/scipFixture.js';
 import { PositionEncoding } from '../../src/scip/scip_pb.js';
@@ -70,7 +70,7 @@ async function runScipBuild(
 // ── Setup / Teardown ────────────────────────────────────────────────────────
 
 beforeEach(() => {
-  tmpDir = makeTempDir('scip-test-');
+  tmpDir = fs.realpathSync(makeTempDir('scip-test-'));
   loadScipIndexesMock.mockReset();
   loadScipIndexesMock.mockResolvedValue([]);
 });

@@ -2,12 +2,9 @@
 import type { LspProvider } from '../../services/contracts.js';
 import type { PipelineContext, PipelineStage } from '../pipeline.js';
 import { DefaultLspProvider, type LspProviderInput } from '../providers/lsp.js';
-import { IndexWriter } from '../fact-writer.js';
 import {
-  applyLegacyProviderBatch, legacyFactStore, legacyProviderInput, legacyStructuralReader,
+  applyLegacyProviderBatch, legacyProviderInput, stageStructuralReader,
 } from './lsp-helpers.js';
-
-export { buildSyntheticId, extractPreprocessorMacros, mapLspSymbolKind } from '../providers/lsp.js';
 
 export class LspExtractionStage implements PipelineStage {
   readonly name = 'lsp-extraction';
@@ -35,9 +32,8 @@ export class LspExtractionStage implements PipelineStage {
       }] });
       return;
     }
-    legacyFactStore(context, () => new IndexWriter(context.db, context.run.kind, context.run.generation));
     const input: LspProviderInput = {
-      ...legacyProviderInput(context), reader: context.stagePorts?.lspReader ?? legacyStructuralReader(context),
+      ...legacyProviderInput(context), reader: stageStructuralReader(context),
       coverage: context.run.coverage,
     };
     const adapter = provider ?? new DefaultLspProvider({ settings: context.lsp, log: context.log });

@@ -6,33 +6,27 @@
  */
 
 import { resolve } from 'node:path';
-import type { Database } from '../db/schema.js';
 import type { WalkerConfig } from '../discovery/walker.js';
 import type { EmbeddingProvider } from '../embeddings/embedder.js';
-import type { IndexValidationPolicy, ValidationProfile } from '../validation/config.js';
-import type { IndexHealthReport } from '../validation/index-health.js';
+import type { IndexRunOptions } from '../services/contracts.js';
 import type {
-  IndexBuilderOptions, IndexBuilderRunOptions, ResolvedIndexBuilderConfiguration,
+  IndexBuilderOptions, ResolvedIndexBuilderConfiguration,
 } from './configuration.js';
-import {
-  createIndexService, resolveIndexRunEmbedder, type DefaultIndexService,
-} from './service.js';
+import { createIndexService, type DefaultIndexService } from './service.js';
 
-export type {
-  IndexBuilderOptions, IndexBuilderRunOptions, ResolvedIndexBuilderConfiguration,
-} from './configuration.js';
+export type { ResolvedIndexBuilderConfiguration } from './configuration.js';
 
-/** Legacy indexing entry point. New callers can use the publication-returning service. */
+/** Thin CLI/runtime indexing entry point. The service returns exact publications. */
 export class IndexBuilder {
   private readonly service: DefaultIndexService;
 
   constructor(
     dbPath: string,
     walkerConfig: WalkerConfig,
-    private readonly embedder?: EmbeddingProvider,
-    private readonly options: IndexBuilderOptions = {},
+    embedder?: EmbeddingProvider,
+    options: IndexBuilderOptions = {},
   ) {
-    this.service = createIndexService(dbPath, walkerConfig, embedder, options, (db) => this.resolveRunEmbedder(db));
+    this.service = createIndexService(dbPath, walkerConfig, embedder, options);
   }
 
   /** Resolve repository requests and host grants lazily, caching successful resolution. */
@@ -41,41 +35,22 @@ export class IndexBuilder {
   }
 
   /** Build and publish a baseline. */
-  async build(runOptions?: IndexBuilderRunOptions): Promise<void> {
+  async build(runOptions?: IndexRunOptions): Promise<void> {
     await this.service.build(runOptions);
   }
 
-  /** Incrementally process absolute file paths; legacy relative paths resolve from cwd. */
-  async update(changedFiles: string[], runOptions?: IndexBuilderRunOptions): Promise<void> {
+  /** Incrementally process absolute file paths; relative paths resolve from cwd. */
+  async update(changedFiles: string[], runOptions?: IndexRunOptions): Promise<void> {
     await this.service.update(changedFiles.map((input) => resolve(input)), runOptions);
   }
 
   /** Rebuild and atomically promote a new baseline generation. */
-  async baselineRebuild(runOptions?: IndexBuilderRunOptions): Promise<void> {
+  async baselineRebuild(runOptions?: IndexRunOptions): Promise<void> {
     await this.service.rebuild(runOptions);
   }
 
   /** Hash the scope and return changed paths, including indexed deletions. */
-  async refresh(runOptions?: IndexBuilderRunOptions): Promise<string[]> {
+  async refresh(runOptions?: IndexRunOptions): Promise<string[]> {
     return [...(await this.service.refresh(runOptions)).changedPaths];
-  }
-
-  /** The report produced by the most recent policy-enforced run. */
-  get lastValidationReport(): IndexHealthReport | null {
-    return this.service.lastValidationReport;
-  }
-
-  /** The run started by the latest queued operation, if any. */
-  get lastRunId(): string | null {
-    return this.service.lastRunId;
-  }
-
-  /** Run the public doctor API against this builder's database. */
-  validate(policy: IndexValidationPolicy | ValidationProfile = {}): IndexHealthReport {
-    return this.service.validate(policy);
-  }
-
-  protected resolveRunEmbedder(db: Database.Database): { provider: EmbeddingProvider | null; owned: boolean } {
-    return resolveIndexRunEmbedder(db, this.options, this.embedder);
   }
 }

@@ -58,25 +58,19 @@ import {
 } from './staging-views.js';
 import type { ResponseFileLimits } from '../scip/compdb.js';
 import type { ResolvedScipScope } from '../scip/scope.js';
-import type { IndexPublication, IndexPublicationBase } from '../services/contracts.js';
+import type { IndexPublication, IndexPublicationBase, IndexRequest } from '../services/contracts.js';
 import type { ResolvedIndexBuilderConfiguration } from './configuration.js';
 import type { IndexPlan, IndexStage, ProviderOverrides } from '../services/contracts.js';
 import { getPipelineFactStore } from './fact-store.js';
 import { getPipelineSourceReader } from './source-reader.js';
 import { createWorkspaceService } from '../services/workspace.js';
-
-export type { ResolvedIndexBuilderConfiguration } from './configuration.js';
-
-export type IndexRunMode =
-  | { kind: 'build' }
-  | { kind: 'update'; changedFiles: string[] }
-  | { kind: 'rebuild' };
+import { legacyStageContext } from './stages/lsp-helpers.js';
 
 export interface RunIndexPipelineParams {
   dbPath: string;
   walkerConfig: WalkerConfig;
   branch: string;
-  mode: IndexRunMode;
+  request: IndexRequest;
   configuration: ResolvedIndexBuilderConfiguration;
   scipScope: ResolvedScipScope | undefined;
   history: boolean | { depth?: number; all?: boolean };
@@ -88,8 +82,6 @@ export interface RunIndexPipelineParams {
     provider: EmbeddingProvider | null;
     owned: boolean;
   };
-  onRunStarted?: (runId: string) => void;
-  onValidationReport: (report: IndexHealthReport) => void;
   plan?: IndexPlan;
   providers?: ProviderOverrides;
 }
@@ -103,7 +95,7 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
     dbPath,
     walkerConfig,
     branch,
-    mode,
+    request,
     configuration,
     writerLease,
     resolveRunEmbedder,
@@ -114,7 +106,7 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
   const startTime = performance.now();
   const canonicalRootDir = fs.realpathSync(walkerConfig.rootDir);
 
-  const baselineRun = mode.kind !== 'update';
+  const baselineRun = request.mode !== 'update';
   const layer: 'baseline' | 'overlay' = baselineRun ? 'baseline' : 'overlay';
   const db = openDb(dbPath);
 
@@ -122,6 +114,7 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
   let generation: number | undefined = baselineRun ? undefined : 0;
   let runId: string | undefined;
   let context: PipelineContext | undefined;
+  let pipeline: IndexPipeline | undefined;
   let stagingViewsInstalled = false;
   let committed = false;
   let runDegradation: { degraded: boolean; fallbackDegraded: boolean } | undefined;
@@ -139,9 +132,9 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
       generation = reserveBaselineGeneration(db, branch, writerLease?.generation);
     }
 
-    if (mode.kind === 'rebuild') {
+    if (request.mode === 'rebuild') {
       log.indexing('baseline rebuild started', { generation });
-    } else if (mode.kind === 'build') {
+    } else if (request.mode === 'build') {
       log.indexing('build started', {
         dbPath,
         branch,
@@ -151,7 +144,7 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
     }
 
     runId = beginIndexRun(db, {
-      mode: mode.kind,
+      mode: request.mode,
       rootDir: canonicalRootDir,
       branch,
       layer,
@@ -159,9 +152,6 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
       headSha,
       config: buildRunConfigSnapshot(params),
     });
-    params.onRunStarted?.(runId);
-
-    const pipeline = createIndexPipeline(params.plan);
     context = createPipelineContext({
       db,
       runId,
@@ -173,8 +163,7 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
       log,
       params,
     });
-
-    const pipelineLabel = mode.kind === 'update' ? 'update' : 'build';
+    pipeline = createIndexPipeline(context, params.plan);
 
     if (baselineRun) {
       installStagingEffectiveViews(db, branch, generation!);
@@ -185,7 +174,7 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
     // prevents subprocess and LSP waits from holding a SQLite writer lock.
     if (!baselineRun) db.exec('BEGIN IMMEDIATE');
 
-    await pipeline.run(context, pipelineLabel);
+    await pipeline.run(legacyStageContext(context));
     const degradation = readRunDegradation(db, runId);
     runDegradation = degradation;
     const finalStatus = degradation.degraded ? 'degraded' : 'succeeded';
@@ -240,7 +229,7 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
       }
     }
 
-    logPostCommitSummary(db, mode.kind, dbPath, generation, runEmbedder.provider, context.run.scope.files.length, startTime, log);
+    logPostCommitSummary(db, request.mode, dbPath, generation, runEmbedder.provider, context.run.scope.files.length, startTime, log);
     return publication;
   } catch (error) {
     if (committed && publication) {
@@ -261,7 +250,7 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
       writerGeneration: writerLease?.generation,
       runId,
       stagingViewsInstalled,
-      failedStage: context?.failedStage,
+      failedStage: pipeline?.failedStage,
       runDegradation,
       error,
     });
@@ -362,8 +351,8 @@ function buildRunConfigSnapshot(params: RunIndexPipelineParams): Record<string, 
   };
 }
 
-function createIndexPipeline(plan?: IndexPlan): IndexPipeline {
-  const stages: (PipelineStage | PipelineStage[])[] = [
+function createIndexPipeline(context: PipelineContext, plan?: IndexPlan): IndexPipeline {
+  const builtins: (PipelineStage | PipelineStage[])[] = [
     new ScipIndexerStage(),
     new FileDiscoveryStage(),
     new LspExtractionStage(),
@@ -375,6 +364,9 @@ function createIndexPipeline(plan?: IndexPlan): IndexPipeline {
     new EmbeddingStage(),
     new FtsRefreshStage(),
   ];
+  const stages = builtins.map(entry => Array.isArray(entry)
+    ? entry.map(stage => builtinStage(stage, context))
+    : builtinStage(entry, context));
   if (!plan) return new IndexPipeline(stages);
   const core = new Set(stages.flatMap(stage => Array.isArray(stage) ? stage.map(item => item.name) : [stage.name]));
   const supplied = plan.entries.flatMap(entry => Array.isArray(entry) ? entry : [entry]);
@@ -385,11 +377,6 @@ function createIndexPipeline(plan?: IndexPlan): IndexPipeline {
   }
   const replacements = new Map(supplied.filter(stage => core.has(stage.name)).map(stage => [stage.name, stage]));
   const single = (entry: IndexStage | readonly IndexStage[]): entry is IndexStage => 'name' in entry;
-  const typed = (stage: IndexStage): IndexStage & { stageApi: 'typed' } => ({
-    name: stage.name, reads: stage.reads, writes: stage.writes, stageApi: 'typed',
-    execute: context => stage.execute(context),
-    ...(stage.dispose && { dispose: () => stage.dispose!() }),
-  });
   if (replacements.size === core.size) {
     const groups = new Map<string, number>();
     for (const [index, entry] of plan.entries.entries()) {
@@ -407,15 +394,37 @@ function createIndexPipeline(plan?: IndexPlan): IndexPipeline {
       }
       previous = positions[0]!;
     }
-    return new IndexPipeline({ entries: plan.entries.map(entry => single(entry) ? typed(entry) : entry.map(typed)) });
+    return new IndexPipeline(plan);
   }
   const composed = stages.map(entry => Array.isArray(entry)
-    ? entry.map(stage => replacements.has(stage.name) ? typed(replacements.get(stage.name)!) : stage)
-    : replacements.has(entry.name) ? typed(replacements.get(entry.name)!) : entry);
+    ? entry.map(stage => replacements.get(stage.name) ?? stage)
+    : replacements.get(entry.name) ?? entry);
   const additions = plan.entries.flatMap(entry => Array.isArray(entry)
-    ? [entry.filter(stage => !core.has(stage.name)).map(typed)]
-    : single(entry) && !core.has(entry.name) ? [typed(entry)] : []).filter(entry => !Array.isArray(entry) || entry.length > 0);
+    ? [entry.filter(stage => !core.has(stage.name))]
+    : single(entry) && !core.has(entry.name) ? [entry] : []).filter(entry => !Array.isArray(entry) || entry.length > 0);
   return new IndexPipeline([...composed, ...additions]);
+}
+
+/** Adapt only the known built-ins; custom stages always receive the typed context directly. */
+function builtinStage(stage: PipelineStage, context: PipelineContext): IndexStage {
+  return {
+    name: stage.name, reads: stage.reads, writes: stage.writes,
+    execute: async typed => {
+      const group = new Proxy(context, {
+        get(target, property, receiver) {
+          if (property === 'signal') return typed.control.signal;
+          if (property === 'control') return typed.control;
+          return Reflect.get(target, property, receiver);
+        },
+        set(target, property, value) {
+          if (property === 'signal' || property === 'control') return true;
+          return Reflect.set(target, property, value);
+        },
+      });
+      await stage.execute(group, typed.run.layer === 'baseline' ? 'build' : 'update');
+    },
+    ...(stage.dispose && { dispose: () => stage.dispose!() }),
+  };
 }
 
 function createPipelineContext(input: {
@@ -434,7 +443,7 @@ function createPipelineContext(input: {
     dbPath,
     walkerConfig,
     branch,
-    mode,
+    request,
     configuration,
     scipScope,
     history,
@@ -448,12 +457,12 @@ function createPipelineContext(input: {
   }));
   const run = createIndexRun(branch, baselineRun
     ? { kind: 'baseline', generation }
-    : { kind: 'overlay', changedFiles: mode.kind === 'update' ? mode.changedFiles : [] },
+    : { kind: 'overlay', changedFiles: request.mode === 'update' ? request.paths : [] },
   { files: [], selectedFiles: walkedFiles });
   const context: PipelineContext = {
     db,
     run,
-    runMode: mode.kind,
+    runMode: request.mode,
     runId,
     transaction: work => db.inTransaction ? work() : db.transaction(work)(),
     dbPath,
@@ -513,7 +522,6 @@ function validateCandidateRun(input: {
       candidateFallbackDegraded: degradation.fallbackDegraded,
     }),
   });
-  params.onValidationReport(report);
   if (!report.ok) {
     const validationError = report.errors
       .map((issue) => `${issue.code}: ${issue.message}`)
@@ -529,7 +537,7 @@ function validateCandidateRun(input: {
 
 function logPostCommitSummary(
   db: Database.Database,
-  modeKind: IndexRunMode['kind'],
+  modeKind: IndexRequest['mode'],
   dbPath: string,
   generation: number | undefined,
   embedder: EmbeddingProvider | null,

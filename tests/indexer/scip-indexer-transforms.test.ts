@@ -6,7 +6,7 @@ import {
   buildContainmentIndex,
   findContainingSymbol,
   resolveScipReferenceTarget,
-} from '../../src/indexer/stages/scip-indexer.js';
+} from '../../src/indexer/stages/scip-helpers/references.js';
 import { classifyScipReference } from '../../src/indexer/stages/scip-helpers/symbol-kinds.js';
 import { SymbolRole } from '../../src/scip/scip_pb.js';
 

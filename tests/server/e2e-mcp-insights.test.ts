@@ -1,7 +1,7 @@
 /**
  * End-to-end integration test exercising the complete Lore pipeline:
  *   Real Git repo + multi-directory sources + precomputed SCIP index
- *   → IndexBuilder.build() (SCIP, FileDiscovery, ImportResolution, Git history,
+ *   → IndexService.build() (SCIP, FileDiscovery, ImportResolution, Git history,
  *     SymbolResolution, ReverseDeps, MetricsStage, FtsRefreshStage, Promotion)
  *   → validateIndex()
  *   → LoreHttpServer (Streamable HTTP MCP) invoking ALL 13 MCP tools with
@@ -15,7 +15,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { tmpdir } from 'node:os';
 import {
-  IndexBuilder,
+  createLore,
   LORE_VERSION,
   validateIndex,
 } from '../../src/index.js';
@@ -215,13 +215,11 @@ describe('End-to-end Lore index + all 13 MCP tools over Streamable HTTP', () => 
     await writeFile(join(repoDir, '.lore-scip', 'index.scip'), scipBuf);
 
     // Build real baseline index (no subprocess execution needed for precomputed SCIP)
-    const builder = new IndexBuilder(dbPath, { rootDir: repoDir, branch: 'main' }, undefined, {
-      scip: { enabled: true, indexDir: '.lore-scip' },
-      lsp: false,
-      history: true,
-      embeddings: false,
+    const lore = createLore({
+      dbPath, workspace: { rootDir: repoDir, branch: 'main' },
+      indexing: { scip: { enabled: true, indexDir: '.lore-scip' }, lsp: false, history: true, embeddings: false },
     });
-    await builder.build();
+    await lore.index.build();
 
     // Start Streamable HTTP MCP server
     httpServer = new LoreHttpServer(dbPath);
