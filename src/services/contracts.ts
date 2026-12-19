@@ -35,9 +35,13 @@ import type { CompdbDiscoveryResult } from '../scip/compdb.js';
 import type { ResolvedScipScope, ScipScope } from '../scip/scope.js';
 import type { StoragePosition } from '../source-coordinates.js';
 import type { IndexHealthReport, IndexRunInfo, IndexerRunInfo, ValidateIndexOptions } from '../validation/types.js';
+import type { FileKey, RepoPath } from './path-types.js';
+export type { FileKey, RepoPath } from './path-types.js';
 
 export interface WorkspaceOptions extends WalkerConfig {
+  /** Host scope used by indexing unless explicitly overridden in indexing options. */
   scipScope?: ScipScope;
+  /** Host unit policy used by indexing unless explicitly overridden in indexing options. */
   units?: UnitsSettingsOverrides;
 }
 
@@ -74,6 +78,7 @@ export interface ReadIndexOptions {
   embedder?: EmbeddingProvider;
   searchObserver?: SearchObserver;
   logger?: LoreLogger;
+  /** Explicit live Git checkout; persisted paths and history remain database-owned. */
   checkoutRoot?: string;
 }
 
@@ -152,10 +157,6 @@ export interface WorkspaceFile extends FileEntry {
   absolutePath: string;
   unit?: string;
 }
-
-declare const repoPathBrand: unique symbol;
-export type RepoPath = string & { readonly [repoPathBrand]: true };
-export interface FileKey { branch: string; path: RepoPath }
 
 export type SymbolSelector =
   | { id: number; branch?: string; language?: string; unit?: string }

@@ -19,14 +19,30 @@ const DEFAULT_MAX_SIZE = 256;
 const DEFAULT_TTL_MS = 5 * 60 * 1000; // 5 minutes
 
 let providerCaches = new WeakMap<EmbeddingProvider, Map<string, CacheEntry>>();
+const scopedCaches = new WeakMap<EmbeddingProvider, Map<string, CacheEntry>>();
+const scopedProviders = new WeakSet<EmbeddingProvider>();
 
 function getProviderCache(embedder: EmbeddingProvider): Map<string, CacheEntry> {
-  let cache = providerCaches.get(embedder);
+  const caches = scopedProviders.has(embedder) ? scopedCaches : providerCaches;
+  let cache = caches.get(embedder);
   if (!cache) {
     cache = new Map();
-    providerCaches.set(embedder, cache);
+    caches.set(embedder, cache);
   }
   return cache;
+}
+
+/** Borrow a provider while giving one read handle an isolated query cache. */
+export function scopeQueryEmbeddingProvider(provider: EmbeddingProvider): EmbeddingProvider {
+  const scoped: EmbeddingProvider = {
+    get modelName() { return provider.modelName; },
+    get dims() { return provider.dims; },
+    init: () => provider.init(),
+    embed: texts => provider.embed(texts),
+    dispose: async () => {},
+  };
+  scopedProviders.add(scoped);
+  return scoped;
 }
 
 /**
@@ -74,7 +90,8 @@ export async function embedQuery(
  */
 export function clearQueryEmbeddingCache(embedder?: EmbeddingProvider): void {
   if (embedder) {
-    providerCaches.delete(embedder);
+    if (scopedProviders.has(embedder)) scopedCaches.delete(embedder);
+    else providerCaches.delete(embedder);
   } else {
     providerCaches = new WeakMap();
   }

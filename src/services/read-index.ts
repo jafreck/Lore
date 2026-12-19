@@ -1,6 +1,5 @@
 import { openReadOnly, type Database } from '../db/read-only.js';
-import { getFileById, listFilesByScope } from '../db/queries/files.js';
-import { fileScope } from '../db/queries/helpers.js';
+import { fileMatchesUnit, getFileById, listFilesByScope } from '../db/queries/files.js';
 import { getSymbolById, getSymbolsByName, listSymbols, type SymbolRow } from '../db/queries/symbols.js';
 import { inspectLoreSchema } from '../db/schema-info.js';
 import { getArchitecture } from '../queries/architecture.js';
@@ -16,25 +15,19 @@ import { searchSymbols } from '../queries/search.js';
 import { getSnippet } from '../queries/snippet.js';
 import { getStructure } from '../queries/structure.js';
 import { traceCalls } from '../queries/trace.js';
-import { clearQueryEmbeddingCache } from '../embeddings/query-cache.js';
+import { clearQueryEmbeddingCache, scopeQueryEmbeddingProvider } from '../embeddings/query-cache.js';
 import { resolveIndexedFile, resolveSymbolAnchor, toIndexedPathPrefix } from '../paths.js';
 import { validateIndex } from '../validation/index-health.js';
 import { readFreshness, readRunReport } from '../validation/queries.js';
 import type { BlameArgs } from '../queries/types.js';
 import type { BlameHistoryResult, BlameOwnershipResult, BlameResult } from '../queries/blame.js';
 import type { CatalogService, GitService, ReadIndex, ReadIndexOptions, SymbolSelector } from './contracts.js';
-import { repoPath } from './keys.js';
 
 function scopeMatches(db: Database.Database, symbol: SymbolRow, selector: SymbolSelector): boolean {
   if (selector.branch !== undefined && symbol.file_branch !== selector.branch) return false;
   const file = getFileById(db, symbol.file_id, selector.branch);
   if (!file || (selector.language !== undefined && file.language !== selector.language)) return false;
-  if (selector.unit !== undefined) {
-    const scope = fileScope('f', { unit: selector.unit });
-    const match = db.prepare(`SELECT 1 FROM effective_files f WHERE f.id = ? AND ${scope.clauses.join(' AND ')}`)
-      .get(file.id, ...scope.params);
-    if (!match) return false;
-  }
+  if (selector.unit !== undefined && !fileMatchesUnit(db, file.id, selector.unit)) return false;
   return true;
 }
 
@@ -43,12 +36,7 @@ function catalog(db: Database.Database): CatalogService {
     file(path, scope) {
       const file = resolveIndexedFile(db, path, scope?.branch);
       if (!file || (scope?.language !== undefined && file.language !== scope.language)) return undefined;
-      if (scope?.unit !== undefined) {
-        const filter = fileScope('f', { unit: scope.unit });
-        const match = db.prepare(`SELECT 1 FROM effective_files f WHERE f.id = ? AND ${filter.clauses.join(' AND ')}`)
-          .get(file.id, ...filter.params);
-        if (!match) return undefined;
-      }
+      if (scope?.unit !== undefined && !fileMatchesUnit(db, file.id, scope.unit)) return undefined;
       if (scope?.pathPrefix !== undefined) {
         const prefix = toIndexedPathPrefix(db, scope.pathPrefix, scope.branch);
         if (prefix && !file.path.startsWith(prefix)) return undefined;
@@ -91,16 +79,7 @@ function blameService(db: Database.Database, checkoutRoot?: string): GitService[
   function blame(args: BlameArgs & { mode?: 'blame' }): Promise<BlameResult>;
   function blame(args: BlameArgs): Promise<BlameResult | BlameHistoryResult | BlameOwnershipResult>;
   async function blame(args: BlameArgs): Promise<BlameResult | BlameHistoryResult | BlameOwnershipResult> {
-    if (checkoutRoot) {
-      if (args.path) {
-        const file = resolveIndexedFile(db, args.path, args.branch);
-        repoPath(checkoutRoot, file?.path ?? args.path);
-      } else if (args.symbol) {
-        const symbol = resolveSymbolAnchor(db, { name: args.symbol, branch: args.branch });
-        if (symbol?.file_path) repoPath(checkoutRoot, symbol.file_path);
-      }
-    }
-    const result = await getBlame(db, args);
+    const result = await getBlame(db, args, { checkoutRoot });
     if (args.mode === 'history' && 'mode' in result && result.mode === 'history') return result;
     if (args.mode === 'ownership' && 'mode' in result && result.mode === 'ownership') return result;
     if ((!args.mode || args.mode === 'blame') && !('mode' in result)) return result;
@@ -111,17 +90,18 @@ function blameService(db: Database.Database, checkoutRoot?: string): GitService[
 
 /** Adapt an existing borrowed connection without taking ownership of it. */
 export function adaptReadIndex(db: Database.Database, options: ReadIndexOptions = {}): ReadIndex {
+  const embedder = options.embedder ? scopeQueryEmbeddingProvider(options.embedder) : undefined;
   return {
     catalog: catalog(db),
     graph: {
-      edges: args => queryGraph(db, args, options.embedder),
+      edges: args => queryGraph(db, args, embedder),
       trace: args => traceCalls(db, args),
       dependents: args => getDependents(db, args),
     },
     search: {
-      symbols: (args, observer) => searchSymbols(db, args, options.embedder, observer ?? options.searchObserver),
-      lookup: args => lookup(db, args, options.embedder),
-      clearCache: clearQueryEmbeddingCache,
+      symbols: (args, observer) => searchSymbols(db, args, embedder, observer ?? options.searchObserver),
+      lookup: args => lookup(db, args, embedder),
+      clearCache() { if (embedder) clearQueryEmbeddingCache(embedder); },
     },
     architecture: {
       analyze: args => getArchitecture(db, args),
@@ -140,7 +120,7 @@ export function adaptReadIndex(db: Database.Database, options: ReadIndexOptions 
       validate: opts => validateIndex(db, opts),
       run: id => readRunReport(db, id),
     },
-    git: { history: args => getHistory(db, args, options.embedder), blame: blameService(db, options.checkoutRoot) },
+    git: { history: args => getHistory(db, args, embedder), blame: blameService(db, options.checkoutRoot) },
     close() {},
   };
 }

@@ -25,6 +25,7 @@ it('brands only canonical repository-relative file keys and rejects symlink esca
     mkdirSync(outside);
     writeFileSync(join(root, 'a.ts'), '');
     symlinkSync(outside, join(root, 'escape'));
+    symlinkSync(join(outside, 'missing'), join(root, 'dangling'));
     expect(repoPath(root, 'a.ts')).toBe('a.ts');
     expect(repoPath(root, join(root, 'a.ts'))).toBe('a.ts');
     expect(repoPath(root, 'missing/a.ts')).toBe('missing/a.ts');
@@ -32,6 +33,7 @@ it('brands only canonical repository-relative file keys and rejects symlink esca
     expect(() => repoPath(root, '../outside/a.ts')).toThrow('escapes repository root');
     expect(() => repoPath(root, join(outside, 'a.ts'))).toThrow('escapes repository root');
     expect(() => repoPath(root, 'escape/a.ts')).toThrow('symlink escapes repository root');
+    expect(() => repoPath(root, 'dangling')).toThrow('symlink escapes repository root');
     const path = repoPath(root, 'a.ts');
     expectTypeOf(path).toEqualTypeOf<RepoPath>();
     expect(fileKey('main', path)).toEqual({ branch: 'main', path: 'a.ts' });

@@ -36,6 +36,16 @@ export interface FinishIndexRunOptions {
   error?: string;
 }
 
+export interface IndexRunPublicationRow {
+  id: string;
+  mode: string;
+  branch: string;
+  layer: string;
+  generation: number;
+  status: string;
+  fallback_degraded: number;
+}
+
 export interface RecordIndexerRunOptions {
   runId: string;
   provider: 'scip' | 'lsp' | 'compdb' | 'discovery' | string;
@@ -94,6 +104,13 @@ export function finishIndexRun(
     options.error ?? null,
     runId,
   );
+}
+
+export function readIndexRunPublication(db: Database.Database, runId: string): IndexRunPublicationRow | undefined {
+  return db.prepare(
+    `SELECT id, mode, branch, layer, generation, status, fallback_degraded
+       FROM index_runs WHERE id = ?`,
+  ).get(runId) as IndexRunPublicationRow | undefined;
 }
 
 export function recordIndexerRun(

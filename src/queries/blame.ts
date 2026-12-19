@@ -5,6 +5,8 @@
  */
 
 import type { Database } from '../db/read-only.js';
+import { existsSync, lstatSync, realpathSync } from 'node:fs';
+import { isAbsolute, relative, resolve, sep } from 'node:path';
 import type { BlameArgs } from './types.js';
 import {
   enrichCommitsWithContext,
@@ -28,7 +30,11 @@ import {
   type BlameLine,
   type BlameRiskSignals,
 } from '../git/blame.js';
-import { resolveIndexedFile, resolveSymbolRangeAnchor, toIndexedPathPrefix } from '../paths.js';
+import {
+  getIndexRootDir, resolveEffectiveRootDir, resolveIndexedFile, resolveSymbolRangeAnchor,
+  toIndexedPathPrefix, toRepoRelativePath,
+} from '../paths.js';
+import { repoPath } from '../services/keys.js';
 
 export {
   clearGitRootCache,
@@ -48,6 +54,8 @@ export {
 export type BlameMode = NonNullable<BlameArgs['mode']>;
 
 export type { BlameArgs } from './types.js';
+
+export interface BlameQueryOptions { checkoutRoot?: string }
 
 export interface ResolvedBlameSymbol {
   name: string;
@@ -112,6 +120,39 @@ interface ResolvedFileTarget {
   start_line?: number;
   end_line?: number;
   symbol?: SymbolRangeMatch;
+}
+
+function checkoutPath(
+  db: Database.Database,
+  persistedPath: string,
+  checkoutRoot: string | undefined,
+  branch?: string,
+): string {
+  if (!checkoutRoot) return persistedPath;
+  const checkout = realpathSync(checkoutRoot);
+  const recorded = getIndexRootDir(db, branch);
+  const inferred = recorded ?? resolveEffectiveRootDir(db, branch);
+  const relativePath = toRepoRelativePath(persistedPath, inferred);
+  if (!isAbsolute(relativePath)) {
+    const candidate = resolve(checkout, repoPath(checkout, relativePath));
+    if (recorded || existsSync(candidate)) return candidate;
+  } else {
+    const direct = relative(checkout, persistedPath);
+    if (!isAbsolute(direct) && direct !== '..' && !direct.startsWith(`..${sep}`)) {
+      return resolve(checkout, repoPath(checkout, persistedPath));
+    }
+  }
+
+  const components = persistedPath.replace(/\\/gu, '/').split('/').filter(Boolean);
+  for (let index = 0; index < components.length; index++) {
+    const suffix = components.slice(index).join('/');
+    const candidate = resolve(checkout, suffix);
+    try { lstatSync(candidate); } catch { continue; }
+    const contained = resolve(checkout, repoPath(checkout, candidate));
+    if (existsSync(contained)) return contained;
+  }
+  if (recorded) return resolve(checkout, repoPath(checkout, relativePath));
+  throw new Error(`Cannot locate indexed path in checkout ${checkout}: ${persistedPath}`);
 }
 
 // ─── Target & commit context resolution ───────────────────────────────────────
@@ -235,14 +276,14 @@ export function buildCommitContextMap(
 
 // ─── Mode handlers ────────────────────────────────────────────────────────────
 
-async function handleBlameMode(db: Database.Database, args: BlameArgs): Promise<BlameResult> {
+async function handleBlameMode(db: Database.Database, args: BlameArgs, checkoutRoot?: string): Promise<BlameResult> {
   const target = resolveFileTarget(db, args, { requireRange: true });
   const { start_line, end_line } = target;
   if (start_line == null || end_line == null) {
     throw new Error('Failed to resolve blame line range.');
   }
 
-  const { repoRoot, relPath } = await resolveGitPath(target.path);
+  const { repoRoot, relPath } = await resolveGitPath(checkoutPath(db, target.path, checkoutRoot, target.branch));
   const parsed = await runBlamePorcelain(repoRoot, relPath, target.ref, start_line, end_line);
   const commitMap = buildCommitContextMap(
     db,
@@ -268,14 +309,14 @@ async function handleBlameMode(db: Database.Database, args: BlameArgs): Promise<
   };
 }
 
-async function handleHistoryMode(db: Database.Database, args: BlameArgs): Promise<BlameHistoryResult> {
+async function handleHistoryMode(db: Database.Database, args: BlameArgs, checkoutRoot?: string): Promise<BlameHistoryResult> {
   const target = resolveFileTarget(db, args, { requireRange: true });
   const { start_line, end_line } = target;
   if (start_line == null || end_line == null) {
     throw new Error('Failed to resolve history line range.');
   }
 
-  const { repoRoot, relPath } = await resolveGitPath(target.path);
+  const { repoRoot, relPath } = await resolveGitPath(checkoutPath(db, target.path, checkoutRoot, target.branch));
   const history = await runHistoryLog(repoRoot, relPath, target.ref, start_line, end_line);
   const commitMap = buildCommitContextMap(
     db,
@@ -310,6 +351,7 @@ async function handleHistoryMode(db: Database.Database, args: BlameArgs): Promis
 async function handleOwnershipMode(
   db: Database.Database,
   args: BlameArgs,
+  checkoutRoot?: string,
 ): Promise<BlameOwnershipResult> {
   const branch = args.branch?.trim();
   const scopeFromArgs = args.scope;
@@ -368,7 +410,7 @@ async function handleOwnershipMode(
   const commitShas = new Set<string>();
 
   for (const filePath of files) {
-    const { repoRoot, relPath } = await resolveGitPath(filePath);
+    const { repoRoot, relPath } = await resolveGitPath(checkoutPath(db, filePath, checkoutRoot, branch));
     const lines = await runBlamePorcelain(repoRoot, relPath, ref, startLine, endLine);
     for (const line of lines) {
       const key = `${line.author}\u0000${line.author_email}`;
@@ -428,13 +470,14 @@ async function handleOwnershipMode(
 export async function getBlame(
   db: Database.Database,
   args: BlameArgs,
+  options: BlameQueryOptions = {},
 ): Promise<BlameResult | BlameHistoryResult | BlameOwnershipResult> {
   const mode = args.mode ?? 'blame';
   if (mode === 'history') {
-    return handleHistoryMode(db, args);
+    return handleHistoryMode(db, args, options.checkoutRoot);
   }
   if (mode === 'ownership') {
-    return handleOwnershipMode(db, args);
+    return handleOwnershipMode(db, args, options.checkoutRoot);
   }
-  return handleBlameMode(db, args);
+  return handleBlameMode(db, args, options.checkoutRoot);
 }

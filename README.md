@@ -268,6 +268,12 @@ per-call `{ signal?: AbortSignal }` combined with constructor `signal` and
 the third constructor argument; `embeddings: false` suppresses both that
 provider and persisted model reuse.
 
+`createLore()` also accepts `workspace.scipScope` and `workspace.units`.
+When the same fields are supplied under `indexing`, those explicit indexing
+overrides take precedence. Read handles can supply `checkoutRoot` to relocate
+live Git blame into an explicit checkout; persisted paths and history remain
+database-owned.
+
 Additional package entry points and helpers:
 
 - **MCP serving**: `createLoreMcpServer(db, embedder?, options?)` for

@@ -5,7 +5,7 @@
  */
 
 import type Database from 'better-sqlite3';
-import { appendFileScope, clampLimit, escapeLikeWildcards, type FileScope } from './helpers.js';
+import { appendFileScope, clampLimit, escapeLikeWildcards, fileScope, type FileScope } from './helpers.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -101,6 +101,14 @@ export function listFilesByScope(
        FROM effective_files f ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
       ORDER BY f.path, f.branch LIMIT ? OFFSET ?`,
   ).all(...params, clampLimit(options.limit), options.offset ?? 0) as FileRow[];
+}
+
+/** True when an effective file belongs to a logical project unit. */
+export function fileMatchesUnit(db: Database.Database, fileId: number, unit: string): boolean {
+  const scope = fileScope('f', { unit });
+  return Boolean(db.prepare(
+    `SELECT 1 FROM effective_files f WHERE f.id = ? AND ${scope.clauses.join(' AND ')}`,
+  ).get(fileId, ...scope.params));
 }
 
 /** Return up to `limit` indexed file paths, optionally scoped to `branch`. */

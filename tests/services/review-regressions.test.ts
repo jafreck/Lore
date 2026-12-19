@@ -1,0 +1,92 @@
+import { execFileSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { expect, expectTypeOf, it, vi } from 'vitest';
+import { createLore } from '../../src/index.js';
+import type { Freshness, RunReport } from '../../src/queries/index.js';
+import { openDb } from '../../src/db/schema.js';
+import { clearQueryEmbeddingCache } from '../../src/embeddings/query-cache.js';
+import type { EmbeddingProvider } from '../../src/embeddings/embedder.js';
+import { adaptReadIndex } from '../../src/services/read-index.js';
+
+it('exports health result types from the query entry point', () => {
+  expectTypeOf<Freshness>().toHaveProperty('scope');
+  expectTypeOf<RunReport>().toHaveProperty('providers');
+});
+
+it('forwards workspace scope and units, and rejects cancelled snapshots', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'lore-service-scope-'));
+  try {
+    writeFileSync(join(root, 'a.ts'), 'export const a = 1;\n');
+    writeFileSync(join(root, 'b.py'), 'b = 1\n');
+    const lore = createLore({
+      dbPath: join(root, 'index.db'),
+      workspace: {
+        rootDir: root, branch: 'main', scipScope: { languages: ['python'] },
+        units: { tiers: { python: 'best-effort' } },
+      },
+      indexing: { scip: false, lsp: false, validation: false },
+    });
+    const configuration = await lore.index.resolveConfiguration();
+    expect(configuration.scipScope?.languages).toEqual(['python']);
+    expect(configuration.units?.tiers?.python).toBe('best-effort');
+    const controller = new AbortController();
+    controller.abort(new Error('stop'));
+    await expect(lore.workspace.snapshot({ signal: controller.signal })).rejects.toThrow('stop');
+    await lore.index.build();
+    const read = lore.openRead();
+    try {
+      expect(read.catalog.files({ branch: 'main' }).map(file => file.language)).toEqual(['python']);
+    } finally { read.close(); }
+    await lore.close();
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+it('relocates live blame to an explicit checkout without changing persisted result paths', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'lore-service-checkout-'));
+  const db = openDb(':memory:');
+  try {
+    mkdirSync(join(root, 'src'));
+    writeFileSync(join(root, 'src', 'example.ts'), 'export const example = 1;\n');
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    execFileSync('git', ['add', '.'], { cwd: root });
+    execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'initial'], { cwd: root });
+    const oldRoot = '/old/checkout';
+    const persisted = `${oldRoot}/src/example.ts`;
+    db.prepare("INSERT INTO baseline_generations (branch, generation) VALUES ('main', 1)").run();
+    db.prepare("INSERT INTO index_runs (id, mode, root_dir, branch, layer, generation, status) VALUES ('old', 'build', ?, 'main', 'baseline', 1, 'succeeded')")
+      .run(oldRoot);
+    db.prepare("INSERT INTO files (path, branch, language, source, layer, generation) VALUES (?, 'main', 'typescript', 'export const example = 1;', 'baseline', 1)")
+      .run(persisted);
+    const read = adaptReadIndex(db, { checkoutRoot: root });
+    const result = await read.git.blame({ path: 'src/example.ts', line: 1, branch: 'main' });
+    expect(result.path).toBe(persisted);
+    expect(result.lines[0]?.text).toBe('export const example = 1;');
+  } finally {
+    db.close();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+it('isolates search caches per handle while preserving the legacy global reset', async () => {
+  const db = openDb(':memory:');
+  try {
+    const embed = vi.fn(async () => [[1, 0]]);
+    const provider: EmbeddingProvider = {
+      modelName: 'same', dims: 2, embed, init: async () => {}, dispose: async () => {},
+    };
+    const a = adaptReadIndex(db, { embedder: provider });
+    const b = adaptReadIndex(db, { embedder: provider });
+    await a.search.symbols({ query: 'same', mode: 'semantic' });
+    await b.search.symbols({ query: 'same', mode: 'semantic' });
+    expect(embed).toHaveBeenCalledTimes(2);
+    clearQueryEmbeddingCache();
+    await b.search.symbols({ query: 'same', mode: 'semantic' });
+    expect(embed).toHaveBeenCalledTimes(2);
+    a.search.clearCache();
+    await a.search.symbols({ query: 'same', mode: 'semantic' });
+    await b.search.symbols({ query: 'same', mode: 'semantic' });
+    expect(embed).toHaveBeenCalledTimes(3);
+  } finally { db.close(); }
+});
