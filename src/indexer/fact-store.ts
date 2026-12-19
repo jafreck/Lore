@@ -84,6 +84,12 @@ interface SymbolImportPending {
   boundId?: number;
 }
 
+type CallEdge = Extract<EdgeFact, { kind: 'call' }>;
+type DispatchEdge = Extract<EdgeFact, { kind: 'dispatch' }>;
+interface PendingCall { edge: CallEdge; done: boolean }
+interface PendingDispatch { edge: DispatchEdge; done: boolean; interfaceId?: number; concreteId?: number }
+type SymbolResolver = (key: SymbolKey) => number | undefined;
+
 const MULTILINE_KINDS = new Set(['class', 'constructor', 'enum', 'function', 'interface', 'method', 'struct']);
 
 /** Prepared SQLite ownership for logical facts and the legacy numeric writer. */
@@ -135,13 +141,14 @@ export class SqliteFactStore implements FactStore {
   private readonly declarationIds = new Map<string, Set<number>>();
   private readonly declarationKeysById = new Map<number, Map<string, SymbolKey>>();
   private readonly changedSymbolTokens = new Set<string>();
+  private readonly unresolvedLocalTokens = new Set<string>();
   private readonly edgeKeys = new Map<string, number>();
   private readonly pendingTargets = new Map<string, TargetPending[]>();
   private readonly pendingImports = new Map<string, Array<{ id: number; method: string }>>();
   private readonly pendingSymbolImports = new Map<string, SymbolImportPending[]>();
   private readonly pendingParents = new Map<string, ParentPending[]>();
-  private readonly pendingCalls: Array<Extract<EdgeFact, { kind: 'call' }>> = [];
-  private readonly pendingDispatch: Array<Extract<EdgeFact, { kind: 'dispatch' }>> = [];
+  private readonly pendingCalls = new Map<string, Set<PendingCall>>();
+  private readonly pendingDispatch = new Map<string, Set<PendingDispatch>>();
 
   constructor(
     private readonly db: Database.Database,
@@ -271,7 +278,7 @@ export class SqliteFactStore implements FactStore {
       if (edge.kind === 'dispatch') {
         const mapping = this.dispatchMapping(edge);
         if (mapping) dispatch.push(mapping);
-        else this.pendingDispatch.push(edge);
+        else this.queueDispatch(edge);
       } else if (edge.kind === 'call') {
         this.writeCall(edge);
       } else if (edge.kind === 'type') {
@@ -283,8 +290,7 @@ export class SqliteFactStore implements FactStore {
     if (dispatch.length > 0) this.virtualDispatch(dispatch);
     for (const fact of batch.imports ?? []) this.writeImport(fact);
     for (const fact of batch.enrichments ?? []) this.enrich(fact);
-    if (this.changedSymbolTokens.size > 0 || batch.edges?.length) this.flushPending();
-    this.flushAllPending();
+    this.flushChanged();
   }
 
   removeFile(file: FileKey): void {
@@ -294,12 +300,13 @@ export class SqliteFactStore implements FactStore {
     if (this.layer === 'overlay' && effective && effective.id !== existing?.id) this.collectStale(effective.id);
     if (existing) this.deleteFileId(existing.id);
     if (this.layer === 'overlay') this.markFileDirty.run(absolutePath, file.branch, this.generation);
-    this.flushAllPending();
+    this.flushChanged();
   }
 
   reconcileTargets(): EffectiveTargetReconciliation {
     const result = reconcileEffectiveTargets(this.db, this.options.branch);
-    this.flushAllPending();
+    for (const token of this.unresolvedLocalTokens) this.changedSymbolTokens.add(token);
+    this.flushChanged();
     return result;
   }
 
@@ -445,7 +452,14 @@ export class SqliteFactStore implements FactStore {
 
   numericSymbol(fileId: number, fact: SymbolFact): number {
     this.assertOwnFileId(fileId);
-    return this.writer.symbol(fileId, fact);
+    const id = this.writer.symbol(fileId, fact);
+    const row = this.findSymbol.get(id) as StoredSymbol | undefined;
+    const key = row ? this.localKey(row) : undefined;
+    if (key) {
+      this.markSymbolChanged(key);
+      this.flushChanged();
+    }
+    return id;
   }
 
   numericCall(fileId: number, fact: CallFact): number {
@@ -704,6 +718,7 @@ export class SqliteFactStore implements FactStore {
       const pending = this.pendingParents.get(token) ?? [];
       pending.push({ id, key: parent, ...(parentId !== undefined && { boundId: parentId }) });
       this.pendingParents.set(token, pending);
+      if (parent.kind === 'local' && parentId === undefined) this.unresolvedLocalTokens.add(token);
     }
     this.rememberDeclaration(key, id, declaration.key);
     this.registerSymbol(key, id);
@@ -737,12 +752,12 @@ export class SqliteFactStore implements FactStore {
     }
   }
 
-  private writeCall(edge: Extract<EdgeFact, { kind: 'call' }>): void {
+  private writeCall(edge: CallEdge, sourceId?: number): void {
     const fileId = this.requiredFile(edge.file);
     this.assertSymbolBranch(edge.source);
-    const source = this.symbolId(edge.source);
+    const source = sourceId ?? this.symbolId(edge.source);
     if (source === undefined) {
-      this.pendingCalls.push(edge);
+      this.queueCall(edge);
       return;
     }
     const target = this.target(edge.target, edge.data, edge.file.branch);
@@ -777,11 +792,11 @@ export class SqliteFactStore implements FactStore {
       method: edge.data.method ?? 'unresolved', key: target.key, ...(target.id !== undefined && { boundId: target.id }) });
   }
 
-  private dispatchMapping(edge: Extract<EdgeFact, { kind: 'dispatch' }>): VirtualDispatchMapping | undefined {
+  private dispatchMapping(edge: DispatchEdge, resolve: SymbolResolver = (key) => this.symbolId(key)): VirtualDispatchMapping | undefined {
     this.assertSymbolBranch(edge.interfaceMethod);
     this.assertSymbolBranch(edge.concreteMethod);
-    const interfaceMethodId = this.symbolId(edge.interfaceMethod);
-    const concreteMethodId = this.symbolId(edge.concreteMethod);
+    const interfaceMethodId = resolve(edge.interfaceMethod);
+    const concreteMethodId = resolve(edge.concreteMethod);
     if (interfaceMethodId === undefined || concreteMethodId === undefined) return undefined;
     return { ...edge.data, interfaceMethodId, concreteMethodId };
   }
@@ -847,6 +862,7 @@ export class SqliteFactStore implements FactStore {
     const rows = this.pendingTargets.get(token) ?? [];
     rows.push(pending);
     this.pendingTargets.set(token, rows);
+    if (key.kind === 'local' && pending.boundId === undefined) this.unresolvedLocalTokens.add(token);
   }
 
   private flushImports(file: FileKey, id: number): void {
@@ -857,20 +873,93 @@ export class SqliteFactStore implements FactStore {
     this.pendingImports.delete(token);
   }
 
-  private flushPending(): void {
-    for (let index = 0; index < this.pendingCalls.length;) {
-      const edge = this.pendingCalls[index]!;
-      if (this.symbolId(edge.source) === undefined) { index++; continue; }
-      this.pendingCalls.splice(index, 1);
-      this.writeCall(edge);
+  private queueCall(edge: CallEdge): void {
+    const work = { edge, done: false };
+    if (edge.source.kind === 'local') this.unresolvedLocalTokens.add(symbolToken(edge.source));
+    for (const token of symbolDependencyTokens(edge.source)) {
+      const queue = this.pendingCalls.get(token) ?? new Set<PendingCall>();
+      queue.add(work);
+      this.pendingCalls.set(token, queue);
     }
-    for (let index = 0; index < this.pendingDispatch.length;) {
-      const edge = this.pendingDispatch[index]!;
-      const mapping = this.dispatchMapping(edge);
-      if (!mapping) { index++; continue; }
-      this.pendingDispatch.splice(index, 1);
-      this.virtualDispatch([mapping]);
+  }
+
+  private queueDispatch(edge: DispatchEdge): void {
+    const work: PendingDispatch = {
+      edge, done: false, interfaceId: this.symbolId(edge.interfaceMethod), concreteId: this.symbolId(edge.concreteMethod),
+    };
+    if (edge.interfaceMethod.kind === 'local' && work.interfaceId === undefined) this.unresolvedLocalTokens.add(symbolToken(edge.interfaceMethod));
+    if (edge.concreteMethod.kind === 'local' && work.concreteId === undefined) this.unresolvedLocalTokens.add(symbolToken(edge.concreteMethod));
+    for (const token of new Set([
+      ...symbolDependencyTokens(edge.interfaceMethod), ...symbolDependencyTokens(edge.concreteMethod),
+    ])) {
+      const queue = this.pendingDispatch.get(token) ?? new Set<PendingDispatch>();
+      queue.add(work);
+      this.pendingDispatch.set(token, queue);
     }
+  }
+
+  private flushPending(changed: readonly string[]): void {
+    const resolutions = new Map<string, number | undefined>();
+    const changedSet = new Set(changed);
+    const resolve: SymbolResolver = (key) => {
+      const token = symbolToken(key);
+      if (!resolutions.has(token)) resolutions.set(token, this.symbolId(key));
+      return resolutions.get(token);
+    };
+    const dispatch: VirtualDispatchMapping[] = [];
+    for (const token of changed) {
+      for (const work of [...(this.pendingCalls.get(token) ?? [])]) {
+        if (work.done) continue;
+        const source = resolve(work.edge.source);
+        if (source === undefined) continue;
+        work.done = true;
+        if (work.edge.source.kind === 'local') this.unresolvedLocalTokens.delete(symbolToken(work.edge.source));
+        for (const dependency of symbolDependencyTokens(work.edge.source)) {
+          const queue = this.pendingCalls.get(dependency);
+          queue?.delete(work);
+          if (queue?.size === 0) this.pendingCalls.delete(dependency);
+        }
+        this.writeCall(work.edge, source);
+      }
+      for (const work of [...(this.pendingDispatch.get(token) ?? [])]) {
+        if (work.done) continue;
+        const resolveDispatch: SymbolResolver = (key) => {
+          const token = symbolToken(key);
+          const affected = symbolDependencyTokens(key).some((dependency) => changedSet.has(dependency));
+          if (token === symbolToken(work.edge.interfaceMethod) && work.interfaceId !== undefined && !affected) return work.interfaceId;
+          if (token === symbolToken(work.edge.concreteMethod) && work.concreteId !== undefined && !affected) return work.concreteId;
+          const id = resolve(key);
+          if (key.kind === 'local') {
+            if (id === undefined) this.unresolvedLocalTokens.add(token);
+            else this.unresolvedLocalTokens.delete(token);
+          }
+          if (token === symbolToken(work.edge.interfaceMethod)) work.interfaceId = id;
+          if (token === symbolToken(work.edge.concreteMethod)) work.concreteId = id;
+          return id;
+        };
+        const mapping = this.dispatchMapping(work.edge, resolveDispatch);
+        if (!mapping) continue;
+        work.done = true;
+        if (work.edge.interfaceMethod.kind === 'local') this.unresolvedLocalTokens.delete(symbolToken(work.edge.interfaceMethod));
+        if (work.edge.concreteMethod.kind === 'local') this.unresolvedLocalTokens.delete(symbolToken(work.edge.concreteMethod));
+        for (const dependency of new Set([
+          ...symbolDependencyTokens(work.edge.interfaceMethod), ...symbolDependencyTokens(work.edge.concreteMethod),
+        ])) {
+          const queue = this.pendingDispatch.get(dependency);
+          queue?.delete(work);
+          if (queue?.size === 0) this.pendingDispatch.delete(dependency);
+        }
+        dispatch.push(mapping);
+      }
+    }
+    if (dispatch.length > 0) this.virtualDispatch(dispatch);
+  }
+
+  private flushChanged(): void {
+    if (this.changedSymbolTokens.size === 0) return;
+    const changed = [...this.changedSymbolTokens];
+    this.flushAllPending();
+    this.flushPending(changed);
   }
 
   /** Resolved global references stay tracked, but only changed keys are revisited. */
@@ -884,6 +973,10 @@ export class SqliteFactStore implements FactStore {
       const key = targets?.[0]?.key ?? parents?.[0]?.key ?? imports?.[0]?.key;
       if (!key) continue;
       const resolved = this.symbolId(key);
+      if (key.kind === 'local') {
+        if (resolved === undefined) this.unresolvedLocalTokens.add(token);
+        else this.unresolvedLocalTokens.delete(token);
+      }
       for (const row of targets ?? []) {
         if (resolved !== undefined) {
           const statement = row.table === 'symbol_refs' ? this.updateCallTarget
@@ -1055,6 +1148,11 @@ function providerToken(key: Extract<SymbolKey, { kind: 'provider' }>): string { 
 function symbolToken(key: SymbolKey): string {
   if (key.kind === 'provider') return key.file ? JSON.stringify(['provider', key.provider, key.id, fileToken(key.file)]) : providerToken(key);
   return JSON.stringify(['local', fileToken(key.file), key.name, key.symbolKind, key.selection.line, key.selection.character, key.parent ? symbolToken(key.parent) : null]);
+}
+function symbolDependencyTokens(key: SymbolKey): string[] {
+  const tokens = [symbolToken(key)];
+  if (key.kind === 'local' && key.parent) tokens.push(...symbolDependencyTokens(key.parent));
+  return tokens;
 }
 function symbolFile(key: SymbolKey): FileKey | undefined { return key.file; }
 function edgeToken(file: FileKey, kind: EdgeKey['kind'], position: { line: number; character: number }): string {
