@@ -23,9 +23,12 @@ export function repoPath(rootDir: string, input: string): RepoPath {
   if (!input.trim()) throw new Error('Repository path must not be empty');
   const root = realpathSync(rootDir);
   const target = resolve(root, input);
-  if (!inside(root, target) && !isAbsolute(input)) throw new Error(`Path escapes repository root: ${input}`);
+  const lexicalInside = inside(root, target);
+  if (!lexicalInside && !isAbsolute(input)) throw new Error(`Path escapes repository root: ${input}`);
   const canonical = canonicalize(target);
-  if (!inside(root, canonical)) throw new Error(`Path symlink escapes repository root: ${input}`);
+  if (!inside(root, canonical)) {
+    throw new Error(lexicalInside ? `Path symlink escapes repository root: ${input}` : `Path escapes repository root: ${input}`);
+  }
   const rel = relative(root, canonical).split(sep).join('/');
   return (rel || '.') as RepoPath;
 }

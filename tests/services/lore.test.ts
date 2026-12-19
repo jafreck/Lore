@@ -32,6 +32,8 @@ it('constructs lazy services and keeps read handles separate from borrowed resou
       expect(read).not.toHaveProperty('db');
       expect(read.health.schema().status).toBe('current');
       expect(read.catalog.files({ branch: 'main' })).toHaveLength(1);
+      expect(read.catalog.file('source.ts', { branch: 'main', language: 'typescript' })).toBeDefined();
+      expect(read.catalog.file('source.ts', { branch: 'main', language: 'python' })).toBeUndefined();
     } finally { read.close(); }
     await lore.close();
     expect(dispose).not.toHaveBeenCalled();

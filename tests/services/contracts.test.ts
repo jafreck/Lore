@@ -30,6 +30,7 @@ it('brands only canonical repository-relative file keys and rejects symlink esca
     expect(repoPath(root, 'missing/a.ts')).toBe('missing/a.ts');
     expect(repoPath(root, '.')).toBe('.');
     expect(() => repoPath(root, '../outside/a.ts')).toThrow('escapes repository root');
+    expect(() => repoPath(root, join(outside, 'a.ts'))).toThrow('escapes repository root');
     expect(() => repoPath(root, 'escape/a.ts')).toThrow('symlink escapes repository root');
     const path = repoPath(root, 'a.ts');
     expectTypeOf(path).toEqualTypeOf<RepoPath>();

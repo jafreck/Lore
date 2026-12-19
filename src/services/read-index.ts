@@ -41,7 +41,21 @@ function scopeMatches(db: Database.Database, symbol: SymbolRow, selector: Symbol
 
 function catalog(db: Database.Database): CatalogService {
   return {
-    file(path, scope) { return resolveIndexedFile(db, path, scope?.branch); },
+    file(path, scope) {
+      const file = resolveIndexedFile(db, path, scope?.branch);
+      if (!file || (scope?.language !== undefined && file.language !== scope.language)) return undefined;
+      if (scope?.unit !== undefined) {
+        const filter = fileScope('f', { unit: scope.unit });
+        const match = db.prepare(`SELECT 1 FROM effective_files f WHERE f.id = ? AND ${filter.clauses.join(' AND ')}`)
+          .get(file.id, ...filter.params);
+        if (!match) return undefined;
+      }
+      if (scope?.pathPrefix !== undefined) {
+        const prefix = toIndexedPathPrefix(db, scope.pathPrefix, scope.branch);
+        if (prefix && !file.path.startsWith(prefix)) return undefined;
+      }
+      return file;
+    },
     files(options = {}) {
       return listFilesByScope(db, {
         ...options, pathPrefix: toIndexedPathPrefix(db, options.pathPrefix, options.branch),
