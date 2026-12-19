@@ -221,10 +221,11 @@ describe('scoped baseline validation', () => {
       scipScope: { units: ['c-family:.', 'c-family:lib'] },
       units: { exclude: ['lib'] },
     });
-    await index.build();
-    expect(index.lastValidationReport!.ok).toBe(true);
-    expect(index.lastValidationReport!.provenance.scipScope?.unitCounts).toEqual({ 'c-family:.': 1 });
-    expect(index.validate('migration-grade').ok).toBe(true);
+    const publication = await index.build();
+    expect(publication.validation!.ok).toBe(true);
+    expect(publication.validation!.provenance.scipScope?.unitCounts).toEqual({ 'c-family:.': 1 });
+    expect(validateIndex(dbPath, { rootDir, branch: 'main', profile: 'migration-grade',
+      scipScope: { units: ['c-family:.', 'c-family:lib'] } }).ok).toBe(true);
   });
 
   it('fails for every uncovered in-scope file even if another file in that language succeeded', async () => {
