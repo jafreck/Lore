@@ -1,13 +1,10 @@
 import type { EmbeddingProvider } from '../embeddings/embedder.js';
-import { IndexBuilder } from '../indexer/index.js';
-import { openReadOnly } from '../db/read-only.js';
-import { readIndexRunPublication } from '../db/index-runs.js';
 import { resolveIndexBranch } from '../indexer/refresh.js';
+import { createIndexService } from '../indexer/service.js';
 import { LoreRuntime } from '../runtime.js';
 import { realpathSync } from 'node:fs';
-import { resolve } from 'node:path';
 import type {
-  IndexPublication, IndexService, IndexServiceOptions, Lore, LoreOptions, ReadIndexOptions,
+  Lore, LoreOptions, ReadIndexOptions,
   RuntimeService, WorkspaceOptions, WorkspaceService,
 } from './contracts.js';
 import { createGitIngestionService } from './git-ingestion.js';
@@ -19,68 +16,6 @@ import { walkFiles } from '../discovery/walker.js';
 import { resolveScipScope } from '../scip/scope.js';
 import { resolveIndexExecutionPolicy } from '../execution-policy.js';
 import type { ResponseFileLimits } from '../scip/compdb.js';
-
-function publication(dbPath: string, runId: string): IndexPublication {
-  const db = openReadOnly(dbPath);
-  try {
-    const row = readIndexRunPublication(db, runId);
-    if (!row || (row.status !== 'succeeded' && row.status !== 'degraded')) {
-      throw new Error(`Index run ${runId} did not publish successfully`);
-    }
-    const common: Pick<IndexPublication, 'runId' | 'branch' | 'status' | 'fallbackDegraded'> = {
-      runId: row.id, branch: row.branch, status: row.status,
-      fallbackDegraded: row.fallback_degraded === 1 };
-    return row.layer === 'overlay'
-      ? { ...common, kind: 'overlay', generation: 0 }
-      : { ...common, kind: 'baseline', generation: row.generation };
-  } finally { db.close(); }
-}
-
-function createIndexAdapter(
-  dbPath: string,
-  workspace: WorkspaceOptions,
-  embedder: EmbeddingProvider | undefined,
-  options: IndexServiceOptions & { execution?: LoreOptions['execution'] },
-): IndexService {
-  const builder = new IndexBuilder(dbPath, workspace, embedder, options);
-  const published = (runId: string | undefined): IndexPublication => {
-    if (!runId) throw new Error('Index operation did not start a run');
-    const result = publication(dbPath, runId);
-    const report = builder.lastValidationReport;
-    return report ? { ...result, validation: report } : result;
-  };
-  return {
-    resolveConfiguration: () => builder.resolveConfiguration(),
-    async build(opts) {
-      let runId: string | undefined;
-      await builder.build({ ...opts, onRunStarted: id => { runId = id; } });
-      return published(runId);
-    },
-    async update(paths, opts) {
-      let runId: string | undefined;
-      const absolute = paths.map(path => {
-        const key = repoPath(workspace.rootDir, path);
-        if (key === '.') throw new Error('Update paths must identify files inside the repository');
-        return resolve(realpathSync(workspace.rootDir), key);
-      });
-      await builder.update(absolute, { ...opts, onRunStarted: id => { runId = id; } });
-      return published(runId);
-    },
-    async rebuild(opts) {
-      let runId: string | undefined;
-      await builder.baselineRebuild({ ...opts, onRunStarted: id => { runId = id; } });
-      return published(runId);
-    },
-    async refresh(opts) {
-      let runId: string | undefined;
-      const changedPaths = await builder.refresh({ ...opts, onRunStarted: id => { runId = id; } });
-      return {
-        changedPaths,
-        publication: runId ? published(runId) : null,
-      };
-    },
-  };
-}
 
 function createWorkspaceAdapter(
   options: WorkspaceOptions,
@@ -145,7 +80,7 @@ function createWorkspaceAdapter(
 /** Construct a lazy Lore composition. No index, watcher, MCP transport, or provider starts here. */
 export function createLore(options: LoreOptions): Lore {
   const { dbPath, workspace, indexing, execution, providers, runtime, logger } = options;
-  const index = createIndexAdapter(dbPath, workspace, providers?.embedding, {
+  const index = createIndexService(dbPath, workspace, providers?.embedding, {
     ...indexing,
     scipScope: indexing?.scipScope ?? workspace.scipScope,
     units: indexing?.units ?? workspace.units,
