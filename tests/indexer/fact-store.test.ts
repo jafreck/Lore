@@ -1,6 +1,6 @@
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { openDb, type Database } from '../../src/db/schema.js';
 import { createFactStore } from '../../src/indexer/fact-store.js';
 import { IndexWriter } from '../../src/indexer/fact-writer.js';
@@ -205,6 +205,68 @@ describe('logical FactStore', () => {
     expect(db.prepare('SELECT parent_symbol_id FROM symbols WHERE name = ?').get('child')).toEqual({ parent_symbol_id: null });
     expect(store.symbolId(provider(a, 'duplicate'))).toBe(first);
     expect(store.symbolId(provider(b, 'duplicate'))).toEqual(expect.any(Number));
+  });
+
+  it('flushes only changed provider keys and resolves each affected key once per batch', () => {
+    const callerFile = key('caller.ts');
+    const targetFile = key('target.ts');
+    const otherFile = key('other.ts');
+    const caller = local(callerFile, 'caller');
+    const child = local(callerFile, 'child', 'method', 1, 0);
+    const global = provider(undefined, 'target');
+    const store = createFactStore(db, 'baseline', 1, { rootDir: dir, branch: 'main' });
+    store.apply({
+      files: [{ file: callerFile, language: 'typescript', source: 'caller' },
+        { file: targetFile, language: 'typescript', source: 'target' }, { file: otherFile, language: 'typescript', source: 'other' }],
+      symbols: [{ key: caller, name: 'caller', kind: 'function', startLine: 0, endLine: 0 },
+        { key: child, name: 'child', kind: 'method', startLine: 1, endLine: 1, parent: global }],
+      edges: Array.from({ length: 1_000 }, (_, line) => ({
+        kind: 'call' as const, file: callerFile, source: caller, target: { kind: 'symbol' as const, key: global },
+        data: { targetName: 'target', line, method: 'scip_definition' },
+      })),
+      imports: [{ file: callerFile, raw: 'target', target: { kind: 'symbol', key: global }, method: 'scip_definition' }],
+    });
+    store.apply({ symbols: [{ key: provider(targetFile, 'target'), name: 'target', kind: 'function', startLine: 0, endLine: 0 }] });
+    const lookup = vi.spyOn(store, 'symbolId');
+    for (let index = 0; index < 10; index++) store.apply({});
+    store.apply({ symbols: [{ key: provider(otherFile, 'unrelated'), name: 'unrelated', kind: 'function', startLine: 0, endLine: 0 }] });
+    expect(lookup).not.toHaveBeenCalled();
+    store.apply({ symbols: [{ key: provider(otherFile, 'target'), name: 'second', kind: 'function', startLine: 1, endLine: 1 }] });
+    expect(lookup.mock.calls.filter(([key]) => key.kind === 'provider' && key.id === 'target')).toHaveLength(1);
+    expect(db.prepare('SELECT COUNT(*) AS count FROM symbol_refs WHERE callee_id IS NULL').get()).toEqual({ count: 1_000 });
+    expect(db.prepare('SELECT parent_symbol_id FROM symbols WHERE name = ?').get('child')).toEqual({ parent_symbol_id: null });
+    expect(db.prepare('SELECT resolved_id FROM file_imports').get()).toEqual({ resolved_id: null });
+    store.removeFile(otherFile);
+    expect(lookup.mock.calls.filter(([key]) => key.kind === 'provider' && key.id === 'target')).toHaveLength(2);
+    expect(db.prepare('SELECT COUNT(*) AS count FROM symbol_refs WHERE callee_id IS NOT NULL').get()).toEqual({ count: 1_000 });
+    expect(db.prepare('SELECT resolved_id FROM file_imports').get()).toEqual({ resolved_id: store.fileId(targetFile) });
+  });
+
+  it('reuses repeated local child declarations while their parent is unresolved', () => {
+    const file = key('a.ts');
+    const parent = local(file, 'Parent', 'class');
+    const child = local(file, 'child', 'method', 1, 2, parent);
+    const explicit = local(file, 'explicit', 'method', 2, 2);
+    const store = createFactStore(db, 'baseline', 1, { rootDir: dir, branch: 'main' });
+    store.apply({ files: [{ file, language: 'typescript', source: 'a' }],
+      symbols: [
+        { key: child, name: 'child', kind: 'method', startLine: 1, endLine: 1 },
+        { key: explicit, name: 'explicit', kind: 'method', startLine: 2, endLine: 2, parent },
+      ],
+    });
+    const childId = store.symbolId(child);
+    expect(childId).toEqual(expect.any(Number));
+    store.apply({ symbols: [
+      { key: child, name: 'child', kind: 'method', startLine: 1, endLine: 3 },
+      { key: explicit, name: 'explicit', kind: 'method', startLine: 2, endLine: 4, parent },
+    ] });
+    expect(store.symbolId(child)).toBe(childId);
+    expect(db.prepare("SELECT COUNT(*) AS count FROM symbols WHERE name IN ('child', 'explicit')").get()).toEqual({ count: 2 });
+    store.apply({ symbols: [{ key: parent, name: 'Parent', kind: 'class', startLine: 0, endLine: 4 }] });
+    const parentId = store.symbolId(parent);
+    expect(db.prepare('SELECT parent_symbol_id FROM symbols WHERE name = ?').get('child')).toEqual({ parent_symbol_id: parentId });
+    expect(db.prepare('SELECT parent_symbol_id FROM symbols WHERE name = ?').get('explicit')).toEqual({ parent_symbol_id: parentId });
+    expect(db.prepare("SELECT COUNT(*) AS count FROM symbols WHERE name IN ('child', 'explicit')").get()).toEqual({ count: 2 });
   });
 
   it('does not bind the first provider candidate when ambiguity is present in one batch', () => {

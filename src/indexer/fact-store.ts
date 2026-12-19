@@ -128,6 +128,11 @@ export class SqliteFactStore implements FactStore {
 
   private readonly providerFiles = new Map<string, Map<string, number>>();
   private readonly providerGlobal = new Map<string, Set<number>>();
+  private readonly providerKeysById = new Map<number, Map<string, SymbolKey>>();
+  /** Run-local identities also cover children whose parent is not yet resolvable. */
+  private readonly declarationIds = new Map<string, Set<number>>();
+  private readonly declarationKeysById = new Map<number, Map<string, SymbolKey>>();
+  private readonly changedSymbolTokens = new Set<string>();
   private readonly edgeKeys = new Map<string, number>();
   private readonly pendingTargets = new Map<string, TargetPending[]>();
   private readonly pendingImports = new Map<string, Array<{ id: number; method: string }>>();
@@ -230,10 +235,10 @@ export class SqliteFactStore implements FactStore {
     for (const file of batch.files ?? []) this.writeSource(file);
     const fallbackFile = batch.files?.length === 1 ? batch.files[0]!.file : undefined;
     const declarations = new Map<string, SymbolDeclaration>();
-    for (const symbol of batch.symbols ?? []) declarations.set(symbolToken(symbol.key), symbol);
+    for (const symbol of batch.symbols ?? []) declarations.set(symbolToken(declarationKey(symbol, fallbackFile)), symbol);
     const visiting = new Set<string>();
     const write = (declaration: SymbolDeclaration): void => {
-      const token = symbolToken(declaration.key);
+      const token = symbolToken(declarationKey(declaration, fallbackFile));
       if (visiting.has(token)) throw new Error(`Cyclic symbol parent: ${token}`);
       visiting.add(token);
       const parent = declaration.parent ?? (declaration.key.kind === 'local' ? declaration.key.parent : undefined);
@@ -245,7 +250,7 @@ export class SqliteFactStore implements FactStore {
       visiting.delete(token);
     };
     for (const symbol of [...declarations.values()]) {
-      if (declarations.has(symbolToken(symbol.key))) write(symbol);
+      if (declarations.has(symbolToken(declarationKey(symbol, fallbackFile)))) write(symbol);
     }
 
     const dispatch: VirtualDispatchMapping[] = [];
@@ -265,7 +270,7 @@ export class SqliteFactStore implements FactStore {
     if (dispatch.length > 0) this.virtualDispatch(dispatch);
     for (const fact of batch.imports ?? []) this.writeImport(fact);
     for (const fact of batch.enrichments ?? []) this.enrich(fact);
-    this.flushPending();
+    if (this.changedSymbolTokens.size > 0 || batch.edges?.length) this.flushPending();
     this.flushAllPending();
   }
 
@@ -276,6 +281,7 @@ export class SqliteFactStore implements FactStore {
     if (this.layer === 'overlay' && effective && effective.id !== existing?.id) this.collectStale(effective.id);
     if (existing) this.deleteFileId(existing.id);
     if (this.layer === 'overlay') this.markFileDirty.run(absolutePath, file.branch, this.generation);
+    this.flushAllPending();
   }
 
   reconcileTargets(): EffectiveTargetReconciliation {
@@ -308,6 +314,16 @@ export class SqliteFactStore implements FactStore {
   }
 
   private findSymbolId(key: SymbolKey, ownOnly: boolean): number | undefined {
+    const remembered = key.kind === 'local' ? this.declarationIds.get(symbolToken(key)) : undefined;
+    if (remembered) {
+      const live = [...remembered].filter((id) => {
+        const row = this.findSymbol.get(id) as StoredSymbol | undefined;
+        return row && this.isCurrentSymbol(row);
+      });
+      if (live.length === 1) return live[0];
+      if (live.length > 1) return undefined;
+      this.declarationIds.delete(symbolToken(key));
+    }
     if (key.kind === 'provider') {
       if (key.file) {
         const id = this.providerFiles.get(providerToken(key))?.get(fileToken(key.file));
@@ -524,15 +540,46 @@ export class SqliteFactStore implements FactStore {
   }
 
   private collectStale(fileId: number): void {
-    if (!this.options.staleSymbolIds && !this.options.staleSymbols) return;
+    if (!this.options.staleSymbolIds && !this.options.staleSymbols
+      && this.pendingTargets.size === 0 && this.pendingParents.size === 0 && this.pendingSymbolImports.size === 0
+      && this.providerKeysById.size === 0) return;
     const rows = this.findSymbolsForFile.all(fileId) as StoredSymbol[];
     for (const row of rows) {
       this.options.staleSymbolIds?.(row.id);
-      if (this.options.staleSymbols) {
-        const key = this.localKey(row);
-        if (key) this.options.staleSymbols({ id: row.id, key });
+      const local = this.localKey(row);
+      if (local) {
+        if (this.options.staleSymbols) this.options.staleSymbols({ id: row.id, key: local });
+        this.markSymbolChanged(local);
       }
+      for (const key of this.declarationKeysById.get(row.id)?.values() ?? []) {
+        this.markSymbolChanged(key);
+        const token = symbolToken(key);
+        const ids = this.declarationIds.get(token);
+        ids?.delete(row.id);
+        if (ids?.size === 0) this.declarationIds.delete(token);
+      }
+      this.declarationKeysById.delete(row.id);
+      for (const key of this.providerKeysById.get(row.id)?.values() ?? []) {
+        this.markSymbolChanged(key);
+        if (key.kind === 'provider') {
+          const token = providerToken(key);
+          const ids = this.providerGlobal.get(token);
+          ids?.delete(row.id);
+          if (ids?.size === 0) this.providerGlobal.delete(token);
+          if (key.file) {
+            const files = this.providerFiles.get(token);
+            if (files?.get(fileToken(key.file)) === row.id) files.delete(fileToken(key.file));
+            if (files?.size === 0) this.providerFiles.delete(token);
+          }
+        }
+      }
+      this.providerKeysById.delete(row.id);
     }
+  }
+
+  private markSymbolChanged(key: SymbolKey): void {
+    this.changedSymbolTokens.add(symbolToken(key));
+    if (key.kind === 'provider') this.changedSymbolTokens.add(providerToken(key));
   }
 
   private localKey(row: StoredSymbol, seen = new Set<number>()): SymbolKey | undefined {
@@ -555,37 +602,58 @@ export class SqliteFactStore implements FactStore {
     return { branch: row.branch, path: (path || '.') as FileKey['path'] };
   }
 
-  private registerSymbol(key: SymbolKey, id: number): void {
+  private registerSymbol(key: SymbolKey, id: number, changed = true): void {
     if (key.kind === 'provider') {
       const token = providerToken(key);
+      let keys = this.providerKeysById.get(id);
+      if (!keys) { keys = new Map(); this.providerKeysById.set(id, keys); }
+      keys.set(symbolToken(key), key);
       if (key.file) {
         let files = this.providerFiles.get(token);
         if (!files) { files = new Map(); this.providerFiles.set(token, files); }
+        if (files.get(fileToken(key.file)) !== id) changed = true;
         files.set(fileToken(key.file), id);
       }
       let ids = this.providerGlobal.get(token);
       if (!ids) { ids = new Set(); this.providerGlobal.set(token, ids); }
+      if (!ids.has(id)) changed = true;
       ids.add(id);
     }
-    this.flushSymbolTargets(key);
-    this.flushSymbolParents(key);
-    this.flushSymbolImports(key);
+    if (changed) this.markSymbolChanged(key);
+  }
+
+  private rememberDeclaration(key: SymbolKey, id: number, original?: SymbolKey): void {
+    if (key.kind !== 'local') return;
+    const keys = this.declarationKeysById.get(id) ?? new Map<string, SymbolKey>();
+    this.declarationKeysById.set(id, keys);
+    for (const candidate of original ? [key, original] : [key]) {
+      const token = symbolToken(candidate);
+      let ids = this.declarationIds.get(token);
+      if (!ids) { ids = new Set(); this.declarationIds.set(token, ids); }
+      ids.add(id);
+      keys.set(token, candidate);
+    }
   }
 
   private writeSymbol(declaration: SymbolDeclaration, fallbackFile?: FileKey): number {
     this.assertSymbolBranch(declaration.key);
     if (declaration.parent) this.assertSymbolBranch(declaration.parent);
     declaration = defaultSelection(declaration);
-    const known = this.ownSymbolId(declaration.key);
-    if (known !== undefined) {
-      this.reconcileSymbolSpan(known, declaration);
-      this.registerSymbol(declaration.key, known);
-      return known;
-    }
     const parent = declaration.parent ?? (declaration.key.kind === 'local' ? declaration.key.parent : undefined);
     const file = symbolFile(declaration.key) ?? (parent && symbolFile(parent)) ?? fallbackFile
       ?? (declaration.definitionPath && this.options.rootDir && this.options.branch
         ? this.definitionFile(declaration.definitionPath, this.options.branch) : undefined);
+    const key = declarationKey(declaration, file);
+    const known = this.ownSymbolId(key);
+    if (known !== undefined) {
+      this.reconcileSymbolSpan(known, declaration);
+      this.rememberDeclaration(key, known, declaration.key);
+      this.registerSymbol(key, known, false);
+      if (declaration.key.kind === 'provider' && !declaration.key.file && key.file) {
+        this.registerSymbol(declaration.key, known, false);
+      }
+      return known;
+    }
     if (!file) throw new Error('Symbol declarations require a file key');
     const fileId = this.ownFileId(file);
     if (fileId === undefined) throw new Error(`Symbol file is not indexed: ${file.path}`);
@@ -601,8 +669,11 @@ export class SqliteFactStore implements FactStore {
       pending.push({ id, key: parent, ...(parentId !== undefined && { boundId: parentId }) });
       this.pendingParents.set(token, pending);
     }
-    this.registerSymbol(declaration.key, id);
-    if (declaration.key.kind === 'provider' && !declaration.key.file) this.registerSymbol({ ...declaration.key, file }, id);
+    this.rememberDeclaration(key, id, declaration.key);
+    this.registerSymbol(key, id);
+    if (declaration.key.kind === 'provider' && !declaration.key.file && key.file) {
+      this.registerSymbol(declaration.key, id, false);
+    }
     return id;
   }
 
@@ -737,65 +808,6 @@ export class SqliteFactStore implements FactStore {
     this.pendingTargets.set(token, rows);
   }
 
-  private flushSymbolTargets(key: SymbolKey): void {
-    const tokens = new Set([symbolToken(key)]);
-    if (key.kind === 'provider') tokens.add(providerToken(key));
-    for (const token of tokens) {
-      const pending = this.pendingTargets.get(token) ?? [];
-      for (const row of pending) {
-        const resolved = this.symbolId(row.key);
-        if (resolved !== undefined) {
-          const statement = row.table === 'symbol_refs' ? this.updateCallTarget
-            : row.table === 'type_refs' ? this.updateTypeTarget : this.updateRelationshipTarget;
-          statement.run(resolved, row.method, row.id, this.layer, this.generation);
-          row.boundId = resolved;
-        } else if (row.boundId !== undefined) {
-          const statement = row.table === 'symbol_refs' ? this.clearCallTarget
-            : row.table === 'type_refs' ? this.clearTypeTarget : this.clearRelationshipTarget;
-          statement.run(row.id, row.boundId, this.layer, this.generation);
-          row.boundId = undefined;
-        }
-      }
-    }
-  }
-
-  private flushSymbolParents(key: SymbolKey): void {
-    const tokens = new Set([symbolToken(key)]);
-    if (key.kind === 'provider') tokens.add(providerToken(key));
-    for (const token of tokens) {
-      for (const pending of this.pendingParents.get(token) ?? []) {
-        const resolved = this.symbolId(pending.key);
-        if (resolved !== undefined) {
-          this.updateSymbolParent.run(resolved, pending.id, this.layer, this.generation);
-          pending.boundId = resolved;
-        } else if (pending.boundId !== undefined) {
-          this.clearSymbolParent.run(pending.id, pending.boundId, this.layer, this.generation);
-          pending.boundId = undefined;
-        }
-      }
-    }
-  }
-
-  private flushSymbolImports(key: SymbolKey): void {
-    const tokens = new Set([symbolToken(key)]);
-    if (key.kind === 'provider') tokens.add(providerToken(key));
-    for (const token of tokens) {
-      for (const pending of this.pendingSymbolImports.get(token) ?? []) {
-        const symbol = this.symbolId(pending.key);
-        const row = symbol === undefined ? undefined : this.findSymbol.get(symbol) as StoredSymbol | undefined;
-        const target = row ? this.fileId(this.keyForRow(row)) : undefined;
-        if (target !== undefined) {
-          this.updateImportTarget.run(target, pending.method, pending.id, this.layer, this.generation);
-          pending.boundId = target;
-        } else if (pending.boundId !== undefined) {
-          this.clearImportTarget.run(pending.id, pending.boundId, this.layer, this.generation);
-          this.resetImportMethod.run(pending.id, this.layer, this.generation);
-          pending.boundId = undefined;
-        }
-      }
-    }
-  }
-
   private flushImports(file: FileKey, id: number): void {
     const token = fileToken(file);
     for (const pending of this.pendingImports.get(token) ?? []) {
@@ -820,15 +832,53 @@ export class SqliteFactStore implements FactStore {
     }
   }
 
+  /** Resolved global references stay tracked, but only changed keys are revisited. */
   private flushAllPending(): void {
-    const keys = new Map<string, SymbolKey>();
-    for (const rows of this.pendingTargets.values()) for (const row of rows) keys.set(symbolToken(row.key), row.key);
-    for (const rows of this.pendingParents.values()) for (const row of rows) keys.set(symbolToken(row.key), row.key);
-    for (const rows of this.pendingSymbolImports.values()) for (const row of rows) keys.set(symbolToken(row.key), row.key);
-    for (const key of keys.values()) {
-      this.flushSymbolTargets(key);
-      this.flushSymbolParents(key);
-      this.flushSymbolImports(key);
+    const changed = [...this.changedSymbolTokens];
+    this.changedSymbolTokens.clear();
+    for (const token of changed) {
+      const targets = this.pendingTargets.get(token);
+      const parents = this.pendingParents.get(token);
+      const imports = this.pendingSymbolImports.get(token);
+      const key = targets?.[0]?.key ?? parents?.[0]?.key ?? imports?.[0]?.key;
+      if (!key) continue;
+      const resolved = this.symbolId(key);
+      for (const row of targets ?? []) {
+        if (resolved !== undefined) {
+          const statement = row.table === 'symbol_refs' ? this.updateCallTarget
+            : row.table === 'type_refs' ? this.updateTypeTarget : this.updateRelationshipTarget;
+          statement.run(resolved, row.method, row.id, this.layer, this.generation);
+          row.boundId = resolved;
+        } else if (row.boundId !== undefined) {
+          const statement = row.table === 'symbol_refs' ? this.clearCallTarget
+            : row.table === 'type_refs' ? this.clearTypeTarget : this.clearRelationshipTarget;
+          statement.run(row.id, row.boundId, this.layer, this.generation);
+          row.boundId = undefined;
+        }
+      }
+      for (const pending of parents ?? []) {
+        if (resolved !== undefined) {
+          this.updateSymbolParent.run(resolved, pending.id, this.layer, this.generation);
+          pending.boundId = resolved;
+        } else if (pending.boundId !== undefined) {
+          this.clearSymbolParent.run(pending.id, pending.boundId, this.layer, this.generation);
+          pending.boundId = undefined;
+        }
+      }
+      if (imports?.length) {
+        const row = resolved === undefined ? undefined : this.findSymbol.get(resolved) as StoredSymbol | undefined;
+        const target = row ? this.fileId(this.keyForRow(row)) : undefined;
+        for (const pending of imports) {
+          if (target !== undefined) {
+            this.updateImportTarget.run(target, pending.method, pending.id, this.layer, this.generation);
+            pending.boundId = target;
+          } else if (pending.boundId !== undefined) {
+            this.clearImportTarget.run(pending.id, pending.boundId, this.layer, this.generation);
+            this.resetImportMethod.run(pending.id, this.layer, this.generation);
+            pending.boundId = undefined;
+          }
+        }
+      }
     }
   }
 
@@ -983,4 +1033,10 @@ function defaultSelection(declaration: SymbolDeclaration): SymbolDeclaration {
     selectionLine: declaration.selectionLine === undefined ? declaration.key.selection.line : declaration.selectionLine,
     selectionCharacter: declaration.selectionCharacter === undefined ? declaration.key.selection.character : declaration.selectionCharacter,
   };
+}
+
+function declarationKey(declaration: SymbolDeclaration, file?: FileKey): SymbolKey {
+  if (declaration.key.kind === 'local' && declaration.parent) return { ...declaration.key, parent: declaration.parent };
+  if (declaration.key.kind === 'provider' && !declaration.key.file && file) return { ...declaration.key, file };
+  return declaration.key;
 }
