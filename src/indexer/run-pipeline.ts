@@ -378,8 +378,15 @@ function createIndexPipeline(plan?: IndexPlan): IndexPipeline {
   if (!plan) return new IndexPipeline(stages);
   const core = new Set(stages.flatMap(stage => Array.isArray(stage) ? stage.map(item => item.name) : [stage.name]));
   const supplied = plan.entries.flatMap(entry => Array.isArray(entry) ? entry : [entry]);
-  if (supplied.some(stage => core.has(stage.name))) return new IndexPipeline(plan);
-  return new IndexPipeline([...stages, ...plan.entries]);
+  const replacements = new Map(supplied.filter(stage => core.has(stage.name)).map(stage => [stage.name, stage]));
+  if (replacements.size === core.size) return new IndexPipeline(plan);
+  const composed = stages.map(entry => Array.isArray(entry)
+    ? entry.map(stage => replacements.get(stage.name) ?? stage)
+    : replacements.get(entry.name) ?? entry);
+  const additions = plan.entries.flatMap(entry => Array.isArray(entry)
+    ? [entry.filter(stage => !core.has(stage.name))]
+    : 'name' in entry && core.has(entry.name) ? [] : [entry]).filter(entry => !Array.isArray(entry) || entry.length > 0);
+  return new IndexPipeline([...composed, ...additions]);
 }
 
 function createPipelineContext(input: {
