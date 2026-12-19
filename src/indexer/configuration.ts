@@ -128,7 +128,7 @@ export class IndexConfiguration {
         approvedExternalRoots: configuration.execution.allowedCwdRoots,
         responseFileLimits: this.options.responseFileLimits,
       }).database,
-    }));
+    }), { unitConfig: configuration.units ?? undefined });
   }
 }
 
