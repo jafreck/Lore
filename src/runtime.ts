@@ -123,12 +123,9 @@ export class LoreRuntime implements RuntimeService {
     resources: RuntimeResources = {},
   ) {
     this.config = config;
-    const isResources = loggerOrResources && (
-      'indexService' in loggerOrResources || 'embedder' in loggerOrResources
-      || 'changeSource' in loggerOrResources || 'createIndexService' in loggerOrResources
-      || 'createEmbedder' in loggerOrResources || 'createRefresher' in loggerOrResources
-      || 'createChangeSource' in loggerOrResources
-    );
+    const isLogger = loggerOrResources && typeof (loggerOrResources as LoreLogger).startup === 'function'
+      && typeof (loggerOrResources as LoreLogger).indexing === 'function';
+    const isResources = loggerOrResources !== undefined && !isLogger;
     this.log = isResources ? getLogger() : (loggerOrResources as LoreLogger | undefined) ?? getLogger();
     this.resources = isResources ? loggerOrResources as RuntimeResources : resources;
   }
@@ -243,7 +240,7 @@ export class LoreRuntime implements RuntimeService {
           execution: this.config.execution,
           responseFileLimits: this.config.responseFileLimits,
           lsp: this.config.lsp !== undefined ? this.config.lsp : settings?.lsp ?? null,
-          scip: this.config.scip ?? settings?.scip ?? null,
+          scip: this.config.scip !== undefined ? this.config.scip : settings?.scip ?? null,
           debounceMs: this.config.debounceMs,
           intervalMs: this.config.intervalMs,
           retryDelayMs: this.config.retryDelayMs,
@@ -341,6 +338,10 @@ export class LoreRuntime implements RuntimeService {
   private async disposeOwnedEmbedder(): Promise<void> {
     if (this.ownsEmbedder && this._embedder) {
       try { await this._embedder.dispose(); } catch { /* best-effort */ }
+      if (!this.config.indexService && !this.resources.indexService) {
+        this.indexService = undefined;
+        this.indexPromise = undefined;
+      }
     }
     this._embedder = null;
     this.ownsEmbedder = false;

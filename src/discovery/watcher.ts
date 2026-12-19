@@ -37,6 +37,7 @@ export class FileWatcher {
   private readonly debounceMs: number;
   private readonly enabled: boolean;
   private readonly onChangesCb: ((changedPaths: string[]) => void | Promise<void>) | undefined;
+  private readonly subscribers = new Set<(changedPaths: string[]) => void | Promise<void>>();
   private readonly log: LoreLogger;
 
   private watcher: fs.FSWatcher | null = null;
@@ -83,10 +84,16 @@ export class FileWatcher {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
     }
+
     if (this.watcher) {
       this.watcher.close();
       this.watcher = null;
     }
+  }
+
+  subscribe(listener: (changedPaths: string[]) => void | Promise<void>): () => void {
+    this.subscribers.add(listener);
+    return () => { this.subscribers.delete(listener); };
   }
 
   // ─── Private helpers ──────────────────────────────────────────────────────
@@ -110,10 +117,9 @@ export class FileWatcher {
       this.pendingPaths.clear();
       if (paths.length === 0) return;
 
-      try {
-        await this.onChangesCb?.(paths);
-      } catch (err) {
-        this.log.error('FileWatcher', String(err));
+      const listeners = [...(this.onChangesCb ? [this.onChangesCb] : []), ...this.subscribers];
+      for (const listener of listeners) {
+        try { await listener(paths); } catch (err) { this.log.error('FileWatcher', String(err)); }
       }
     } finally {
       this.flushRunning = false;

@@ -87,6 +87,7 @@ export class FilePoller {
   private readonly enabled: boolean;
   private readonly dbPath: string | undefined;
   private readonly onChangesCb: ((changedPaths: string[]) => void | Promise<void>) | undefined;
+  private readonly subscribers = new Set<(changedPaths: string[]) => void | Promise<void>>();
   private readonly log: LoreLogger;
 
   /** Maps absolute path → last seen mtime (ms since epoch). */
@@ -121,6 +122,12 @@ export class FilePoller {
       clearInterval(this.timer);
       this.timer = null;
     }
+
+  }
+
+  subscribe(listener: (changedPaths: string[]) => void | Promise<void>): () => void {
+    this.subscribers.add(listener);
+    return () => { this.subscribers.delete(listener); };
   }
 
   // ─── Private helpers ──────────────────────────────────────────────────────
@@ -182,10 +189,9 @@ export class FilePoller {
       this.snapshot = newSnapshot;
 
       if (changed.length > 0) {
-        try {
-          await this.onChangesCb?.(changed);
-        } catch (err) {
-          this.log.error('FilePoller', String(err));
+        const listeners = [...(this.onChangesCb ? [this.onChangesCb] : []), ...this.subscribers];
+        for (const listener of listeners) {
+          try { await listener(changed); } catch (err) { this.log.error('FilePoller', String(err)); }
         }
       }
 

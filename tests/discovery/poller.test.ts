@@ -61,6 +61,15 @@ describe('FilePoller', () => {
       const poller = new FilePoller(walkerConfig);
       expect(() => poller.stop()).not.toThrow();
     });
+
+    it('supports subscriptions for preconstructed change sources', () => {
+      const poller = new FilePoller(walkerConfig);
+      const listener = vi.fn();
+      const unsubscribe = poller.subscribe(listener);
+      expect(typeof unsubscribe).toBe('function');
+      unsubscribe();
+      poller.stop();
+    });
   });
 
   describe('initial DB reconciliation', () => {

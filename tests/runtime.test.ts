@@ -490,6 +490,42 @@ describe('LoreRuntime', () => {
       expect(indexService.refresh).toHaveBeenCalledTimes(2);
       expect(IndexBuilder).not.toHaveBeenCalled();
     });
+
+    it('recreates factory-owned index services when an owned embedder is replaced', async () => {
+      const providers = [makeBorrowedProvider(), makeBorrowedProvider()];
+      const services = [makeIndexService(), makeIndexService()];
+      const createEmbedder = vi.fn().mockResolvedValueOnce(providers[0]).mockResolvedValueOnce(providers[1]);
+      const createIndexService = vi.fn().mockResolvedValueOnce(services[0]).mockResolvedValueOnce(services[1]);
+      const source = { start: vi.fn(), stop: vi.fn() };
+      const runtime = new LoreRuntime(makeConfig({
+        refreshMode: 'watch', embeddingModel: 'owned', createEmbedder, createIndexService, changeSource: source,
+      }));
+      await runtime.start();
+      await runtime.shutdown();
+      await runtime.start();
+      await runtime.shutdown();
+      expect(createIndexService).toHaveBeenCalledTimes(2);
+      expect(createIndexService.mock.calls[0]?.[2]).toBe(providers[0]);
+      expect(createIndexService.mock.calls[1]?.[2]).toBe(providers[1]);
+      expect(providers[0]!.dispose).toHaveBeenCalledOnce();
+      expect(providers[1]!.dispose).toHaveBeenCalledOnce();
+    });
+
+    it('preserves explicit SCIP disablement and accepts an empty resource bag', async () => {
+      const indexService = makeIndexService({
+        resolveConfiguration: vi.fn().mockResolvedValue({
+          lsp: null, scip: { enabled: true }, scipScope: null, units: null,
+          execution: resolveIndexExecutionPolicy(), validation: null,
+        }),
+      });
+      const source = { start: vi.fn(), stop: vi.fn() };
+      const runtime = new LoreRuntime(makeConfig({
+        refreshMode: 'watch', indexService, changeSource: source, scip: null,
+      }), {});
+      await runtime.start();
+      expect((runtime.refresher as any).scip).toBeUndefined();
+      await runtime.shutdown();
+    });
   });
 
   describe('installSignalHandlers double-signal', () => {

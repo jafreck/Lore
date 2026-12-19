@@ -71,6 +71,20 @@ describe('FileWatcher', () => {
       watcher.stop();
     });
 
+    it('supports subscriptions for preconstructed change sources', async () => {
+      const watcher = new FileWatcher(walkerConfig);
+      const listener = vi.fn();
+      const unsubscribe = watcher.subscribe(listener);
+      (watcher as any).pendingPaths.add('/tmp/src/file.ts');
+      await (watcher as any).flush();
+      expect(listener).toHaveBeenCalledWith(['/tmp/src/file.ts']);
+      unsubscribe();
+      (watcher as any).pendingPaths.add('/tmp/src/again.ts');
+      await (watcher as any).flush();
+      expect(listener).toHaveBeenCalledOnce();
+      watcher.stop();
+    });
+
     it('logs errors through LoreLogger without throwing when onChanges rejects', async () => {
       resetLogger();
       const logger = initLogger({ level: LogLevel.SILENT });
