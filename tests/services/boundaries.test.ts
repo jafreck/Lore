@@ -47,10 +47,6 @@ const hasNewStagePort = (file: string): boolean =>
   /\b(?:StageContext|IndexStage)\b/u.test(code(file));
 const migratedStages = stageFiles.filter((file) =>
   file.startsWith('src/indexer/stages/') && !file.endsWith('/index.ts') && hasNewStagePort(file));
-const indexServiceImplementation = serviceFiles.some((file) =>
-  file !== 'src/services/index.ts' && isService(file, 'index')
-  || /\b(?:class|function|const)\s+(?:\w+)?IndexService\b/u.test(code(file)));
-
 function imports(file: string): string[] {
   const content = code(file);
   const specs = [
@@ -158,9 +154,7 @@ describe('service boundaries', () => {
     ]) {
       expect(concreteDefinitions(name).length, name).toBeLessThanOrEqual(1);
     }
-    if (indexServiceImplementation) {
-      expect(source('src/indexer/index.ts')).toMatch(/\b(?:IndexService|createIndexService|RunCoordinator|runCoordinator)\b/u);
-    }
+    expect(source('src/indexer/index.ts')).toMatch(/\b(?:IndexService|createIndexService|RunCoordinator|runCoordinator)\b/u);
   });
 
   it('keeps pure graph traversal independent of SQLite and service modules free of MCP', () => {

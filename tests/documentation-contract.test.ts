@@ -17,6 +17,9 @@ import type {
   DerivedIndexService, FactStore, IndexPlan, IndexStage, LspProvider, RunCoordinator,
   ScipProvider, StageContext,
 } from '../src/indexing.js';
+import type { Lore as PackageLore } from '@jafreck/lore';
+import type { ReadIndex as PackageReadIndex } from '@jafreck/lore/queries';
+import type { IndexStage as PackageIndexStage } from '@jafreck/lore/indexing';
 
 const rootDir = fileURLToPath(new URL('../', import.meta.url));
 const readmePath = resolve(rootDir, 'README.md');
@@ -31,10 +34,6 @@ const executionTrust = readFileSync(executionTrustPath, 'utf8');
 const fixturesDoc = readFileSync(fixturesDocPath, 'utf8');
 const source = (path: string): string => readFileSync(resolve(rootDir, path), 'utf8');
 const packageJson = JSON.parse(source('package.json')) as { exports: Record<string, unknown> };
-const hasPublicReadRoot = source('src/queries/index.ts').includes('openReadIndex')
-  || source('src/index.ts').includes('openReadIndex');
-const hasRevisionSchema = /\bCREATE TABLE(?: IF NOT EXISTS)? branch_revisions\s*\(/iu.test(source('src/db/schema.ts'));
-
 const CLI_COMMANDS: ReadonlyArray<{
   command: CliSubcommand;
   requiredArgs: string[];
@@ -286,6 +285,24 @@ describe('documentation contracts', () => {
     expect(executionTrust).toContain('indexing contracts, not');
   });
 
+  it('publishes working runtime and declaration targets for package consumers', async () => {
+    const exports = packageJson.exports as Record<string, { types: string; default: string }>;
+    for (const entry of ['.', './queries', './indexing', './mcp', './db/read-only']) {
+      expect(exports[entry]?.types).toMatch(/^\.\/dist\/.+\.d\.ts$/u);
+      expect(exports[entry]?.default).toMatch(/^\.\/dist\/.+\.js$/u);
+      expect(existsSync(resolve(rootDir, exports[entry]!.types))).toBe(true);
+      expect(existsSync(resolve(rootDir, exports[entry]!.default))).toBe(true);
+    }
+    const root = await import('@jafreck/lore');
+    const queries = await import('@jafreck/lore/queries');
+    expect(Reflect.get(root, 'createLore')).toBeTypeOf('function');
+    expect(Reflect.get(root, 'openReadIndex')).toBeTypeOf('function');
+    expect(Reflect.get(queries, 'openReadIndex')).toBe(Reflect.get(root, 'openReadIndex'));
+    expectTypeOf<PackageLore>().toHaveProperty('index');
+    expectTypeOf<PackageReadIndex>().toHaveProperty('health');
+    expectTypeOf<PackageIndexStage>().toHaveProperty('execute');
+  });
+
   it('exposes service ownership without a raw read handle or a duplicate advanced engine', () => {
     expectTypeOf<ReadIndex>().not.toHaveProperty('db');
     expectTypeOf<ReadIndex>().not.toHaveProperty('dbPath');
@@ -338,7 +355,7 @@ describe('documentation contracts', () => {
     }
   });
 
-  it.runIf(hasPublicReadRoot)('shares the same public read factory between the root and queries', async () => {
+  it('shares the same public read factory between the root and queries', async () => {
     const root = await import('../src/index.js');
     const queries = await import('../src/queries/index.js');
     const rootFactory = Reflect.get(root, 'openReadIndex') as unknown;
@@ -370,7 +387,7 @@ describe('documentation contracts', () => {
     expect(executionTrust).toMatch(/not proof that working-tree snapshots match a clean Git commit/iu);
   });
 
-  it.runIf(hasRevisionSchema)('exposes branch revision capabilities in DDL and read-only schema inspection', async () => {
+  it('exposes branch revision capabilities in DDL and read-only schema inspection', async () => {
     const schema = source('src/db/schema.ts');
     const capabilities = source('src/db/schema-info.ts');
     const table = (name: string): string => {

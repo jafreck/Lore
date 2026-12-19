@@ -117,8 +117,9 @@ conflicting pairs (`--watch`/`--poll`, `--lsp`/`--no-lsp`, `--scip`/`--no-scip`,
 `.lore.config` is repository-owned input: it may request provider settings,
 timeouts, precomputed SCIP paths, LSP supplementation limits, and validation
 policies, but it never grants execution authority. Host grants come exclusively
-from CLI flags or `IndexBuilderOptions.execution`. Repository `false` values
-can narrow a host grant; repository `true` values cannot widen it.
+from CLI flags, `IndexBuilderOptions.execution`, or `LoreOptions.execution`.
+Repository `false` values can narrow a host grant; repository `true` values
+cannot widen it.
 
 See [docs/execution-trust.md](docs/execution-trust.md) for the full capability
 table, path/symlink containment rules, temporary SCIP output verification, and
