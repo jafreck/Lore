@@ -455,6 +455,7 @@ function createPipelineContext(input: {
     run,
     runMode: mode.kind,
     runId,
+    transaction: work => db.inTransaction ? work() : db.transaction(work)(),
     dbPath,
     walkerConfig: { ...walkerConfig, rootDir: canonicalRootDir },
     lsp: configuration.lsp,
