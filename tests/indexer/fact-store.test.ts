@@ -35,9 +35,9 @@ function provider(file: FileKey | undefined, id: string): SymbolKey {
 }
 
 describe('logical FactStore', () => {
-  it('uses canonical storage for standalone legacy contexts and infers a single-file provider key', () => {
+  it('uses canonical storage for standalone SQLite contexts and infers a single-file provider key', () => {
     const context = testPipelineContext({
-      db, dbPath: ':memory:', walkerConfig: { rootDir: '/tmp' }, lsp: null, scip: null,
+      db, dbPath: ':memory:', walkerConfig: { rootDir: dir }, lsp: null, scip: null,
       embedder: null, log: new LoreLogger({ level: LogLevel.SILENT }), history: false, sourceCache: new Map(),
       branch: 'main', layer: 'baseline', generation: 1,
     });
@@ -48,7 +48,7 @@ describe('logical FactStore', () => {
       symbols: [{ key: global, name: 'global', kind: 'function', startLine: 0, endLine: 0 }] });
     expect(store.symbolId(global)).toEqual(expect.any(Number));
     expect(store.symbolId({ ...global, file })).toBe(store.symbolId(global));
-    expect(db.prepare('SELECT path FROM files').get()).toEqual({ path: '/tmp/global.ts' });
+    expect(db.prepare('SELECT path FROM files').get()).toEqual({ path: join(dir, 'global.ts') });
   });
 
   it('bounds synchronous fact transactions without holding them across provider awaits', () => {

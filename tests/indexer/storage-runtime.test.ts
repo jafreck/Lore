@@ -73,8 +73,8 @@ describe('atomic baseline storage', () => {
     const stagedPromise = new Promise<void>((resolve) => { staged = resolve; });
     let release!: () => void;
     const releasePromise = new Promise<void>((resolve) => { release = resolve; });
-    vi.spyOn(IndexPipeline.prototype, 'run').mockImplementationOnce(async function (this: IndexPipeline, context, mode) {
-      await originalRun.call(this, context, mode);
+    vi.spyOn(IndexPipeline.prototype, 'run').mockImplementationOnce(async function (this: IndexPipeline, context) {
+      await originalRun.call(this, context);
       staged();
       await releasePromise;
     });
@@ -110,8 +110,8 @@ describe('atomic baseline storage', () => {
     const stagedPromise = new Promise<void>((resolve) => { staged = resolve; });
     let release!: () => void;
     const releasePromise = new Promise<void>((resolve) => { release = resolve; });
-    vi.spyOn(IndexPipeline.prototype, 'run').mockImplementationOnce(async function (this: IndexPipeline, context, mode) {
-      await originalRun.call(this, context, mode);
+    vi.spyOn(IndexPipeline.prototype, 'run').mockImplementationOnce(async function (this: IndexPipeline, context) {
+      await originalRun.call(this, context);
       staged();
       await releasePromise;
       throw new Error('injected post-pipeline failure');
@@ -186,8 +186,8 @@ describe('atomic baseline storage', () => {
     let release!: () => void;
     const releasePromise = new Promise<void>((resolve) => { release = resolve; });
     let staleGeneration = 0;
-    vi.spyOn(IndexPipeline.prototype, 'run').mockImplementationOnce(async function (this: IndexPipeline, context, mode) {
-      await originalRun.call(this, context, mode);
+    vi.spyOn(IndexPipeline.prototype, 'run').mockImplementationOnce(async function (this: IndexPipeline, context) {
+      await originalRun.call(this, context);
       staleGeneration = context.run.generation;
       staged();
       await releasePromise;
@@ -306,12 +306,12 @@ describe('database-scoped writer queue', () => {
     const originalRun = IndexPipeline.prototype.run;
     let active = 0;
     let maxActive = 0;
-    vi.spyOn(IndexPipeline.prototype, 'run').mockImplementation(async function (this: IndexPipeline, context, mode) {
+    vi.spyOn(IndexPipeline.prototype, 'run').mockImplementation(async function (this: IndexPipeline, context) {
       active++;
       maxActive = Math.max(maxActive, active);
       await new Promise<void>((resolve) => setImmediate(resolve));
       try {
-        await originalRun.call(this, context, mode);
+        await originalRun.call(this, context);
       } finally {
         active--;
       }

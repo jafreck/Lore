@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type {
   FactBatch, FileKey, IndexStage, LspProvider, ProviderInput, RepoPath, ScipProvider, SourceReader, StageContext,
 } from '../../src/services/contracts.js';
@@ -13,8 +13,9 @@ import { testPipelineContext } from '../helpers/pipeline-context.js';
 import { effectiveLspSettings } from '../helpers/effective-settings.js';
 import { buildScipIndexBuffer, SymbolRole } from '../helpers/scipFixture.js';
 import type { LspEnrichmentCoordinator } from '../../src/lsp/enrichment.js';
+import { openDb, type Database } from '../../src/db/schema.js';
 
-const root = '/repo';
+const root = process.cwd();
 const repoPath = (input: string): RepoPath => {
   const relative = input.startsWith(`${root}/`) ? input.slice(root.length + 1) : input;
   if (relative.startsWith('../') || relative.startsWith('/')) throw new Error('outside workspace');
@@ -37,6 +38,10 @@ const input = (files = [file('app.ts')], sources = sourceReader({ 'app.ts': 'fun
 });
 
 describe('structural provider ports', () => {
+  let db: Database.Database;
+  beforeEach(() => { db = openDb(':memory:'); });
+  afterEach(() => { db.close(); });
+
   it('interprets SCIP buffers into facts without a database or writable imports', async () => {
     const source = 'function main() { return 1; }';
     const buffer = buildScipIndexBuffer([{
@@ -106,7 +111,7 @@ describe('structural provider ports', () => {
       facts: { symbols: [] }, diagnostics: [],
     })), enrich: vi.fn(async () => ({ facts: {}, diagnostics: [] })) };
     const context = testPipelineContext({
-      db: {} as any, dbPath: ':memory:', walkerConfig: { rootDir: root }, lsp: null, scip: null,
+      db, dbPath: ':memory:', walkerConfig: { rootDir: root }, lsp: null, scip: null,
       embedder: null, log: { indexing() {}, warn() {}, error() {} } as any, history: false, sourceCache: new Map(),
       stagePorts: { facts: { apply: batch => facts.push(batch), removeFile() {}, reconcileTargets: () => ({
         symbolRefsRequeued: 0, typeRefsRequeued: 0, relationshipsRequeued: 0, symbolRefsInvalidated: 0,
@@ -119,7 +124,7 @@ describe('structural provider ports', () => {
     await new LspExtractionStage(lsp).execute(context, 'build');
     expect(lsp.extract).toHaveBeenCalledWith(expect.objectContaining({ mode: 'baseline' }));
     const overlay = testPipelineContext({
-      db: {} as any, dbPath: ':memory:', walkerConfig: { rootDir: root }, lsp: null, scip: null,
+      db, dbPath: ':memory:', walkerConfig: { rootDir: root }, lsp: null, scip: null,
       embedder: null, log: { indexing() {}, warn() {}, error() {} } as any, history: false, sourceCache: new Map(),
     }, { layer: 'overlay', generation: 0 });
     await new ScipIndexerStage(scip).execute(overlay, 'update');
@@ -134,7 +139,7 @@ describe('structural provider ports', () => {
     }));
     const apply = vi.fn();
     const context = testPipelineContext({
-      db: {} as any, dbPath: ':memory:', walkerConfig: { rootDir: root }, lsp: null, scip: null,
+      db, dbPath: ':memory:', walkerConfig: { rootDir: root }, lsp: null, scip: null,
       embedder: null, log: { indexing() {}, warn() {}, error() {} } as any, history: false, sourceCache: new Map(),
       stagePorts: { facts: { apply, removeFile() {}, reconcileTargets: reconcile } },
     }, { layer: 'overlay', generation: 0, files: [file('app.ts')] });

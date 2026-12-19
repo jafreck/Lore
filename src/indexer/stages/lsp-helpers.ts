@@ -1,7 +1,5 @@
-import * as fs from 'node:fs';
-import { createHash } from 'node:crypto';
 import type {
-  IndexStage, OverlayDeltaRead, ProviderBatch, ProviderInput, RunControl, SourceReader, StageContext,
+  OverlayDeltaRead, ProviderBatch, ProviderInput, RunControl, SourceReader, StageContext,
   SymbolKey, WorkspaceSnapshot,
 } from '../../services/contracts.js';
 import { stableKey } from '../providers/facts.js';
@@ -11,17 +9,15 @@ import { discoverProjectUnits } from '../../discovery/units.js';
 import { resolveIndexExecutionPolicy } from '../../execution-policy.js';
 import { recordIndexerRun } from '../../db/index-runs.js';
 import { deleteLoreMeta, setLoreMeta } from '../../db/meta.js';
-import { legacyFactStore } from '../legacy-fact-adapter.js';
+import { legacyFactStore, legacyStructuralReader } from '../legacy-fact-adapter.js';
 import { applyFactBatch } from '../fact-store.js';
+import { getPipelineSourceReader } from '../source-reader.js';
+import { throwIfPipelineCancelled } from '../pipeline.js';
+import type { LspStructuralReader } from '../providers/lsp-state.js';
 import {
-  legacyAbsolutePath, legacyRepoPath, legacyWorkspaceFile, type PipelineContext,
+  legacyAbsolutePath, legacyRepoPath, legacyWorkspaceFile,
 } from '../legacy-paths.js';
-
-export { groupFilesByLspServer, lookupFileUnit, mapWithConcurrency, type LspServerFileGroup } from '../providers/lsp-pooling.js';
-export { legacyAbsolutePath, legacyFileKey, legacyRepoPath, legacyWorkspaceFile } from '../legacy-paths.js';
-export { legacyFactStore, legacyStructuralReader } from '../legacy-fact-adapter.js';
-
-export type { IndexStage };
+import type { PipelineContext } from '../pipeline.js';
 
 export function legacyWorkspaceSnapshot(context: PipelineContext, files = context.run.scope.files): WorkspaceSnapshot {
   const rootDir = context.walkerConfig.rootDir;
@@ -32,39 +28,24 @@ export function legacyWorkspaceSnapshot(context: PipelineContext, files = contex
   };
 }
 
-export function legacySourceReader(context: PipelineContext, cache = context.sourceCache): SourceReader {
-  return {
-    get(key) {
-      const absolute = legacyAbsolutePath(context.walkerConfig.rootDir, key);
-      let source = cache?.get(absolute);
-      if (source === undefined) {
-        try { source = fs.readFileSync(absolute, 'utf8'); } catch { return undefined; }
-        cache?.set(absolute, source);
-      }
-      return { key, source, hash: createHash('sha256').update(source).digest('hex'), sizeBytes: Buffer.byteLength(source, 'utf8') };
-    },
-  };
+export function legacySourceReader(context: PipelineContext): SourceReader {
+  return getPipelineSourceReader(context);
 }
 
 export function legacyControl(context: PipelineContext): RunControl {
   if (context.control) return context.control;
   return Object.freeze({
     signal: context.signal, deadlineAt: context.deadlineAt,
-    checkpoint() {
-      context.assertWriterLease?.();
-      if (context.signal?.aborted) {
-        const reason = context.signal.reason;
-        throw reason instanceof Error ? reason : new Error('Indexing cancelled');
-      }
-      if (context.deadlineAt !== undefined && Date.now() >= context.deadlineAt) throw new Error('Indexing deadline exceeded');
-    },
+    checkpoint: () => throwIfPipelineCancelled({
+      signal: context.signal, deadlineAt: context.deadlineAt, assertWriterLease: context.assertWriterLease,
+    }),
   });
 }
 
 export function legacyStageContext(context: PipelineContext, control = legacyControl(context)): StageContext {
   const run = context.run;
   const workspace = legacyWorkspaceSnapshot(context);
-  const facts = legacyFactStore(context);
+  const facts = context.stagePorts?.facts ?? legacyFactStore(context);
   return {
     run: run.kind === 'baseline'
       ? { id: context.runId ?? 'legacy', mode: context.runMode === 'rebuild' ? 'rebuild' : 'build',
@@ -86,7 +67,7 @@ export function legacyStageContext(context: PipelineContext, control = legacyCon
         });
       },
     },
-    sources: context.stagePorts?.sources ?? legacySourceReader(context), facts: context.stagePorts?.facts ?? facts,
+    sources: context.stagePorts?.sources ?? legacySourceReader(context), facts,
     provenance: context.stagePorts?.provenance ?? {
       record(diagnostic) {
         if (context.runId) recordIndexerRun(context.db, { runId: context.runId, ...diagnostic });
@@ -119,8 +100,13 @@ export function legacyProviderInput(
       allowCustomLspCommands: lspExecution && !sharedExecution,
       allowedCwdRoots: context.approvedExternalBuildRoots,
     }),
-    repoPath: input => legacyRepoPath(context.walkerConfig.rootDir, input),
+    repoPath: input => stage.workspace.repoPath(input),
   };
+}
+
+export function stageStructuralReader(context: PipelineContext): LspStructuralReader | undefined {
+  return context.stagePorts?.lspReader
+    ?? (typeof context.db?.prepare === 'function' ? legacyStructuralReader(context) : undefined);
 }
 
 export function applyLegacyProviderBatch(context: PipelineContext, batch: ProviderBatch): void {
@@ -130,7 +116,7 @@ export function applyLegacyProviderBatch(context: PipelineContext, batch: Provid
   if (structural || batch.facts.enrichments?.length) {
     applyFactBatch(stage.facts, batch.facts, context.transaction);
   }
-  if (structural && context.run.kind === 'overlay') stage.facts.reconcileTargets?.();
+  if (structural && context.run.kind === 'overlay') stage.facts.reconcileTargets();
   for (const diagnostic of batch.diagnostics) stage.provenance.record(diagnostic);
   if (batch.sourcedFiles) {
     const paths = batch.sourcedFiles.map(key => legacyAbsolutePath(context.walkerConfig.rootDir, key));
@@ -146,12 +132,14 @@ function legacyDelta(context: PipelineContext): OverlayDeltaRead {
   const delta = getOverlayDelta(context);
   const staleSymbols: SymbolKey[] = [...delta.staleSymbols];
   const known = new Set(staleSymbols.map(stableKey));
-  const store = legacyFactStore(context);
-  for (const id of delta.staleSymbolIds) {
-    const key = store.staleKey(id);
-    if (key && !known.has(stableKey(key))) {
-      known.add(stableKey(key));
-      staleSymbols.push(key);
+  if (delta.staleSymbolIds.size > 0 && typeof context.db?.prepare === 'function') {
+    const store = legacyFactStore(context);
+    for (const id of delta.staleSymbolIds) {
+      const key = store.staleKey(id);
+      if (key && !known.has(stableKey(key))) {
+        known.add(stableKey(key));
+        staleSymbols.push(key);
+      }
     }
   }
   return { requestedPaths: delta.requestedPaths, changedPaths: delta.changedPaths, affectedPaths: delta.affectedPaths, staleSymbols };
