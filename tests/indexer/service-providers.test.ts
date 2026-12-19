@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { createLore } from '../../src/index.js';
-import type { IndexStage, LspProvider, ProviderBatch, ProviderInput, ScipProvider } from '../../src/services/contracts.js';
+import type { IndexStage, LspProvider, ProviderBatch, ProviderInput, ScipProvider, StageContext } from '../../src/services/contracts.js';
 import { DEFAULT_STAGE_ORDER } from '../../src/indexer/pipeline.js';
 
 it('composes host providers and custom stages with the default indexing core', async () => {
@@ -33,7 +33,12 @@ it('composes host providers and custom stages with the default indexing core', a
       extract: vi.fn(async () => ({ facts: {}, diagnostics: [] })),
       enrich: vi.fn(async () => ({ facts: {}, diagnostics: [] })),
     };
-    const custom: IndexStage = { name: 'custom-stage', writes: ['custom'], execute: vi.fn(async (..._args: [Parameters<IndexStage['execute']>[0]]) => {}) };
+    const observed: Array<{ files: string[]; units: boolean; stale: boolean }> = [];
+    const custom: IndexStage = { name: 'custom-stage', writes: ['custom'], execute: vi.fn(async (...args: [StageContext]) => {
+      const [context] = args;
+      observed.push({ files: context.scope.files.map(file => file.key.path), units: context.scope.units !== undefined,
+        stale: context.delta?.staleSymbols.some(key => key.kind === 'local' && key.name === 'custom') ?? false });
+    }) };
     const lore = createLore({
       dbPath: join(root, 'index.db'), workspace: { rootDir: root, branch: 'main' },
       indexing: { scip: false, lsp: false, validation: false, plan: { entries: [custom] } },
@@ -45,6 +50,7 @@ it('composes host providers and custom stages with the default indexing core', a
     expect(scip.baseline).toHaveBeenCalledOnce();
     expect(lsp.extract).toHaveBeenCalledOnce();
     expect(custom.execute).toHaveBeenCalledOnce();
+    expect(observed[0]).toEqual({ files: ['app.ts'], units: true, stale: false });
     await lore.index.rebuild();
     expect(custom.execute).toHaveBeenLastCalledWith(expect.objectContaining({
       run: expect.objectContaining({ mode: 'rebuild' }),
@@ -53,6 +59,9 @@ it('composes host providers and custom stages with the default indexing core', a
     try {
       expect(read.catalog.symbol({ name: 'custom', branch: 'main' }).name).toBe('custom');
     } finally { read.close(); }
+    writeFileSync(join(root, 'app.ts'), 'export function changed() {}\n');
+    await lore.index.update([join(root, 'app.ts')]);
+    expect(observed.at(-1)).toEqual({ files: ['app.ts'], units: true, stale: true });
     await lore.close();
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

@@ -6,14 +6,13 @@ import type { LoreLogger } from '../../src/logger.js';
 const mocks = vi.hoisted(() => ({
   constructorArgs: [] as unknown[][],
   build: vi.fn().mockResolvedValue(undefined),
-  refresh: vi.fn().mockResolvedValue([]),
+  refresh: vi.fn().mockResolvedValue({ changedPaths: [], publication: null }),
 }));
 
-vi.mock('../../src/indexer/index.js', () => ({
-  IndexBuilder: vi.fn().mockImplementation(function (this: Record<string, unknown>, ...args: unknown[]) {
+vi.mock('../../src/indexer/service.js', () => ({
+  createIndexService: vi.fn().mockImplementation((...args: unknown[]) => {
     mocks.constructorArgs.push(args);
-    this.build = mocks.build;
-    this.refresh = mocks.refresh;
+    return { build: mocks.build, refresh: mocks.refresh };
   }),
 }));
 

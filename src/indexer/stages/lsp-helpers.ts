@@ -44,18 +44,19 @@ export function legacyControl(context: PipelineContext): RunControl {
 
 export function legacyStageContext(context: PipelineContext, control = legacyControl(context)): StageContext {
   const run = context.run;
-  const workspace = legacyWorkspaceSnapshot(context);
   const facts = context.stagePorts?.facts ?? legacyFactStore(context);
   return {
     run: run.kind === 'baseline'
       ? { id: context.runId ?? 'legacy', mode: context.runMode === 'rebuild' ? 'rebuild' : 'build',
           layer: 'baseline', branch: run.branch, generation: run.generation }
       : { id: context.runId ?? 'legacy', mode: 'update', layer: 'overlay', branch: run.branch, generation: 0 },
-    scope: { files: workspace.files, ...(run.scope.selectedFiles && {
-      selectedFiles: run.scope.selectedFiles.map(file => legacyWorkspaceFile(context, file)),
-    }), ...(run.scope.units && { units: run.scope.units }) },
+    scope: {
+      get files() { return run.scope.files.map(file => legacyWorkspaceFile(context, file)); },
+      get selectedFiles() { return run.scope.selectedFiles?.map(file => legacyWorkspaceFile(context, file)); },
+      get units() { return run.scope.units; },
+    },
     coverage: run.coverage,
-    ...(run.kind === 'overlay' && { delta: legacyDelta(context) }),
+    get delta() { return run.kind === 'overlay' ? legacyDelta(context) : undefined; },
     control, workspace: context.stagePorts?.workspace ?? {
       rootDir: context.walkerConfig.rootDir,
       snapshot: async () => legacyWorkspaceSnapshot(context),
@@ -130,18 +131,25 @@ export function applyLegacyProviderBatch(context: PipelineContext, batch: Provid
 
 function legacyDelta(context: PipelineContext): OverlayDeltaRead {
   const delta = getOverlayDelta(context);
-  const staleSymbols: SymbolKey[] = [...delta.staleSymbols];
-  const known = new Set(staleSymbols.map(stableKey));
-  if (delta.staleSymbolIds.size > 0 && typeof context.db?.prepare === 'function') {
-    const store = legacyFactStore(context);
-    for (const id of delta.staleSymbolIds) {
-      const key = store.staleKey(id);
-      if (key && !known.has(stableKey(key))) {
-        known.add(stableKey(key));
-        staleSymbols.push(key);
+  return {
+    get requestedPaths() { return delta.requestedPaths; },
+    get changedPaths() { return delta.changedPaths; },
+    get affectedPaths() { return delta.affectedPaths; },
+    get staleSymbols() {
+      const staleSymbols: SymbolKey[] = [...delta.staleSymbols];
+      const known = new Set(staleSymbols.map(stableKey));
+      if (delta.staleSymbolIds.size > 0 && typeof context.db?.prepare === 'function') {
+        const store = legacyFactStore(context);
+        for (const id of delta.staleSymbolIds) {
+          const key = store.staleKey(id);
+          if (key && !known.has(stableKey(key))) {
+            known.add(stableKey(key));
+            staleSymbols.push(key);
+          }
+        }
       }
-    }
-  }
-  return { requestedPaths: delta.requestedPaths, changedPaths: delta.changedPaths, affectedPaths: delta.affectedPaths, staleSymbols };
+      return staleSymbols;
+    },
+  };
 }
 

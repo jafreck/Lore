@@ -58,7 +58,7 @@ import {
 } from './staging-views.js';
 import type { ResponseFileLimits } from '../scip/compdb.js';
 import type { ResolvedScipScope } from '../scip/scope.js';
-import type { IndexPublication, IndexPublicationBase } from '../services/contracts.js';
+import type { IndexPublication, IndexPublicationBase, IndexRequest } from '../services/contracts.js';
 import type { ResolvedIndexBuilderConfiguration } from './configuration.js';
 import type { IndexPlan, IndexStage, ProviderOverrides } from '../services/contracts.js';
 import { getPipelineFactStore } from './fact-store.js';
@@ -66,18 +66,11 @@ import { getPipelineSourceReader } from './source-reader.js';
 import { createWorkspaceService } from '../services/workspace.js';
 import { legacyStageContext } from './stages/lsp-helpers.js';
 
-export type { ResolvedIndexBuilderConfiguration } from './configuration.js';
-
-export type IndexRunMode =
-  | { kind: 'build' }
-  | { kind: 'update'; changedFiles: string[] }
-  | { kind: 'rebuild' };
-
 export interface RunIndexPipelineParams {
   dbPath: string;
   walkerConfig: WalkerConfig;
   branch: string;
-  mode: IndexRunMode;
+  request: IndexRequest;
   configuration: ResolvedIndexBuilderConfiguration;
   scipScope: ResolvedScipScope | undefined;
   history: boolean | { depth?: number; all?: boolean };
@@ -89,8 +82,6 @@ export interface RunIndexPipelineParams {
     provider: EmbeddingProvider | null;
     owned: boolean;
   };
-  onRunStarted?: (runId: string) => void;
-  onValidationReport: (report: IndexHealthReport) => void;
   plan?: IndexPlan;
   providers?: ProviderOverrides;
 }
@@ -104,7 +95,7 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
     dbPath,
     walkerConfig,
     branch,
-    mode,
+    request,
     configuration,
     writerLease,
     resolveRunEmbedder,
@@ -115,7 +106,7 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
   const startTime = performance.now();
   const canonicalRootDir = fs.realpathSync(walkerConfig.rootDir);
 
-  const baselineRun = mode.kind !== 'update';
+  const baselineRun = request.mode !== 'update';
   const layer: 'baseline' | 'overlay' = baselineRun ? 'baseline' : 'overlay';
   const db = openDb(dbPath);
 
@@ -141,9 +132,9 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
       generation = reserveBaselineGeneration(db, branch, writerLease?.generation);
     }
 
-    if (mode.kind === 'rebuild') {
+    if (request.mode === 'rebuild') {
       log.indexing('baseline rebuild started', { generation });
-    } else if (mode.kind === 'build') {
+    } else if (request.mode === 'build') {
       log.indexing('build started', {
         dbPath,
         branch,
@@ -153,7 +144,7 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
     }
 
     runId = beginIndexRun(db, {
-      mode: mode.kind,
+      mode: request.mode,
       rootDir: canonicalRootDir,
       branch,
       layer,
@@ -161,8 +152,6 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
       headSha,
       config: buildRunConfigSnapshot(params),
     });
-    params.onRunStarted?.(runId);
-
     context = createPipelineContext({
       db,
       runId,
@@ -240,7 +229,7 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
       }
     }
 
-    logPostCommitSummary(db, mode.kind, dbPath, generation, runEmbedder.provider, context.run.scope.files.length, startTime, log);
+    logPostCommitSummary(db, request.mode, dbPath, generation, runEmbedder.provider, context.run.scope.files.length, startTime, log);
     return publication;
   } catch (error) {
     if (committed && publication) {
@@ -454,7 +443,7 @@ function createPipelineContext(input: {
     dbPath,
     walkerConfig,
     branch,
-    mode,
+    request,
     configuration,
     scipScope,
     history,
@@ -468,12 +457,12 @@ function createPipelineContext(input: {
   }));
   const run = createIndexRun(branch, baselineRun
     ? { kind: 'baseline', generation }
-    : { kind: 'overlay', changedFiles: mode.kind === 'update' ? mode.changedFiles : [] },
+    : { kind: 'overlay', changedFiles: request.mode === 'update' ? request.paths : [] },
   { files: [], selectedFiles: walkedFiles });
   const context: PipelineContext = {
     db,
     run,
-    runMode: mode.kind,
+    runMode: request.mode,
     runId,
     transaction: work => db.inTransaction ? work() : db.transaction(work)(),
     dbPath,
@@ -533,7 +522,6 @@ function validateCandidateRun(input: {
       candidateFallbackDegraded: degradation.fallbackDegraded,
     }),
   });
-  params.onValidationReport(report);
   if (!report.ok) {
     const validationError = report.errors
       .map((issue) => `${issue.code}: ${issue.message}`)
@@ -549,7 +537,7 @@ function validateCandidateRun(input: {
 
 function logPostCommitSummary(
   db: Database.Database,
-  modeKind: IndexRunMode['kind'],
+  modeKind: IndexRequest['mode'],
   dbPath: string,
   generation: number | undefined,
   embedder: EmbeddingProvider | null,

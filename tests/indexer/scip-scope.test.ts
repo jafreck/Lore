@@ -2,8 +2,9 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { IndexBuilder, type IndexBuilderOptions } from '../../src/indexer/index.js';
-import { validateIndex, IndexValidationError } from '../../src/validation/index-health.js';
+import { createIndexService, type IndexServiceFactoryOptions } from '../../src/indexer/service.js';
+import type { IndexService } from '../../src/services/contracts.js';
+import { validateIndex, IndexValidationError, type IndexHealthReport } from '../../src/validation/index-health.js';
 import { openDb } from '../../src/db/schema.js';
 import { buildScipIndexBuffer, SymbolRole } from '../helpers/scipFixture.js';
 
@@ -37,12 +38,26 @@ beforeEach(() => {
 
 afterEach(() => rmSync(rootDir, { recursive: true, force: true }));
 
-function builder(overrides: IndexBuilderOptions = {}): IndexBuilder {
-  return new IndexBuilder(dbPath, { rootDir, branch: 'main' }, undefined, {
+function builder(overrides: IndexServiceFactoryOptions = {}): IndexService {
+  return createIndexService(dbPath, { rootDir, branch: 'main' }, undefined, {
     scip: { indexDir: '.scip' }, scipScope: scope, lsp: false, embeddings: false,
     validation: { profile: 'migration-grade', thresholds: { minCallRefs: 1 } },
     ...overrides,
   });
+}
+
+function health(): IndexHealthReport {
+  return validateIndex(dbPath, { rootDir, branch: 'main', scipScope: scope, profile: 'migration-grade' });
+}
+
+async function failedReport(run: Promise<unknown>): Promise<IndexHealthReport> {
+  try {
+    await run;
+  } catch (error) {
+    if (error instanceof IndexValidationError) return error.report;
+    throw error;
+  }
+  throw new Error('Expected index validation to fail');
 }
 
 describe('scoped baseline validation', () => {
@@ -52,11 +67,11 @@ describe('scoped baseline validation', () => {
       requiredCalls: [{ caller: { name: 'main' }, callee: { name: 'helper' }, resolutionMethod: 'scip_definition' }],
     } });
     await index.build();
-    expect(index.validate('migration-grade').ok).toBe(true);
+    expect(health().ok).toBe(true);
     const db = openDb(dbPath);
     db.prepare('DELETE FROM symbol_refs').run();
     db.close();
-    expect(index.validate('migration-grade').errors)
+    expect(health().errors)
       .toContainEqual(expect.objectContaining({ code: 'REQUIRED_CALL_MISSING' }));
   });
 
@@ -68,9 +83,9 @@ describe('scoped baseline validation', () => {
       requiredSymbols: [{ name: 'main', path: 'lib/main.c', kind: 'function' }],
       requiredCalls: [{ caller: { name: 'helper' }, callee: { name: 'main' } }],
     } });
-    await expect(index.baselineRebuild()).rejects.toBeInstanceOf(IndexValidationError);
-    expect(index.lastValidationReport!.coverage.overall.calls.total).toBe(1);
-    expect(index.lastValidationReport!.errors).toContainEqual(expect.objectContaining({ code: 'REQUIRED_CALL_MISSING' }));
+    const report = await failedReport(index.rebuild());
+    expect(report.coverage.overall.calls.total).toBe(1);
+    expect(report.errors).toContainEqual(expect.objectContaining({ code: 'REQUIRED_CALL_MISSING' }));
     const db = openDb(dbPath);
     expect(db.prepare('SELECT generation FROM baseline_generations WHERE branch = ?').get('main')).toEqual({ generation: 1 });
     db.close();
@@ -88,9 +103,9 @@ describe('scoped baseline validation', () => {
       } } },
       execution: { allowCustomIndexerCommands: true },
     });
-    await expect(index.baselineRebuild()).rejects.toBeInstanceOf(IndexValidationError);
-    expect(index.lastValidationReport!.errors).toContainEqual(expect.objectContaining({ code: 'SCIP_COMPILER_ERRORS' }));
-    expect(index.lastValidationReport!.provenance.indexers).toContainEqual(expect.objectContaining({
+    const report = await failedReport(index.rebuild());
+    expect(report.errors).toContainEqual(expect.objectContaining({ code: 'SCIP_COMPILER_ERRORS' }));
+    expect(report.provenance.indexers).toContainEqual(expect.objectContaining({
       provider: 'scip', status: 'failed',
       details: expect.objectContaining({ compilerDiagnostics: expect.objectContaining({
         complete: true, summary: expect.objectContaining({ errors: 1, fatalErrors: 1 }),
@@ -106,11 +121,11 @@ describe('scoped baseline validation', () => {
     const index = builder();
     await index.build();
     writeFileSync(join(rootDir, 'helper.py'), 'print("changed ancillary file")\n');
-    expect(await index.refresh()).toEqual([]);
-    expect(index.validate('migration-grade').ok).toBe(true);
+    expect(await index.refresh()).toEqual({ changedPaths: [], publication: null });
+    expect(health().ok).toBe(true);
     writeFileSync(join(rootDir, 'lib/main.c'), `${lines.join('\n')}\nint added(void);\n`);
-    await expect(index.refresh()).rejects.toBeInstanceOf(IndexValidationError);
-    expect(index.lastValidationReport!.errors).toContainEqual(expect.objectContaining({
+    const report = await failedReport(index.refresh());
+    expect(report.errors).toContainEqual(expect.objectContaining({
       code: 'SCIP_SCOPE_UNCOVERED_FILES', paths: ['lib/main.c'],
     }));
   });
@@ -147,7 +162,7 @@ describe('scoped baseline validation', () => {
       execution: { allowCustomIndexerCommands: true },
     });
     await index.build();
-    const report = index.validate('migration-grade');
+    const report = health();
     expect(report.ok).toBe(true);
     expect(report.provenance.compilationDatabases[0]!.details).toMatchObject({
       filtered: {
@@ -155,8 +170,8 @@ describe('scoped baseline validation', () => {
         entries: 1, translationUnits: ['lib/main.c'],
       },
     });
-    await index.baselineRebuild();
-    const rebuilt = index.validate('migration-grade');
+    await index.rebuild();
+    const rebuilt = health();
     expect(rebuilt.ok).toBe(true);
     expect(rebuilt.provenance.scipScope).toEqual(report.provenance.scipScope);
     expect(rebuilt.provenance.compilationDatabases[0]!.details)
@@ -164,7 +179,7 @@ describe('scoped baseline validation', () => {
     writeFileSync(compdbPath, JSON.stringify([{
       directory: rootDir, file: 'lib/main.c', arguments: ['cc', '-DCHANGED', '-c', 'lib/main.c'],
     }]));
-    expect(index.validate('migration-grade').errors)
+    expect(health().errors)
       .toContainEqual(expect.objectContaining({ code: 'SCIP_SCOPE_COMPDB_MISMATCH' }));
   });
 
@@ -179,17 +194,16 @@ describe('scoped baseline validation', () => {
       } } },
       execution: { allowCustomIndexerCommands: true },
     });
-    await expect(index.build()).rejects.toBeInstanceOf(IndexValidationError);
-    expect(index.lastValidationReport!.provenance.indexers)
+    const report = await failedReport(index.build());
+    expect(report.provenance.indexers)
       .toContainEqual(expect.objectContaining({ provider: 'scip', languages: ['c'], status }));
-    expect(index.lastValidationReport!.errors)
+    expect(report.errors)
       .toContainEqual(expect.objectContaining({ code: 'SCIP_SCOPE_INDEXER_MISSING' }));
   });
 
   it('imports and validates only scoped files without fallback degradation or LSP launches', async () => {
     const index = builder();
-    await index.build();
-    const report = index.lastValidationReport!;
+    const report = (await index.build()).validation!;
     expect(report.ok).toBe(true);
     expect(report.coverage.overall).toMatchObject({ files: 1, symbols: 2, calls: { resolved: 1 } });
     expect(report.provenance.latestBaselineRun).toMatchObject({ fallbackDegraded: false, status: 'succeeded' });
@@ -197,7 +211,7 @@ describe('scoped baseline validation', () => {
       { languages: ['c'], files: 1, status: 'succeeded', details: { coveredFiles: ['lib/main.c'] } },
     ]);
     expect(report.provenance.indexers.filter(row => row.provider === 'lsp').every(row => !row.attempted)).toBe(true);
-    expect(index.validate('migration-grade').ok).toBe(true);
+    expect(health().ok).toBe(true);
   });
 
   it('uses indexing unit exclusions when validating a scoped baseline', async () => {
@@ -207,17 +221,18 @@ describe('scoped baseline validation', () => {
       scipScope: { units: ['c-family:.', 'c-family:lib'] },
       units: { exclude: ['lib'] },
     });
-    await index.build();
-    expect(index.lastValidationReport!.ok).toBe(true);
-    expect(index.lastValidationReport!.provenance.scipScope?.unitCounts).toEqual({ 'c-family:.': 1 });
-    expect(index.validate('migration-grade').ok).toBe(true);
+    const publication = await index.build();
+    expect(publication.validation!.ok).toBe(true);
+    expect(publication.validation!.provenance.scipScope?.unitCounts).toEqual({ 'c-family:.': 1 });
+    expect(validateIndex(dbPath, { rootDir, branch: 'main', profile: 'migration-grade',
+      scipScope: { units: ['c-family:.', 'c-family:lib'] } }).ok).toBe(true);
   });
 
   it('fails for every uncovered in-scope file even if another file in that language succeeded', async () => {
     writeFileSync(join(rootDir, 'lib/uncovered.c'), 'int uncovered(void) { return 2; }\n');
     const index = builder();
-    await expect(index.build()).rejects.toBeInstanceOf(IndexValidationError);
-    expect(index.lastValidationReport!.errors).toContainEqual(expect.objectContaining({
+    const report = await failedReport(index.build());
+    expect(report.errors).toContainEqual(expect.objectContaining({
       code: 'SCIP_SCOPE_UNCOVERED_FILES', paths: ['lib/uncovered.c'],
     }));
   });
@@ -228,9 +243,9 @@ describe('scoped baseline validation', () => {
       validation: { profile: 'standard', excludeGlobs: ['**/*'], requireStructuralIndex: false },
     }));
     const index = builder();
-    await index.build();
-    expect(index.lastValidationReport!.ok).toBe(true);
-    expect(index.lastValidationReport!.provenance.scipScope!.requested).toEqual({ ...scope, units: [], excludeGlobs: [] });
+    const report = (await index.build()).validation!;
+    expect(report.ok).toBe(true);
+    expect(report.provenance.scipScope!.requested).toEqual({ ...scope, units: [], excludeGlobs: [] });
     writeFileSync(join(rootDir, 'lib/uncovered.c'), 'int uncovered(void);\n');
     await expect(builder().build()).rejects.toBeInstanceOf(IndexValidationError);
   });
@@ -256,10 +271,10 @@ describe('scoped baseline validation', () => {
   it('preserves denied execution and rejects a missing required SCIP provider', async () => {
     rmSync(join(rootDir, '.scip'), { recursive: true });
     const index = builder({ scip: true });
-    await expect(index.build()).rejects.toBeInstanceOf(IndexValidationError);
-    expect(index.lastValidationReport!.provenance.indexers
+    const report = await failedReport(index.build());
+    expect(report.provenance.indexers
       .filter(row => ['scip', 'lsp', 'compdb'].includes(row.provider)).every(row => !row.attempted)).toBe(true);
-    expect(index.lastValidationReport!.errors)
+    expect(report.errors)
       .toContainEqual(expect.objectContaining({ code: 'SCIP_SCOPE_INDEXER_MISSING' }));
   });
 });

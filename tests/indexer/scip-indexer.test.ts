@@ -70,7 +70,7 @@ async function runScipBuild(
 // ── Setup / Teardown ────────────────────────────────────────────────────────
 
 beforeEach(() => {
-  tmpDir = makeTempDir('scip-test-');
+  tmpDir = fs.realpathSync(makeTempDir('scip-test-'));
   loadScipIndexesMock.mockReset();
   loadScipIndexesMock.mockResolvedValue([]);
 });

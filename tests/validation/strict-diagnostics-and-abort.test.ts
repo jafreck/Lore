@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
-  IndexBuilder,
+  createLore,
   openDb,
   setLoreMeta,
   validateIndex,
@@ -72,18 +72,18 @@ describe('validateIndex — expectedHeadSha and requireExecutedCompilerDiagnosti
   });
 });
 
-describe('IndexBuilder per-call AbortSignal cancellation', () => {
+describe('index service per-call AbortSignal cancellation', () => {
   it('aborts build() and update() immediately when given an already-aborted signal', async () => {
     tempDir = await mkdtemp(join(tmpdir(), 'lore-abort-'));
     const dbPath = join(tempDir, 'lore.db');
     const filePath = join(tempDir, 'a.ts');
     await writeFile(filePath, 'export const x = 1;\n', 'utf8');
 
-    const builder = new IndexBuilder(dbPath, { rootDir: tempDir }, undefined, { lsp: false, scip: false });
+    const lore = createLore({ dbPath, workspace: { rootDir: tempDir }, indexing: { lsp: false, scip: false } });
     const ac = new AbortController();
     ac.abort(new Error('cancelled by test'));
 
-    await expect(builder.build({ signal: ac.signal })).rejects.toThrow('cancelled by test');
-    await expect(builder.update([filePath], { signal: ac.signal })).rejects.toThrow('cancelled by test');
+    await expect(lore.index.build({ signal: ac.signal })).rejects.toThrow('cancelled by test');
+    await expect(lore.index.update([filePath], { signal: ac.signal })).rejects.toThrow('cancelled by test');
   });
 });
