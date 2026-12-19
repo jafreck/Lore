@@ -1,6 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { LiveRefresher, type LiveRefresherOptions, type ChangeSource } from '../../src/discovery/live-refresher.js';
-import { IndexBuilder } from '../../src/indexer/index.js';
 import { initLogger, LogLevel, resetLogger } from '../../src/logger.js';
 import { effectiveScipSettings } from '../helpers/effective-settings.js';
 import type { IndexPublication, IndexService } from '../../src/services/contracts.js';
@@ -219,51 +218,37 @@ describe('LiveRefresher', () => {
     refresher.stop();
   });
 
-  it('forwards responseFileLimits and embeddings=false to IndexBuilder on overlay and baseline rebuild', async () => {
-    const seenOptions: Array<Record<string, unknown>> = [];
-    vi.spyOn(IndexBuilder.prototype, 'update').mockImplementation(async function (this: IndexBuilder) {
-      seenOptions.push({ kind: 'update', ...(this as any).options });
-    });
-    vi.spyOn(IndexBuilder.prototype, 'baselineRebuild').mockImplementation(async function (this: IndexBuilder) {
-      seenOptions.push({ kind: 'rebuild', ...(this as any).options });
-    });
-
+  it('uses the injected service for overlay and baseline rebuild with explicit budgets', async () => {
     const responseFileLimits = { maxBytesPerFile: 4096 };
+    const indexService = makeIndexService();
     const refresher = new LiveRefresher(makeOptions({
       embeddings: false,
       responseFileLimits,
       scipQuietPeriodMs: 100,
+      indexService,
     }));
 
     await refresher.handleChanges(['/tmp/test/file.ts']);
     await vi.advanceTimersByTimeAsync(150);
 
-    expect(seenOptions).toHaveLength(2);
-    expect(seenOptions[0]).toMatchObject({ kind: 'update', embeddings: false, responseFileLimits });
-    expect(seenOptions[1]).toMatchObject({ kind: 'rebuild', embeddings: false, responseFileLimits });
+    expect(indexService.update).toHaveBeenCalledOnce();
+    expect(indexService.rebuild).toHaveBeenCalledOnce();
     refresher.stop();
   });
 
-  it('passes lsp: false to SCIP baseline rebuild IndexBuilder when lsp is explicitly null', async () => {
-    const seenOptions: Array<Record<string, unknown>> = [];
-    vi.spyOn(IndexBuilder.prototype, 'update').mockImplementation(async function (this: IndexBuilder) {
-      seenOptions.push({ kind: 'update', ...(this as any).options });
-    });
-    vi.spyOn(IndexBuilder.prototype, 'baselineRebuild').mockImplementation(async function (this: IndexBuilder) {
-      seenOptions.push({ kind: 'rebuild', ...(this as any).options });
-    });
-
+  it('uses the injected service when LSP is explicitly null', async () => {
+    const indexService = makeIndexService();
     const refresher = new LiveRefresher(makeOptions({
       lsp: null,
       scipQuietPeriodMs: 100,
+      indexService,
     }));
 
     await refresher.handleChanges(['/tmp/test/no-lsp.ts']);
     await vi.advanceTimersByTimeAsync(150);
 
-    expect(seenOptions).toHaveLength(2);
-    expect(seenOptions[0]).toMatchObject({ kind: 'update', lsp: false });
-    expect(seenOptions[1]).toMatchObject({ kind: 'rebuild', lsp: false });
+    expect(indexService.update).toHaveBeenCalledOnce();
+    expect(indexService.rebuild).toHaveBeenCalledOnce();
     refresher.stop();
   });
 
@@ -320,18 +305,9 @@ describe('LiveRefresher', () => {
     refresher.stop();
   });
 
-  it('reuses legacy overlay and baseline builders instead of constructing them per event', async () => {
-    const overlayBuilders: IndexBuilder[] = [];
-    const baselineBuilders: IndexBuilder[] = [];
-    vi.spyOn(IndexBuilder.prototype, 'update').mockImplementation(async function (this: IndexBuilder) {
-      overlayBuilders.push(this);
-      expect((this as any).options.scip).toBe(false);
-    });
-    vi.spyOn(IndexBuilder.prototype, 'baselineRebuild').mockImplementation(async function (this: IndexBuilder) {
-      baselineBuilders.push(this);
-      expect((this as any).options.scip?.enabled).toBe(true);
-    });
-    const refresher = new LiveRefresher(makeOptions({ scipQuietPeriodMs: 100 }));
+  it('reuses one injected service for all overlays and baseline rebuilds', async () => {
+    const indexService = makeIndexService();
+    const refresher = new LiveRefresher(makeOptions({ scipQuietPeriodMs: 100, indexService }));
 
     await refresher.handleChanges(['/repo/a.ts']);
     await refresher.handleChanges(['/repo/b.ts']);
@@ -339,11 +315,8 @@ describe('LiveRefresher', () => {
     await refresher.handleChanges(['/repo/c.ts']);
     await vi.advanceTimersByTimeAsync(120);
 
-    expect(overlayBuilders).toHaveLength(3);
-    expect(new Set(overlayBuilders).size).toBe(1);
-    expect(baselineBuilders).toHaveLength(2);
-    expect(new Set(baselineBuilders).size).toBe(1);
-    expect(baselineBuilders[0]).not.toBe(overlayBuilders[0]);
+    expect(indexService.update).toHaveBeenCalledTimes(3);
+    expect(indexService.rebuild).toHaveBeenCalledTimes(2);
     refresher.stop();
   });
 });

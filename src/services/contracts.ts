@@ -62,7 +62,12 @@ export interface RuntimeOptions {
   intervalMs?: number;
   retryDelayMs?: number;
   scipQuietPeriodMs?: number;
-  changeSource?: { start(): void; stop(): void };
+  changeSource?: {
+    start(): void | Promise<void>;
+    stop(): void | Promise<void>;
+    onChanges?: (paths: string[]) => void | Promise<void>;
+    subscribe?(onChanges: (paths: string[]) => void | Promise<void>): void | (() => void);
+  };
 }
 
 export interface LoreOptions {

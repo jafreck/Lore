@@ -58,6 +58,12 @@ vi.mock('../src/process-tracker.js', () => ({
 }));
 
 function makeConfig(overrides?: Partial<RuntimeConfig>): RuntimeConfig {
+  const indexService = overrides?.indexService ?? (overrides?.createIndexService ? undefined : makeIndexService({
+    refresh: vi.fn(async () => {
+      await mocks.indexBuilderRefresh();
+      return { changedPaths: [], publication: null };
+    }),
+  }));
   return {
     dbPath: '/tmp/test-lore.db',
     rootDir: '/tmp/test-project',
@@ -66,6 +72,7 @@ function makeConfig(overrides?: Partial<RuntimeConfig>): RuntimeConfig {
     scip: null,
     history: false,
     refreshMode: 'none',
+    ...(indexService && { indexService }),
     ...overrides,
   };
 }
@@ -467,8 +474,10 @@ describe('LoreRuntime', () => {
       const indexService = makeIndexService();
       const createIndexService = vi.fn().mockResolvedValue(indexService);
       const source = { start: vi.fn(), stop: vi.fn() };
+      const responseFileLimits = { maxBytesPerFile: 4096 };
       const runtime = new LoreRuntime(makeConfig({
         refreshMode: 'watch', createIndexService, changeSource: source,
+        embeddings: false, responseFileLimits, lsp: null,
       }));
       await runtime.start();
       await runtime.shutdown();
@@ -476,6 +485,8 @@ describe('LoreRuntime', () => {
       await runtime.shutdown();
 
       expect(createIndexService).toHaveBeenCalledOnce();
+      expect(createIndexService).toHaveBeenCalledWith('/tmp/test-lore.db', { rootDir: '/tmp/test-project' },
+        undefined, expect.objectContaining({ embeddings: false, responseFileLimits, lsp: false }));
       expect(indexService.refresh).toHaveBeenCalledTimes(2);
       expect(IndexBuilder).not.toHaveBeenCalled();
     });
