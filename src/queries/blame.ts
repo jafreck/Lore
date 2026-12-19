@@ -283,7 +283,7 @@ async function handleBlameMode(db: Database.Database, args: BlameArgs, checkoutR
     throw new Error('Failed to resolve blame line range.');
   }
 
-  const { repoRoot, relPath } = await resolveGitPath(checkoutPath(db, target.path, checkoutRoot, target.branch));
+  const { repoRoot, relPath } = await resolveGitPath(checkoutPath(db, target.path, checkoutRoot, target.branch), checkoutRoot);
   const parsed = await runBlamePorcelain(repoRoot, relPath, target.ref, start_line, end_line);
   const commitMap = buildCommitContextMap(
     db,
@@ -316,7 +316,7 @@ async function handleHistoryMode(db: Database.Database, args: BlameArgs, checkou
     throw new Error('Failed to resolve history line range.');
   }
 
-  const { repoRoot, relPath } = await resolveGitPath(checkoutPath(db, target.path, checkoutRoot, target.branch));
+  const { repoRoot, relPath } = await resolveGitPath(checkoutPath(db, target.path, checkoutRoot, target.branch), checkoutRoot);
   const history = await runHistoryLog(repoRoot, relPath, target.ref, start_line, end_line);
   const commitMap = buildCommitContextMap(
     db,
@@ -410,7 +410,7 @@ async function handleOwnershipMode(
   const commitShas = new Set<string>();
 
   for (const filePath of files) {
-    const { repoRoot, relPath } = await resolveGitPath(checkoutPath(db, filePath, checkoutRoot, branch));
+    const { repoRoot, relPath } = await resolveGitPath(checkoutPath(db, filePath, checkoutRoot, branch), checkoutRoot);
     const lines = await runBlamePorcelain(repoRoot, relPath, ref, startLine, endLine);
     for (const line of lines) {
       const key = `${line.author}\u0000${line.author_email}`;
