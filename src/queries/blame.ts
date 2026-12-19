@@ -133,10 +133,14 @@ function checkoutPath(
   const recorded = getIndexRootDir(db, branch);
   const inferred = recorded ?? resolveEffectiveRootDir(db, branch);
   const relativePath = toRepoRelativePath(persistedPath, inferred);
-  if (!isAbsolute(relativePath)) {
+  if (recorded && !isAbsolute(relativePath)) {
     const candidate = resolve(checkout, repoPath(checkout, relativePath));
-    if (recorded || existsSync(candidate)) return candidate;
-  } else {
+    return candidate;
+  }
+  if (!isAbsolute(persistedPath)) {
+    return resolve(checkout, repoPath(checkout, persistedPath));
+  }
+  if (isAbsolute(relativePath)) {
     const direct = relative(checkout, persistedPath);
     if (!isAbsolute(direct) && direct !== '..' && !direct.startsWith(`..${sep}`)) {
       return resolve(checkout, repoPath(checkout, persistedPath));
@@ -151,7 +155,6 @@ function checkoutPath(
     const contained = resolve(checkout, repoPath(checkout, candidate));
     if (existsSync(contained)) return contained;
   }
-  if (recorded) return resolve(checkout, repoPath(checkout, relativePath));
   throw new Error(`Cannot locate indexed path in checkout ${checkout}: ${persistedPath}`);
 }
 
