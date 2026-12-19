@@ -92,23 +92,22 @@ function resolveSymbolIds(
     nextSeen.add(key);
     if (key.kind === 'provider' && key.file && key.file.branch !== branch) continue;
     if (key.kind === 'local' && key.file.branch !== branch) continue;
-    const external = options.resolveSymbolKey?.(key);
-    if (external !== undefined && Number.isSafeInteger(external) && external > 0) {
-      const row = symbolRow(db, external);
-      if (key.kind === 'local' && row?.effective) continue;
-      if (!row || row.branch === branch) ids.add(external);
-      continue;
-    }
-    if (key.kind === 'provider') {
-      if (key.provider === SQLITE_SYMBOL_PROVIDER) {
-        const id = Number(key.id);
-        if (Number.isSafeInteger(id) && id > 0) {
-          const row = symbolRow(db, id);
-          if (!row || row.branch === branch) ids.add(id);
-        }
+    if (key.kind === 'provider' && key.provider === SQLITE_SYMBOL_PROVIDER) {
+      const id = Number(key.id);
+      if (Number.isSafeInteger(id) && id > 0) {
+        const row = symbolRow(db, id);
+        if (!row || row.branch === branch) ids.add(id);
       }
       continue;
     }
+    const external = options.resolveSymbolKey?.(key);
+    if (external !== undefined && Number.isSafeInteger(external) && external > 0) {
+      const row = symbolRow(db, external);
+      if (row?.effective) continue;
+      if (!row || row.branch === branch) ids.add(external);
+      continue;
+    }
+    if (key.kind === 'provider') continue;
 
     const paths = pathVariants(key.file.path, options.rootDir);
     const parentIds = key.parent ? resolveSymbolIds(db, [key.parent], branch, options, scope, nextSeen) : undefined;

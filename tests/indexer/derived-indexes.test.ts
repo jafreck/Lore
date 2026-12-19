@@ -1,11 +1,14 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { openDb, type Database } from '../../src/db/schema.js';
 import type { EmbeddingProvider } from '../../src/embeddings/embedder.js';
-import { createDerivedIndexService, SqlDerivedIndexService } from '../../src/indexer/derived-indexes.js';
+import { createDerivedIndexService, executeDerivedStage, SqlDerivedIndexService } from '../../src/indexer/derived-indexes.js';
 import { sqliteSymbolKey } from '../../src/indexer/derived-indexes/types.js';
+import { getOverlayDelta } from '../../src/indexer/run-state.js';
+import { getLogger } from '../../src/logger.js';
 import type {
   BaselineDerivedInput, OverlayDeltaRead, OverlayDerivedInput, RepoPath, SourceReader, SymbolKey,
 } from '../../src/services/contracts.js';
+import { testPipelineContext } from '../helpers/pipeline-context.js';
 
 let db: Database.Database;
 
@@ -252,6 +255,53 @@ describe('SqlDerivedIndexService', () => {
     expect(vectorIds()).toEqual([live]);
   });
 
+  it('excludes effective resolver-backed provider keys but still resolves hidden ones', async () => {
+    const liveFile = file('/repo/live.ts');
+    const staleFile = file('/repo/stale.ts');
+    const live = symbol(liveFile, 'live');
+    const stale = symbol(staleFile, 'stale');
+    const liveKey: SymbolKey = {
+      kind: 'provider', provider: 'scip', id: 'live-key',
+      file: { branch: 'main', path: 'live.ts' as RepoPath },
+    };
+    const staleKey: SymbolKey = {
+      kind: 'provider', provider: 'scip', id: 'stale-key',
+    };
+    const service = createDerivedIndexService(db, {
+      rootDir: '/repo',
+      embedder: embedder(),
+      resolveSymbolKey: (key) => key.kind === 'provider' && key.id === 'live-key' ? live
+        : key.kind === 'provider' && key.id === 'stale-key' ? stale : undefined,
+    });
+    await service.rebuild(baseline());
+    db.prepare("INSERT INTO dirty_files (path, branch, overlay_gen) VALUES ('/repo/stale.ts', 'main', 0)").run();
+
+    await service.applyOverlay(overlay({ stale: [liveKey, staleKey] }));
+
+    expect(fts()).toEqual([{ rowid: live, name: 'live' }]);
+    expect(metrics().map((row) => row.symbol_id)).toEqual([live]);
+    expect(vectorIds()).toEqual([live]);
+    expect(db.prepare('SELECT rowid FROM symbol_embeddings_hashes').all()).toEqual([{ rowid: live }]);
+  });
+
+  it('honors explicit SQLite numeric bridges even when their ID is effective', async () => {
+    const a = file('/repo/a.ts');
+    const b = file('/repo/b.ts');
+    const explicit = symbol(a, 'explicit');
+    const other = symbol(b, 'other');
+    const service = createDerivedIndexService(db, {
+      embedder: embedder(),
+      resolveSymbolKey: () => other,
+    });
+    await service.rebuild(baseline());
+
+    await service.applyOverlay(overlay({ stale: [sqliteSymbolKey(explicit)] }));
+
+    expect(fts()).toEqual([{ rowid: other, name: 'other' }]);
+    expect(metrics().map((row) => row.symbol_id)).toEqual([other]);
+    expect(vectorIds()).toEqual([other]);
+  });
+
   it('does not clean a sole effective local-key match from an overlay generation', async () => {
     const a = file('/repo/a.ts', { layer: 'overlay', generation: 0 });
     const live = symbol(a, 'live', { layer: 'overlay', generation: 0 });
@@ -265,6 +315,35 @@ describe('SqlDerivedIndexService', () => {
     expect(metrics().map((row) => row.symbol_id)).toEqual([live]);
     expect(vectorIds()).toEqual([live]);
     expect(db.prepare('SELECT rowid FROM symbol_embeddings_hashes').all()).toEqual([{ rowid: live }]);
+  });
+
+  it('forwards logical keys and numeric bridges through pipeline stages', async () => {
+    const a = file('/repo/a.ts');
+    const b = file('/repo/b.ts');
+    const c = file('/repo/c.ts');
+    const stale = symbol(a, 'stale');
+    const stable = symbol(b, 'stable');
+    const unrelated = symbol(c, 'unrelated');
+    importFile(a, b);
+    importFile(c, b);
+    await createDerivedIndexService(db).rebuild(baseline());
+    db.prepare("INSERT INTO dirty_files (path, branch, overlay_gen) VALUES ('/repo/a.ts', 'main', 0)").run();
+    db.prepare('DELETE FROM symbols WHERE id = ?').run(stale);
+    const context = testPipelineContext({
+      db, dbPath: ':memory:', walkerConfig: { rootDir: '/repo' }, branch: 'main',
+      lsp: null, scip: null, embedder: null, log: getLogger(), history: false,
+      sourceCache: new Map(), layer: 'overlay', generation: 0,
+    });
+    const delta = getOverlayDelta(context);
+    delta.staleSymbol(stale, local('a.ts', 'stale'));
+    expect(delta.affectedPaths.size).toBe(0);
+    expect(delta.changedPaths.size).toBe(0);
+
+    await executeDerivedStage(context, 'update', 'fts-refresh');
+    await executeDerivedStage(context, 'update', 'reverse-deps');
+
+    expect(fts()).toEqual([{ rowid: stable, name: 'stable' }, { rowid: unrelated, name: 'unrelated' }]);
+    expect(reverse()).toEqual([{ file_id: b, dependent_id: c, dep_kind: 'import' }]);
   });
 
   it('cleans a failed candidate and retries cleanup without deleting promoted or other-branch indexes', async () => {

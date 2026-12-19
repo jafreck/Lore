@@ -220,7 +220,7 @@ export async function executeDerivedStage(
     requestedPaths: delta.requestedPaths,
     changedPaths: delta.changedPaths,
     affectedPaths: delta.affectedPaths,
-    staleSymbols: [...delta.staleSymbolIds].map(sqliteSymbolKey),
+    staleSymbols: [...delta.staleSymbols, ...[...delta.staleSymbolIds].map(sqliteSymbolKey)],
   };
   await service.index(name).applyOverlay({
     branch: context.run.branch,
