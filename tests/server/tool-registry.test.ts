@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { openDb } from '../../src/db/schema.js';
 import { buildToolModules, registerTools, type ToolModule, type ToolDependencies } from '../../src/server/tool-registry.js';
+import { readIndexForTest } from '../helpers/read-index.js';
 import { z } from 'zod';
 
 // ─── buildToolModules ─────────────────────────────────────────────────────────
@@ -45,7 +46,7 @@ describe('buildToolModules', () => {
     const db = openDb(':memory:');
     try {
       const deps: ToolDependencies = {
-        db,
+        read: readIndexForTest(db),
         logger: {
           toolCall: () => {},
           info: () => {},
@@ -89,7 +90,7 @@ describe('registerTools', () => {
     };
 
     const deps: ToolDependencies = {
-      db,
+      read: readIndexForTest(db),
       logger: {
         toolCall: () => {},
         info: () => {},
@@ -130,7 +131,7 @@ describe('registerTools', () => {
     };
 
     const deps: ToolDependencies = {
-      db,
+      read: readIndexForTest(db),
       logger: {
         toolCall: () => {},
         info: () => {},
@@ -174,7 +175,7 @@ describe('registerTools', () => {
     };
 
     const deps: ToolDependencies = {
-      db,
+      read: readIndexForTest(db),
       logger: {
         toolCall: () => {},
         info: () => {},
@@ -207,10 +208,6 @@ describe('registerTools', () => {
         handlers.set(name, handler);
       },
     } as any;
-    const deps: ToolDependencies = {
-      db,
-      logger: { toolCall: () => {} } as any,
-    };
     const modules = ['lore_lookup', 'lore_diff'].map((name): ToolModule => ({
       def: { name, description: name, inputSchema: {} },
       handlerFactory: () => () => ({ result: true }),
@@ -218,6 +215,7 @@ describe('registerTools', () => {
     try {
       db.prepare("INSERT INTO baseline_generations (branch, generation) VALUES ('main', 1), ('feature', 2)").run();
       db.prepare("INSERT INTO dirty_files (path, branch) VALUES ('feature.ts', 'feature'), ('feature2.ts', 'feature')").run();
+      const deps: ToolDependencies = { read: readIndexForTest(db), logger: { toolCall: () => {} } as any };
       registerTools(mockServer, modules, deps);
       const parse = async (name: string, args: unknown) => JSON.parse((await handlers.get(name)!(args)).content[0]!.text);
 
@@ -257,7 +255,7 @@ describe('registerTools', () => {
     };
 
     const deps: ToolDependencies = {
-      db,
+      read: readIndexForTest(db),
       logger: {
         toolCall: (entry: any) => { if (entry.status === 'error') loggedErrors.push(entry); },
         info: () => {},
@@ -295,7 +293,7 @@ describe('registerTools', () => {
     ];
 
     const deps: ToolDependencies = {
-      db,
+      read: readIndexForTest(db),
       logger: { toolCall: () => {}, info: () => {}, warn: () => {}, error: () => {}, debug: () => {}, close: () => {}, indexing: () => {} } as any,
     };
 

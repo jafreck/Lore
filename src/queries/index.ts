@@ -5,7 +5,7 @@ export type {
   ReadIndexOptions, ReadScope, RunReport, SearchService, SymbolSelector,
 } from '../services/contracts.js';
 export type {
-  IndexHealthReport, IndexRunInfo, IndexerRunInfo, ReadIndexRuntimeOptions, ValidateIndexOptions,
+  IndexHealthReport, IndexRunInfo, IndexerRunInfo, ValidateIndexOptions,
 } from '../services/read-index.js';
 export type { FileRow } from '../db/queries/files.js';
 export type { SymbolRow } from '../db/queries/symbols.js';

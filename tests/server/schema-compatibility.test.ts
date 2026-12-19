@@ -4,8 +4,10 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { CURRENT_LORE_SCHEMA_VERSION } from '../../src/db/schema-info.js';
-import { openReadOnly } from '../../src/db/read-only.js';
+import { openDb } from '../../src/db/schema.js';
+import { openReadIndex } from '../../src/services/read-index.js';
 import { createLoreMcpServer } from '../../src/server/server.js';
+import { readIndexForTest } from '../helpers/read-index.js';
 
 const tempDirs: string[] = [];
 
@@ -24,13 +26,16 @@ describe('MCP schema compatibility gate', () => {
     raw.pragma(`user_version = ${CURRENT_LORE_SCHEMA_VERSION + 1}`);
     raw.close();
 
-    const db = openReadOnly(dbPath, { allowIncompatibleSchema: true });
+    expect(() => openReadIndex(dbPath)).toThrow(/cannot use this database.*newer than supported/u);
+  });
+
+  it('rejects an incompatible ReadIndex before registering tools', async () => {
+    const db = openDb(':memory:');
+    const compatible = readIndexForTest(db);
     try {
-      await expect(createLoreMcpServer(db)).rejects.toThrow(
-        /MCP server cannot use this database.*newer than supported/u,
-      );
-    } finally {
-      db.close();
-    }
+      const schema = compatible.health.schema();
+      const read = { ...compatible, health: { ...compatible.health, schema: () => ({ ...schema, status: 'newer' as const }) } };
+      await expect(createLoreMcpServer(read)).rejects.toThrow(/MCP server cannot use this database.*newer than supported/u);
+    } finally { compatible.close(); db.close(); }
   });
 });

@@ -6,17 +6,16 @@
 
 import type { Database } from '../db/read-only.js';
 import type { LookupArgs } from './types.js';
-import { listCatalogFiles } from '../db/queries/catalog.js';
 import {
   getSymbolsByName,
   listSymbols,
   type SymbolRow,
 } from '../db/queries/symbols.js';
 import { semanticSearchSymbols, type SemanticSymbolRow } from '../db/queries/semantic.js';
-import { fileMatchesUnit } from '../db/queries/files.js';
+import { fileMatchesUnit, listFilesByScope } from '../db/queries/files.js';
 import type { EmbeddingProvider } from '../embeddings/embedder.js';
 import { resolveIndexedFile, toIndexedPathPrefix } from '../paths.js';
-import { clearQueryEmbeddingCache, embedQuery, type QueryEmbedding } from '../embeddings/query-cache.js';
+import { clearQueryEmbeddingCache, embedQuery } from '../embeddings/query-cache.js';
 
 export { clearQueryEmbeddingCache };
 
@@ -57,10 +56,9 @@ async function semanticLookup(
   branch: string | undefined,
   filters: Pick<LookupArgs, 'symbol_kind' | 'path_prefix' | 'language' | 'unit'>,
   embedder: EmbeddingProvider,
-  embed: QueryEmbedding,
 ): Promise<SemanticSymbolRow[] | null> {
   try {
-    const queryVector = await embed(embedder, query);
+    const queryVector = await embedQuery(embedder, query);
     if (!queryVector) return null;
     return semanticSearchSymbols(db, {
       queryVector,
@@ -100,16 +98,6 @@ export async function lookup(
   db: Database.Database,
   args: LookupArgs,
   embedder?: EmbeddingProvider,
-): Promise<LookupResult> {
-  return lookupWithEmbedding(db, args, embedder, embedQuery);
-}
-
-/** Internal service seam; free-function callers retain the shared default cache. */
-export async function lookupWithEmbedding(
-  db: Database.Database,
-  args: LookupArgs,
-  embedder: EmbeddingProvider | undefined,
-  embed: QueryEmbedding,
 ): Promise<LookupResult> {
   const resolvedPathPrefix = toIndexedPathPrefix(db, args.path_prefix, args.branch);
 
@@ -158,7 +146,7 @@ export async function lookupWithEmbedding(
       language: args.language,
       unit: args.unit,
     };
-    const semanticRows = await semanticLookup(db, query, args.branch, semanticFilters, embedder, embed);
+    const semanticRows = await semanticLookup(db, query, args.branch, semanticFilters, embedder);
     if (!semanticRows) {
       return {
         results: exactRows,
@@ -190,13 +178,14 @@ export async function lookupWithEmbedding(
     return { results: [row] };
   }
   return {
-    results: listCatalogFiles(db, {
+    results: listFilesByScope(db, {
       branch: args.branch,
       pathPrefix: resolvedPathPrefix,
       language: args.language,
       unit: args.unit,
       limit: args.limit ?? SYMBOL_LIMIT,
       offset: args.offset ?? 0,
-    }, false),
+      cap: false,
+    }),
   };
 }

@@ -9,7 +9,8 @@ import type { EmbeddingProvider } from '../../src/embeddings/embedder.js';
 import { clearQueryEmbeddingCache, QueryEmbeddingCache } from '../../src/embeddings/query-cache.js';
 import { LoreLogger, LogLevel } from '../../src/logger.js';
 import { createLore } from '../../src/index.js';
-import { adaptReadIndex, openReadIndex } from '../../src/services/read-index.js';
+import { openReadIndex } from '../../src/services/read-index.js';
+import { readIndexForTest } from '../helpers/read-index.js';
 import {
   diffSymbols, getArchitecture, getBlame, getCohesion, getDependents, getHistory, getMetrics,
   getSnippet, getStructure, lookup, queryGraph, searchSymbols, traceCalls,
@@ -94,10 +95,10 @@ describe('read index service composition', () => {
     logger.close();
   });
 
-  it('borrows legacy connections and reports missing or incompatible databases', () => {
+  it('opens independent read handles and reports missing or incompatible databases', () => {
     const db = fixture();
     try {
-      const read = adaptReadIndex(db);
+      const read = readIndexForTest(db);
       read.close();
       expect(db.prepare('SELECT COUNT(*) AS count FROM effective_files').get()).toEqual({ count: 3 });
       expect(() => openReadIndex(join(process.cwd(), '.lore-read-nonexistent-12345.db'))).toThrow();
@@ -106,7 +107,7 @@ describe('read index service composition', () => {
 
   it('wraps catalog, graph, search, architecture and Git with free-function parity', async () => {
     const db = fixture();
-    const read = adaptReadIndex(db);
+    const read = readIndexForTest(db);
     try {
       expect(read.catalog.file('src/main.ts', { branch: 'main', language: 'typescript', unit: 'src' }))
         .toMatchObject({ id: 1, path: '/repo/src/main.ts' });
@@ -146,7 +147,7 @@ describe('read index service composition', () => {
 
   it('explicitly rejects ID scope mismatch and disambiguates names without relaxing supplied scope', async () => {
     const db = fixture();
-    const read = adaptReadIndex(db);
+    const read = readIndexForTest(db);
     try {
       expect(() => read.catalog.symbol({ id: 1, branch: 'feature' })).toThrow(/No symbol found matching 1 in the requested scope/);
       expect(() => read.catalog.symbol({ id: 1, language: 'python' })).toThrow(/requested scope/);
@@ -162,23 +163,23 @@ describe('read index service composition', () => {
 
   it('preserves explicit legacy file lookup limits while capping catalog listing', async () => {
     const db = openPromotedTestDb(':memory:');
-    const read = adaptReadIndex(db);
     try {
       const insert = db.prepare("INSERT INTO files (path, branch, language) VALUES (?, 'main', 'typescript')");
       db.transaction(() => {
         for (let index = 0; index < 10_001; index++) insert.run(`/repo/files/${String(index).padStart(5, '0')}.ts`);
       })();
+      const read = readIndexForTest(db);
       expect((await lookup(db, { kind: 'file', query: '', branch: 'main', limit: 10_001 })).results).toHaveLength(10_001);
       expect((await read.search.lookup({ kind: 'file', query: '', branch: 'main', limit: 10_001 })).results).toHaveLength(10_001);
       expect(read.catalog.files({ branch: 'main', limit: 10_001 })).toHaveLength(10_000);
-    } finally { read.close(); db.close(); }
+    } finally { db.close(); }
   });
 
   it('isolates search caches per handle, shares explicit caches and retains the legacy global adapter', async () => {
     const db = fixture();
     const provider = embedder();
-    const one = adaptReadIndex(db, { embedder: provider });
-    const two = adaptReadIndex(db, { embedder: provider });
+    const one = readIndexForTest(db, { embedder: provider });
+    const two = readIndexForTest(db, { embedder: provider });
     try {
       clearQueryEmbeddingCache();
       await one.search.symbols({ query: 'entry', mode: 'semantic' });
@@ -208,9 +209,9 @@ describe('read index service composition', () => {
     const db = fixture();
     const provider = embedder();
     const cache = new QueryEmbeddingCache();
-    const one = adaptReadIndex(db, { embedder: provider, searchCache: cache });
-    const two = adaptReadIndex(db, { embedder: provider, searchCache: cache });
-    const separate = adaptReadIndex(db, { embedder: provider });
+    const one = readIndexForTest(db, { embedder: provider, searchCache: cache });
+    const two = readIndexForTest(db, { embedder: provider, searchCache: cache });
+    const separate = readIndexForTest(db, { embedder: provider });
     try {
       await one.search.symbols({ query: 'entry', mode: 'semantic' });
       await two.search.lookup({ kind: 'symbol', query: 'entry', mode: 'semantic' });
@@ -255,7 +256,7 @@ describe('read index service composition', () => {
     const db = fixture();
     db.prepare("INSERT INTO lore_meta (key, value) VALUES ('baseline_head_sha', 'wrong-global'), ('overlay_head_sha', 'wrong-overlay'), ('generation_pending', '99')").run();
     db.prepare("INSERT INTO dirty_files (path, branch) VALUES ('/repo/src/feature.py', 'feature')").run();
-    const read = adaptReadIndex(db);
+    let read = readIndexForTest(db);
     try {
       expect(read.health.freshness({ branch: 'main' })).toMatchObject({
         scope: { kind: 'branch', branch: 'main' }, dirtyFiles: 0, baselineHeadSha: null, overlayHeadSha: null, pendingGeneration: null,
@@ -273,6 +274,8 @@ describe('read index service composition', () => {
       if (!tableHasColumns(db, 'index_runs', ['head_sha'])) db.exec('ALTER TABLE index_runs ADD COLUMN head_sha TEXT');
       db.prepare("INSERT OR REPLACE INTO branch_revisions VALUES ('main', 'main-sha', 'main-overlay', 7), ('feature', 'feature-sha', 'feature-overlay', 8)").run();
       db.prepare("UPDATE index_runs SET head_sha = 'candidate-sha' WHERE id = 'run-main'").run();
+      read.close();
+      read = readIndexForTest(db);
       expect(read.health.freshness({ branch: 'main' })).toMatchObject({ baselineHeadSha: 'main-sha', overlayHeadSha: 'main-overlay', pendingGeneration: 7 });
       expect(read.health.freshness({ branch: 'feature' })).toMatchObject({ baselineHeadSha: 'feature-sha', pendingGeneration: 8 });
       expect(read.health.validate({ branch: 'main', expectedHeadSha: 'main-sha' }).errors.map((issue) => issue.code))
@@ -306,7 +309,7 @@ describe('read index service composition', () => {
       (1, '/old/checkout/src/live.ts', 'main', 'typescript', 'export const live = 1;'),
       (2, '/old/checkout/escape/outside.ts', 'main', 'typescript', 'outside')`).run();
     db.prepare("INSERT INTO commits (sha, author, author_email, timestamp, message) VALUES ('persisted', 'A', 'a@example.com', 1, 'stored')").run();
-    const read = adaptReadIndex(db, { checkoutRoot: checkout });
+    const read = readIndexForTest(db, { checkoutRoot: checkout });
     try {
       const result = await read.git.blame({ path: 'src/live.ts', line: 1, branch: 'main' });
       expect(result).toMatchObject({ path: '/old/checkout/src/live.ts', lines: [{ line: 1, text: 'export const live = 1;' }] });
@@ -341,7 +344,7 @@ describe('read index service composition', () => {
     db.prepare(`INSERT INTO files (id, path, branch, language, source)
       VALUES (1, '/old/main/src/shared.ts', 'main', 'typescript', 'correct'),
              (2, '/old/feature/other.ts', 'feature', 'typescript', 'other')`).run();
-    const read = adaptReadIndex(db, { checkoutRoot: checkout });
+    const read = readIndexForTest(db, { checkoutRoot: checkout });
     try {
       const directoryResult = await read.git.blame({ path: '/old/main/src', scope: 'directory', mode: 'ownership' });
       expect(directoryResult).toMatchObject({ files_analyzed: 1, ownership: [{ author: 'Correct' }] });
@@ -363,17 +366,21 @@ describe('read index service composition', () => {
     const db = openPromotedTestDb(':memory:');
     db.prepare("INSERT INTO index_runs (id, mode, root_dir, branch, layer, generation) VALUES ('main-run', 'build', '/old/repo', 'main', 'baseline', 0)").run();
     db.prepare("INSERT INTO files (id, path, branch, language, source) VALUES (1, '/outside/src/shared.ts', 'main', 'typescript', 'shared')").run();
-    const read = adaptReadIndex(db, { checkoutRoot: checkout });
+    let read = readIndexForTest(db, { checkoutRoot: checkout });
     try {
       await expect(read.git.blame({ path: '/outside/src/shared.ts', line: 1, branch: 'main' }))
         .rejects.toThrow(/outside the recorded root or checkout/);
       const directPath = join(checkout, 'src', 'shared.ts');
       db.prepare("INSERT INTO files (id, path, branch, language, source) VALUES (2, ?, 'main', 'typescript', 'shared')").run(directPath);
+      read.close();
+      read = readIndexForTest(db, { checkoutRoot: checkout });
       expect(await read.git.blame({ path: directPath, line: 1, branch: 'main' }))
         .toMatchObject({ path: directPath, lines: [{ text: 'shared' }] });
       db.prepare('DELETE FROM files WHERE id = 2').run();
       db.prepare("DELETE FROM index_runs WHERE id = 'main-run'").run();
       db.prepare("INSERT INTO index_runs (id, mode, root_dir, branch, layer, generation) VALUES ('feature-run', 'build', '/old/feature', 'feature', 'baseline', 0)").run();
+      read.close();
+      read = readIndexForTest(db, { checkoutRoot: checkout });
       const result = await read.git.blame({ path: '/outside/src/shared.ts', line: 1, branch: 'main' });
       expect(result).toMatchObject({ path: '/outside/src/shared.ts', lines: [{ text: 'shared' }] });
     } finally { read.close(); db.close(); }
@@ -396,13 +403,15 @@ describe('read index service composition', () => {
              (2, '/old/checkout/example.ts', 'main', 'typescript', 'root copy'),
              (3, '/old/checkout/missing/example.ts', 'main', 'typescript', 'missing'),
              (4, 'src/example.ts', 'main', 'typescript', 'nested copy')`).run();
-    const read = adaptReadIndex(db, { checkoutRoot: checkout });
+    let read = readIndexForTest(db, { checkoutRoot: checkout });
     try {
       expect(await read.git.blame({ path: '/outside/src/example.ts', line: 1, branch: 'main' }))
         .toMatchObject({ path: '/outside/src/example.ts', lines: [{ text: 'nested copy' }] });
       expect(await read.git.blame({ path: 'src/example.ts', line: 1, branch: 'main' }))
         .toMatchObject({ path: 'src/example.ts', lines: [{ text: 'nested copy' }] });
       db.prepare("INSERT INTO index_runs (id, mode, root_dir, branch, layer, generation) VALUES ('main-run', 'build', '/old/checkout', 'main', 'baseline', 0)").run();
+      read.close();
+      read = readIndexForTest(db, { checkoutRoot: checkout });
       expect(await read.git.blame({ path: '/old/checkout/example.ts', line: 1, branch: 'main' }))
         .toMatchObject({ path: '/old/checkout/example.ts', lines: [{ text: 'root copy' }] });
       await expect(read.git.blame({ path: '/old/checkout/missing/example.ts', line: 1, branch: 'main' }))
@@ -430,7 +439,7 @@ describe('read index service composition', () => {
     db.prepare("INSERT INTO index_runs (id, mode, root_dir, branch, layer, generation) VALUES ('main-run', 'build', ?, 'main', 'baseline', 0)").run(directory);
     db.prepare(`INSERT INTO files (id, path, branch, language, source)
       VALUES (1, ?, 'main', 'json', 'direct copy'), (2, ?, 'main', 'typescript', 'recorded copy')`).run(directPath, outsidePath);
-    const read = adaptReadIndex(db, { checkoutRoot: checkout });
+    const read = readIndexForTest(db, { checkoutRoot: checkout });
     try {
       expect(await read.git.blame({ path: directPath, line: 1, branch: 'main' }))
         .toMatchObject({ path: directPath, lines: [{ text: 'direct copy' }] });
@@ -456,7 +465,7 @@ describe('read index service composition', () => {
     const db = openPromotedTestDb(':memory:');
     db.prepare("INSERT INTO index_runs (id, mode, root_dir, branch, layer, generation) VALUES ('main-run', 'build', ?, 'main', 'baseline', 0)").run(directory);
     db.prepare("INSERT INTO files (id, path, branch, language, source) VALUES (1, ?, 'main', 'json', 'aliased copy')").run(persisted);
-    const read = adaptReadIndex(db, { checkoutRoot: relative(process.cwd(), alias) });
+    const read = readIndexForTest(db, { checkoutRoot: relative(process.cwd(), alias) });
     try {
       expect(await read.git.blame({ path: persisted, line: 1, branch: 'main' }))
         .toMatchObject({ path: persisted, lines: [{ text: 'aliased copy' }] });

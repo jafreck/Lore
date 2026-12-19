@@ -45,32 +45,31 @@ export function scopeQueryEmbeddingProvider(provider: EmbeddingProvider): Embedd
   return scoped;
 }
 
-export type QueryEmbedding = (embedder: EmbeddingProvider, query: string) => Promise<number[] | null>;
-
 /** An explicitly owned, optionally shared cache that is unaffected by legacy global resets. */
 export class QueryEmbeddingCache {
   private providers = new WeakMap<EmbeddingProvider, EmbeddingProvider>();
+  private readonly scopedProviders = new Set<WeakRef<EmbeddingProvider>>();
 
-  embed(
-    embedder: EmbeddingProvider,
-    query: string,
-    options?: { maxSize?: number; ttlMs?: number; now?: number },
-  ): Promise<number[] | null> {
+  scope(embedder: EmbeddingProvider): EmbeddingProvider {
     let scoped = this.providers.get(embedder);
     if (!scoped) {
       scoped = scopeQueryEmbeddingProvider(embedder);
       this.providers.set(embedder, scoped);
+      this.scopedProviders.add(new WeakRef(scoped));
     }
-    return embedQuery(scoped, query, options);
+    return scoped;
   }
 
   clear(embedder?: EmbeddingProvider): void {
     if (embedder) {
       const scoped = this.providers.get(embedder);
       if (scoped) clearQueryEmbeddingCache(scoped);
-      this.providers.delete(embedder);
     } else {
-      this.providers = new WeakMap();
+      for (const ref of this.scopedProviders) {
+        const scoped = ref.deref();
+        if (scoped) clearQueryEmbeddingCache(scoped);
+        else this.scopedProviders.delete(ref);
+      }
     }
   }
 }
