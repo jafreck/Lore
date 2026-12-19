@@ -40,6 +40,10 @@ it('shares the composition-owned auto embedder across indexing and runtime', asy
     await runtime.embedder!.init();
     expect(init).toHaveBeenCalledTimes(2);
     expect(initialized.size).toBe(1);
+    await runtime.shutdown();
+    expect(dispose).not.toHaveBeenCalled();
+    await lore.index.rebuild();
+    expect(dispose).not.toHaveBeenCalled();
     await lore.close();
     expect(dispose).toHaveBeenCalledOnce();
   } finally {

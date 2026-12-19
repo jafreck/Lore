@@ -70,6 +70,8 @@ export interface RuntimeConfig {
   scipQuietPeriodMs?: number;
   createIndexService?: RuntimeIndexServiceFactory;
   createEmbedder?: (model: string) => EmbeddingProvider | Promise<EmbeddingProvider>;
+  /** Whether the runtime owns providers returned by `createEmbedder`; defaults to true. */
+  ownsCreatedEmbedder?: boolean;
   createRefresher?: (options: LiveRefresherOptions) => Refresher | Promise<Refresher>;
   createChangeSource?: (onChanges: (paths: string[]) => Promise<void>) => ChangeSource;
 }
@@ -164,7 +166,7 @@ export class LoreRuntime implements RuntimeService {
             const { LazyEmbeddingProvider } = await import('./embeddings/embedder.js');
             this._embedder = new LazyEmbeddingProvider(embeddingModel);
           }
-          this.ownsEmbedder = true;
+          this.ownsEmbedder = this.config.ownsCreatedEmbedder ?? true;
           this.log.startup('embedding model configured (lazy — loads on first use)', {
             embeddingModel,
             embeddingReady: false,

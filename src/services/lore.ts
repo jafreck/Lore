@@ -58,7 +58,7 @@ export function createLore(options: LoreOptions): Lore {
     refreshMode: runtime?.refreshMode ?? 'none',
     indexService: index,
     ...(providers?.embedding && { embedder: providers.embedding }),
-    ...(!providers?.embedding && indexing?.embeddings !== false && { createEmbedder: sharedEmbedder }),
+    ...(!providers?.embedding && indexing?.embeddings !== false && { createEmbedder: sharedEmbedder, ownsCreatedEmbedder: false }),
     ...(runtime?.debounceMs !== undefined && { debounceMs: runtime.debounceMs }),
     ...(runtime?.intervalMs !== undefined && { intervalMs: runtime.intervalMs }),
     ...(runtime?.retryDelayMs !== undefined && { retryDelayMs: runtime.retryDelayMs }),
