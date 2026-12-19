@@ -52,6 +52,7 @@ it('relocates live blame to an explicit checkout without changing persisted resu
     execFileSync('git', ['init', '-q'], { cwd: root });
     execFileSync('git', ['add', '.'], { cwd: root });
     execFileSync('git', ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'initial'], { cwd: root });
+    rmSync(join(root, 'src'), { recursive: true, force: true });
     const oldRoot = '/old/checkout';
     const persisted = `${oldRoot}/src/example.ts`;
     db.prepare("INSERT INTO baseline_generations (branch, generation) VALUES ('main', 1)").run();
