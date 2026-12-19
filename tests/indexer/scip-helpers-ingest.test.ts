@@ -219,6 +219,7 @@ describe('materializeVirtualDispatch', () => {
     const symbolInfoMap = new Map<string, ScipSymbolInformation>([
       [concreteType, makeSymbolInfo(concreteType, [
         { symbol: interfaceType, isImplementation: true },
+        { symbol: interfaceType, isImplementation: true },
       ])],
     ]);
 
