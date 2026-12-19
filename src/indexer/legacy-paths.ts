@@ -30,6 +30,7 @@ export interface PipelineContext {
   compilationDatabasesByUnit?: Map<string, CompdbDiscoveryResult>;
   sourceCache: Map<string, string>;
   control?: RunControl;
+  transaction?: <T>(work: () => T) => T;
   signal?: AbortSignal;
   deadlineAt?: number;
   assertWriterLease?: () => void;

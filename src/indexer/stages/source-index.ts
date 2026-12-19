@@ -18,7 +18,7 @@ import {
   discoverWorkspaceUnits,
   walkWorkspaceFiles,
 } from '../../services/workspace.js';
-import { getPipelineFactStore, type SqliteFactStore } from '../fact-store.js';
+import { applyFactBatch, getPipelineFactStore, type SqliteFactStore } from '../fact-store.js';
 import {
   setPipelineLoreMeta,
   throwIfPipelineCancelled,
@@ -170,7 +170,7 @@ async function executeBaselineDiscovery(
   sources: RunSourceReader,
   compilation?: CompdbDiscoveryResult,
 ): Promise<DiscoveryStats> {
-  const { db, log } = context;
+  const { log } = context;
   const { branch } = context.run;
   const allFiles = await scopedFiles(context, workspace, compilation);
   const scope = getIndexRun(context).scope;
@@ -186,13 +186,13 @@ async function executeBaselineDiscovery(
   let filesSkippedScip = 0;
   const batchSize = 200;
   const batch: Array<{ fact: SourceFact; file: WorkspaceFile }> = [];
-  const processBatch = db.transaction((items: typeof batch) => {
-    facts.apply({ files: items.map((item) => item.fact) });
+  const processBatch = (items: typeof batch): void => {
+    applyFactBatch(facts, { files: items.map((item) => item.fact) }, context.transaction);
     for (const item of items) {
       context.run.scope.files.push(item.file);
       filesProcessed++;
     }
-  });
+  };
 
   for (const file of allFiles) {
     if (scipKnownPaths.has(file.absolutePath)) {
