@@ -29,16 +29,18 @@ indexing, and serving internals.
     owns one logical writer lease, fencing, transactions, staging views,
     provenance, validation, publication, rollback, and cleanup. `IndexPlan`
     is the advanced composition seam, not a second pipeline engine.
-- The active pipeline executes ordered `PipelineStage` entries. An array entry
+- The active pipeline executes ordered internal stage entries. An array entry
     runs concurrently with `Promise.allSettled`; every stage is disposed after
-    success or failure. The `IndexStage`/`StageContext` ports carry typed
+    success or failure. The public `IndexPipeline` is typed-only; the
+    `IndexStage`/`StageContext` ports carry typed
     `RunControl`, `StageScope`, `CoverageRead`, `OverlayDeltaRead`,
     `WorkspaceService`, `SourceReader`, `FactStore`, and `RunProvenance`,
     not a raw database, mutable signal, or global staged metadata. Custom
     stages use only `execute(context: StageContext)`. Plans preserve core
     dependencies and declare disjoint parallel writes; parallel groups share
     immutable control and stage names are unique. The built-in pipeline adapts
-    internal stages where needed; public extensions expose only the typed API.
+    internal stages where needed; concrete stages and run-state helpers are not
+    public extensions.
 - `IndexRun` separates baseline/overlay state, selected files and project units
     (`IndexScope`), and SCIP/LSP coverage (`ProviderCoverage`). `OverlayDelta`
     owns changed snapshots, affected paths (including deletions), and stale

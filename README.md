@@ -259,8 +259,9 @@ build, the previous promoted generation stays intact.
 Use `createLore()`/`IndexService` for indexing and `openReadIndex()`/`ReadIndex`
 for queries. Public indexing extensions use only `IndexStage` and `StageContext`;
 raw database-backed stage contexts and numeric fact facades are not a public
-compatibility surface. Public MCP serving accepts `ReadIndex`; the transport
-does not expose a raw database API.
+compatibility surface. Concrete built-in stages and run-state helpers are
+internal; `IndexPipeline` is typed-only. Public MCP serving accepts `ReadIndex`;
+the transport does not expose a raw database API.
 
 `createLore()` is the lazy writable composition root: it does not perform I/O,
 start indexing, start a watcher, or start MCP implicitly. `openReadIndex()` is

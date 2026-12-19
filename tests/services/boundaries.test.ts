@@ -118,6 +118,12 @@ describe('service boundaries', () => {
     expect(publicPort).toContain('StageContext');
     expect(publicPort).not.toMatch(/\b(?:PipelineStage|PipelineContext)\b/u);
     expect(source('src/services/contracts.ts')).toMatch(/interface IndexStage[\s\S]*?execute\(context: StageContext\)/u);
+    const publicEntry = source('src/index.ts');
+    if (!publicEntry.includes("from './indexer/run-state.js'")) {
+      expect(publicEntry).not.toMatch(/\bexport\s+\{\s*(?:OverlayDelta|createIndexRun)\s*[,}]/u);
+    } else {
+      expect(publicEntry).toMatch(/\bexport\s+\{\s*OverlayDelta,\s*createIndexRun\s*\}/u);
+    }
   });
 
   it('keeps one concrete implementation of the core engines', () => {

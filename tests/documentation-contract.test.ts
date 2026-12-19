@@ -287,6 +287,7 @@ describe('documentation contracts', () => {
     expect(executionTrust).toContain('indexing contracts, not');
     expect(readme).toContain('typed');
     expect(architecture).toContain('disjoint parallel writes');
+    expect(architecture).toContain('typed-only');
     expect(readme).toContain('IndexValidationError');
     expect(readme).toContain('read.health.validate()');
     expect(readme).not.toContain('IndexBuilder');
