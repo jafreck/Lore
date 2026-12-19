@@ -61,6 +61,8 @@ project build configuration.
 
 ## CLI
 
+The service API does not add, rename, or remove CLI commands or flags.
+
 | Command | Required input | Purpose and key options |
 |---|---|---|
 | `lore index` | `--root <dir> --db <path>` | Build and promote a baseline. Supports walker, SCIP scope, provider, history, embedding, validation, and execution options. |
@@ -139,6 +141,13 @@ dependencies, and configured embeddings refresh for changed or affected
 symbols and files. On overlays, a missing embedding provider leaves old
 vectors inert rather than deleting them from the index.
 
+Active order: `ScipIndexerStage` → `FileDiscoveryStage` →
+`LspExtractionStage` → `ImportResolutionStage` →
+[`LspEnrichmentStage` + `git-history`] → `symbol-resolution` →
+`ReverseDepsStage` → `MetricsStage` → `EmbeddingStage` → `FtsRefreshStage`.
+Baseline validation and promotion run after the pipeline; promotion is not a
+stage. SCIP is baseline-only; overlays use LSP for changed files when enabled.
+
 Discovery and the default LSP registry recognize 24 languages:
 
 > Bash, C, C++, C#, Dart, Elixir, Elm, Go, Haskell, Java, JavaScript, Julia,
@@ -165,7 +174,10 @@ Lore uses SQLite schema v1 (single alpha schema, no in-place migrations).
 agree. Writable opens initialize empty databases directly at v1 and reject any
 non-empty incompatible database before mutating journal mode or on-disk state.
 This includes databases missing the branch revision table or run HEAD column;
-rebuild incompatible databases into a new database with `lore index`.
+rebuild incompatible databases into a new database with
+`lore index --root <dir> --db <fresh-path>`. Move incompatible databases and
+their SQLite sidecars aside before rebuilding; both schema markers can be `1`
+while required capabilities are still missing.
 
 `branch_revisions` stores baseline/overlay checkout HEADs and pending baseline
 generations per branch; `index_runs.head_sha` records attempts, including
@@ -177,6 +189,16 @@ Git commit.
 `lore doctor` (alias `lore validate`) and `lore mcp` open the database
 read-only. Incompatible databases report `SCHEMA_MISSING`, `SCHEMA_OUTDATED`,
 or `SCHEMA_NEWER`.
+
+Revision state is branch-scoped: `branch_revisions` owns `baseline_head_sha`,
+`overlay_head_sha`, and `pending_generation`; `baseline_generations` remains
+the sole owner of the promoted generation. A successful overlay updates only
+its branch's overlay HEAD, while failed overlays and candidates retain prior
+published revisions. `index_runs.head_sha` records each attempted run, including
+failed candidates; non-Git runs can have a null HEAD. `expectedHeadSha`
+compares the candidate run before publication and the promoted branch revision
+otherwise; `last_known_head_sha` is not an authority. HEAD is an observed
+checkout revision, not proof that working-tree snapshots match a clean commit.
 
 ```bash
 npx @jafreck/lore doctor --db ./lore.db
@@ -229,6 +251,79 @@ build, the previous promoted generation stays intact.
 
 ## Programmatic API
 
+### Services and entry points
+
+| Entry point | Surface |
+|---|---|
+| `@jafreck/lore` | `createLore()`, `openReadIndex()`, core service/domain types, and existing compatibility exports; no MCP import |
+| `@jafreck/lore/queries` | The same `openReadIndex()` and read-service types plus transport-independent free query adapters; opens no writers, indexers, or LSP |
+| `@jafreck/lore/indexing` | Advanced typed ports: `IndexStage`, `StageContext`, `IndexPlan`, `RunCoordinator`, `FactStore`, `DerivedIndexService`, and provider ports |
+| `@jafreck/lore/mcp` | `createLoreMcpServer()` and `LoreHttpServer`; accepts `ReadIndex`, with legacy database overloads |
+| `@jafreck/lore/db/read-only` | Low-level `openReadOnly()` and `getFreshness()`; callers own the SQLite handle |
+
+`createLore()` is the lazy writable composition root: it does not perform I/O,
+start indexing, start a watcher, or start MCP implicitly. `openReadIndex()` is
+the synchronous read-only root; it asserts schema compatibility before returning
+and never creates a database or runs indexing. `lore.openRead()` returns a
+separately caller-owned read handle; `lore.close()` closes only resources that
+the composition created, not borrowed providers or returned read handles.
+
+```ts
+import { createLore, openReadIndex } from '@jafreck/lore';
+
+const lore = createLore({
+  dbPath: './lore.db',
+  workspace: { rootDir: './my-project', includeGlobs: ['src/**'] },
+  indexing: { validation: 'strict' },
+  execution: { allowSubprocessExecution: true },
+});
+
+const publication = await lore.index.build();
+const read = lore.openRead();
+try {
+  const symbol = read.catalog.symbol({
+    name: 'handleRequest', path: 'src/server.ts', branch: publication.branch,
+  });
+  const trace = read.graph.trace({ from: symbol.id, branch: publication.branch });
+  const freshness = read.health.freshness({ branch: publication.branch });
+} finally {
+  read.close();
+  await lore.close();
+}
+
+const readOnly = openReadIndex('./lore.db'); // also exported from /queries
+try {
+  await readOnly.search.symbols({ query: 'handleRequest', mode: 'structural' });
+} finally {
+  readOnly.close();
+}
+```
+
+| Service | Ownership and public operations |
+|---|---|
+| `IndexService` (`lore.index`) | `resolveConfiguration()`, `build()`, `update()`, `rebuild()`, `refresh()`; returns `IndexPublication` or `RefreshResult` |
+| `WorkspaceService` (`lore.workspace`) | Canonical workspace snapshots, repository paths, project units and compilation-database discovery; `snapshot()`, `repoPath()`, `compilationDatabase()` |
+| `GitIngestionService` (`lore.git`) | Explicit history ingestion and hook installation; not exposed by `ReadIndex` |
+| `RuntimeService` (`lore.runtime`) | `started`, `start()`, `shutdown()`; owns only resources it starts |
+| `CatalogService` (`read.catalog`) | File and symbol selectors, snippets and branch diffs; `symbol()` throws for absent or ambiguous selectors |
+| `GraphService` (`read.graph`) | `edges()`, `trace()`, `dependents()` |
+| `SearchService` (`read.search`) | `symbols()`, `lookup()`, `clearCache()`; FTS, vector retrieval, fusion and this handle's cache |
+| `ArchitectureService` (`read.architecture`) | `analyze()`, `cohesion()`, `structure()`, `metrics()` |
+| `HealthService` (`read.health`) | `schema()`, `freshness()`, `validate()`, `run()` |
+| `GitService` (`read.git`) | Persisted `history()` and explicit live checkout `blame()` (`blame`, `history`, or `ownership` mode) |
+
+`IndexService.update()` accepts repo-relative or absolute paths and rejects
+escapes. `IndexPublication` reports `kind` (`baseline` or `overlay`), `runId`,
+`branch`, `generation`, `status` (`succeeded` or `degraded`), `fallbackDegraded`,
+and optional `validation`. Failed runs throw and retain provenance; an unchanged
+refresh returns `changedPaths: []` and `publication: null`. `ReadIndex` exposes
+no raw `db` or writer; a caller's `EmbeddingProvider`, observer, and logger are
+borrowed. `ReadIndex.close()` closes only its SQLite handle. Optional
+`checkoutRoot` is explicit and containment-checked for live blame; persisted
+paths and history are database-owned and are not relocated to the process cwd.
+
+### Legacy indexing and query adapters
+
 ```ts
 import { IndexBuilder } from '@jafreck/lore';
 
@@ -255,7 +350,10 @@ await builder.build();
 opening SQLite; configuration resolves via `resolveConfiguration()` or on first
 run. `build()`, `update()`, `refresh()`, and `baselineRebuild()` accept optional
 per-call `{ signal?: AbortSignal }` combined with constructor `signal` and
-`pipelineTimeoutMs`.
+`pipelineTimeoutMs`. These methods delegate to the same indexing implementation
+as `IndexService`; their legacy `void` and `string[]` return shapes remain.
+`IndexPipeline` adapts legacy stages, `IndexWriter` adapts numeric operations,
+and the free query functions remain adapters rather than duplicate engines.
 
 | Member | Behavior |
 |---|---|
@@ -310,11 +408,12 @@ Additional package entry points and helpers:
   `hasPersistedEmbeddings()`.
 - **Graph analysis**: `detectSymbolCycles()`, `findConnectedComponents()`,
   `clusterSymbols()`, `buildCodebaseSummary()`.
-- **Custom indexing stages**: `IndexRun`, `IndexScope`, `ProviderCoverage`,
-  `OverlayDelta`, and `IndexWriter` expose explicit run state and shared
-  provider-independent fact writes. The built-in SCIP and LSP stages use the
-  same writer for symbols and calls; each provider retains its interpretation
-  and transaction boundaries.
+- **Custom indexing stages**: `@jafreck/lore/indexing` exports `IndexPlan`,
+  `IndexStage`, `StageContext`, `RunCoordinator`, `FactStore`,
+  `DerivedIndexService`, and `ScipProvider`/`LspProvider`. Custom plans must
+  preserve core dependencies and declare disjoint parallel writes. `IndexRun`,
+  `IndexScope`, `ProviderCoverage`, `OverlayDelta`, and `IndexWriter` remain
+  legacy adapters for explicit run state and numeric fact writes.
 
 ### Host-owned SCIP scope
 
@@ -379,7 +478,9 @@ compdb identity details.
 
 ## MCP tools
 
-The MCP server exposes 13 read-only tools:
+The MCP server exposes 13 read-only tools. Tool names, inputs, result field
+names, and coordinate conventions are unchanged; built-in handlers receive
+`ReadIndex` rather than a writer:
 
 | Tool | Purpose |
 |---|---|
@@ -405,7 +506,10 @@ deleted paths are not snapshots. `lore doctor` reports the same branch-scoped
 coverage as `freshness.overlaySymbolLessFiles` and `overlaySymbolLessPaths`.
 MCP freshness scopes to an explicit `branch`, or to the resolved `new_branch`
 for `lore_diff`; without one it remains a database-global aggregate. Empty
-state maps to the legacy `baseline` source value.
+state maps to the legacy `baseline` source value. The low-level `getFreshness(db)` remains a
+database-global compatibility adapter; an optional branch selector is additive.
+The service can report `source: 'empty'`; MCP preserves its legacy field shape
+and does not add service-only fields to tool JSON.
 
 Key behavior and limits:
 
