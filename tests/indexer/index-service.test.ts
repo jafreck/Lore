@@ -4,11 +4,11 @@ import * as path from 'node:path';
 import Database from 'better-sqlite3';
 import { openDb } from '../../src/db/schema.js';
 import type { EmbeddingProvider } from '../../src/embeddings/embedder.js';
-import { IndexBuilder } from '../../src/indexer/index.js';
 import { IndexPipeline } from '../../src/indexer/pipeline.js';
 import { createIndexService } from '../../src/indexer/service.js';
 import type { IndexService } from '../../src/services/contracts.js';
-import { IndexValidationError } from '../../src/validation/index-health.js';
+import * as publicApi from '../../src/index.js';
+import { IndexValidationError, type IndexHealthReport } from '../../src/validation/index-health.js';
 import { initLogger, LogLevel, resetLogger } from '../../src/logger.js';
 
 let fixture: string;
@@ -51,7 +51,25 @@ function runCount(): number {
   }
 }
 
+async function failedReport(run: Promise<unknown>): Promise<IndexHealthReport> {
+  try {
+    await run;
+  } catch (error) {
+    if (error instanceof IndexValidationError) return error.report;
+    throw error;
+  }
+  throw new Error('Expected index validation to fail');
+}
+
 describe('IndexService', () => {
+  it('exposes the canonical Lore composition rather than the old builder facade', () => {
+    expect(publicApi.createLore).toBeTypeOf('function');
+    expect(publicApi).not.toHaveProperty('IndexBuilder');
+    const index = service();
+    expect(index).not.toHaveProperty('lastRunId');
+    expect(index).not.toHaveProperty('lastValidationReport');
+  });
+
   it('lazily caches configuration without opening a database and retries failed resolution', async () => {
     fs.writeFileSync(path.join(rootDir, '.lore.config'), '{invalid');
     const index = service();
@@ -103,38 +121,22 @@ describe('IndexService', () => {
     expect(runCount()).toBe(3);
   });
 
-  it('reports exact run IDs through the internal hook and resets them for no-op refreshes', async () => {
+  it('returns exact publications for concurrent runs and none for an unchanged refresh', async () => {
     const index = service();
-    expect(index.lastRunId).toBeNull();
-    const firstStarted = vi.fn();
-    const first = await index.build({ onRunStarted: firstStarted });
-    expect(firstStarted).toHaveBeenCalledExactlyOnceWith(first.runId);
-    expect(index.lastRunId).toBe(first.runId);
-
-    const noOpStarted = vi.fn();
-    await expect(index.refresh({ onRunStarted: noOpStarted })).resolves.toEqual({
+    const first = await index.build();
+    await expect(index.refresh()).resolves.toEqual({
       changedPaths: [], publication: null,
     });
-    expect(noOpStarted).not.toHaveBeenCalled();
-    expect(index.lastRunId).toBeNull();
+    expect(runCount()).toBe(1);
 
-    const secondStarted = vi.fn();
-    const thirdStarted = vi.fn();
-    const [second, third] = await Promise.all([
-      index.build({ onRunStarted: secondStarted }),
-      index.rebuild({ onRunStarted: thirdStarted }),
-    ]);
-    expect(secondStarted).toHaveBeenCalledExactlyOnceWith(second.runId);
-    expect(thirdStarted).toHaveBeenCalledExactlyOnceWith(third.runId);
+    const [second, third] = await Promise.all([index.build(), index.rebuild()]);
     expect(second.runId).not.toBe(third.runId);
-    expect(index.lastRunId).toBe(third.runId);
-
-    const legacy = new IndexBuilder(dbPath, { rootDir, branch: 'main' }, undefined, {
-      lsp: false, scip: false, validation: false,
-    });
-    const legacyStarted = vi.fn();
-    await legacy.build({ onRunStarted: legacyStarted });
-    expect(legacyStarted).toHaveBeenCalledExactlyOnceWith(legacy.lastRunId);
+    expect(new Set([first.runId, second.runId, third.runId]).size).toBe(3);
+    const db = openDb(dbPath);
+    try {
+      const runs = db.prepare('SELECT id FROM index_runs ORDER BY rowid').all() as Array<{ id: string }>;
+      expect(runs.map((run) => run.id)).toEqual([first.runId, second.runId, third.runId]);
+    } finally { db.close(); }
   });
 
   it('accepts repo-relative and absolute updates and rejects lexical and symlink escapes', async () => {
@@ -150,62 +152,62 @@ describe('IndexService', () => {
     fs.writeFileSync(outside, 'export const outside = true;\n');
     fs.symlinkSync(outside, path.join(rootDir, 'escape.ts'));
     await expect(index.update(['../outside.ts'])).rejects.toThrow(/escapes repository root/u);
-    expect(index.lastRunId).toBeNull();
     await expect(index.update([outside])).rejects.toThrow(/escapes repository root/u);
     await expect(index.update(['escape.ts'])).rejects.toThrow(/symlink escapes repository root/u);
     await expect(index.update(['.'])).rejects.toThrow(/identify files/u);
   });
 
-  it('snapshots queued update inputs and preserves legacy embedding resolver overrides', async () => {
+  it('snapshots queued update inputs before acquiring the writer lease', async () => {
     const main = write('src/main.ts', 'export const main = 1;\n');
     const other = write('src/other.ts', 'export const other = 1;\n');
     const index = service();
     await index.build();
     fs.writeFileSync(main, 'export const main = 2;\n');
     fs.writeFileSync(other, 'export const other = 2;\n');
+    const originalRun = IndexPipeline.prototype.run;
+    let staged!: () => void;
+    let release!: () => void;
+    const stagedPromise = new Promise<void>((resolve) => { staged = resolve; });
+    const releasePromise = new Promise<void>((resolve) => { release = resolve; });
+    vi.spyOn(IndexPipeline.prototype, 'run').mockImplementationOnce(async function (this: IndexPipeline, context, mode) {
+      await originalRun.call(this, context, mode);
+      staged();
+      await releasePromise;
+    });
+    const running = index.update([]);
+    await stagedPromise;
     const paths = ['src/main.ts'];
     const updating = index.update(paths);
     paths[0] = 'src/other.ts';
-    await updating;
+    release();
+    await running;
+    const publication = await updating;
+    expect(publication.kind).toBe('overlay');
     const db = openDb(dbPath);
     try {
       expect(db.prepare('SELECT path FROM dirty_files').all()).toEqual([{ path: main }]);
+      expect(db.prepare(
+        'SELECT source FROM effective_files WHERE path = ?',
+      ).get(main)).toEqual({ source: 'export const main = 2;\n' });
+      expect(db.prepare(
+        'SELECT source FROM effective_files WHERE path = ?',
+      ).get(other)).toEqual({ source: 'export const other = 1;\n' });
     } finally { db.close(); }
-
-    let calls = 0;
-    class CustomBuilder extends IndexBuilder {
-      protected override resolveRunEmbedder(_db: Database.Database): { provider: EmbeddingProvider | null; owned: boolean } {
-        calls++;
-        return { provider: null, owned: false };
-      }
-    }
-    const builder = new CustomBuilder(dbPath, { rootDir, branch: 'main' }, undefined, {
-      lsp: false, scip: false, validation: false,
-    });
-    await builder.build();
-    expect(calls).toBe(1);
   });
 
-  it('includes successful validation and retains failed validation for compatibility', async () => {
+  it('returns successful validation and retains failed validation in the error', async () => {
     const index = service({ validation: {} });
     const baseline = await index.build();
     expect(baseline.validation?.ok).toBe(true);
-    expect(index.lastValidationReport).toBe(baseline.validation);
     const count = runCount();
     await expect(index.refresh()).resolves.toEqual({ changedPaths: [], publication: null });
-    expect(index.lastValidationReport).toBe(baseline.validation);
     expect(runCount()).toBe(count);
 
     write('src/main.ts', 'export const value = 1;\n');
     const strict = service({ validation: 'strict' });
-    await expect(strict.rebuild()).rejects.toBeInstanceOf(IndexValidationError);
-    expect(strict.lastValidationReport?.ok).toBe(false);
-
-    const legacy = new IndexBuilder(dbPath, { rootDir, branch: 'main' }, undefined, {
-      lsp: false, scip: false, validation: 'strict',
-    });
-    await expect(legacy.baselineRebuild()).rejects.toBeInstanceOf(IndexValidationError);
-    expect(legacy.lastValidationReport?.ok).toBe(false);
+    const report = await failedReport(strict.rebuild());
+    expect(report.ok).toBe(false);
+    expect(report.provenance.latestRun?.status).toBe('failed');
   });
 
   it('publishes a baseline even if superseded-row cleanup fails', async () => {
@@ -287,7 +289,7 @@ describe('IndexService', () => {
     }
   });
 
-  it('borrows injected embedding providers and preserves legacy return shapes', async () => {
+  it('borrows injected embedding providers and honors explicit embedding disablement', async () => {
     let disposed = 0;
     const embedder: EmbeddingProvider = {
       modelName: 'borrowed-test-model',
@@ -302,12 +304,11 @@ describe('IndexService', () => {
     await index.build();
     expect(disposed).toBe(0);
 
-    const legacy = new IndexBuilder(dbPath, { rootDir, branch: 'main' }, undefined, {
-      lsp: false, scip: false, validation: false, embeddings: false,
-    });
-    await expect(legacy.build()).resolves.toBeUndefined();
-    await expect(legacy.update([])).resolves.toBeUndefined();
-    await expect(legacy.baselineRebuild()).resolves.toBeUndefined();
-    await expect(legacy.refresh()).resolves.toEqual([]);
+    const disabled = service({ embeddings: false });
+    await disabled.build();
+    await disabled.update([]);
+    await disabled.rebuild();
+    await expect(disabled.refresh()).resolves.toEqual({ changedPaths: [], publication: null });
+    expect(disposed).toBe(0);
   });
 });

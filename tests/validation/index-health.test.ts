@@ -16,7 +16,7 @@ import {
   setBranchOverlayRevision,
   setLoreMeta,
 } from '../../src/db/meta.js';
-import { IndexBuilder } from '../../src/indexer/index.js';
+import { createIndexService } from '../../src/indexer/service.js';
 import { resolveEffectiveLspSettings } from '../../src/lsp/config.js';
 import { resolveEffectiveScipSettings } from '../../src/scip/config.js';
 import {
@@ -875,7 +875,7 @@ describe('validateIndex', () => {
   });
 });
 
-describe('CLI and IndexBuilder validation behavior', () => {
+describe('CLI and index service validation behavior', () => {
   it('emits machine-readable doctor JSON and sets a failing exit code for strict validation', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'lore-doctor-cli-'));
     tempDirs.push(dir);
@@ -904,14 +904,15 @@ describe('CLI and IndexBuilder validation behavior', () => {
     tempDirs.push(dir);
     fs.writeFileSync(path.join(dir, 'main.ts'), 'export function main() {}\n');
     const dbPath = path.join(dir, 'lore.db');
-    const builder = new IndexBuilder(dbPath, { rootDir: dir }, undefined, {
+    const builder = createIndexService(dbPath, { rootDir: dir }, undefined, {
       scip: resolveEffectiveScipSettings({}, { enabled: false }),
       lsp: resolveEffectiveLspSettings({}, { enabled: false }),
       validation: { profile: 'strict' },
     });
 
-    await expect(builder.build()).rejects.toBeInstanceOf(IndexValidationError);
-    expect(builder.lastValidationReport?.ok).toBe(false);
+    const failure = await builder.build().catch((error: unknown) => error);
+    expect(failure).toBeInstanceOf(IndexValidationError);
+    expect((failure as IndexValidationError).report.ok).toBe(false);
     const db = openDb(dbPath);
     try {
       expect(db.prepare('SELECT status, fallback_degraded FROM index_runs ORDER BY started_at DESC, rowid DESC LIMIT 1').get())
