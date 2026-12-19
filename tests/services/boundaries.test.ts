@@ -112,10 +112,17 @@ describe('service boundaries', () => {
 
   it('keeps one concrete implementation of the core engines', () => {
     const selected = [...files('src/indexer'), ...files('src/services'), ...files('src/queries'), ...files('src/db/queries'), 'src/runtime.ts'];
-    for (const name of ['GraphStore', 'IndexPipeline', 'IndexBuilder', 'LoreRuntime']) {
+    for (const name of ['GraphStore', 'IndexPipeline', 'LoreRuntime']) {
       const pattern = new RegExp(`\\bclass\\s+${name}(?:\\b|<)`, 'u');
       expect(selected.filter((file) => pattern.test(code(file))), name).toHaveLength(1);
     }
-    expect(source('src/indexer/index.ts')).toMatch(/\b(?:IndexService|createIndexService|RunCoordinator|runCoordinator)\b/u);
+    const publicEntry = source('src/index.ts');
+    expect(publicEntry).toContain('createLore');
+    expect(publicEntry).toContain('openReadIndex');
+    if (publicEntry.includes("from './indexer/index.js'")) {
+      expect(publicEntry).toMatch(/\bexport\s+\{\s*IndexBuilder\s*\}/u);
+    } else {
+      expect(publicEntry).not.toMatch(/\bexport\s+(?:type\s+)?\{[^}]*\bIndexBuilder\b[^}]*\}/u);
+    }
   });
 });

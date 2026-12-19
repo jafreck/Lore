@@ -318,10 +318,12 @@ try {
 `IndexService.update()` accepts repo-relative or absolute paths and rejects
 escapes. `IndexPublication` reports `kind` (`baseline` or `overlay`), `runId`,
 `branch`, `generation`, `status` (`succeeded` or `degraded`), `fallbackDegraded`,
-and optional `validation`. Failed runs throw and retain provenance; an unchanged
-refresh returns `changedPaths: []` and `publication: null`. `ReadIndex` exposes
-no raw `db` or writer; a caller's `EmbeddingProvider`, observer, and logger are
-borrowed. `ReadIndex.close()` closes only its SQLite handle. Optional
+and optional `validation`. Read the exact publication and policy report from
+the returned value; a policy failure throws `IndexValidationError` with its
+`report`, and failed runs retain provenance. An unchanged refresh returns
+`changedPaths: []` and `publication: null`. `ReadIndex` exposes no raw `db` or
+writer; a caller's `EmbeddingProvider`, observer, and logger are borrowed.
+`ReadIndex.close()` closes only its SQLite handle. Optional
 `checkoutRoot` is explicit and containment-checked for live blame; persisted
 paths and history are database-owned and are not relocated to the process cwd.
 
@@ -333,7 +335,8 @@ host grants without opening SQLite; results are cached per composition.
 `{ signal?: AbortSignal }`; `pipelineTimeoutMs` bounds the whole run.
 `build()` and `rebuild()` publish hidden baselines; `update()` applies paths in
 one overlay transaction; `refresh()` hashes configured scope and builds when no
-baseline exists. `read.health.validate()` provides the read-only health report.
+baseline exists. Use `read.health.validate()` or `validateIndex(dbPath, options)`
+for read-only doctor/health checks; no indexing facade is required.
 
 `LoreOptions.indexing` supports `history`, `embeddings`, `embeddingModel`,
 `lsp`, `scip`, `validation`, `responseFileLimits`, `signal`,

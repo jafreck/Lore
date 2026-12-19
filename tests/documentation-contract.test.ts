@@ -10,8 +10,8 @@ import {
 import { buildToolModules } from '../src/server/tool-registry.js';
 import { CURRENT_LORE_SCHEMA_VERSION } from '../src/db/schema-info.js';
 import type {
-  CatalogService, GitIngestionService, GitService, HealthService, IndexService, Lore, ReadIndex,
-  RuntimeService, WorkspaceService,
+  CatalogService, GitIngestionService, GitService, HealthService, IndexPublication, IndexService, Lore,
+  ReadIndex, RuntimeService, WorkspaceService,
 } from '../src/index.js';
 import type {
   DerivedIndexService, FactStore, IndexPlan, IndexStage, LspProvider, RunCoordinator,
@@ -282,6 +282,10 @@ describe('documentation contracts', () => {
     expect(executionTrust).toContain('indexing contracts, not');
     expect(readme).toContain('typed');
     expect(architecture).toContain('disjoint parallel writes');
+    expect(readme).toContain('IndexValidationError');
+    expect(readme).toContain('read.health.validate()');
+    expect(readme).not.toContain('IndexBuilder');
+    expect(architecture).not.toContain('adaptReadIndex');
   });
 
   it('publishes runtime and declaration targets for package consumers', () => {
@@ -332,6 +336,8 @@ describe('documentation contracts', () => {
     expectTypeOf<DerivedIndexService>().toHaveProperty('applyOverlay');
     expectTypeOf<ScipProvider>().toHaveProperty('baseline');
     expectTypeOf<LspProvider>().toHaveProperty('extract');
+    expectTypeOf<IndexPublication>().toHaveProperty('runId');
+    expectTypeOf<IndexPublication>().toHaveProperty('validation');
   });
 
   it('documents unchanged CLI and MCP behavior alongside the active stage order', () => {

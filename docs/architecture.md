@@ -114,6 +114,9 @@ escapes. `WorkspaceService.repoPath()` brands canonical
 repository-relative POSIX paths and rejects symlink escapes. `FileKey` pairs
 that path with a branch; `SymbolKey` uses provider IDs or local
 path/selection/kind/parent evidence, not a permanent database primary key.
+Publication and exact run IDs are returned by `IndexService`; policy reports
+are on `IndexPublication.validation` or `IndexValidationError.report`.
+Read-only doctor checks use `HealthService.validate()` or `validateIndex()`.
 
 `openReadIndex(dbPath, options?)` opens a read-only SQLite connection, asserts
 schema compatibility synchronously, and never creates a database or starts
