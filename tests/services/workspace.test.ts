@@ -89,5 +89,7 @@ describe('WorkspaceService', () => {
     const aborted = AbortSignal.abort(new Error('stopped'));
     await expect(granted.snapshot({ signal: aborted })).rejects.toThrow('stopped');
     await expect(granted.compilationDatabase(undefined, { signal: aborted })).rejects.toThrow('stopped');
+    const denied = createWorkspaceService({ rootDir: root });
+    await expect(denied.compilationDatabase(undefined, { ensure: true })).rejects.toThrow('explicit host build grant');
   });
 });

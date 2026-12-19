@@ -7,6 +7,7 @@ import type { IndexExecutionOptions } from '../execution-policy.js';
 import {
   discoverCompilationDatabase,
   ensureCompilationDatabase,
+  isCompilationDatabaseUsableForScip,
   type CompdbDiscoveryResult,
   type LoadedCompilationDatabase,
   type ResponseFileLimits,
@@ -91,7 +92,11 @@ class Workspace implements WorkspaceService {
     options?.signal?.throwIfAborted();
     const rootDir = this.unitRoot(unit);
     const policy = this.compdbPolicy();
-    if (options?.ensure === true && this.execution.allowBuildExecution === true) {
+    const discovery = discoverCompilationDatabase(rootDir, undefined, policy);
+    if (options?.ensure === true && !isCompilationDatabaseUsableForScip(discovery.database)) {
+      if (this.execution.allowBuildExecution !== true) {
+        throw new Error('Compilation database generation requires an explicit host build grant');
+      }
       const result = await ensureCompilationDatabase(rootDir, undefined, undefined, {
         allowBuildExecution: true,
         approvedExternalRoots: policy.approvedExternalRoots,
@@ -100,7 +105,6 @@ class Workspace implements WorkspaceService {
       });
       return { database: result.database, candidates: result.candidateDiagnostics };
     }
-    const discovery = discoverCompilationDatabase(rootDir, undefined, policy);
     options?.signal?.throwIfAborted();
     return discovery;
   }
