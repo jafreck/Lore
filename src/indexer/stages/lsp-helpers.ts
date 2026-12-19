@@ -59,9 +59,15 @@ interface PipelineContext {
 const legacyStores = new WeakMap<PipelineContext['run'], SqliteFactStore | LegacyFactAdapter>();
 
 export function legacyRepoPath(root: string, input: string): RepoPath {
-  let canonicalRoot = path.resolve(root);
+  const lexicalRoot = path.resolve(root);
+  let canonicalRoot = lexicalRoot;
   try { canonicalRoot = fs.realpathSync(canonicalRoot); } catch { /* synthetic legacy path */ }
   let absolute = path.isAbsolute(input) ? path.resolve(input) : path.resolve(canonicalRoot, input);
+  const inside = (base: string): boolean => {
+    const rel = path.relative(base, absolute);
+    return !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith(`..${path.sep}`);
+  };
+  if (path.isAbsolute(input) && !inside(lexicalRoot) && !inside(canonicalRoot)) return absolute as RepoPath;
   try { absolute = fs.realpathSync(absolute); } catch { /* deleted or synthetic path */ }
   const relative = path.relative(canonicalRoot, absolute).split(path.sep).join('/');
   if (!relative || (relative !== '..' && !relative.startsWith('../') && !path.isAbsolute(relative))) {
