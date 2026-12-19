@@ -2,7 +2,7 @@ import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { fileKey, repoPath } from '../../src/services/keys.js';
-import { createSourceReader } from '../../src/indexer/source-reader.js';
+import { createSourceReader, getPipelineSourceReader } from '../../src/indexer/source-reader.js';
 import { ByteBudgetLRU } from '../../src/indexer/byte-budget-lru.js';
 
 let dir: string;
@@ -58,6 +58,24 @@ describe('run-bound SourceReader', () => {
     expect(cache.size).toBe(0);
     expect(reader.currentBytesUsed).toBe(0);
     expect(reader.get(key)).toBeUndefined();
+  });
+
+  it('empties the original stage map when transferring its sources to the bounded cache', () => {
+    const key = fileKey('main', repoPath(dir, 'a.ts'));
+    const original = new Map([[join(dir, 'a.ts'), 'seed']]);
+    const context = { walkerConfig: { rootDir: dir }, run: { branch: 'main' }, sourceCache: original };
+    const reader = getPipelineSourceReader(context);
+    expect(context.sourceCache).toBeInstanceOf(ByteBudgetLRU);
+    expect(context.sourceCache).not.toBe(original);
+    expect(original.size).toBe(0);
+    expect(reader.get(key)?.source).toBe('seed');
+    expect(getPipelineSourceReader(context)).toBe(reader);
+    reader.set(key, 'updated');
+    expect(original.size).toBe(0);
+    expect(context.sourceCache.get(join(dir, 'a.ts'))).toBe('updated');
+    reader.clear();
+    expect(original.size).toBe(0);
+    expect(context.sourceCache.size).toBe(0);
   });
 
   it('does not read symlinks escaping the workspace', () => {
