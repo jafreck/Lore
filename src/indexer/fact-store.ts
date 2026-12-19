@@ -147,6 +147,7 @@ export class SqliteFactStore implements FactStore {
   private readonly pendingParents = new Map<string, ParentPending[]>();
   private readonly pendingCalls = new Map<string, Set<PendingCall>>();
   private readonly pendingDispatch = new Map<string, Set<PendingDispatch>>();
+  private readonly pendingDispatchBySymbolId = new Map<number, Set<PendingDispatch>>();
 
   constructor(
     private readonly db: Database.Database,
@@ -154,7 +155,7 @@ export class SqliteFactStore implements FactStore {
     private readonly generation: number,
     private readonly options: FactStoreOptions = {},
   ) {
-    this.writer = new IndexWriter(db, layer, generation, { ...options, requeueTargets: options.requeueTargets ?? false });
+    this.writer = new IndexWriter(db, layer, generation, { requeueTargets: options.requeueTargets ?? false });
     this.deleteFacts = createFileDeleter(db, { requeueTargets: options.requeueTargets ?? true });
     this.findFile = db.prepare('SELECT id, last_hash FROM files WHERE path = ? AND branch = ? AND layer = ? AND generation = ?');
     this.findFileById = db.prepare('SELECT branch, layer, generation FROM files WHERE id = ?');
@@ -260,11 +261,11 @@ export class SqliteFactStore implements FactStore {
       if (declarations.has(symbolToken(declarationKey(symbol, fallbackFile)))) write(symbol);
     }
 
-    const dispatch: VirtualDispatchMapping[] = [];
+    const dispatch: Array<{ edge: DispatchEdge; mapping: VirtualDispatchMapping }> = [];
     for (const edge of batch.edges ?? []) {
       if (edge.kind === 'dispatch') {
         const mapping = this.dispatchMapping(edge);
-        if (mapping) dispatch.push(mapping);
+        if (mapping) dispatch.push({ edge, mapping });
         else this.queueDispatch(edge);
       } else if (edge.kind === 'call') {
         this.writeCall(edge);
@@ -274,7 +275,9 @@ export class SqliteFactStore implements FactStore {
         this.writeRelationship(edge);
       }
     }
-    if (dispatch.length > 0) this.virtualDispatch(dispatch);
+    for (const entry of dispatch) {
+      if (this.virtualDispatch([entry.mapping]) === 0) this.queueDispatch(entry.edge);
+    }
     for (const fact of batch.imports ?? []) this.writeImport(fact);
     for (const fact of batch.enrichments ?? []) this.enrich(fact);
     this.flushChanged();
@@ -419,7 +422,11 @@ export class SqliteFactStore implements FactStore {
 
   numericReplaceFile(fact: FileFact): number {
     this.assertBranch(fact.branch);
-    return this.writer.replaceFile(fact);
+    const existing = this.findFile.get(fact.path, fact.branch, this.layer, this.generation) as { id: number } | undefined;
+    if (existing) this.collectStale(existing.id);
+    const id = this.writer.replaceFile(fact);
+    this.flushChanged();
+    return id;
   }
 
   numericSymbol(fileId: number, fact: SymbolFact): number {
@@ -436,7 +443,12 @@ export class SqliteFactStore implements FactStore {
 
   numericCall(fileId: number, fact: CallFact): number {
     this.assertOwnFileId(fileId);
-    return this.writer.call(fileId, fact);
+    const id = this.writer.call(fileId, fact);
+    if (fact.targetId !== undefined && fact.targetId !== null) {
+      this.notifyDispatchTarget(fact.targetId);
+      this.flushChanged();
+    }
+    return id;
   }
 
   numericType(fileId: number, fact: TypeFact): number {
@@ -556,10 +568,12 @@ export class SqliteFactStore implements FactStore {
   private collectStale(fileId: number): void {
     if (!this.options.staleSymbolIds && !this.options.staleSymbols
       && this.pendingTargets.size === 0 && this.pendingParents.size === 0 && this.pendingSymbolImports.size === 0
+      && this.pendingCalls.size === 0 && this.pendingDispatch.size === 0 && this.pendingDispatchBySymbolId.size === 0
       && this.providerKeysById.size === 0) return;
     const rows = this.findSymbolsForFile.all(fileId) as StoredSymbol[];
     for (const row of rows) {
       this.options.staleSymbolIds?.(row.id);
+      this.invalidatePendingSymbol(row.id);
       const local = this.localKey(row);
       if (local) {
         if (this.options.staleSymbols) this.options.staleSymbols({ id: row.id, key: local });
@@ -591,9 +605,67 @@ export class SqliteFactStore implements FactStore {
     }
   }
 
+  private invalidatePendingSymbol(id: number): void {
+    for (const work of [...(this.pendingDispatchBySymbolId.get(id) ?? [])]) {
+      if (work.interfaceId === id) {
+        this.cacheDispatchSymbol(work, 'interfaceId', undefined);
+        this.markSymbolChanged(work.edge.interfaceMethod);
+        if (work.edge.interfaceMethod.kind === 'local') this.unresolvedLocalTokens.add(symbolToken(work.edge.interfaceMethod));
+      }
+      if (work.concreteId === id) {
+        this.cacheDispatchSymbol(work, 'concreteId', undefined);
+        this.markSymbolChanged(work.edge.concreteMethod);
+        if (work.edge.concreteMethod.kind === 'local') this.unresolvedLocalTokens.add(symbolToken(work.edge.concreteMethod));
+      }
+    }
+  }
+
+  private cacheDispatchSymbol(work: PendingDispatch, field: 'interfaceId' | 'concreteId', id: number | undefined): void {
+    const previous = work[field];
+    if (previous === id) return;
+    work[field] = id;
+    if (previous !== undefined && work.interfaceId !== previous && work.concreteId !== previous) {
+      const works = this.pendingDispatchBySymbolId.get(previous);
+      works?.delete(work);
+      if (works?.size === 0) this.pendingDispatchBySymbolId.delete(previous);
+    }
+    if (id !== undefined) {
+      const works = this.pendingDispatchBySymbolId.get(id) ?? new Set<PendingDispatch>();
+      works.add(work);
+      this.pendingDispatchBySymbolId.set(id, works);
+    }
+  }
+
+  private forgetPendingDispatch(work: PendingDispatch): void {
+    this.cacheDispatchSymbol(work, 'interfaceId', undefined);
+    this.cacheDispatchSymbol(work, 'concreteId', undefined);
+  }
+
   private markSymbolChanged(key: SymbolKey): void {
     this.changedSymbolTokens.add(symbolToken(key));
     if (key.kind === 'provider') this.changedSymbolTokens.add(providerToken(key));
+  }
+
+  private notifyDispatchTarget(id: number): void {
+    const row = this.findSymbol.get(id) as StoredSymbol | undefined;
+    if (!row) return;
+    const local = this.localKey(row);
+    const keys = new Set<SymbolKey>([
+      ...(local ? [local] : []),
+      ...(this.declarationKeysById.get(id)?.values() ?? []),
+      ...(this.providerKeysById.get(id)?.values() ?? []),
+    ]);
+    const tokens = new Set<string>();
+    for (const key of keys) {
+      tokens.add(symbolToken(key));
+      if (key.kind === 'provider') tokens.add(providerToken(key));
+    }
+    for (const token of tokens) {
+      if ([...(this.pendingDispatch.get(token) ?? [])].some((work) =>
+        symbolToken(work.edge.interfaceMethod) === token && work.concreteId !== undefined)) {
+        this.changedSymbolTokens.add(token);
+      }
+    }
   }
 
   private localKey(row: StoredSymbol, seen = new Set<number>()): SymbolKey | undefined {
@@ -843,9 +915,9 @@ export class SqliteFactStore implements FactStore {
   }
 
   private queueDispatch(edge: DispatchEdge): void {
-    const work: PendingDispatch = {
-      edge, done: false, interfaceId: this.symbolId(edge.interfaceMethod), concreteId: this.symbolId(edge.concreteMethod),
-    };
+    const work: PendingDispatch = { edge, done: false };
+    this.cacheDispatchSymbol(work, 'interfaceId', this.symbolId(edge.interfaceMethod));
+    this.cacheDispatchSymbol(work, 'concreteId', this.symbolId(edge.concreteMethod));
     if (edge.interfaceMethod.kind === 'local' && work.interfaceId === undefined) this.unresolvedLocalTokens.add(symbolToken(edge.interfaceMethod));
     if (edge.concreteMethod.kind === 'local' && work.concreteId === undefined) this.unresolvedLocalTokens.add(symbolToken(edge.concreteMethod));
     for (const token of new Set([
@@ -865,7 +937,6 @@ export class SqliteFactStore implements FactStore {
       if (!resolutions.has(token)) resolutions.set(token, this.symbolId(key));
       return resolutions.get(token);
     };
-    const dispatch: VirtualDispatchMapping[] = [];
     for (const token of changed) {
       for (const work of [...(this.pendingCalls.get(token) ?? [])]) {
         if (work.done) continue;
@@ -885,20 +956,27 @@ export class SqliteFactStore implements FactStore {
         const resolveDispatch: SymbolResolver = (key) => {
           const token = symbolToken(key);
           const affected = symbolDependencyTokens(key).some((dependency) => changedSet.has(dependency));
-          if (token === symbolToken(work.edge.interfaceMethod) && work.interfaceId !== undefined && !affected) return work.interfaceId;
-          if (token === symbolToken(work.edge.concreteMethod) && work.concreteId !== undefined && !affected) return work.concreteId;
+          if (token === symbolToken(work.edge.interfaceMethod) && work.interfaceId !== undefined && !affected) {
+            if (this.findSymbol.get(work.interfaceId)) return work.interfaceId;
+            this.cacheDispatchSymbol(work, 'interfaceId', undefined);
+          }
+          if (token === symbolToken(work.edge.concreteMethod) && work.concreteId !== undefined && !affected) {
+            if (this.findSymbol.get(work.concreteId)) return work.concreteId;
+            this.cacheDispatchSymbol(work, 'concreteId', undefined);
+          }
           const id = resolve(key);
           if (key.kind === 'local') {
             if (id === undefined) this.unresolvedLocalTokens.add(token);
             else this.unresolvedLocalTokens.delete(token);
           }
-          if (token === symbolToken(work.edge.interfaceMethod)) work.interfaceId = id;
-          if (token === symbolToken(work.edge.concreteMethod)) work.concreteId = id;
+          if (token === symbolToken(work.edge.interfaceMethod)) this.cacheDispatchSymbol(work, 'interfaceId', id);
+          if (token === symbolToken(work.edge.concreteMethod)) this.cacheDispatchSymbol(work, 'concreteId', id);
           return id;
         };
         const mapping = this.dispatchMapping(work.edge, resolveDispatch);
-        if (!mapping) continue;
+        if (!mapping || this.virtualDispatch([mapping]) === 0) continue;
         work.done = true;
+        this.forgetPendingDispatch(work);
         if (work.edge.interfaceMethod.kind === 'local') this.unresolvedLocalTokens.delete(symbolToken(work.edge.interfaceMethod));
         if (work.edge.concreteMethod.kind === 'local') this.unresolvedLocalTokens.delete(symbolToken(work.edge.concreteMethod));
         for (const dependency of new Set([
@@ -908,10 +986,8 @@ export class SqliteFactStore implements FactStore {
           queue?.delete(work);
           if (queue?.size === 0) this.pendingDispatch.delete(dependency);
         }
-        dispatch.push(mapping);
       }
     }
-    if (dispatch.length > 0) this.virtualDispatch(dispatch);
   }
 
   private flushChanged(): void {
