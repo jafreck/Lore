@@ -57,22 +57,11 @@ import {
   installStagingEffectiveViews,
 } from './staging-views.js';
 import type { ResponseFileLimits } from '../scip/compdb.js';
-import type { ResolvedScipScope, ScipScope } from '../scip/scope.js';
-import type { EffectiveLspSettings } from '../lsp/config.js';
-import type { EffectiveScipSettings } from '../scip/config.js';
-import type { UnitsSettingsOverrides } from '../config/units-config.js';
-import type { ResolvedIndexExecutionPolicy } from '../execution-policy.js';
-import type { ResolvedIndexValidationPolicy } from '../validation/config.js';
+import type { ResolvedScipScope } from '../scip/scope.js';
+import type { IndexPublication, IndexPublicationBase } from '../services/contracts.js';
+import type { ResolvedIndexBuilderConfiguration } from './configuration.js';
 
-/** Resolved settings snapshot used by one builder instance. */
-export interface ResolvedIndexBuilderConfiguration {
-  lsp: EffectiveLspSettings | null;
-  scip: EffectiveScipSettings | null;
-  scipScope: ScipScope | null;
-  units: UnitsSettingsOverrides | null;
-  execution: ResolvedIndexExecutionPolicy;
-  validation: ResolvedIndexValidationPolicy | null;
-}
+export type { ResolvedIndexBuilderConfiguration } from './configuration.js';
 
 export type IndexRunMode =
   | { kind: 'build' }
@@ -95,15 +84,15 @@ export interface RunIndexPipelineParams {
     provider: EmbeddingProvider | null;
     owned: boolean;
   };
-  onValidationReport: (report: IndexHealthReport) => void;
   onRunStarted?: (runId: string) => void;
+  onValidationReport: (report: IndexHealthReport) => void;
 }
 
 /**
  * Execute one build, overlay update, or baseline rebuild run with staging
  * views, validation, atomic promotion/commit, rollback, and provenance.
  */
-export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<void> {
+export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<IndexPublication> {
   const {
     dbPath,
     walkerConfig,
@@ -130,6 +119,7 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
   let stagingViewsInstalled = false;
   let committed = false;
   let runDegradation: { degraded: boolean; fallbackDegraded: boolean } | undefined;
+  let publication: IndexPublication | undefined;
 
   try {
     writerLease?.assertCurrent(db);
@@ -193,9 +183,10 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
     const degradation = readRunDegradation(db, runId);
     runDegradation = degradation;
     const finalStatus = degradation.degraded ? 'degraded' : 'succeeded';
+    let validation: IndexHealthReport | undefined;
 
     if (validationPolicy) {
-      validateCandidateRun({
+      validation = validateCandidateRun({
         db,
         params,
         baselineRun,
@@ -221,6 +212,16 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
       stagingViewsInstalled,
     });
     committed = true;
+    const publicationFields: IndexPublicationBase = {
+      runId,
+      branch,
+      status: finalStatus,
+      fallbackDegraded: degradation.fallbackDegraded,
+      ...(validation && { validation }),
+    };
+    publication = baselineRun
+      ? { ...publicationFields, kind: 'baseline', generation: generation! }
+      : { ...publicationFields, kind: 'overlay', generation: 0 };
 
     if (baselineRun) {
       try {
@@ -234,8 +235,9 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
     }
 
     logPostCommitSummary(db, mode.kind, dbPath, generation, runEmbedder.provider, context.run.scope.files.length, startTime, log);
+    return publication;
   } catch (error) {
-    if (committed) {
+    if (committed && publication) {
       try {
         log.warn('indexing', 'post-commit reporting failed', {
           error: error instanceof Error ? error.message : String(error),
@@ -243,7 +245,7 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
       } catch {
         // The index is already committed; observability must not change the result.
       }
-      return;
+      return publication;
     }
     stagingViewsInstalled = rollbackFailedRun({
       db,
@@ -438,7 +440,7 @@ function validateCandidateRun(input: {
   runId: string;
   finalStatus: 'succeeded' | 'degraded';
   degradation: { degraded: boolean; fallbackDegraded: boolean };
-}): void {
+}): IndexHealthReport {
   const { db, params, baselineRun, generation, runId, finalStatus, degradation } = input;
   const report = validateIndex(db, {
     rootDir: params.walkerConfig.rootDir,
@@ -465,6 +467,7 @@ function validateCandidateRun(input: {
     }
     throw new IndexValidationError(report);
   }
+  return report;
 }
 
 function logPostCommitSummary(
