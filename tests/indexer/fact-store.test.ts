@@ -421,6 +421,60 @@ describe('logical FactStore', () => {
       .toEqual({ callee_id: store.symbolId(provider(file, 'concrete')) });
   });
 
+  it('keeps ready dispatch mappings active for calls in later batches', () => {
+    const file = key('a.ts');
+    const caller = local(file, 'caller');
+    const iface = local(file, 'iface', 'method', 1);
+    const concrete = local(file, 'concrete', 'method', 2);
+    const store = createFactStore(db, 'baseline', 1, { rootDir: dir, branch: 'main' });
+    store.apply({
+      files: [{ file, language: 'typescript', source: 'a' }],
+      symbols: [
+        { key: caller, name: 'caller', kind: 'function', startLine: 0, endLine: 0 },
+        { key: iface, name: 'iface', kind: 'method', startLine: 1, endLine: 1 },
+        { key: concrete, name: 'concrete', kind: 'method', startLine: 2, endLine: 2 },
+      ],
+      edges: [{ kind: 'dispatch', interfaceMethod: iface, concreteMethod: concrete,
+        data: { concreteName: 'concrete', concreteDefUri: null, concreteDefPath: null, concreteDefLine: null, concreteDefChar: null } }],
+    });
+    for (const line of [10, 20]) {
+      store.apply({ edges: [{ kind: 'call', file, source: caller, target: { kind: 'symbol', key: iface },
+        data: { targetName: 'iface', line, method: 'scip_definition' } }] });
+    }
+    expect(db.prepare("SELECT call_line FROM symbol_refs WHERE call_kind = 'virtual_dispatch' ORDER BY call_line").all())
+      .toEqual([{ call_line: 10 }, { call_line: 20 }]);
+  });
+
+  it('batches ready dispatch mappings instead of creating one transaction per mapping', () => {
+    const file = key('a.ts');
+    const caller = local(file, 'caller');
+    const store = createFactStore(db, 'baseline', 1, { rootDir: dir, branch: 'main' });
+    const interfaces = Array.from({ length: 3 }, (_, index) => local(file, `iface${index}`, 'method', index + 1));
+    const concretes = Array.from({ length: 3 }, (_, index) => local(file, `concrete${index}`, 'method', index + 4));
+    store.apply({
+      files: [{ file, language: 'typescript', source: 'a' }],
+      symbols: [
+        { key: caller, name: 'caller', kind: 'function', startLine: 0, endLine: 0 },
+        ...interfaces.map((key, index) => ({ key, name: `iface${index}`, kind: 'method', startLine: index + 1, endLine: index + 1 })),
+        ...concretes.map((key, index) => ({ key, name: `concrete${index}`, kind: 'method', startLine: index + 4, endLine: index + 4 })),
+      ],
+    });
+    const virtual = vi.spyOn(store, 'virtualDispatch');
+    store.apply({ edges: [
+      ...interfaces.map((iface, index) => ({
+        kind: 'dispatch' as const, interfaceMethod: iface, concreteMethod: concretes[index]!,
+        data: { concreteName: `concrete${index}`, concreteDefUri: null, concreteDefPath: null, concreteDefLine: null, concreteDefChar: null },
+      })),
+      ...interfaces.map((iface, index) => ({
+        kind: 'call' as const, file, source: caller, target: { kind: 'symbol' as const, key: iface },
+        data: { targetName: `iface${index}`, line: index, method: 'scip_definition' as const },
+      })),
+    ] });
+    expect(virtual.mock.calls.length).toBeGreaterThan(0);
+    expect(virtual.mock.calls.every(([mappings]) => mappings.length === 3)).toBe(true);
+    expect(db.prepare("SELECT COUNT(*) AS count FROM symbol_refs WHERE call_kind = 'virtual_dispatch'").get()).toEqual({ count: 3 });
+  });
+
   it('keeps a queued dispatch retryable after explicit baseline interface deletion', () => {
     const ifaceFile = key('iface.ts');
     const callerFile = key('caller.ts');
