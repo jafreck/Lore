@@ -1,8 +1,18 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { LiveRefresher, type LiveRefresherOptions, type ChangeSource } from '../../src/discovery/live-refresher.js';
-import { IndexBuilder } from '../../src/indexer/index.js';
+import * as indexService from '../../src/indexer/service.js';
 import { initLogger, LogLevel, resetLogger } from '../../src/logger.js';
 import { effectiveScipSettings } from '../helpers/effective-settings.js';
+
+function spyIndexOperations() {
+  const factory = vi.spyOn(indexService, 'createIndexService');
+  const publication = { runId: 'test', branch: 'HEAD', status: 'succeeded' as const, fallbackDegraded: false };
+  vi.spyOn(indexService.DefaultIndexService.prototype, 'update')
+    .mockResolvedValue({ ...publication, kind: 'overlay', generation: 0 });
+  vi.spyOn(indexService.DefaultIndexService.prototype, 'rebuild')
+    .mockResolvedValue({ ...publication, kind: 'baseline', generation: 1 });
+  return factory;
+}
 
 function makeOptions(overrides?: Partial<LiveRefresherOptions>): LiveRefresherOptions {
   return {
@@ -199,14 +209,8 @@ describe('LiveRefresher', () => {
     refresher.stop();
   });
 
-  it('forwards responseFileLimits and embeddings=false to IndexBuilder on overlay and baseline rebuild', async () => {
-    const seenOptions: Array<Record<string, unknown>> = [];
-    vi.spyOn(IndexBuilder.prototype, 'update').mockImplementation(async function (this: IndexBuilder) {
-      seenOptions.push({ kind: 'update', ...(this as any).options });
-    });
-    vi.spyOn(IndexBuilder.prototype, 'baselineRebuild').mockImplementation(async function (this: IndexBuilder) {
-      seenOptions.push({ kind: 'rebuild', ...(this as any).options });
-    });
+  it('forwards responseFileLimits and embeddings=false to indexing on overlay and baseline rebuild', async () => {
+    const factory = spyIndexOperations();
 
     const responseFileLimits = { maxBytesPerFile: 4096 };
     const refresher = new LiveRefresher(makeOptions({
@@ -218,20 +222,14 @@ describe('LiveRefresher', () => {
     await refresher.handleChanges(['/tmp/test/file.ts']);
     await vi.advanceTimersByTimeAsync(150);
 
-    expect(seenOptions).toHaveLength(2);
-    expect(seenOptions[0]).toMatchObject({ kind: 'update', embeddings: false, responseFileLimits });
-    expect(seenOptions[1]).toMatchObject({ kind: 'rebuild', embeddings: false, responseFileLimits });
+    expect(factory).toHaveBeenCalledTimes(2);
+    expect(factory.mock.calls[0]?.[3]).toMatchObject({ scip: false, embeddings: false, responseFileLimits });
+    expect(factory.mock.calls[1]?.[3]).toMatchObject({ scip: expect.objectContaining({ enabled: true }), embeddings: false, responseFileLimits });
     refresher.stop();
   });
 
-  it('passes lsp: false to SCIP baseline rebuild IndexBuilder when lsp is explicitly null', async () => {
-    const seenOptions: Array<Record<string, unknown>> = [];
-    vi.spyOn(IndexBuilder.prototype, 'update').mockImplementation(async function (this: IndexBuilder) {
-      seenOptions.push({ kind: 'update', ...(this as any).options });
-    });
-    vi.spyOn(IndexBuilder.prototype, 'baselineRebuild').mockImplementation(async function (this: IndexBuilder) {
-      seenOptions.push({ kind: 'rebuild', ...(this as any).options });
-    });
+  it('passes lsp: false to SCIP baseline rebuild when lsp is explicitly null', async () => {
+    const factory = spyIndexOperations();
 
     const refresher = new LiveRefresher(makeOptions({
       lsp: null,
@@ -241,9 +239,9 @@ describe('LiveRefresher', () => {
     await refresher.handleChanges(['/tmp/test/no-lsp.ts']);
     await vi.advanceTimersByTimeAsync(150);
 
-    expect(seenOptions).toHaveLength(2);
-    expect(seenOptions[0]).toMatchObject({ kind: 'update', lsp: false });
-    expect(seenOptions[1]).toMatchObject({ kind: 'rebuild', lsp: false });
+    expect(factory).toHaveBeenCalledTimes(2);
+    expect(factory.mock.calls[0]?.[3]).toMatchObject({ scip: false, lsp: false });
+    expect(factory.mock.calls[1]?.[3]).toMatchObject({ scip: expect.objectContaining({ enabled: true }), lsp: false });
     refresher.stop();
   });
 });

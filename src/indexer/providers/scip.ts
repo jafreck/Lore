@@ -68,6 +68,7 @@ import type { ResponseFileLimits } from '../../scip/compdb.js';
 import type { LoreLogger } from '../../logger.js';
 import { getLogger } from '../../logger.js';
 import { ProviderFactRecorder } from './facts.js';
+import { normalizeTypeName } from '../../resolution/type-name.js';
 
 import {
   buildContainmentIndex,
@@ -139,17 +140,6 @@ interface ScipContext {
 
 function fileKey(input: ProviderInput, absolutePath: string): FileKey {
   return { branch: input.run.branch, path: input.repoPath(absolutePath) };
-}
-
-function normalizeTypeName(raw: string): string {
-  let name = raw.replace(/\b(const|volatile|restrict|mutable|struct|enum|union|class)\b/gu, '');
-  name = name.replace(/^&'[a-zA-Z_]\w*\s+(mut\s+)?/u, '').replace(/^&mut\s+|^&/u, '');
-  name = name.replace(/[*&[\]?]+$/u, '');
-  if (/\(\s*\*\s*\)/u.test(name)) return '';
-  name = name.split('<', 1)[0]!;
-  const colon = name.lastIndexOf('::');
-  const dot = name.lastIndexOf('.');
-  return (colon >= 0 ? name.slice(colon + 2) : dot >= 0 ? name.slice(dot + 1) : name).trim();
 }
 
 interface PositionConversionDiagnostics {
@@ -561,11 +551,6 @@ export class DefaultScipProvider implements ScipProvider {
       coveredLanguages: [...coveredLanguages],
     });
   }
-}
-
-export { DefaultScipProvider as ScipProviderAdapter };
-export function createScipProvider(options: ScipProviderOptions): ScipProvider {
-  return new DefaultScipProvider(options);
 }
 
 // ─── Stage pass helpers ──────────────────────────────────────────────────────

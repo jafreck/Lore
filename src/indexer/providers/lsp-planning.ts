@@ -1,7 +1,6 @@
 import type { ProjectUnit, ProjectUnitTier } from '../../discovery/units.js';
 import type { DocumentSymbol } from '../../lsp/client.js';
 import { lookupFileUnit } from './lsp-pooling.js';
-import type { LspFileState } from './lsp-state.js';
 
 const TIER_ORDER: readonly ProjectUnitTier[] = ['required', 'best-effort'];
 
@@ -28,13 +27,16 @@ export interface BaselineSupplementationOptions {
 }
 
 export interface BaselineSupplementationFile {
-  fileId?: number;
   path: string;
   language: string;
   reasons: BaselineSupplementationReason[];
   symbolCount: number;
   degenerateSymbolCount: number;
   scipSourced: boolean;
+}
+
+export interface LspPlanningFileState {
+  symbols: readonly { kind: string; range: { startLine: number; endLine: number } }[];
 }
 
 export interface BaselineSupplementationPlan {
@@ -58,7 +60,7 @@ export interface BaselineSupplementationPlan {
  */
 export function planLspSupplementation(
   files: ReadonlyArray<{ path: string; language: string }>,
-  state: ReadonlyMap<string, LspFileState>,
+  state: ReadonlyMap<string, LspPlanningFileState>,
   scipSourcedFiles: ReadonlySet<string> | undefined,
   options: BaselineSupplementationOptions,
   fileToUnit?: ReadonlyMap<string, ProjectUnit>,

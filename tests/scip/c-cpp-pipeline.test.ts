@@ -4,7 +4,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { openDb, type Database } from '../../src/db/schema.js';
-import { IndexBuilder } from '../../src/indexer/index.js';
+import { createIndexService } from '../../src/indexer/service.js';
 import { initLogger, LogLevel, resetLogger } from '../../src/logger.js';
 import { resolveEffectiveLspSettings } from '../../src/lsp/config.js';
 import { IndexSchema, SymbolRole, type Index as ScipIndex } from '../../src/scip/scip_pb.js';
@@ -57,7 +57,7 @@ async function buildFixture(language: FixtureLanguage): Promise<BuiltFixture> {
     path.join(indexDirectory, `${language}.scip`),
   );
 
-  const builder = new IndexBuilder(dbPath, { rootDir }, undefined, {
+  const builder = createIndexService(dbPath, { rootDir }, undefined, {
     scip: {
       enabled: true,
       timeoutMs: 5_000,

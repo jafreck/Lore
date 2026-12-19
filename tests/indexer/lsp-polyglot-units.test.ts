@@ -20,7 +20,7 @@ import type { EffectiveLspSettings } from '../../src/lsp/config.js';
 import type { PipelineContext } from '../../src/indexer/pipeline.js';
 import { FileDiscoveryStage } from '../../src/indexer/stages/source-index.js';
 import { LspExtractionStage } from '../../src/indexer/stages/lsp-extraction.js';
-import { planBaselineLspSupplementation } from '../../src/indexer/stages/lsp-supplementation.js';
+import { planLspSupplementation } from '../../src/indexer/providers/lsp-planning.js';
 import { initLogger, LogLevel, resetLogger } from '../../src/logger.js';
 import { FakeLspClient } from '../helpers/fakeLspClient.js';
 
@@ -492,19 +492,13 @@ describe('polyglot unit-scoped pooled LSP', () => {
     ];
 
     const fileToUnit = new Map<string, ProjectUnit>();
-    allFiles.forEach((f, idx) => {
-      db.prepare(
-        `INSERT INTO files (id, path, branch, language, source, layer, generation)
-         VALUES (?, ?, 'main', ?, '', 'baseline', 1)`,
-      ).run(idx + 1, f.path, f.language);
-      fileToUnit.set(f.path, f.unit);
-    });
+    const states = new Map(allFiles.map(file => [file.path, { symbols: [] }]));
+    for (const file of allFiles) fileToUnit.set(file.path, file.unit);
 
     // Under tight cap (4), both required units receive 2 files each and best-effort gets 0.
-    const tightPlan = planBaselineLspSupplementation(
-      db,
-      'main',
+    const tightPlan = planLspSupplementation(
       allFiles.map(({ path: p, language }) => ({ path: p, language })),
+      states,
       new Set(),
       { maxFiles: 4, fileConcurrency: 2, strict: false },
       fileToUnit,
@@ -519,10 +513,9 @@ describe('polyglot unit-scoped pooled LSP', () => {
     expect(tightPlan.complete).toBe(false);
 
     // Once required units (6 files) are exhausted, best-effort fills remaining capacity (7 total).
-    const relaxedPlan = planBaselineLspSupplementation(
-      db,
-      'main',
+    const relaxedPlan = planLspSupplementation(
       allFiles.map(({ path: p, language }) => ({ path: p, language })),
+      states,
       new Set(),
       { maxFiles: 7, fileConcurrency: 2, strict: false },
       fileToUnit,

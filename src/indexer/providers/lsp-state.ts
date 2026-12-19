@@ -1,4 +1,3 @@
-import type { ProjectUnit } from '../../discovery/units.js';
 import type { EdgeKey, FileKey, SymbolKey } from '../../services/contracts.js';
 import type { StoragePosition } from '../../source-coordinates.js';
 
@@ -32,8 +31,4 @@ export interface LspStructuralReader {
   file(file: FileKey): LspFileState | undefined;
   targets(file: FileKey): readonly LspEnrichmentTarget[];
   findCallee(file: FileKey, name: string, kind: string, position: StoragePosition): SymbolKey | undefined;
-}
-
-export interface LspUnitLookup {
-  (file: string): ProjectUnit | undefined;
 }

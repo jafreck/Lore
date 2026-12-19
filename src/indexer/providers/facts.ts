@@ -14,7 +14,6 @@ export class ProviderFactRecorder {
   private readonly files = new Map<number, FileKey>();
   private readonly fileHandles = new Map<string, number>();
   private readonly symbols = new Map<number, SymbolKey>();
-  private readonly symbolFiles = new Map<number, number>();
   private readonly symbolHandles = new Map<string, number>();
   private readonly spans: Array<{ id: number; file_id: number; start_line: number; end_line: number }> = [];
   readonly batch: {
@@ -52,31 +51,12 @@ export class ProviderFactRecorder {
     if (existing !== undefined) return existing;
     const handle = this.symbols.size + 1;
     this.symbols.set(handle, key);
-    this.symbolFiles.set(handle, fileHandle);
     this.symbolHandles.set(stableKey(key), handle);
     this.spans.push({ id: handle, file_id: fileHandle, start_line: fact.startLine, end_line: fact.endLine });
     const { parentSymbolId, ...data } = fact;
     this.batch.symbols.push({
       ...data,
       key,
-      ...(parentSymbolId !== undefined && parentSymbolId !== null && { parent: this.symbolKey(parentSymbolId) }),
-    });
-    return handle;
-  }
-
-  localSymbol(fileHandle: number, key: SymbolKey, fact: Omit<SymbolFact, 'parentSymbolId'> & {
-    parentSymbolId?: number | null;
-  }): number {
-    const existing = this.symbolHandles.get(stableKey(key));
-    if (existing !== undefined) return existing;
-    const handle = this.symbols.size + 1;
-    this.symbols.set(handle, key);
-    this.symbolFiles.set(handle, fileHandle);
-    this.symbolHandles.set(stableKey(key), handle);
-    this.spans.push({ id: handle, file_id: fileHandle, start_line: fact.startLine, end_line: fact.endLine });
-    const { parentSymbolId, ...data } = fact;
-    this.batch.symbols.push({
-      ...data, key,
       ...(parentSymbolId !== undefined && parentSymbolId !== null && { parent: this.symbolKey(parentSymbolId) }),
     });
     return handle;

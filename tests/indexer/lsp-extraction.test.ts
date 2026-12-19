@@ -2,13 +2,17 @@
  * Tests for LspExtractionStage — overlay-mode LSP-driven extraction.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { realpathSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { testPipelineContext, type TestPipelineOverrides } from '../helpers/pipeline-context.js';
 import { openDb, type Database } from '../../src/db/schema.js';
 import {
   mapLspSymbolKind,
   buildSyntheticId,
   extractPreprocessorMacros,
-} from '../../src/indexer/stages/lsp-extraction.js';
+} from '../../src/indexer/providers/lsp.js';
 import type { PipelineContext } from '../../src/indexer/pipeline.js';
 import { initLogger, LogLevel, resetLogger } from '../../src/logger.js';
 import { effectiveLspSettings } from '../helpers/effective-settings.js';
@@ -17,13 +21,15 @@ import {
   installStagingEffectiveViews,
 } from '../../src/indexer/staging-views.js';
 
-// ── Mock LspEnrichmentCoordinator and enrichProjectRefs before importing the stage ──
+// ── Mock LspEnrichmentCoordinator before importing the stage ──
 const mockDocumentSymbol = vi.fn().mockResolvedValue([]);
 const mockOutgoingCalls = vi.fn().mockResolvedValue([]);
 const mockStart = vi.fn().mockResolvedValue(undefined);
 const mockDispose = vi.fn().mockResolvedValue(undefined);
 const mockDisposeUnitServer = vi.fn().mockResolvedValue(undefined);
 const mockGetDiagnostics = vi.fn().mockReturnValue([]);
+const testRoot = realpathSync(tmpdir());
+const testPath = (name: string): string => join(testRoot, name);
 
 vi.mock('../../src/lsp/enrichment.js', () => ({
   LspEnrichmentCoordinator: class MockCoordinator {
@@ -39,10 +45,6 @@ vi.mock('../../src/lsp/enrichment.js', () => ({
   },
 }));
 
-vi.mock('../../src/indexer/stages/lsp-enrichment.js', () => ({
-  enrichProjectRefs: vi.fn().mockResolvedValue(undefined),
-}));
-
 // Must import the stage AFTER the mocks are set up
 const { LspExtractionStage } = await import('../../src/indexer/stages/lsp-extraction.js');
 
@@ -50,7 +52,7 @@ function makeContext(db: Database.Database, overrides: TestPipelineOverrides = {
   return testPipelineContext({
     db,
     dbPath: ':memory:',
-    walkerConfig: { rootDir: '/tmp', extensions: ['.ts'], includeGlobs: ['**/*'], excludeGlobs: [] },
+    walkerConfig: { rootDir: testRoot, extensions: ['.ts'], includeGlobs: ['**/*'], excludeGlobs: [] },
     branch: 'main',
     lsp: effectiveLspSettings(),
     scip: null,
@@ -69,7 +71,7 @@ function makeContext(db: Database.Database, overrides: TestPipelineOverrides = {
     changedSourcePaths: [],
     sourceCache: new Map(),
     layer: 'overlay',
-    generation: 0,
+    generation: overrides.layer === 'baseline' ? 1 : 0,
     ...overrides,
   });
 }
@@ -121,12 +123,12 @@ describe('LspExtractionStage', () => {
     mockStart.mockClear();
     const stage = new LspExtractionStage();
     const lsp = effectiveLspSettings({ supplementation: { enabled: false, maxFiles: 10, fileConcurrency: 2, strict: false } });
-    const baseline = makeContext(db, { layer: 'baseline', lsp, files: [{ path: '/tmp/a.ts', language: 'typescript' }] });
+    const baseline = makeContext(db, { layer: 'baseline', lsp, files: [{ path: testPath('a.ts'), language: 'typescript' }] });
     await stage.execute(baseline, 'build');
     expect(mockStart).not.toHaveBeenCalled();
 
-    const overlay = makeContext(db, { lsp, files: [{ path: '/tmp/a.ts', language: 'typescript' }], sourceCache: new Map([['/tmp/a.ts', 'const x = 1;']]) });
-    db.prepare("INSERT INTO files (path, branch, language, layer, generation) VALUES ('/tmp/a.ts', 'main', 'typescript', 'overlay', 0)").run();
+    const overlay = makeContext(db, { lsp, files: [{ path: testPath('a.ts'), language: 'typescript' }], sourceCache: new Map([[testPath('a.ts'), 'const x = 1;']]) });
+    db.prepare(`INSERT INTO files (path, branch, language, layer, generation) VALUES ('${testPath('a.ts')}', 'main', 'typescript', 'overlay', 0)`).run();
     await stage.execute(overlay, 'update');
     expect(mockStart).toHaveBeenCalled();
   });
@@ -142,8 +144,8 @@ describe('LspExtractionStage', () => {
   it('skips files not in sourceCache', async () => {
     const stage = new LspExtractionStage();
     const ctx = makeContext(db, {
-      changedFiles: ['/tmp/missing.ts'],
-      files: [{ path: '/tmp/missing.ts', language: 'typescript' }],
+      changedFiles: [testPath('missing.ts')],
+      files: [{ path: testPath('missing.ts'), language: 'typescript' }],
     });
     // sourceCache is empty, so this file should be skipped
     await stage.execute(ctx, 'update');
@@ -154,9 +156,9 @@ describe('LspExtractionStage', () => {
   it('skips files without a matching entry in context.files', async () => {
     const stage = new LspExtractionStage();
     const cache = new Map<string, string>();
-    cache.set('/tmp/orphan.ts', 'const x = 1;');
+    cache.set(testPath('orphan.ts'), 'const x = 1;');
     const ctx = makeContext(db, {
-      changedFiles: ['/tmp/orphan.ts'],
+      changedFiles: [testPath('orphan.ts')],
       files: [], // no matching file entry
       sourceCache: cache,
     });
@@ -302,7 +304,7 @@ describe('LspExtractionStage.execute with mocked coordinator', () => {
 
   it('extracts baseline symbols from files that SCIP did not source', async () => {
     db.prepare(
-      "INSERT INTO files (id, path, branch, language, source, layer, generation) VALUES (1, '/tmp/fallback.c', 'main', 'c', 'int fallback(void) { return 1; }', 'baseline', 1)",
+      `INSERT INTO files (id, path, branch, language, source, layer, generation) VALUES (1, '${testPath('fallback.c')}', 'main', 'c', 'int fallback(void) { return 1; }', 'baseline', 1)`,
     ).run();
     mockDocumentSymbol.mockResolvedValue([{
       name: 'fallback',
@@ -316,9 +318,9 @@ describe('LspExtractionStage.execute with mocked coordinator', () => {
     const ctx = makeContext(db, {
       layer: 'baseline',
       generation: 1,
-      walkerConfig: { rootDir: '/tmp' },
-      files: [{ path: '/tmp/fallback.c', language: 'c' }],
-      sourceCache: new Map([['/tmp/fallback.c', 'int fallback(void) { return 1; }']]),
+      walkerConfig: { rootDir: testRoot },
+      files: [{ path: testPath('fallback.c'), language: 'c' }],
+      sourceCache: new Map([[testPath('fallback.c'), 'int fallback(void) { return 1; }']]),
       scipSourcedFiles: new Set(),
     });
 
@@ -331,8 +333,8 @@ describe('LspExtractionStage.execute with mocked coordinator', () => {
   it('targets the exact hidden baseline generation when an older path coexists', async () => {
     db.prepare(
       `INSERT INTO files (id, path, branch, language, source, layer, generation)
-       VALUES (1, '/tmp/fallback.c', 'main', 'c', 'old', 'baseline', 1),
-              (2, '/tmp/fallback.c', 'main', 'c', 'int candidate;', 'baseline', 2)`,
+       VALUES (1, '${testPath('fallback.c')}', 'main', 'c', 'old', 'baseline', 1),
+              (2, '${testPath('fallback.c')}', 'main', 'c', 'int candidate;', 'baseline', 2)`,
     ).run();
     db.prepare(
       "INSERT OR REPLACE INTO baseline_generations (branch, generation) VALUES ('main', 1)",
@@ -350,9 +352,9 @@ describe('LspExtractionStage.execute with mocked coordinator', () => {
       await new LspExtractionStage().execute(makeContext(db, {
         layer: 'baseline',
         generation: 2,
-        walkerConfig: { rootDir: '/tmp' },
-        files: [{ path: '/tmp/fallback.c', language: 'c' }],
-        sourceCache: new Map([['/tmp/fallback.c', 'int candidate;']]),
+        walkerConfig: { rootDir: testRoot },
+        files: [{ path: testPath('fallback.c'), language: 'c' }],
+        sourceCache: new Map([[testPath('fallback.c'), 'int candidate;']]),
         scipSourcedFiles: new Set(),
       }), 'build');
       expect(db.prepare("SELECT file_id FROM symbols WHERE name = 'candidate'").get())
@@ -366,7 +368,7 @@ describe('LspExtractionStage.execute with mocked coordinator', () => {
 
   it('refines spans without duplicating baseline files already sourced by SCIP', async () => {
     db.prepare(
-      "INSERT INTO files (id, path, branch, language, source, layer, generation) VALUES (1, '/tmp/covered.c', 'main', 'c', 'int covered(void) { return 1; }', 'baseline', 1)",
+      `INSERT INTO files (id, path, branch, language, source, layer, generation) VALUES (1, '${testPath('covered.c')}', 'main', 'c', 'int covered(void) { return 1; }', 'baseline', 1)`,
     ).run();
     db.prepare(
       "INSERT INTO symbols (file_id, name, kind, start_line, end_line, layer, generation) VALUES (1, 'covered', 'function', 0, 0, 'baseline', 1)",
@@ -382,9 +384,9 @@ describe('LspExtractionStage.execute with mocked coordinator', () => {
     const stage = new LspExtractionStage();
     const ctx = makeContext(db, {
       layer: 'baseline',
-      files: [{ path: '/tmp/covered.c', language: 'c' }],
-      sourceCache: new Map([['/tmp/covered.c', 'int covered(void);']]),
-      scipSourcedFiles: new Set(['/tmp/covered.c']),
+      files: [{ path: testPath('covered.c'), language: 'c' }],
+      sourceCache: new Map([[testPath('covered.c'), 'int covered(void);']]),
+      scipSourcedFiles: new Set([testPath('covered.c')]),
     });
 
     await stage.execute(ctx, 'build');
@@ -395,7 +397,7 @@ describe('LspExtractionStage.execute with mocked coordinator', () => {
 
   it('does not overwrite a valid SCIP multiline span while repairing another symbol in the file', async () => {
     db.prepare(
-      "INSERT INTO files (id, path, branch, language, source, layer, generation) VALUES (1, '/tmp/mixed.cpp', 'main', 'cpp', '', 'baseline', 1)",
+      `INSERT INTO files (id, path, branch, language, source, layer, generation) VALUES (1, '${testPath('mixed.cpp')}', 'main', 'cpp', '', 'baseline', 1)`,
     ).run();
     db.prepare(
       `INSERT INTO symbols (file_id, name, kind, start_line, start_character, end_line,
@@ -422,9 +424,9 @@ describe('LspExtractionStage.execute with mocked coordinator', () => {
     await stage.execute(makeContext(db, {
       layer: 'baseline',
       generation: 1,
-      files: [{ path: '/tmp/mixed.cpp', language: 'cpp' }],
-      sourceCache: new Map([['/tmp/mixed.cpp', 'source']]),
-      scipSourcedFiles: new Set(['/tmp/mixed.cpp']),
+      files: [{ path: testPath('mixed.cpp'), language: 'cpp' }],
+      sourceCache: new Map([[testPath('mixed.cpp'), 'source']]),
+      scipSourcedFiles: new Set([testPath('mixed.cpp')]),
     }), 'build');
 
     expect(db.prepare('SELECT name, start_line, end_line FROM symbols ORDER BY id').all()).toEqual([
@@ -436,17 +438,17 @@ describe('LspExtractionStage.execute with mocked coordinator', () => {
   it('fails strict baseline supplementation instead of silently applying a file cap', async () => {
     db.prepare(
       `INSERT INTO files (id, path, branch, language, source, layer, generation)
-       VALUES (1, '/tmp/a.py', 'main', 'python', '', 'baseline', 1),
-              (2, '/tmp/b.py', 'main', 'python', '', 'baseline', 1)`,
+       VALUES (1, '${testPath('a.py')}', 'main', 'python', '', 'baseline', 1),
+              (2, '${testPath('b.py')}', 'main', 'python', '', 'baseline', 1)`,
     ).run();
     const stage = new LspExtractionStage();
     const ctx = makeContext(db, {
       layer: 'baseline',
       files: [
-        { path: '/tmp/a.py', language: 'python' },
-        { path: '/tmp/b.py', language: 'python' },
+        { path: testPath('a.py'), language: 'python' },
+        { path: testPath('b.py'), language: 'python' },
       ],
-      sourceCache: new Map([['/tmp/a.py', ''], ['/tmp/b.py', '']]),
+      sourceCache: new Map([[testPath('a.py'), ''], [testPath('b.py'), '']]),
       scipSourcedFiles: new Set(),
       lsp: effectiveLspSettings({
         supplementation: { maxFiles: 1, fileConcurrency: 2, strict: true },
@@ -460,9 +462,9 @@ describe('LspExtractionStage.execute with mocked coordinator', () => {
   it('pipelines baseline document requests within configured file concurrency', async () => {
     db.prepare(
       `INSERT INTO files (id, path, branch, language, source, layer, generation)
-       VALUES (1, '/tmp/a.py', 'main', 'python', '', 'baseline', 1),
-              (2, '/tmp/b.py', 'main', 'python', '', 'baseline', 1),
-              (3, '/tmp/c.py', 'main', 'python', '', 'baseline', 1)`,
+       VALUES (1, '${testPath('a.py')}', 'main', 'python', '', 'baseline', 1),
+              (2, '${testPath('b.py')}', 'main', 'python', '', 'baseline', 1),
+              (3, '${testPath('c.py')}', 'main', 'python', '', 'baseline', 1)`,
     ).run();
     let active = 0;
     let maximumActive = 0;
@@ -476,14 +478,14 @@ describe('LspExtractionStage.execute with mocked coordinator', () => {
     const stage = new LspExtractionStage();
     await stage.execute(makeContext(db, {
       layer: 'baseline',
-      files: ['/tmp/a.py', '/tmp/b.py', '/tmp/c.py'].map((path) => ({
+      files: [testPath('a.py'), testPath('b.py'), testPath('c.py')].map((path) => ({
         path,
         language: 'python',
       })),
       sourceCache: new Map([
-        ['/tmp/a.py', ''],
-        ['/tmp/b.py', ''],
-        ['/tmp/c.py', ''],
+        [testPath('a.py'), ''],
+        [testPath('b.py'), ''],
+        [testPath('c.py'), ''],
       ]),
       scipSourcedFiles: new Set(),
       lsp: effectiveLspSettings({
@@ -497,7 +499,7 @@ describe('LspExtractionStage.execute with mocked coordinator', () => {
 
   it('falls back when a SCIP-sourced document has no usable symbols', async () => {
     db.prepare(
-      "INSERT INTO files (id, path, branch, language, source, layer, generation) VALUES (1, '/tmp/empty-scip.h', 'main', 'c', 'int declared(void);', 'baseline', 1)",
+      `INSERT INTO files (id, path, branch, language, source, layer, generation) VALUES (1, '${testPath('empty-scip.h')}', 'main', 'c', 'int declared(void);', 'baseline', 1)`,
     ).run();
     mockDocumentSymbol.mockResolvedValue([{
       name: 'declared',
@@ -511,10 +513,10 @@ describe('LspExtractionStage.execute with mocked coordinator', () => {
     const ctx = makeContext(db, {
       layer: 'baseline',
       generation: 1,
-      walkerConfig: { rootDir: '/tmp' },
-      files: [{ path: '/tmp/empty-scip.h', language: 'c' }],
-      sourceCache: new Map([['/tmp/empty-scip.h', 'int declared(void);']]),
-      scipSourcedFiles: new Set(['/tmp/empty-scip.h']),
+      walkerConfig: { rootDir: testRoot },
+      files: [{ path: testPath('empty-scip.h'), language: 'c' }],
+      sourceCache: new Map([[testPath('empty-scip.h'), 'int declared(void);']]),
+      scipSourcedFiles: new Set([testPath('empty-scip.h')]),
     });
 
     await stage.execute(ctx, 'build');
@@ -526,9 +528,9 @@ describe('LspExtractionStage.execute with mocked coordinator', () => {
     const stage = new LspExtractionStage();
     const ctx = makeContext(db, {
       layer: 'baseline',
-      files: [{ path: '/tmp/covered.ts', language: 'typescript' }],
-      sourceCache: new Map([['/tmp/covered.ts', 'export const covered = 1;']]),
-      scipSourcedFiles: new Set(['/tmp/covered.ts']),
+      files: [{ path: testPath('covered.ts'), language: 'typescript' }],
+      sourceCache: new Map([[testPath('covered.ts'), 'export const covered = 1;']]),
+      scipSourcedFiles: new Set([testPath('covered.ts')]),
     });
 
     await stage.execute(ctx, 'build');
@@ -537,7 +539,7 @@ describe('LspExtractionStage.execute with mocked coordinator', () => {
 
   it('inserts symbols from documentSymbol results', async () => {
     db.prepare(
-      "INSERT INTO files (id, path, branch, language, source, layer, generation) VALUES (1, '/tmp/app.ts', 'main', 'typescript', 'function main() {}', 'overlay', 0)",
+      `INSERT INTO files (id, path, branch, language, source, layer, generation) VALUES (1, '${testPath('app.ts')}', 'main', 'typescript', 'function main() {}', 'overlay', 0)`,
     ).run();
 
     mockDocumentSymbol.mockResolvedValue([
@@ -552,9 +554,9 @@ describe('LspExtractionStage.execute with mocked coordinator', () => {
 
     const stage = new LspExtractionStage();
     const ctx = makeContext(db, {
-      changedFiles: ['/tmp/app.ts'],
-      files: [{ path: '/tmp/app.ts', language: 'typescript' }],
-      sourceCache: new Map([['/tmp/app.ts', 'function main() {}']]),
+      changedFiles: [testPath('app.ts')],
+      files: [{ path: testPath('app.ts'), language: 'typescript' }],
+      sourceCache: new Map([[testPath('app.ts'), 'function main() {}']]),
     });
 
     await stage.execute(ctx, 'update');
@@ -566,7 +568,7 @@ describe('LspExtractionStage.execute with mocked coordinator', () => {
 
   it('deduplicates repeated document symbols before insertion', async () => {
     db.prepare(
-      "INSERT INTO files (id, path, branch, language, source, layer, generation) VALUES (1, '/tmp/duplicate.ts', 'main', 'typescript', '', 'overlay', 0)",
+      `INSERT INTO files (id, path, branch, language, source, layer, generation) VALUES (1, '${testPath('duplicate.ts')}', 'main', 'typescript', '', 'overlay', 0)`,
     ).run();
     const duplicate = {
       name: 'same',
@@ -580,9 +582,9 @@ describe('LspExtractionStage.execute with mocked coordinator', () => {
 
     const stage = new LspExtractionStage();
     await stage.execute(makeContext(db, {
-      changedFiles: ['/tmp/duplicate.ts'],
-      files: [{ path: '/tmp/duplicate.ts', language: 'typescript' }],
-      sourceCache: new Map([['/tmp/duplicate.ts', 'function same() {}']]),
+      changedFiles: [testPath('duplicate.ts')],
+      files: [{ path: testPath('duplicate.ts'), language: 'typescript' }],
+      sourceCache: new Map([[testPath('duplicate.ts'), 'function same() {}']]),
     }), 'update');
 
     expect(db.prepare("SELECT COUNT(*) AS count FROM symbols WHERE name = 'same'").get())
@@ -591,7 +593,7 @@ describe('LspExtractionStage.execute with mocked coordinator', () => {
 
   it('inserts nested symbols with parent_symbol_id', async () => {
     db.prepare(
-      "INSERT INTO files (id, path, branch, language, source, layer, generation) VALUES (1, '/tmp/cls.ts', 'main', 'typescript', 'class Foo { bar() {} }', 'overlay', 0)",
+      `INSERT INTO files (id, path, branch, language, source, layer, generation) VALUES (1, '${testPath('cls.ts')}', 'main', 'typescript', 'class Foo { bar() {} }', 'overlay', 0)`,
     ).run();
 
     mockDocumentSymbol.mockResolvedValue([
@@ -614,9 +616,9 @@ describe('LspExtractionStage.execute with mocked coordinator', () => {
 
     const stage = new LspExtractionStage();
     const ctx = makeContext(db, {
-      changedFiles: ['/tmp/cls.ts'],
-      files: [{ path: '/tmp/cls.ts', language: 'typescript' }],
-      sourceCache: new Map([['/tmp/cls.ts', 'class Foo { bar() {} }']]),
+      changedFiles: [testPath('cls.ts')],
+      files: [{ path: testPath('cls.ts'), language: 'typescript' }],
+      sourceCache: new Map([[testPath('cls.ts'), 'class Foo { bar() {} }']]),
     });
 
     await stage.execute(ctx, 'update');
@@ -636,7 +638,7 @@ describe('LspExtractionStage.execute with mocked coordinator', () => {
 
   it('traverses namespace children without inserting the namespace', async () => {
     db.prepare(
-      "INSERT INTO files (id, path, branch, language, source, layer, generation) VALUES (1, '/tmp/namespaced.cpp', 'main', 'cpp', 'namespace codec { void run(); }', 'baseline', 1)",
+      `INSERT INTO files (id, path, branch, language, source, layer, generation) VALUES (1, '${testPath('namespaced.cpp')}', 'main', 'cpp', 'namespace codec { void run(); }', 'baseline', 1)`,
     ).run();
     mockDocumentSymbol.mockResolvedValue([{
       name: 'codec',
@@ -656,9 +658,9 @@ describe('LspExtractionStage.execute with mocked coordinator', () => {
     await stage.execute(makeContext(db, {
       layer: 'baseline',
       generation: 1,
-      walkerConfig: { rootDir: '/tmp' },
-      files: [{ path: '/tmp/namespaced.cpp', language: 'cpp' }],
-      sourceCache: new Map([['/tmp/namespaced.cpp', 'namespace codec { void run(); }']]),
+      walkerConfig: { rootDir: testRoot },
+      files: [{ path: testPath('namespaced.cpp'), language: 'cpp' }],
+      sourceCache: new Map([[testPath('namespaced.cpp'), 'namespace codec { void run(); }']]),
     }), 'build');
 
     expect(db.prepare('SELECT name, kind FROM symbols ORDER BY name').all())
@@ -667,7 +669,7 @@ describe('LspExtractionStage.execute with mocked coordinator', () => {
 
   it('inserts call refs from outgoing calls', async () => {
     db.prepare(
-      "INSERT INTO files (id, path, branch, language, source, layer, generation) VALUES (1, '/tmp/caller.ts', 'main', 'typescript', 'function caller() { helper(); }', 'overlay', 0)",
+      `INSERT INTO files (id, path, branch, language, source, layer, generation) VALUES (1, '${testPath('caller.ts')}', 'main', 'typescript', 'function caller() { helper(); }', 'overlay', 0)`,
     ).run();
 
     mockDocumentSymbol.mockResolvedValue([
@@ -683,7 +685,7 @@ describe('LspExtractionStage.execute with mocked coordinator', () => {
       {
         to: {
           name: 'helper',
-          uri: 'file:///tmp/helper.ts',
+          uri: pathToFileURL(testPath('helper.ts')).toString(),
           selectionRange: { start: { line: 0, character: 0 }, end: { line: 0, character: 6 } },
         },
         fromRanges: [
@@ -702,9 +704,9 @@ describe('LspExtractionStage.execute with mocked coordinator', () => {
 
     const stage = new LspExtractionStage();
     const ctx = makeContext(db, {
-      changedFiles: ['/tmp/caller.ts'],
-      files: [{ path: '/tmp/caller.ts', language: 'typescript' }],
-      sourceCache: new Map([['/tmp/caller.ts', 'function caller() { helper(); }']]),
+      changedFiles: [testPath('caller.ts')],
+      files: [{ path: testPath('caller.ts'), language: 'typescript' }],
+      sourceCache: new Map([[testPath('caller.ts'), 'function caller() { helper(); }']]),
     });
 
     await stage.execute(ctx, 'update');
@@ -721,9 +723,9 @@ describe('LspExtractionStage.execute with mocked coordinator', () => {
   it('skips files without file_id in DB', async () => {
     const stage = new LspExtractionStage();
     const ctx = makeContext(db, {
-      changedFiles: ['/tmp/no-file-row.ts'],
-      files: [{ path: '/tmp/no-file-row.ts', language: 'typescript' }],
-      sourceCache: new Map([['/tmp/no-file-row.ts', 'const x = 1;']]),
+      changedFiles: [testPath('no-file-row.ts')],
+      files: [{ path: testPath('no-file-row.ts'), language: 'typescript' }],
+      sourceCache: new Map([[testPath('no-file-row.ts'), 'const x = 1;']]),
     });
 
     await stage.execute(ctx, 'update');
@@ -734,16 +736,16 @@ describe('LspExtractionStage.execute with mocked coordinator', () => {
 
   it('skips when documentSymbol returns empty', async () => {
     db.prepare(
-      "INSERT INTO files (id, path, branch, language, source, layer, generation) VALUES (1, '/tmp/empty.ts', 'main', 'typescript', '', 'overlay', 0)",
+      `INSERT INTO files (id, path, branch, language, source, layer, generation) VALUES (1, '${testPath('empty.ts')}', 'main', 'typescript', '', 'overlay', 0)`,
     ).run();
 
     mockDocumentSymbol.mockResolvedValue([]);
 
     const stage = new LspExtractionStage();
     const ctx = makeContext(db, {
-      changedFiles: ['/tmp/empty.ts'],
-      files: [{ path: '/tmp/empty.ts', language: 'typescript' }],
-      sourceCache: new Map([['/tmp/empty.ts', '']]),
+      changedFiles: [testPath('empty.ts')],
+      files: [{ path: testPath('empty.ts'), language: 'typescript' }],
+      sourceCache: new Map([[testPath('empty.ts'), '']]),
     });
 
     await stage.execute(ctx, 'update');

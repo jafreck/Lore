@@ -405,7 +405,7 @@ function outgoingEdges(
 }
 
 /** Enrichment interpretation shared by extraction fallback and the baseline enrichment stage. */
-export async function enrichFiles(
+async function enrichFiles(
   input: ProviderInput, reader: LspStructuralReader, files: readonly WorkspaceFile[],
   coordinator: LspEnrichmentCoordinator, extra?: ReadonlyMap<string, readonly LspEnrichmentTarget[]>,
 ): Promise<EnrichmentFact[]> {
@@ -536,9 +536,4 @@ export function buildSyntheticId(filePath: string, parentChain: string[], name: 
   const prefix = parentChain.length > 0 ? `${parentChain.join('.')}.` : '';
   const suffix = discriminator ? `@${discriminator.line}:${discriminator.character}:${encodeURIComponent(normalizeSignature(discriminator.signature))}` : '';
   return `lsp:${filePath}/${prefix}${name}(${kind})${suffix}`;
-}
-
-export { DefaultLspProvider as LspProviderAdapter };
-export function createLspProvider(options: LspProviderOptions): LspProvider {
-  return new DefaultLspProvider(options);
 }

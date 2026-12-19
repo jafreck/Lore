@@ -5,9 +5,9 @@ import type { ScipProvider } from '../../services/contracts.js';
 import type { PipelineContext, PipelineStage } from '../pipeline.js';
 import { getIndexRun, setIndexUnits } from '../run-state.js';
 import { DefaultScipProvider, type ScipProviderBatch } from '../providers/scip.js';
-import { IndexWriter } from '../fact-writer.js';
+import { legacyAbsolutePath } from '../legacy-paths.js';
 import {
-  applyLegacyProviderBatch, legacyAbsolutePath, legacyFactStore, legacyProviderInput, legacyStageContext,
+  applyLegacyProviderBatch, legacyProviderInput, legacyStageContext,
 } from './lsp-helpers.js';
 
 export class ScipIndexerStage implements PipelineStage {
@@ -41,7 +41,6 @@ export class ScipIndexerStage implements PipelineStage {
     if (!scope.unitRowIds && scope.units!.units.length > 0) {
       setIndexUnits(context, scope.units!, persistProjectUnits(context.db, context.run.branch, context.run.generation, scope.units!.units));
     }
-    legacyFactStore(context, () => new IndexWriter(context.db, context.run.kind, context.run.generation));
     const input = legacyProviderInput(context, selected);
     const adapter = provider ?? new DefaultScipProvider({
       settings: context.scip, responseFileLimits: context.responseFileLimits, log: context.log,
@@ -68,14 +67,3 @@ export class ScipIndexerStage implements PipelineStage {
 
   async dispose(): Promise<void> {}
 }
-
-export {
-  buildContainmentIndex, buildInternalPrefixes, buildSymbolDefinitionMap, findContainingSymbol, isExternalSymbol,
-  resolveScipReferenceTarget, SymbolSpanIndex, type ScipReferenceCandidate, type SymbolSpan,
-} from './scip-helpers/references.js';
-export {
-  inferKindFromScipSymbol as _inferKindFromScipSymbol, classifyScipReference as _classifyScipReference,
-  extractNameFromScipSymbol as _extractNameFromScipSymbol, extractParentTypeSymbol as _extractParentTypeSymbol,
-  extractMethodDescriptor as _extractMethodDescriptor, extractParentScipSymbol as _extractParentScipSymbol,
-} from './scip-helpers/symbol-kinds.js';
-export { inferLoreLanguage as _inferLoreLanguage } from './scip-helpers/language.js';
