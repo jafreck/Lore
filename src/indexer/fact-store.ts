@@ -506,9 +506,7 @@ export class SqliteFactStore implements FactStore {
   }
 
   virtualDispatch(mappings: readonly VirtualDispatchMapping[]): number {
-    const unique = new Map<string, VirtualDispatchMapping>();
-    for (const mapping of mappings) unique.set(`${mapping.interfaceMethodId}:${mapping.concreteMethodId}`, mapping);
-    return this.writer.virtualDispatch([...unique.values()]);
+    return this.writer.virtualDispatch(mappings);
   }
 
   private absolutePath(file: FileKey): string {
