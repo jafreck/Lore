@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
 import { createLore } from '../../src/index.js';
 import type { IndexStage, LspProvider, ProviderBatch, ProviderInput, ScipProvider } from '../../src/services/contracts.js';
+import { DEFAULT_STAGE_ORDER } from '../../src/indexer/pipeline.js';
 
 it('composes host providers and custom stages with the default indexing core', async () => {
   const root = mkdtempSync(join(tmpdir(), 'lore-service-providers-'));
@@ -38,6 +39,7 @@ it('composes host providers and custom stages with the default indexing core', a
       indexing: { scip: false, lsp: false, validation: false, plan: { entries: [custom] } },
       providers: { scip, lsp },
     });
+
     const publication = await lore.index.build();
     expect(publication.status).toBe('succeeded');
     expect(scip.baseline).toHaveBeenCalledOnce();
@@ -51,6 +53,18 @@ it('composes host providers and custom stages with the default indexing core', a
     try {
       expect(read.catalog.symbol({ name: 'custom', branch: 'main' }).name).toBe('custom');
     } finally { read.close(); }
+    await lore.close();
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+it('preserves core order when a custom plan replaces every default stage', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'lore-service-plan-'));
+  try {
+    const stage = (name: string): IndexStage => ({ name, execute: async () => {} });
+    const entries = DEFAULT_STAGE_ORDER.flatMap(entry => typeof entry === 'string' ? [stage(entry)] : [entry.map(stage)]);
+    const lore = createLore({ dbPath: join(root, 'index.db'), workspace: { rootDir: root, branch: 'main' },
+      indexing: { scip: false, lsp: false, validation: false, plan: { entries: [entries[1]!, entries[0]!, ...entries.slice(2)] } } });
+    await expect(lore.index.build()).rejects.toThrow('must preserve the default order');
     await lore.close();
   } finally { rmSync(root, { recursive: true, force: true }); }
 });

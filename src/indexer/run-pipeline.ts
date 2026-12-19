@@ -385,9 +385,25 @@ function createIndexPipeline(plan?: IndexPlan): IndexPipeline {
     execute: context => stage.execute(context),
     ...(stage.dispose && { dispose: () => stage.dispose!() }),
   });
-  if (replacements.size === core.size) return new IndexPipeline({
-    entries: plan.entries.map(entry => single(entry) ? typed(entry) : entry.map(typed)),
-  });
+  if (replacements.size === core.size) {
+    const groups = new Map<string, number>();
+    for (const [index, entry] of plan.entries.entries()) {
+      for (const stage of single(entry) ? [entry] : entry) groups.set(stage.name, index);
+    }
+    let previous = -1;
+    for (const entry of stages) {
+      const members = Array.isArray(entry) ? entry : [entry];
+      const positions = members.map(stage => groups.get(stage.name)!);
+      if (positions.some(position => position <= previous)) {
+        throw new Error(`Pipeline core stage ${members[0]!.name} must preserve the default order`);
+      }
+      if (positions.some(position => position !== positions[0])) {
+        throw new Error(`Pipeline core stages ${members.map(stage => stage.name).join(' and ')} must share a parallel group`);
+      }
+      previous = positions[0]!;
+    }
+    return new IndexPipeline({ entries: plan.entries.map(entry => single(entry) ? typed(entry) : entry.map(typed)) });
+  }
   const composed = stages.map(entry => Array.isArray(entry)
     ? entry.map(stage => replacements.has(stage.name) ? typed(replacements.get(stage.name)!) : stage)
     : replacements.has(entry.name) ? typed(replacements.get(entry.name)!) : entry);
