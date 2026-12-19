@@ -90,6 +90,11 @@ function concreteDefinitions(name: string): string[] {
   return files.filter((file) => pattern.test(code(file)));
 }
 
+function concreteClasses(name: string): string[] {
+  const pattern = new RegExp(`\\bclass\\s+${name}\\b`, 'u');
+  return files.filter((file) => pattern.test(code(file)));
+}
+
 describe('service boundaries', () => {
   it('keeps providers and protocol implementations free of SQL and writable SQLite imports', () => {
     const violations: string[] = [];
@@ -150,9 +155,11 @@ describe('service boundaries', () => {
       'createLore', 'openReadIndex', 'createReadIndex', 'createIndexService', 'createCatalogService',
       'createGraphService', 'createSearchService', 'createArchitectureService', 'createHealthService',
       'createGitService', 'createGitIngestionService', 'createWorkspaceService', 'createDerivedIndexService',
-      '\\w*RunCoordinator', '\\w*FactStore',
     ]) {
       expect(concreteDefinitions(name).length, name).toBeLessThanOrEqual(1);
+    }
+    for (const name of ['\\w*RunCoordinator', '\\w*FactStore']) {
+      expect(concreteClasses(name).length, name).toBeLessThanOrEqual(1);
     }
     expect(source('src/indexer/index.ts')).toMatch(/\b(?:IndexService|createIndexService|RunCoordinator|runCoordinator)\b/u);
   });

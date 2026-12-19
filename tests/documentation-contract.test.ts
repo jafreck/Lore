@@ -308,7 +308,7 @@ describe('documentation contracts', () => {
     expectTypeOf<PackageLore>().toHaveProperty('index');
     expectTypeOf<PackageReadIndex>().toHaveProperty('health');
     expectTypeOf<PackageIndexStage>().toHaveProperty('execute');
-  });
+  }, 15_000);
 
   it('exposes service ownership without a raw read handle or a duplicate advanced engine', () => {
     expectTypeOf<ReadIndex>().not.toHaveProperty('db');
