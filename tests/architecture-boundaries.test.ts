@@ -68,7 +68,7 @@ const ALLOWED_CROSS_LAYER_DEPS: Readonly<Record<string, ReadonlySet<string>>> = 
   embeddings: new Set(['root', 'languages']),
   git: new Set(['root', 'db', 'languages']),
   resolution: new Set(['root', 'db', 'languages']),
-  queries: new Set(['root', 'db', 'embeddings', 'git', 'languages', 'resolution']),
+  queries: new Set(['root', 'db', 'embeddings', 'git', 'languages', 'resolution', 'services']),
   // Extraction & validation layers
   lsp: new Set(['root', 'config', 'languages']),
   scip: new Set(['root', 'config', 'discovery', 'languages']),

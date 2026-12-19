@@ -5,7 +5,7 @@
  */
 
 import type Database from 'better-sqlite3';
-import { clampLimit, escapeLikeWildcards } from './helpers.js';
+import { appendFileScope, clampLimit, escapeLikeWildcards, type FileScope } from './helpers.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -87,6 +87,20 @@ export function listFiles(db: Database.Database, limit?: number, branch?: string
   return db
     .prepare(`SELECT * FROM effective_files ${combineWhere(b.clause)} LIMIT ?`)
     .all(...b.params, clampLimit(limit)) as FileRow[];
+}
+
+export function listFilesByScope(
+  db: Database.Database,
+  options: FileScope & { limit?: number; offset?: number } = {},
+): FileRow[] {
+  const where: string[] = [];
+  const params: Array<string | number> = [];
+  appendFileScope(where, params, 'f', options);
+  return db.prepare(
+    `SELECT f.id, f.path, f.branch, f.language, f.size_bytes, f.last_hash, f.indexed_at
+       FROM effective_files f ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
+      ORDER BY f.path, f.branch LIMIT ? OFFSET ?`,
+  ).all(...params, clampLimit(options.limit), options.offset ?? 0) as FileRow[];
 }
 
 /** Return up to `limit` indexed file paths, optionally scoped to `branch`. */

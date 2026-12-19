@@ -1,4 +1,9 @@
 /** Transport-independent operations over a read-only Lore index. */
+export { openReadIndex } from '../services/read-index.js';
+export type {
+  ArchitectureService, CatalogService, GitService, GraphService, HealthService, ReadIndex,
+  ReadIndexOptions, ReadScope, SearchService, SymbolSelector,
+} from '../services/contracts.js';
 export { getArchitecture } from './architecture.js';
 export type {
   ArchitectureMode, ArchitectureSymbolRef, ArchitectureHub, ArchitectureEntryPoint,
