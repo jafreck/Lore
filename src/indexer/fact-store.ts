@@ -148,6 +148,7 @@ export class SqliteFactStore implements FactStore {
   private readonly pendingCalls = new Map<string, Set<PendingCall>>();
   private readonly pendingDispatch = new Map<string, Set<PendingDispatch>>();
   private readonly pendingDispatchBySymbolId = new Map<number, Set<PendingDispatch>>();
+  private readonly dispatches = new Map<string, PendingDispatch>();
   private applying = 0;
   private flushing = false;
 
@@ -484,7 +485,9 @@ export class SqliteFactStore implements FactStore {
   }
 
   virtualDispatch(mappings: readonly VirtualDispatchMapping[]): number {
-    return this.writer.virtualDispatch(mappings);
+    const unique = new Map<string, VirtualDispatchMapping>();
+    for (const mapping of mappings) unique.set(`${mapping.interfaceMethodId}:${mapping.concreteMethodId}`, mapping);
+    return this.writer.virtualDispatch([...unique.values()]);
   }
 
   private absolutePath(file: FileKey): string {
@@ -922,7 +925,14 @@ export class SqliteFactStore implements FactStore {
   }
 
   private queueDispatch(edge: DispatchEdge): PendingDispatch {
+    const token = JSON.stringify([symbolToken(edge.interfaceMethod), symbolToken(edge.concreteMethod)]);
+    const existing = this.dispatches.get(token);
+    if (existing) {
+      existing.edge = edge;
+      return existing;
+    }
     const work: PendingDispatch = { edge };
+    this.dispatches.set(token, work);
     this.cacheDispatchSymbol(work, 'interfaceId', this.symbolId(edge.interfaceMethod));
     this.cacheDispatchSymbol(work, 'concreteId', this.symbolId(edge.concreteMethod));
     if (edge.interfaceMethod.kind === 'local' && work.interfaceId === undefined) this.unresolvedLocalTokens.add(symbolToken(edge.interfaceMethod));
