@@ -90,7 +90,7 @@ class Workspace implements WorkspaceService {
     options?: { ensure?: boolean; signal?: AbortSignal },
   ): Promise<CompdbDiscoveryResult> {
     options?.signal?.throwIfAborted();
-    const rootDir = this.unitRoot(unit);
+    const rootDir = await this.unitRoot(unit, options?.signal);
     const policy = this.compdbPolicy();
     const discovery = discoverCompilationDatabase(rootDir, undefined, policy);
     if (options?.ensure === true && !isCompilationDatabaseUsableForScip(discovery.database)) {
@@ -109,14 +109,32 @@ class Workspace implements WorkspaceService {
     return discovery;
   }
 
-  private unitRoot(unit?: string): string {
+  private async unitRoot(unit?: string, signal?: AbortSignal): Promise<string> {
     const root = realpathSync(this.rootDir);
     if (unit === undefined) return root;
-    const colon = unit.indexOf(':');
-    const selector = colon >= 0 ? unit.slice(colon + 1) : unit;
+    if (!unit.trim()) throw new Error(`Project unit must not be empty: ${unit}`);
+    const normalized = unit.trim();
+    if (normalized === 'c-family') return root;
+    const colon = normalized.indexOf(':');
+    const ecosystem = colon >= 0 ? normalized.slice(0, colon) : undefined;
+    const selector = colon >= 0 ? normalized.slice(colon + 1) : normalized;
+    if (ecosystem === '') throw new Error(`Project unit ecosystem must not be empty: ${unit}`);
     if (!selector.trim()) throw new Error(`Project unit must not be empty: ${unit}`);
     const relativePath = this.repoPath(selector);
-    return relativePath === '.' ? root : resolve(root, relativePath);
+    if (relativePath === '.' && (ecosystem === undefined || ecosystem === 'c-family')) return root;
+    signal?.throwIfAborted();
+    const files = await walkWorkspaceFiles({ ...this.options, rootDir: root }, null);
+    signal?.throwIfAborted();
+    const units = discoverWorkspaceUnits(root, files, { config: this.options.units });
+    if (ecosystem !== undefined) {
+      const match = units.unitById.get(`${ecosystem}:${relativePath}`);
+      if (match) return match.absRootPath;
+    } else {
+      const matches = units.units.filter((candidate) => candidate.rootPath === relativePath);
+      if (matches.length === 1) return matches[0]!.absRootPath;
+      if (matches.length > 1) throw new Error(`Ambiguous project unit: ${unit}`);
+    }
+    throw new Error(`Unknown project unit: ${unit}`);
   }
 
   private compdbPolicy(): { approvedExternalRoots: readonly string[]; responseFileLimits?: Partial<ResponseFileLimits> } {
