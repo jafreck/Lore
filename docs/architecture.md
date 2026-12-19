@@ -192,8 +192,9 @@ snapshots, spans, and signatures.
 `baseline_generations` remains the sole owner of the branch's promoted
 generation. `index_runs.head_sha` is nullable and records the checkout HEAD
 observed by each attempted run, including failed candidates and non-Git/null
-cases. The generation sequence stays database-global; embedding model and
-dimensions are also global, so switching models still requires a fresh database.
+cases. The generation sequence stays database-global. Embedding model and
+dimensions remain database-global; switching models still requires a fresh
+database.
 
 Reservation and clearing record the branch pending generation in the same
 transaction. Promotion updates baseline HEAD and the promotion generation
