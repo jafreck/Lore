@@ -295,9 +295,16 @@ describe('documentation contracts', () => {
     }
     const root = await import('@jafreck/lore');
     const queries = await import('@jafreck/lore/queries');
+    const mcp = await import('@jafreck/lore/mcp');
+    const database = await import('@jafreck/lore/db/read-only');
+    await import('@jafreck/lore/indexing');
     expect(Reflect.get(root, 'createLore')).toBeTypeOf('function');
     expect(Reflect.get(root, 'openReadIndex')).toBeTypeOf('function');
     expect(Reflect.get(queries, 'openReadIndex')).toBe(Reflect.get(root, 'openReadIndex'));
+    expect(Reflect.get(mcp, 'createLoreMcpServer')).toBeTypeOf('function');
+    expect(Reflect.get(mcp, 'LoreHttpServer')).toBeTypeOf('function');
+    expect(Reflect.get(database, 'openReadOnly')).toBeTypeOf('function');
+    expect(Reflect.get(database, 'getFreshness')).toBeTypeOf('function');
     expectTypeOf<PackageLore>().toHaveProperty('index');
     expectTypeOf<PackageReadIndex>().toHaveProperty('health');
     expectTypeOf<PackageIndexStage>().toHaveProperty('execute');
