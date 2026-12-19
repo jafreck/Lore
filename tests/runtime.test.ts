@@ -511,7 +511,29 @@ describe('LoreRuntime', () => {
       expect(providers[1]!.dispose).toHaveBeenCalledOnce();
     });
 
-    it('preserves explicit SCIP disablement and accepts an empty resource bag', async () => {
+    it('keeps an injected index service across restarts while replacing its runtime-owned embedder', async () => {
+      const providers = [makeBorrowedProvider(), makeBorrowedProvider()];
+      const indexService = makeIndexService();
+      const createEmbedder = vi.fn().mockResolvedValueOnce(providers[0]).mockResolvedValueOnce(providers[1]);
+      const source = { start: vi.fn(), stop: vi.fn() };
+      const runtime = new LoreRuntime(makeConfig({
+        refreshMode: 'watch', indexService, embeddingModel: 'owned', createEmbedder, changeSource: source,
+      }));
+
+      await runtime.start();
+      expect(runtime.embedder).toBe(providers[0]);
+      await runtime.shutdown();
+      expect(providers[0]!.dispose).toHaveBeenCalledOnce();
+      await runtime.start();
+      expect(runtime.embedder).toBe(providers[1]);
+      await runtime.shutdown();
+
+      expect(indexService.refresh).toHaveBeenCalledTimes(2);
+      expect(createEmbedder).toHaveBeenCalledTimes(2);
+      expect(providers[1]!.dispose).toHaveBeenCalledOnce();
+    });
+
+    it('preserves explicit SCIP disablement', async () => {
       const indexService = makeIndexService({
         resolveConfiguration: vi.fn().mockResolvedValue({
           lsp: null, scip: { enabled: true }, scipScope: null, units: null,
@@ -521,7 +543,7 @@ describe('LoreRuntime', () => {
       const source = { start: vi.fn(), stop: vi.fn() };
       const runtime = new LoreRuntime(makeConfig({
         refreshMode: 'watch', indexService, changeSource: source, scip: null,
-      }), {});
+      }));
       await runtime.start();
       expect((runtime.refresher as any).scip).toBeUndefined();
       await runtime.shutdown();

@@ -6,49 +6,16 @@
  */
 
 import { simpleGit } from 'simple-git';
-import { openDb, type Database } from '../db/schema.js';
+import type { Database } from '../db/schema.js';
 import { getLoreMeta, setLoreMeta } from '../db/meta.js';
-import { installGitHooks, type InstallGitHooksOptions } from './hooks.js';
 
 export interface GitHistoryOptions {
   depth?: number;
   all?: boolean;
 }
 
-export interface GitIngestionServiceOptions {
-  dbPath: string;
-  rootDir: string;
-  repoRoot?: string;
-}
-
-type GitHookOptions = Omit<InstallGitHooksOptions, 'repoRoot' | 'rootDir' | 'dbPath'> & { repoRoot?: string };
-
 const DEFAULT_ALL = true;
 const GIT_HISTORY_WATERMARK_KEY = 'git_history_last_ingested_sha';
-
-/** Explicit writable Git composition; read-only Git queries are a separate service. */
-export function createGitIngestionService(
-  options: GitIngestionServiceOptions,
-) {
-  return {
-    async ingest(historyOptions?: GitHistoryOptions): Promise<void> {
-      const db = openDb(options.dbPath);
-      try {
-        await ingestGitHistory(db, options.repoRoot ?? options.rootDir, historyOptions);
-      } finally {
-        db.close();
-      }
-    },
-    installHooks(hookOptions?: GitHookOptions): { installed: string[] } {
-      return installGitHooks({
-        ...hookOptions,
-        repoRoot: hookOptions?.repoRoot ?? options.repoRoot ?? options.rootDir,
-        rootDir: options.rootDir,
-        dbPath: options.dbPath,
-      });
-    },
-  };
-}
 
 /**
  * Reads commit history from the git repository at `repoRoot` and upserts each

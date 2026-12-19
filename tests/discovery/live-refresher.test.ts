@@ -15,6 +15,7 @@ function makeOptions(overrides?: Partial<LiveRefresherOptions>): LiveRefresherOp
     retryDelayMs: 200,
     logger: initLogger({ level: LogLevel.SILENT }),
     createSource: () => ({ start: vi.fn(), stop: vi.fn() }),
+    ...(overrides?.createIndexService ? {} : { indexService: overrides?.indexService ?? makeIndexService() }),
     ...overrides,
   };
 }
@@ -58,12 +59,18 @@ describe('LiveRefresher', () => {
     expect(source.stop).toHaveBeenCalledOnce();
   });
 
+  it('requires an explicit index service or factory', () => {
+    expect(() => new LiveRefresher({
+      mode: 'watch',
+      createSource: () => ({ start: vi.fn(), stop: vi.fn() }),
+    })).toThrow('LiveRefresher requires an index service or factory');
+  });
+
   it('runs overlay update and schedules deferred SCIP baseline rebuild after quiet period', async () => {
-    const onUpdate = vi.fn().mockResolvedValue(undefined);
-    const onBaselineRebuild = vi.fn().mockResolvedValue(undefined);
+    const onUpdate = vi.fn().mockResolvedValue({ ...baseline, kind: 'overlay', generation: 0 });
+    const onBaselineRebuild = vi.fn().mockResolvedValue(baseline);
     const refresher = new LiveRefresher(makeOptions({
-      onUpdate,
-      onBaselineRebuild,
+      indexService: makeIndexService({ update: onUpdate, rebuild: onBaselineRebuild }),
       scipQuietPeriodMs: 200,
     }));
 
@@ -79,11 +86,10 @@ describe('LiveRefresher', () => {
   });
 
   it('resets the SCIP quiet timer when new changes arrive before it expires', async () => {
-    const onUpdate = vi.fn().mockResolvedValue(undefined);
-    const onBaselineRebuild = vi.fn().mockResolvedValue(undefined);
+    const onUpdate = vi.fn().mockResolvedValue({ ...baseline, kind: 'overlay', generation: 0 });
+    const onBaselineRebuild = vi.fn().mockResolvedValue(baseline);
     const refresher = new LiveRefresher(makeOptions({
-      onUpdate,
-      onBaselineRebuild,
+      indexService: makeIndexService({ update: onUpdate, rebuild: onBaselineRebuild }),
       scipQuietPeriodMs: 200,
     }));
 
@@ -99,11 +105,10 @@ describe('LiveRefresher', () => {
   });
 
   it('does not schedule SCIP rebuilds when SCIP is disabled or scipQuietPeriodMs is 0', async () => {
-    const onBaselineRebuild = vi.fn().mockResolvedValue(undefined);
+    const onBaselineRebuild = vi.fn().mockResolvedValue(baseline);
     const disabled = new LiveRefresher(makeOptions({
       scip: effectiveScipSettings({ enabled: false }),
-      onUpdate: vi.fn().mockResolvedValue(undefined),
-      onBaselineRebuild,
+      indexService: makeIndexService({ rebuild: onBaselineRebuild }),
       scipQuietPeriodMs: 100,
     }));
     await disabled.handleChanges(['/tmp/test/a.ts']);
@@ -113,8 +118,7 @@ describe('LiveRefresher', () => {
 
     const zeroQuiet = new LiveRefresher(makeOptions({
       scip: effectiveScipSettings(),
-      onUpdate: vi.fn().mockResolvedValue(undefined),
-      onBaselineRebuild,
+      indexService: makeIndexService({ rebuild: onBaselineRebuild }),
       scipQuietPeriodMs: 0,
     }));
     await zeroQuiet.handleChanges(['/tmp/test/a.ts']);
@@ -126,11 +130,10 @@ describe('LiveRefresher', () => {
   it('retries failed overlay updates automatically without another filesystem event', async () => {
     const onUpdate = vi.fn()
       .mockRejectedValueOnce(new Error('transient overlay error'))
-      .mockResolvedValueOnce(undefined);
-    const onBaselineRebuild = vi.fn().mockResolvedValue(undefined);
+      .mockResolvedValueOnce({ ...baseline, kind: 'overlay', generation: 0 });
+    const onBaselineRebuild = vi.fn().mockResolvedValue(baseline);
     const refresher = new LiveRefresher(makeOptions({
-      onUpdate,
-      onBaselineRebuild,
+      indexService: makeIndexService({ update: onUpdate, rebuild: onBaselineRebuild }),
       retryDelayMs: 100,
       scipQuietPeriodMs: 300,
     }));
@@ -151,13 +154,12 @@ describe('LiveRefresher', () => {
   });
 
   it('schedules a retry when a deferred SCIP baseline rebuild fails', async () => {
-    const onUpdate = vi.fn().mockResolvedValue(undefined);
+    const onUpdate = vi.fn().mockResolvedValue({ ...baseline, kind: 'overlay', generation: 0 });
     const onBaselineRebuild = vi.fn()
       .mockRejectedValueOnce(new Error('transient scip failure'))
-      .mockResolvedValueOnce(undefined);
+      .mockResolvedValueOnce(baseline);
     const refresher = new LiveRefresher(makeOptions({
-      onUpdate,
-      onBaselineRebuild,
+      indexService: makeIndexService({ update: onUpdate, rebuild: onBaselineRebuild }),
       scipQuietPeriodMs: 100,
     }));
 
@@ -177,11 +179,11 @@ describe('LiveRefresher', () => {
 
   it('does not schedule retries when an in-flight overlay or SCIP failure settles after stop()', async () => {
     let rejectUpdate: ((reason?: unknown) => void) | undefined;
-    const onUpdate = vi.fn(() => new Promise<void>((_resolve, reject) => {
+    const onUpdate = vi.fn(() => new Promise<IndexPublication>((_resolve, reject) => {
       rejectUpdate = reject;
     }));
     const refresher = new LiveRefresher(makeOptions({
-      onUpdate,
+      indexService: makeIndexService({ update: onUpdate }),
       retryDelayMs: 50,
     }));
 
@@ -198,14 +200,15 @@ describe('LiveRefresher', () => {
   it('processes changes arriving mid-flush in a subsequent batch', async () => {
     const batches: string[][] = [];
     let releaseFirst: (() => void) | undefined;
-    const onUpdate = vi.fn(async (paths: string[]) => {
+    const onUpdate = vi.fn(async (paths: readonly string[]) => {
       batches.push([...paths]);
       if (batches.length === 1) {
         await new Promise<void>((resolve) => { releaseFirst = resolve; });
       }
+      return { ...baseline, kind: 'overlay', generation: 0 } as const;
     });
     const refresher = new LiveRefresher(makeOptions({
-      onUpdate,
+      indexService: makeIndexService({ update: onUpdate }),
       scip: null,
     }));
 
@@ -215,40 +218,6 @@ describe('LiveRefresher', () => {
     await Promise.all([first, second]);
 
     expect(batches).toEqual([['/tmp/test/first.ts'], ['/tmp/test/second.ts']]);
-    refresher.stop();
-  });
-
-  it('uses the injected service for overlay and baseline rebuild with explicit budgets', async () => {
-    const responseFileLimits = { maxBytesPerFile: 4096 };
-    const indexService = makeIndexService();
-    const refresher = new LiveRefresher(makeOptions({
-      embeddings: false,
-      responseFileLimits,
-      scipQuietPeriodMs: 100,
-      indexService,
-    }));
-
-    await refresher.handleChanges(['/tmp/test/file.ts']);
-    await vi.advanceTimersByTimeAsync(150);
-
-    expect(indexService.update).toHaveBeenCalledOnce();
-    expect(indexService.rebuild).toHaveBeenCalledOnce();
-    refresher.stop();
-  });
-
-  it('uses the injected service when LSP is explicitly null', async () => {
-    const indexService = makeIndexService();
-    const refresher = new LiveRefresher(makeOptions({
-      lsp: null,
-      scipQuietPeriodMs: 100,
-      indexService,
-    }));
-
-    await refresher.handleChanges(['/tmp/test/no-lsp.ts']);
-    await vi.advanceTimersByTimeAsync(150);
-
-    expect(indexService.update).toHaveBeenCalledOnce();
-    expect(indexService.rebuild).toHaveBeenCalledOnce();
     refresher.stop();
   });
 

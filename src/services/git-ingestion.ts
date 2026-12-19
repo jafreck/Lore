@@ -1,9 +1,26 @@
-import { createGitIngestionService as createCanonicalGitIngestionService } from '../git/service.js';
+import { openDb } from '../db/schema.js';
+import { ingestGitHistory } from '../git/history.js';
+import { installGitHooks } from '../git/hooks.js';
 import type { GitIngestionService } from './contracts.js';
 
-/** Positional compatibility adapter over the canonical Git ingestion service. */
-export function createGitIngestionAdapter(dbPath: string, rootDir: string): GitIngestionService {
-  return createCanonicalGitIngestionService({ dbPath, rootDir });
+/** Explicit writable Git operations; a read-only index never exposes this service. */
+export function createGitIngestionService(dbPath: string, rootDir: string): GitIngestionService {
+  return {
+    async ingest(options) {
+      const db = openDb(dbPath);
+      try {
+        await ingestGitHistory(db, rootDir, options);
+      } finally {
+        db.close();
+      }
+    },
+    installHooks(options = {}) {
+      return installGitHooks({
+        ...options,
+        repoRoot: options.repoRoot ?? rootDir,
+        rootDir,
+        dbPath,
+      });
+    },
+  };
 }
-
-export { createGitIngestionAdapter as createGitIngestionService };

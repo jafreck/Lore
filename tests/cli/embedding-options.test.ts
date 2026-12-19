@@ -9,9 +9,9 @@ const mocks = vi.hoisted(() => ({
   refresh: vi.fn().mockResolvedValue([]),
 }));
 
-vi.mock('../../src/runtime.js', async (importOriginal) => ({
-  ...await importOriginal<typeof import('../../src/runtime.js')>(),
-  createRuntimeIndexService: vi.fn().mockImplementation(async (...args: unknown[]) => {
+vi.mock('../../src/indexer/service.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../src/indexer/service.js')>(),
+  createIndexService: vi.fn().mockImplementation((...args: unknown[]) => {
     mocks.constructorArgs.push(args);
     return { build: mocks.build, refresh: mocks.refresh };
   }),
