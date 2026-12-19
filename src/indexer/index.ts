@@ -32,7 +32,7 @@ export class IndexBuilder {
     private readonly embedder?: EmbeddingProvider,
     private readonly options: IndexBuilderOptions = {},
   ) {
-    this.service = createIndexService(dbPath, walkerConfig, embedder, options);
+    this.service = createIndexService(dbPath, walkerConfig, embedder, options, (db) => this.resolveRunEmbedder(db));
   }
 
   /** Resolve repository requests and host grants lazily, caching successful resolution. */

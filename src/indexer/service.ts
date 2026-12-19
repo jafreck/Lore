@@ -21,6 +21,7 @@ import { IndexRunCoordinator, type IndexRunPreparation } from './run-coordinator
 
 /** Host-only execution grants can be supplied separately from indexing requests. */
 export type IndexServiceFactoryOptions = IndexServiceOptions & { execution?: IndexExecutionOptions };
+export type IndexRunEmbedderResolver = (db: Database.Database) => { provider: EmbeddingProvider | null; owned: boolean };
 
 /** Concrete service; the public `IndexService` interface exposes no storage handles. */
 export class DefaultIndexService implements IndexService {
@@ -35,6 +36,7 @@ export class DefaultIndexService implements IndexService {
     private readonly walkerConfig: WalkerConfig,
     embedder?: EmbeddingProvider,
     private readonly options: IndexServiceFactoryOptions = {},
+    resolveRunEmbedder?: IndexRunEmbedderResolver,
   ) {
     this.configuration = new IndexConfiguration(walkerConfig, options);
     this.pipelineTimeoutMs = options.pipelineTimeoutMs !== undefined
@@ -49,7 +51,7 @@ export class DefaultIndexService implements IndexService {
       responseFileLimits: options.responseFileLimits,
       pipelineTimeoutMs: this.pipelineTimeoutMs,
       signal: options.signal,
-      resolveRunEmbedder: (db) => resolveIndexRunEmbedder(db, options, embedder),
+      resolveRunEmbedder: resolveRunEmbedder ?? ((db) => resolveIndexRunEmbedder(db, options, embedder)),
       onOperationStarted: () => { this.runId = null; },
       onRunStarted: (runId) => { this.runId = runId; },
       onValidationReport: (report) => { this.validationReport = report; },
@@ -68,8 +70,9 @@ export class DefaultIndexService implements IndexService {
 
   async update(paths: readonly string[], options?: IndexBuilderRunOptions): Promise<IndexPublication> {
     this.assertPlanSupported();
+    this.runId = null;
+    const canonicalPaths = paths.map((input) => this.absolutePath(input));
     return this.coordinator.withWriter((writer) => {
-      const canonicalPaths = paths.map((input) => this.absolutePath(input));
       return writer.run({ mode: 'update', paths: canonicalPaths }, options);
     });
   }
@@ -141,7 +144,9 @@ export class DefaultIndexService implements IndexService {
   }
 
   private absolutePath(input: string): string {
-    return resolve(realpathSync(this.walkerConfig.rootDir), repoPath(this.walkerConfig.rootDir, input));
+    const key = repoPath(this.walkerConfig.rootDir, input);
+    if (key === '.') throw new Error('Update paths must identify files inside the repository');
+    return resolve(realpathSync(this.walkerConfig.rootDir), key);
   }
 
   private assertPlanSupported(): void {
@@ -157,8 +162,9 @@ export function createIndexService(
   walkerConfig: WalkerConfig,
   embedder?: EmbeddingProvider,
   options: IndexServiceFactoryOptions = {},
+  resolveRunEmbedder?: IndexRunEmbedderResolver,
 ): DefaultIndexService {
-  return new DefaultIndexService(dbPath, walkerConfig, embedder, options);
+  return new DefaultIndexService(dbPath, walkerConfig, embedder, options, resolveRunEmbedder);
 }
 
 /** Resolve the per-run provider while preserving caller ownership. */

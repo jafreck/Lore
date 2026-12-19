@@ -153,6 +153,37 @@ describe('IndexService', () => {
     expect(index.lastRunId).toBeNull();
     await expect(index.update([outside])).rejects.toThrow(/escapes repository root/u);
     await expect(index.update(['escape.ts'])).rejects.toThrow(/symlink escapes repository root/u);
+    await expect(index.update(['.'])).rejects.toThrow(/identify files/u);
+  });
+
+  it('snapshots queued update inputs and preserves legacy embedding resolver overrides', async () => {
+    const main = write('src/main.ts', 'export const main = 1;\n');
+    const other = write('src/other.ts', 'export const other = 1;\n');
+    const index = service();
+    await index.build();
+    fs.writeFileSync(main, 'export const main = 2;\n');
+    fs.writeFileSync(other, 'export const other = 2;\n');
+    const paths = ['src/main.ts'];
+    const updating = index.update(paths);
+    paths[0] = 'src/other.ts';
+    await updating;
+    const db = openDb(dbPath);
+    try {
+      expect(db.prepare('SELECT path FROM dirty_files').all()).toEqual([{ path: main }]);
+    } finally { db.close(); }
+
+    let calls = 0;
+    class CustomBuilder extends IndexBuilder {
+      protected override resolveRunEmbedder(_db: Database.Database): { provider: EmbeddingProvider | null; owned: boolean } {
+        calls++;
+        return { provider: null, owned: false };
+      }
+    }
+    const builder = new CustomBuilder(dbPath, { rootDir, branch: 'main' }, undefined, {
+      lsp: false, scip: false, validation: false,
+    });
+    await builder.build();
+    expect(calls).toBe(1);
   });
 
   it('includes successful validation and retains failed validation for compatibility', async () => {
