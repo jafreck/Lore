@@ -378,4 +378,35 @@ describe('read index service composition', () => {
       expect(result).toMatchObject({ path: '/outside/src/shared.ts', lines: [{ text: 'shared' }] });
     } finally { read.close(); db.close(); }
   });
+
+  it('prefers the longest checkout suffix without a recorded root and keeps recorded paths authoritative', async () => {
+    const directory = mkdtempSync(join(process.cwd(), '.lore-read-suffix-'));
+    directories.push(directory);
+    const checkout = join(directory, 'checkout');
+    mkdirSync(join(checkout, 'src'), { recursive: true });
+    writeFileSync(join(checkout, 'example.ts'), 'root copy\n');
+    writeFileSync(join(checkout, 'src', 'example.ts'), 'nested copy\n');
+    execFileSync('git', ['-C', checkout, 'init', '-q', '-b', 'main']);
+    execFileSync('git', ['-C', checkout, 'add', '.']);
+    execFileSync('git', ['-C', checkout, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'copies']);
+
+    const db = openPromotedTestDb(':memory:');
+    db.prepare(`INSERT INTO files (id, path, branch, language, source)
+      VALUES (1, '/outside/src/example.ts', 'main', 'typescript', 'nested copy'),
+             (2, '/old/checkout/example.ts', 'main', 'typescript', 'root copy'),
+             (3, '/old/checkout/missing/example.ts', 'main', 'typescript', 'missing'),
+             (4, 'src/example.ts', 'main', 'typescript', 'nested copy')`).run();
+    const read = adaptReadIndex(db, { checkoutRoot: checkout });
+    try {
+      expect(await read.git.blame({ path: '/outside/src/example.ts', line: 1, branch: 'main' }))
+        .toMatchObject({ path: '/outside/src/example.ts', lines: [{ text: 'nested copy' }] });
+      expect(await read.git.blame({ path: 'src/example.ts', line: 1, branch: 'main' }))
+        .toMatchObject({ path: 'src/example.ts', lines: [{ text: 'nested copy' }] });
+      db.prepare("INSERT INTO index_runs (id, mode, root_dir, branch, layer, generation) VALUES ('main-run', 'build', '/old/checkout', 'main', 'baseline', 0)").run();
+      expect(await read.git.blame({ path: '/old/checkout/example.ts', line: 1, branch: 'main' }))
+        .toMatchObject({ path: '/old/checkout/example.ts', lines: [{ text: 'root copy' }] });
+      await expect(read.git.blame({ path: '/old/checkout/missing/example.ts', line: 1, branch: 'main' }))
+        .rejects.toThrow(/git blame failed/);
+    } finally { read.close(); db.close(); }
+  });
 });
