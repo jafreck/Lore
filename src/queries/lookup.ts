@@ -6,20 +6,17 @@
 
 import type { Database } from '../db/read-only.js';
 import type { LookupArgs } from './types.js';
+import { listCatalogFiles } from '../db/queries/catalog.js';
 import {
   getSymbolsByName,
   listSymbols,
   type SymbolRow,
 } from '../db/queries/symbols.js';
 import { semanticSearchSymbols, type SemanticSymbolRow } from '../db/queries/semantic.js';
-import type { FileRow } from '../db/queries/files.js';
-import {
-  appendFileScope,
-  fileScope,
-} from '../db/queries/helpers.js';
+import { fileMatchesUnit } from '../db/queries/files.js';
 import type { EmbeddingProvider } from '../embeddings/embedder.js';
 import { resolveIndexedFile, toIndexedPathPrefix } from '../paths.js';
-import { clearQueryEmbeddingCache, embedQuery } from '../embeddings/query-cache.js';
+import { clearQueryEmbeddingCache, embedQuery, type QueryEmbedding } from '../embeddings/query-cache.js';
 
 export { clearQueryEmbeddingCache };
 
@@ -60,9 +57,10 @@ async function semanticLookup(
   branch: string | undefined,
   filters: Pick<LookupArgs, 'symbol_kind' | 'path_prefix' | 'language' | 'unit'>,
   embedder: EmbeddingProvider,
+  embed: QueryEmbedding,
 ): Promise<SemanticSymbolRow[] | null> {
   try {
-    const queryVector = await embedQuery(embedder, query);
+    const queryVector = await embed(embedder, query);
     if (!queryVector) return null;
     return semanticSearchSymbols(db, {
       queryVector,
@@ -90,34 +88,6 @@ function semanticRowMatchesFilters(
   return true;
 }
 
-function listFilteredFiles(
-  db: Database.Database,
-  options: {
-    branch?: string;
-    pathPrefix?: string;
-    language?: string;
-    unit?: string;
-    limit: number;
-    offset: number;
-  },
-): FileRow[] {
-  const where: string[] = [];
-  const params: Array<string | number> = [];
-
-  appendFileScope(where, params, 'f', options);
-
-  const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
-  return db
-    .prepare(
-      `SELECT f.id, f.path, f.branch, f.language, f.size_bytes, f.last_hash, f.indexed_at
-         FROM effective_files f
-         ${whereSql}
-        ORDER BY f.path ASC, f.branch ASC
-        LIMIT ? OFFSET ?`,
-    )
-    .all(...params, options.limit, options.offset) as FileRow[];
-}
-
 function paginateRows<T>(rows: T[], limit?: number, offset?: number): T[] {
   if (limit === undefined && offset === undefined) return rows;
   const start = Math.max(0, offset ?? 0);
@@ -130,6 +100,16 @@ export async function lookup(
   db: Database.Database,
   args: LookupArgs,
   embedder?: EmbeddingProvider,
+): Promise<LookupResult> {
+  return lookupWithEmbedding(db, args, embedder, embedQuery);
+}
+
+/** Internal service seam; free-function callers retain the shared default cache. */
+export async function lookupWithEmbedding(
+  db: Database.Database,
+  args: LookupArgs,
+  embedder: EmbeddingProvider | undefined,
+  embed: QueryEmbedding,
 ): Promise<LookupResult> {
   const resolvedPathPrefix = toIndexedPathPrefix(db, args.path_prefix, args.branch);
 
@@ -178,7 +158,7 @@ export async function lookup(
       language: args.language,
       unit: args.unit,
     };
-    const semanticRows = await semanticLookup(db, query, args.branch, semanticFilters, embedder);
+    const semanticRows = await semanticLookup(db, query, args.branch, semanticFilters, embedder, embed);
     if (!semanticRows) {
       return {
         results: exactRows,
@@ -206,23 +186,17 @@ export async function lookup(
     const row = resolveIndexedFile(db, args.query, args.branch);
     if (!row) return { results: [] };
     if (args.language !== undefined && row.language !== args.language) return { results: [] };
-    if (args.unit !== undefined) {
-      const scope = fileScope('f', { unit: args.unit });
-      const inUnit = db
-        .prepare(`SELECT 1 AS ok FROM effective_files f WHERE f.id = ? AND ${scope.clauses.join(' AND ')} LIMIT 1`)
-        .get(row.id, ...scope.params) as { ok: number } | undefined;
-      if (!inUnit) return { results: [] };
-    }
+    if (args.unit !== undefined && !fileMatchesUnit(db, row.id, args.unit)) return { results: [] };
     return { results: [row] };
   }
   return {
-    results: listFilteredFiles(db, {
+    results: listCatalogFiles(db, {
       branch: args.branch,
       pathPrefix: resolvedPathPrefix,
       language: args.language,
       unit: args.unit,
       limit: args.limit ?? SYMBOL_LIMIT,
       offset: args.offset ?? 0,
-    }),
+    }, false),
   };
 }

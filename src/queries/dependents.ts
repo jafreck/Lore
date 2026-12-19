@@ -12,7 +12,7 @@
 import type { Database } from '../db/read-only.js';
 import type { DependentsArgs } from './types.js';
 import { getFileById } from '../db/queries/files.js';
-import { GraphStore, type CallerRow, type ImporterRow, type SubclassRow, type TypeRefRow, type GraphScope } from './graph-store.js';
+import { GraphStore, type CallerRow, type ImporterRow, type SubclassRow, type TypeRefRow, type GraphScope } from '../db/queries/graph.js';
 import {
   nullableStorageCharacterToPresentation,
   nullableStorageLineToPresentation,

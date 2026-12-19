@@ -21,15 +21,18 @@
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { Database } from '../db/read-only.js';
-import { assertLoreSchemaCompatible } from '../db/schema-info.js';
+import { assertLoreSchemaCompatible, LoreSchemaCompatibilityError } from '../db/schema-info.js';
 import type { EmbeddingProvider } from '../embeddings/embedder.js';
 import { getLogger, type LoreLogger } from '../logger.js';
+import type { ReadIndex } from '../services/contracts.js';
+import { adaptReadIndex, getReadIndexLogger } from '../services/read-index.js';
 import { LORE_VERSION } from '../validation/fingerprint.js';
 import type { SearchObserver } from './tools/search.js';
 import { buildToolModules, registerTools } from './tool-registry.js';
 
 export { registerTools } from './tool-registry.js';
-export type { ToolModule, ToolDefinition } from './tool-registry.js';
+export { adaptLegacyToolModule } from './tool-registry.js';
+export type { LegacyToolDependencies, LegacyToolModule, ServiceToolDependencies, ToolDependencies, ToolModule, ToolDefinition } from './tool-registry.js';
 export type { SearchObservation, SearchObserver } from '../queries/search.js';
 
 const LORE_MCP_INSTRUCTIONS =
@@ -57,21 +60,33 @@ export interface LoreServerOptions {
 /**
  * Create and return a fully-configured `McpServer` with all Lore tools registered.
  *
- * @param db       Read-only SQLite connection to the knowledge-base.
- * @param embedder Optional live embedding provider for semantic/fused search.
- * @param options  Optional server configuration (e.g. search observer).
+ * The raw database overload borrows the caller's connection and never closes it.
  */
-export async function createLoreMcpServer(
+export function createLoreMcpServer(read: ReadIndex, options?: LoreServerOptions): Promise<McpServer>;
+export function createLoreMcpServer(
   db: Database.Database,
   embedder?: EmbeddingProvider,
   options?: LoreServerOptions,
+): Promise<McpServer>;
+export async function createLoreMcpServer(
+  input: ReadIndex | Database.Database,
+  embedderOrOptions?: EmbeddingProvider | LoreServerOptions,
+  options?: LoreServerOptions,
 ): Promise<McpServer> {
-  const log = options?.logger ?? getLogger();
-
-  // Programmatic callers must not be able to bypass the same compatibility
-  // gate used by the CLI. This runs before tools are registered or readiness
-  // can be signalled.
-  assertLoreSchemaCompatible(db, 'Lore MCP server');
+  let read: ReadIndex;
+  let serverOptions: LoreServerOptions | undefined;
+  if (isReadIndex(input)) {
+    read = input;
+    serverOptions = embedderOrOptions as LoreServerOptions | undefined;
+    const inspection = read.health?.schema?.();
+    if (inspection && inspection.status !== 'current') throw new LoreSchemaCompatibilityError(inspection, 'Lore MCP server');
+  } else {
+    assertLoreSchemaCompatible(input, 'Lore MCP server');
+    const embedder = embedderOrOptions as EmbeddingProvider | undefined;
+    serverOptions = options;
+    read = adaptReadIndex(input, { embedder, searchObserver: options?.searchObserver, logger: options?.logger });
+  }
+  const log = serverOptions?.logger ?? getReadIndexLogger(read) ?? getLogger();
 
   const server = new McpServer(
     { name: 'lore-server', version: LORE_VERSION },
@@ -79,7 +94,11 @@ export async function createLoreMcpServer(
   );
 
   const toolModules = buildToolModules();
-  registerTools(server, toolModules, { db, embedder, searchObserver: options?.searchObserver, logger: log });
+  registerTools(server, toolModules, { read, searchObserver: serverOptions?.searchObserver, logger: log });
 
   return server;
+}
+
+function isReadIndex(input: ReadIndex | Database.Database): input is ReadIndex {
+  return 'catalog' in input && 'health' in input && 'graph' in input && 'search' in input;
 }

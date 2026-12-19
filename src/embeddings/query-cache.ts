@@ -45,6 +45,36 @@ export function scopeQueryEmbeddingProvider(provider: EmbeddingProvider): Embedd
   return scoped;
 }
 
+export type QueryEmbedding = (embedder: EmbeddingProvider, query: string) => Promise<number[] | null>;
+
+/** An explicitly owned, optionally shared cache that is unaffected by legacy global resets. */
+export class QueryEmbeddingCache {
+  private providers = new WeakMap<EmbeddingProvider, EmbeddingProvider>();
+
+  embed(
+    embedder: EmbeddingProvider,
+    query: string,
+    options?: { maxSize?: number; ttlMs?: number; now?: number },
+  ): Promise<number[] | null> {
+    let scoped = this.providers.get(embedder);
+    if (!scoped) {
+      scoped = scopeQueryEmbeddingProvider(embedder);
+      this.providers.set(embedder, scoped);
+    }
+    return embedQuery(scoped, query, options);
+  }
+
+  clear(embedder?: EmbeddingProvider): void {
+    if (embedder) {
+      const scoped = this.providers.get(embedder);
+      if (scoped) clearQueryEmbeddingCache(scoped);
+      this.providers.delete(embedder);
+    } else {
+      this.providers = new WeakMap();
+    }
+  }
+}
+
 /**
  * Embed a single query string through `embedder`, caching the resulting vector
  * per provider instance and model name.

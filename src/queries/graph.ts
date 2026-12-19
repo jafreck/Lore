@@ -15,17 +15,19 @@ import {
 } from '../db/queries/helpers.js';
 import { semanticSearchSymbols } from '../db/queries/semantic.js';
 import type { EmbeddingProvider } from '../embeddings/embedder.js';
+import type { ResolutionMethod } from '../resolution/resolution-method.js';
 import { resolveIndexedFile, resolveSymbolAnchor } from '../paths.js';
-import { GraphStore, type GraphEdge, type CompactGraphEdge } from './graph-store.js';
+import { GraphStore, type GraphEdge as StoredGraphEdge, type CompactGraphEdge as StoredCompactGraphEdge } from '../db/queries/graph.js';
 import { walkFrontiers } from './graph-traversal.js';
-export type { GraphEdge, CompactGraphEdge } from './graph-store.js';
-import { embedQuery } from '../embeddings/query-cache.js';
+import { embedQuery, type QueryEmbedding } from '../embeddings/query-cache.js';
 
 // ─── Handler ──────────────────────────────────────────────────────────────────
 
 type GraphKind = GraphArgs['kind'];
 
 export type { GraphArgs } from './types.js';
+export type GraphEdge = StoredGraphEdge<ResolutionMethod>;
+export type CompactGraphEdge = StoredCompactGraphEdge<ResolutionMethod>;
 
 export interface GraphResult {
   edges: GraphEdge[] | CompactGraphEdge[];
@@ -110,6 +112,16 @@ export async function queryGraph(
   args: GraphArgs,
   embedder?: EmbeddingProvider,
 ): Promise<GraphResult> {
+  return queryGraphWithEmbedding(db, args, embedder, embedQuery);
+}
+
+/** Internal service seam; free-function callers retain the shared default cache. */
+export async function queryGraphWithEmbedding(
+  db: Database.Database,
+  args: GraphArgs,
+  embedder: EmbeddingProvider | undefined,
+  embed: QueryEmbedding,
+): Promise<GraphResult> {
   let effectiveArgs = args;
   if (
     args.mode === 'semantic'
@@ -118,7 +130,7 @@ export async function queryGraph(
     && embedder
   ) {
     try {
-      const queryVector = await embedQuery(embedder, args.query.trim());
+      const queryVector = await embed(embedder, args.query.trim());
       if (queryVector) {
         effectiveArgs = { ...args, query_vector: queryVector };
       }
@@ -141,7 +153,7 @@ export async function queryGraph(
   // Point-to-point: when both source and target are provided, query
   // direct edges between the two and return immediately (no multi-hop).
   if (resolvedSourceId !== undefined && resolvedTargetId !== undefined) {
-    const edges = new GraphStore(db).edges(
+    const edges = new GraphStore<ResolutionMethod>(db).edges(
       { ...effectiveArgs, source_id: resolvedSourceId, target_id: resolvedTargetId },
       limit,
     ).map((edge) => ({ ...edge, hop: 1 }));
@@ -152,11 +164,11 @@ export async function queryGraph(
   const seed = resolvedSourceId ?? resolvedTargetId;
   if (seed === undefined) {
     // No anchor → just run one hop with the given limit
-    const edges = new GraphStore(db).edges(effectiveArgs, limit);
+    const edges = new GraphStore<ResolutionMethod>(db).edges(effectiveArgs, limit);
     return finishResult(db, effectiveArgs, edges, limit, compact, 1);
   }
   const traversal = walkFrontiers(seed, depth, limit,
-    (id, remaining) => new GraphStore(db).edges({
+    (id, remaining) => new GraphStore<ResolutionMethod>(db).edges({
       kind: effectiveArgs.kind, branch: effectiveArgs.branch, language: effectiveArgs.language, unit: effectiveArgs.unit,
       ...(isOutbound ? { source_id: id } : { target_id: id }),
     }, remaining),

@@ -14,10 +14,10 @@ import { randomUUID } from 'node:crypto';
 import type { AddressInfo } from 'node:net';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
-import type Database from 'better-sqlite3';
-import { openReadOnly } from '../db/read-only.js';
 import type { EmbeddingProvider } from '../embeddings/embedder.js';
 import { LoreLogger, type LoreLoggerOptions } from '../logger.js';
+import type { ReadIndex } from '../services/contracts.js';
+import { openReadIndex, type ReadIndexRuntimeOptions } from '../services/read-index.js';
 import { createLoreMcpServer, type LoreServerOptions } from './server.js';
 import type { SearchObserver } from './tools/search.js';
 
@@ -32,6 +32,12 @@ export interface LoreHttpMcpConfig {
 }
 
 export interface LoreHttpServerOptions {
+  /** Database path for the object-options constructor. */
+  dbPath?: string;
+  /** Options for the shared caller-owned ReadIndex composition. */
+  readOptions?: ReadIndexRuntimeOptions;
+  /** Optional HTTP-owned file logger; injected readOptions.logger remains borrowed. */
+  loggerOptions?: LoreLoggerOptions;
   /** TCP port to bind on `127.0.0.1`. Default: `0` (OS-assigned ephemeral port). */
   port?: number;
   /** Maximum HTTP POST request body size in bytes. Default: 4 MiB. */
@@ -71,7 +77,7 @@ export class LoreHttpServer {
   private readonly dbPath: string;
   private httpServer: http.Server | null = null;
   private _port: number | null = null;
-  private db: Database.Database | null = null;
+  private read: ReadIndex | null = null;
   private _sessions: Map<string, SessionEntry> | null = null;
   private pendingSessions: Set<SessionEntry> | null = null;
   private sessionSweepTimer: ReturnType<typeof setInterval> | null = null;
@@ -80,27 +86,40 @@ export class LoreHttpServer {
   private readonly embedder: EmbeddingProvider | undefined;
   private readonly searchObserver: SearchObserver | undefined;
   private readonly loreLoggerOpts: LoreLoggerOptions | undefined;
-  private readonly options: Required<LoreHttpServerOptions>;
+  private readonly readOptions: ReadIndexRuntimeOptions;
+  private readonly options: Required<Omit<LoreHttpServerOptions, 'dbPath' | 'readOptions' | 'loggerOptions'>>;
   private loreLogger: LoreLogger | undefined;
+  private activeLogger: LoreLogger | undefined;
 
+  constructor(options: LoreHttpServerOptions & { dbPath: string });
   constructor(
     dbPath: string,
     embedder?: EmbeddingProvider,
     searchObserver?: SearchObserver,
     loreLoggerOpts?: LoreLoggerOptions,
+    options?: LoreHttpServerOptions,
+  );
+  constructor(
+    dbPathOrOptions: string | (LoreHttpServerOptions & { dbPath: string }),
+    embedder?: EmbeddingProvider,
+    searchObserver?: SearchObserver,
+    loreLoggerOpts?: LoreLoggerOptions,
     options: LoreHttpServerOptions = {},
   ) {
-    this.dbPath = dbPath;
-    this.embedder = embedder;
-    this.searchObserver = searchObserver;
-    this.loreLoggerOpts = loreLoggerOpts;
+    const objectOptions = typeof dbPathOrOptions === 'string' ? undefined : dbPathOrOptions;
+    const httpOptions = objectOptions ?? options;
+    this.dbPath = typeof dbPathOrOptions === 'string' ? dbPathOrOptions : dbPathOrOptions.dbPath;
+    this.readOptions = objectOptions?.readOptions ?? {};
+    this.embedder = objectOptions ? objectOptions.readOptions?.embedder : embedder;
+    this.searchObserver = objectOptions ? objectOptions.readOptions?.searchObserver : searchObserver;
+    this.loreLoggerOpts = objectOptions?.loggerOptions ?? (objectOptions ? undefined : loreLoggerOpts);
     this.options = {
-      port: options.port ?? 0,
-      maxRequestBytes: options.maxRequestBytes ?? DEFAULT_MAX_REQUEST_BYTES,
-      sessionIdleTimeoutMs: options.sessionIdleTimeoutMs ?? DEFAULT_SESSION_IDLE_TIMEOUT_MS,
-      sessionSweepIntervalMs: options.sessionSweepIntervalMs ?? DEFAULT_SESSION_SWEEP_INTERVAL_MS,
-      stopTimeoutMs: options.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS,
-      maxSessions: options.maxSessions ?? DEFAULT_MAX_SESSIONS,
+      port: httpOptions.port ?? 0,
+      maxRequestBytes: httpOptions.maxRequestBytes ?? DEFAULT_MAX_REQUEST_BYTES,
+      sessionIdleTimeoutMs: httpOptions.sessionIdleTimeoutMs ?? DEFAULT_SESSION_IDLE_TIMEOUT_MS,
+      sessionSweepIntervalMs: httpOptions.sessionSweepIntervalMs ?? DEFAULT_SESSION_SWEEP_INTERVAL_MS,
+      stopTimeoutMs: httpOptions.stopTimeoutMs ?? DEFAULT_STOP_TIMEOUT_MS,
+      maxSessions: httpOptions.maxSessions ?? DEFAULT_MAX_SESSIONS,
     };
   }
 
@@ -132,14 +151,27 @@ export class LoreHttpServer {
     if (this.httpServer) return;
     this.stopping = false;
 
-    this.db = openReadOnly(this.dbPath);
-
     const loreLogger = this.loreLoggerOpts ? new LoreLogger(this.loreLoggerOpts) : undefined;
     this.loreLogger = loreLogger;
+    const activeLogger = loreLogger ?? this.readOptions.logger;
+    this.activeLogger = activeLogger;
     const serverOptions: LoreServerOptions = {
       ...(this.searchObserver ? { searchObserver: this.searchObserver } : {}),
-      ...(loreLogger ? { logger: loreLogger } : {}),
+      ...(activeLogger ? { logger: activeLogger } : {}),
     };
+    try {
+      this.read = openReadIndex(this.dbPath, {
+        ...this.readOptions,
+        ...(this.embedder ? { embedder: this.embedder } : {}),
+        ...(this.searchObserver ? { searchObserver: this.searchObserver } : {}),
+        ...(serverOptions.logger ? { logger: serverOptions.logger } : {}),
+      });
+    } catch (error) {
+      loreLogger?.close();
+      this.loreLogger = undefined;
+      this.activeLogger = undefined;
+      throw error;
+    }
 
     const sessions = new Map<string, SessionEntry>();
     const pendingSessions = new Set<SessionEntry>();
@@ -147,11 +179,11 @@ export class LoreHttpServer {
     this._sessions = sessions;
     this.pendingSessions = pendingSessions;
 
-    const db = this.db;
+    const read = this.read;
     const httpServer = http.createServer((req, res) => {
-      void this.handleHttpRequest(req, res, db, serverOptions, sessions, pendingSessions, initCounter).catch((error: unknown) => {
+      void this.handleHttpRequest(req, res, read, serverOptions, sessions, pendingSessions, initCounter).catch((error: unknown) => {
         const tooLarge = error instanceof PayloadTooLargeError;
-        loreLogger?.error('http-server', 'MCP request failed', {
+        activeLogger?.error('http-server', 'MCP request failed', {
           error: error instanceof Error ? error.message : String(error),
         });
         if (!res.headersSent && !res.writableEnded) {
@@ -170,12 +202,13 @@ export class LoreHttpServer {
         httpServer.listen(this.options.port, '127.0.0.1', () => resolveListen());
       });
     } catch (error) {
-      try { this.db?.close(); } catch { /* best-effort */ }
-      this.db = null;
+      try { this.read?.close(); } catch { /* best-effort */ }
+      this.read = null;
       this._sessions = null;
       this.pendingSessions = null;
       loreLogger?.close();
       this.loreLogger = undefined;
+      this.activeLogger = undefined;
       throw error;
     }
 
@@ -187,7 +220,7 @@ export class LoreHttpServer {
     if (this.options.sessionIdleTimeoutMs > 0 && this.options.sessionSweepIntervalMs > 0) {
       this.sessionSweepTimer = setInterval(() => {
         void this.evictIdleSessions().catch(error => {
-          loreLogger?.error('http-server', 'Idle-session eviction failed', {
+          activeLogger?.error('http-server', 'Idle-session eviction failed', {
             error: error instanceof Error ? error.message : String(error),
           });
         });
@@ -199,7 +232,7 @@ export class LoreHttpServer {
   private async handleHttpRequest(
     req: http.IncomingMessage,
     res: http.ServerResponse,
-    db: Database.Database,
+    read: ReadIndex,
     serverOptions: LoreServerOptions,
     sessions: Map<string, SessionEntry>,
     pendingSessions: Set<SessionEntry>,
@@ -228,7 +261,7 @@ export class LoreHttpServer {
         await entry.transport.handleRequest(req, res, body);
       } else if (!sessionId && isInitializeRequest(body)) {
         await this.initializeMcpSession(
-          req, res, body, db, serverOptions, expectedHosts, sessions, pendingSessions, initCounter,
+          req, res, body, read, serverOptions, expectedHosts, sessions, pendingSessions, initCounter,
         );
       } else {
         res.writeHead(400, { 'Content-Type': 'application/json' }).end(JSON.stringify({
@@ -268,7 +301,7 @@ export class LoreHttpServer {
     req: http.IncomingMessage,
     res: http.ServerResponse,
     body: unknown,
-    db: Database.Database,
+    read: ReadIndex,
     serverOptions: LoreServerOptions,
     expectedHosts: ReadonlySet<string>,
     sessions: Map<string, SessionEntry>,
@@ -313,7 +346,7 @@ export class LoreHttpServer {
           const results = await Promise.allSettled(operations);
           for (const result of results) {
             if (result.status === 'rejected') {
-              this.loreLogger?.warn('http-server', 'Failed to close MCP session resource', {
+              this.activeLogger?.warn('http-server', 'Failed to close MCP session resource', {
                 error: result.reason instanceof Error ? result.reason.message : String(result.reason),
               });
             }
@@ -325,7 +358,7 @@ export class LoreHttpServer {
     pendingSessions.add(newEntry);
 
     try {
-      mcpServer = await createLoreMcpServer(db, this.embedder, serverOptions);
+      mcpServer = await createLoreMcpServer(read, serverOptions);
       await mcpServer.connect(transport);
       await transport.handleRequest(req, res, body);
     } catch (error) {
@@ -415,12 +448,13 @@ export class LoreHttpServer {
       }
     }
 
-    if (this.db) {
-      try { this.db.close(); } catch { /* best-effort */ }
-      this.db = null;
+    if (this.read) {
+      try { this.read.close(); } catch { /* best-effort */ }
+      this.read = null;
     }
     this.loreLogger?.close();
     this.loreLogger = undefined;
+    this.activeLogger = undefined;
   }
 }
 

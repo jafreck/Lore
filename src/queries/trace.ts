@@ -17,7 +17,7 @@ import { batches, clampInt, placeholders, uniqueIds } from '../db/queries/helper
 import { getLanguagesInEcosystem } from '../languages/registry.js';
 import { storageLineToPresentation } from '../source-coordinates.js';
 import { resolveSymbolAnchor } from '../paths.js';
-import { GraphStore } from './graph-store.js';
+import { GraphStore } from '../db/queries/graph.js';
 import { depthFirst, shortestPath } from './graph-traversal.js';
 
 // ─── Types ────────────────────────────────────────────────────────────────────

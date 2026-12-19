@@ -13,6 +13,11 @@ indexing, and serving internals.
     modules are adapters containing Zod schemas and forwarding to `src/queries`.
     The CLI owns process signals and auto-indexing; `LoreRuntime` owns only
     resources it starts and exposes `start()`/`shutdown()`.
+- `openReadIndex()` composes caller-owned read-only `catalog`, `graph`,
+    `search`, `architecture`, `health`, and `git` services without starting
+    indexing or MCP. The legacy `adaptReadIndex()` adapter borrows an existing
+    connection. Search caches belong to their handle; free query functions use
+    the shared legacy cache. Injected embedders and loggers are borrowed.
 - `IndexBuilder` owns configuration resolution, writer serialization, database
     lifetime, pipeline construction, validation, and baseline promotion.
 - `IndexPipeline` executes ordered `PipelineStage` entries. An array entry runs
@@ -28,16 +33,17 @@ indexing, and serving internals.
     LSP share file replacement and symbol/call persistence; SCIP type,
     relationship, import, and bulk virtual-dispatch writes also use it.
     Provider interpretation and transaction boundaries remain with their stages.
-- `GraphStore` (`src/queries/graph-store.ts`) owns effective edge adjacency and
+- `GraphStore` (`src/db/queries/graph.ts`) owns effective edge adjacency and
     typed callers, importers, subclasses, type references, and file symbol
-    lookup; dependents supplies presentation only. `graph-traversal.ts` supplies frontier, DFS, and shortest-path
+    lookup; dependents supplies presentation only. `src/queries/graph-store.ts`
+    remains a compatibility forwarder. `graph-traversal.ts` supplies frontier, DFS, and shortest-path
     strategies. Shared file scope and bounded ID batching live in
     `src/db/queries/helpers.ts`; symbol and file anchors live in `src/paths.ts`.
 - `LoreRuntime` owns long-lived embedding and watch/poll resources. Index-time
     LSP coordinators remain stage-owned.
 - `createLoreMcpServer()` opens no writers. It requires a schema-compatible
-    read-only database, reports `LORE_VERSION` and agent usage `instructions`,
-    and registers a fixed list of 13 tool modules.
+    `ReadIndex` or a legacy read-only database, reports `LORE_VERSION` and agent
+    usage `instructions`, and registers a fixed list of 13 tool modules.
 - `src/paths.ts` bridges canonical absolute `files.path`
     entries, repo-relative `commit_files.file_path` entries, and caller-supplied
     repo-relative paths using recorded `index_runs.root_dir`.
@@ -533,10 +539,12 @@ semantic history falls back to recent commits without them.
 modules with direct Zod input schemas; it does not scan a directory. Every
 handler returns one MCP text item containing
 JSON, wrapped with structured logging and legacy freshness injection on object
-results. An explicit `branch` scopes freshness (`new_branch` for `lore_diff`);
-without one it remains a database-global aggregate. The legacy `baseline`
-source value also represents empty state. See
-[README.md](../README.md#mcp-tools) for user-facing descriptions and usage limits.
+results. An explicit `branch` scopes freshness (the resolved `new_branch` for
+`lore_diff`); without one it remains a database-global aggregate. The legacy
+`baseline` source value also represents empty state. Built-in tool registration
+receives `ReadIndex`; legacy custom tools can explicitly adapt a raw SQLite
+dependency. See [README.md](../README.md#mcp-tools) for user-facing descriptions
+and usage limits.
 
 | Tool | Primary data sources and caps |
 |---|---|

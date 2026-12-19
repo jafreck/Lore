@@ -6,6 +6,10 @@ and starts no providers. MCP serving is explicitly imported from
 alone owns process signals and may auto-index when `--root` is provided.
 The public `IndexWriter` and `OverlayDelta` are indexing contracts, not
 execution grants; provider commands still require the host capabilities below.
+`openReadIndex()` opens only an existing schema-compatible database and
+borrows injected embedders and loggers. `checkoutRoot` is an explicit live-Git
+blame relocation boundary: paths must remain inside that checkout, including
+after symlink resolution. It never relocates persisted paths or Git history.
 
 Lore indexes checkouts that may be untrusted. A checked-in `.lore.config` can
 request indexing work, but only the process owner can grant permission to run

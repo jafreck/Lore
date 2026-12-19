@@ -249,7 +249,7 @@ function resolveFileTarget(
 
   return {
     path: fileRow.path,
-    branch: resolvedBranch,
+    branch: resolvedBranch ?? fileRow.branch,
     ref: normalizeRef(args.ref),
     start_line: resolvedRange?.start,
     end_line: resolvedRange?.end,
@@ -364,7 +364,7 @@ async function handleOwnershipMode(
   let startLine: number | undefined;
   let endLine: number | undefined;
   let resolvedSymbol: ResolvedBlameSymbol | undefined;
-  let files: string[] = [];
+  let files: Array<{ path: string; branch?: string }> = [];
 
   if (hasSymbol || explicitRange) {
     const target = resolveFileTarget(db, args, { requireRange: false });
@@ -374,7 +374,7 @@ async function handleOwnershipMode(
     startLine = target.start_line;
     endLine = target.end_line;
     resolvedSymbol = toResolvedSymbol(target.symbol);
-    files = [target.path];
+    files = [{ path: target.path, branch: target.branch }];
   } else {
     const path = args.path?.trim();
     if (!path) {
@@ -384,14 +384,15 @@ async function handleOwnershipMode(
     if (fileRow && scopeFromArgs !== 'directory') {
       scope = 'file';
       targetPath = fileRow.path;
-      files = [fileRow.path];
+      files = [{ path: fileRow.path, branch: fileRow.branch }];
     } else {
       scope = 'directory';
       if (scopeFromArgs === 'file') {
         throw new Error(`File not found in index: ${path}`);
       }
       const resolvedPrefix = toIndexedPathPrefix(db, path, branch) ?? path;
-      const directoryFiles = listFilesByPathPrefix(db, resolvedPrefix, branch, 10_000).map((file) => file.path);
+      const directoryFiles = listFilesByPathPrefix(db, resolvedPrefix, branch, 10_000)
+        .map((file) => ({ path: file.path, branch: file.branch }));
       if (directoryFiles.length === 0) {
         throw new Error(`No indexed files found for directory scope: ${path}`);
       }
@@ -409,8 +410,8 @@ async function handleOwnershipMode(
   const allAuthors: string[] = [];
   const commitShas = new Set<string>();
 
-  for (const filePath of files) {
-    const { repoRoot, relPath } = await resolveGitPath(checkoutPath(db, filePath, checkoutRoot, branch), checkoutRoot);
+  for (const file of files) {
+    const { repoRoot, relPath } = await resolveGitPath(checkoutPath(db, file.path, checkoutRoot, file.branch), checkoutRoot);
     const lines = await runBlamePorcelain(repoRoot, relPath, ref, startLine, endLine);
     for (const line of lines) {
       const key = `${line.author}\u0000${line.author_email}`;

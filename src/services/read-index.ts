@@ -1,141 +1,71 @@
 import { openReadOnly, type Database } from '../db/read-only.js';
-import { fileMatchesUnit, getFileById, listFilesByScope } from '../db/queries/files.js';
-import { getSymbolById, getSymbolsByName, listSymbols, type SymbolRow } from '../db/queries/symbols.js';
-import { inspectLoreSchema } from '../db/schema-info.js';
-import { getArchitecture } from '../queries/architecture.js';
-import { getBlame } from '../queries/blame.js';
-import { getCohesion } from '../queries/cohesion.js';
-import { getDependents } from '../queries/dependents.js';
-import { diffSymbols } from '../queries/diff.js';
-import { queryGraph } from '../queries/graph.js';
-import { getHistory } from '../queries/history.js';
-import { lookup } from '../queries/lookup.js';
-import { getMetrics } from '../queries/metrics.js';
-import { searchSymbols } from '../queries/search.js';
-import { getSnippet } from '../queries/snippet.js';
-import { getStructure } from '../queries/structure.js';
-import { traceCalls } from '../queries/trace.js';
-import { clearQueryEmbeddingCache, scopeQueryEmbeddingProvider } from '../embeddings/query-cache.js';
-import { resolveIndexedFile, resolveSymbolAnchor, toIndexedPathPrefix } from '../paths.js';
-import { validateIndex } from '../validation/index-health.js';
-import { readFreshness, readRunReport } from '../validation/queries.js';
-import type { BlameArgs } from '../queries/types.js';
-import type { BlameHistoryResult, BlameOwnershipResult, BlameResult } from '../queries/blame.js';
-import type { CatalogService, GitService, ReadIndex, ReadIndexOptions, SymbolSelector } from './contracts.js';
+import type { QueryEmbeddingCache } from '../embeddings/query-cache.js';
+import type { LoreLogger } from '../logger.js';
+import { SqliteArchitectureService } from './architecture.js';
+import { SqliteCatalogService } from './catalog.js';
+import type { ReadIndex, ReadIndexOptions } from './contracts.js';
+import { SqliteGitService } from './git.js';
+import { SqliteGraphService } from './graph.js';
+import { SqliteHealthService } from './health.js';
+import { SqliteSearchService } from './search.js';
 
-function scopeMatches(db: Database.Database, symbol: SymbolRow, selector: SymbolSelector): boolean {
-  if (selector.branch !== undefined && symbol.file_branch !== selector.branch) return false;
-  const file = getFileById(db, symbol.file_id, selector.branch);
-  if (!file || (selector.language !== undefined && file.language !== selector.language)) return false;
-  if (selector.unit !== undefined && !fileMatchesUnit(db, file.id, selector.unit)) return false;
-  return true;
+export type { IndexHealthReport, IndexRunInfo, IndexerRunInfo, ValidateIndexOptions } from '../validation/types.js';
+
+export interface ReadIndexRuntimeOptions extends ReadIndexOptions {
+  /** Optional explicitly shared query cache; by default each handle owns its cache. */
+  searchCache?: QueryEmbeddingCache;
 }
 
-function catalog(db: Database.Database): CatalogService {
-  return {
-    file(path, scope) {
-      const file = resolveIndexedFile(db, path, scope?.branch);
-      if (!file || (scope?.language !== undefined && file.language !== scope.language)) return undefined;
-      if (scope?.unit !== undefined && !fileMatchesUnit(db, file.id, scope.unit)) return undefined;
-      if (scope?.pathPrefix !== undefined) {
-        const prefix = toIndexedPathPrefix(db, scope.pathPrefix, scope.branch);
-        if (prefix && !file.path.startsWith(prefix)) return undefined;
-      }
-      return file;
-    },
-    files(options = {}) {
-      return listFilesByScope(db, {
-        ...options, pathPrefix: toIndexedPathPrefix(db, options.pathPrefix, options.branch),
-      });
-    },
-    symbol(selector) {
-      const symbol = 'id' in selector
-        ? getSymbolById(db, selector.id)
-        : resolveSymbolAnchor(db, selector);
-      if (!symbol || !scopeMatches(db, symbol, selector)) {
-        throw new Error(`No symbol found matching ${'id' in selector ? selector.id : selector.name} in the requested scope`);
-      }
-      return symbol;
-    },
-    symbols(options) {
-      const filters = {
-        branch: options.branch, language: options.language, unit: options.unit, kind: options.kind,
-        pathPrefix: toIndexedPathPrefix(db, options.pathPrefix, options.branch),
-      };
-      return options.name
-        ? getSymbolsByName(db, options.name, { ...filters, matchMode: options.matchMode }).slice(
-            options.offset ?? 0, options.limit === undefined ? undefined : (options.offset ?? 0) + options.limit,
-          )
-        : listSymbols(db, { ...filters, limit: options.limit ?? 100, offset: options.offset });
-    },
-    snippet: args => getSnippet(db, args),
-    diff: args => diffSymbols(db, args),
-  };
-}
+const loggers = new WeakMap<ReadIndex, LoreLogger>();
+const databases = new WeakMap<ReadIndex, Database.Database>();
 
-function blameService(db: Database.Database, checkoutRoot?: string): GitService['blame'] {
-  function blame(args: BlameArgs & { mode: 'history' }): Promise<BlameHistoryResult>;
-  function blame(args: BlameArgs & { mode: 'ownership' }): Promise<BlameOwnershipResult>;
-  function blame(args: BlameArgs & { mode?: 'blame' }): Promise<BlameResult>;
-  function blame(args: BlameArgs): Promise<BlameResult | BlameHistoryResult | BlameOwnershipResult>;
-  async function blame(args: BlameArgs): Promise<BlameResult | BlameHistoryResult | BlameOwnershipResult> {
-    const result = await getBlame(db, args, { checkoutRoot });
-    if (args.mode === 'history' && 'mode' in result && result.mode === 'history') return result;
-    if (args.mode === 'ownership' && 'mode' in result && result.mode === 'ownership') return result;
-    if ((!args.mode || args.mode === 'blame') && !('mode' in result)) return result;
-    throw new Error(`Unexpected Git blame result for mode ${args.mode ?? 'blame'}`);
-  }
-  return blame;
-}
-
-/** Adapt an existing borrowed connection without taking ownership of it. */
-export function adaptReadIndex(db: Database.Database, options: ReadIndexOptions = {}): ReadIndex {
-  const embedder = options.embedder ? scopeQueryEmbeddingProvider(options.embedder) : undefined;
-  return {
-    catalog: catalog(db),
-    graph: {
-      edges: args => queryGraph(db, args, embedder),
-      trace: args => traceCalls(db, args),
-      dependents: args => getDependents(db, args),
-    },
-    search: {
-      symbols: (args, observer) => searchSymbols(db, args, embedder, observer ?? options.searchObserver),
-      lookup: args => lookup(db, args, embedder),
-      clearCache() { if (embedder) clearQueryEmbeddingCache(embedder); },
-    },
-    architecture: {
-      analyze: args => getArchitecture(db, args),
-      cohesion: args => getCohesion(db, args ?? {}),
-      structure: args => getStructure(db, args),
-      metrics: args => getMetrics(db, args),
-    },
-    health: {
-      schema: () => inspectLoreSchema(db),
-      freshness(scope) {
-        return {
-          scope: scope?.branch === undefined ? { kind: 'database' } : { kind: 'branch', branch: scope.branch },
-          ...readFreshness(db, scope?.branch),
-        };
-      },
-      validate: opts => validateIndex(db, opts),
-      run: id => readRunReport(db, id),
-    },
-    git: { history: args => getHistory(db, args, embedder), blame: blameService(db, options.checkoutRoot) },
-    close() {},
-  };
-}
-
-/** Open a read-only, schema-compatible Lore index; never starts writers or providers. */
-export function openReadIndex(dbPath: string, options: ReadIndexOptions = {}): ReadIndex {
-  const db = openReadOnly(dbPath);
-  const read = adaptReadIndex(db, options);
+function composeReadIndex(
+  db: Database.Database,
+  options: ReadIndexRuntimeOptions,
+  ownsDb: boolean,
+): ReadIndex {
+  const search = new SqliteSearchService(db, options.embedder, options.searchObserver, options.searchCache);
   let closed = false;
-  return {
-    ...read,
+  const read: ReadIndex = {
+    catalog: new SqliteCatalogService(db),
+    graph: new SqliteGraphService(db, options.embedder, search.embed),
+    search,
+    architecture: new SqliteArchitectureService(db),
+    health: new SqliteHealthService(db),
+    git: new SqliteGitService(db, options.embedder, search.embed, options.checkoutRoot),
     close() {
       if (closed) return;
       closed = true;
-      db.close();
+      if (ownsDb) db.close();
     },
   };
+  databases.set(read, db);
+  if (options.logger) loggers.set(read, options.logger);
+  return read;
+}
+
+/** Open a caller-owned, read-only index; no writer, indexer, or transport is started. */
+export function openReadIndex(dbPath: string, options?: ReadIndexRuntimeOptions): ReadIndex;
+export function openReadIndex(dbPath: string, options?: ReadIndexOptions): ReadIndex;
+export function openReadIndex(dbPath: string, options: ReadIndexRuntimeOptions = {}): ReadIndex {
+  return composeReadIndex(openReadOnly(dbPath), options, true);
+}
+
+/** Internal compatibility adapter for an already-open database borrowed from its caller. */
+export function adaptReadIndex(db: Database.Database, options?: ReadIndexRuntimeOptions): ReadIndex;
+export function adaptReadIndex(db: Database.Database, options?: ReadIndexOptions): ReadIndex;
+export function adaptReadIndex(db: Database.Database, options: ReadIndexRuntimeOptions = {}): ReadIndex {
+  return composeReadIndex(db, options, false);
+}
+
+export { adaptReadIndex as borrowReadIndex };
+
+/** Internal transport plumbing; the public ReadIndex never exposes these resources. */
+export function getReadIndexLogger(read: ReadIndex): LoreLogger | undefined {
+  return loggers.get(read);
+}
+
+/** Internal explicit legacy-tool adapter; arbitrary injected ReadIndex values need not expose a database. */
+export function getReadIndexDatabase(read: ReadIndex): Database.Database | undefined {
+  return databases.get(read);
 }
