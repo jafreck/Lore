@@ -1,4 +1,6 @@
 /** Transport-independent inputs for Lore's public query operations. */
+import type { GraphEdgeKind } from '../db/queries/graph.js';
+
 export interface ArchitectureArgs {
   mode?: 'overview' | 'clusters' | 'cycles' | 'components';
   edge_kinds?: 'both' | 'call' | 'type';
@@ -55,7 +57,7 @@ export interface DiffArgs {
 }
 
 export interface GraphArgs {
-  kind: 'call' | 'import' | 'inheritance' | 'type_dependency';
+  kind: GraphEdgeKind;
   source_id?: number;
   source_name?: string;
   source_path?: string;

@@ -94,6 +94,7 @@ export async function runServeCommand(args: string[], log: LoreLogger): Promise<
 
   const { openReadOnly } = await import('../../db/read-only.js');
   const { assertLoreSchemaCompatible } = await import('../../db/schema-info.js');
+  const { openReadIndex } = await import('../../services/read-index.js');
   const { createLoreMcpServer } = await import('../../server/server.js');
   const { getLoreMeta } = await import('../../db/meta.js');
 
@@ -166,7 +167,8 @@ export async function runServeCommand(args: string[], log: LoreLogger): Promise<
     return;
   }
 
-  const server = await createLoreMcpServer(db, embedder, { logger: log });
+  db.close();
+  const server = await createLoreMcpServer(openReadIndex(dbPath, { embedder, logger: log }));
 
   const transport = new StdioServerTransport();
   await server.connect(transport);

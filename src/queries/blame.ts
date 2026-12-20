@@ -141,8 +141,9 @@ function checkoutPath(
     if (!isAbsoluteLikePath(relativePath)) {
       return resolve(checkout, repoPath(checkout, relativePath));
     }
-    throw new Error(`Indexed path is outside the recorded root or checkout: ${persistedPath}`);
   }
+
+  if (recorded) throw new Error(`Indexed path is outside the recorded root or checkout: ${persistedPath}`);
 
   const components = persistedPath.replace(/\\/gu, '/').split('/').filter(Boolean);
   for (let index = 0; index < components.length; index++) {
@@ -392,7 +393,7 @@ async function handleOwnershipMode(
       }
       const resolvedPrefix = toIndexedPathPrefix(db, path, branch) ?? path;
       const directoryFiles = listFilesByPathPrefix(db, resolvedPrefix, branch, 10_000)
-        .map(file => ({ path: file.path, branch: file.branch }));
+        .map((file) => ({ path: file.path, branch: file.branch }));
       if (directoryFiles.length === 0) {
         throw new Error(`No indexed files found for directory scope: ${path}`);
       }

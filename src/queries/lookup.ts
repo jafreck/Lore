@@ -12,11 +12,7 @@ import {
   type SymbolRow,
 } from '../db/queries/symbols.js';
 import { semanticSearchSymbols, type SemanticSymbolRow } from '../db/queries/semantic.js';
-import type { FileRow } from '../db/queries/files.js';
-import {
-  appendFileScope,
-  fileScope,
-} from '../db/queries/helpers.js';
+import { fileMatchesUnit, listFilesByScope } from '../db/queries/files.js';
 import type { EmbeddingProvider } from '../embeddings/embedder.js';
 import { resolveIndexedFile, toIndexedPathPrefix } from '../paths.js';
 import { clearQueryEmbeddingCache, embedQuery } from '../embeddings/query-cache.js';
@@ -88,34 +84,6 @@ function semanticRowMatchesFilters(
     ?? (row as SemanticSymbolRow & { language?: string }).language;
   if (args.language !== undefined && rowLanguage !== args.language) return false;
   return true;
-}
-
-function listFilteredFiles(
-  db: Database.Database,
-  options: {
-    branch?: string;
-    pathPrefix?: string;
-    language?: string;
-    unit?: string;
-    limit: number;
-    offset: number;
-  },
-): FileRow[] {
-  const where: string[] = [];
-  const params: Array<string | number> = [];
-
-  appendFileScope(where, params, 'f', options);
-
-  const whereSql = where.length > 0 ? `WHERE ${where.join(' AND ')}` : '';
-  return db
-    .prepare(
-      `SELECT f.id, f.path, f.branch, f.language, f.size_bytes, f.last_hash, f.indexed_at
-         FROM effective_files f
-         ${whereSql}
-        ORDER BY f.path ASC, f.branch ASC
-        LIMIT ? OFFSET ?`,
-    )
-    .all(...params, options.limit, options.offset) as FileRow[];
 }
 
 function paginateRows<T>(rows: T[], limit?: number, offset?: number): T[] {
@@ -206,23 +174,18 @@ export async function lookup(
     const row = resolveIndexedFile(db, args.query, args.branch);
     if (!row) return { results: [] };
     if (args.language !== undefined && row.language !== args.language) return { results: [] };
-    if (args.unit !== undefined) {
-      const scope = fileScope('f', { unit: args.unit });
-      const inUnit = db
-        .prepare(`SELECT 1 AS ok FROM effective_files f WHERE f.id = ? AND ${scope.clauses.join(' AND ')} LIMIT 1`)
-        .get(row.id, ...scope.params) as { ok: number } | undefined;
-      if (!inUnit) return { results: [] };
-    }
+    if (args.unit !== undefined && !fileMatchesUnit(db, row.id, args.unit)) return { results: [] };
     return { results: [row] };
   }
   return {
-    results: listFilteredFiles(db, {
+    results: listFilesByScope(db, {
       branch: args.branch,
       pathPrefix: resolvedPathPrefix,
       language: args.language,
       unit: args.unit,
       limit: args.limit ?? SYMBOL_LIMIT,
       offset: args.offset ?? 0,
+      cap: false,
     }),
   };
 }

@@ -239,4 +239,14 @@ describe('documentation contracts', () => {
     expect(executionTrust).toContain('DerivedIndexService');
     expect(executionTrust).toContain('@jafreck/lore/mcp');
   });
+
+  it('documents read-service ownership and MCP compatibility composition', () => {
+    expect(readme).toContain('openReadIndex');
+    expect(readme).toContain('search.clearCache()');
+    expect(readme).toContain('checkoutRoot');
+    expect(architecture).toContain('src/db/queries/graph.ts');
+    expect(architecture).toContain('openReadIndex()');
+    expect(architecture).toContain('ReadIndex');
+    expect(executionTrust).toContain('checkoutRoot');
+  });
 });

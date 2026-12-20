@@ -45,6 +45,35 @@ export function scopeQueryEmbeddingProvider(provider: EmbeddingProvider): Embedd
   return scoped;
 }
 
+/** An explicitly owned, optionally shared cache that is unaffected by legacy global resets. */
+export class QueryEmbeddingCache {
+  private providers = new WeakMap<EmbeddingProvider, EmbeddingProvider>();
+  private readonly scopedProviders = new Set<WeakRef<EmbeddingProvider>>();
+
+  scope(embedder: EmbeddingProvider): EmbeddingProvider {
+    let scoped = this.providers.get(embedder);
+    if (!scoped) {
+      scoped = scopeQueryEmbeddingProvider(embedder);
+      this.providers.set(embedder, scoped);
+      this.scopedProviders.add(new WeakRef(scoped));
+    }
+    return scoped;
+  }
+
+  clear(embedder?: EmbeddingProvider): void {
+    if (embedder) {
+      const scoped = this.providers.get(embedder);
+      if (scoped) clearQueryEmbeddingCache(scoped);
+    } else {
+      for (const ref of this.scopedProviders) {
+        const scoped = ref.deref();
+        if (scoped) clearQueryEmbeddingCache(scoped);
+        else this.scopedProviders.delete(ref);
+      }
+    }
+  }
+}
+
 /**
  * Embed a single query string through `embedder`, caching the resulting vector
  * per provider instance and model name.

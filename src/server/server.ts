@@ -20,16 +20,16 @@
  */
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
-import type { Database } from '../db/read-only.js';
-import { assertLoreSchemaCompatible } from '../db/schema-info.js';
-import type { EmbeddingProvider } from '../embeddings/embedder.js';
+import { LoreSchemaCompatibilityError } from '../db/schema-info.js';
 import { getLogger, type LoreLogger } from '../logger.js';
+import type { ReadIndex } from '../services/contracts.js';
+import { getReadIndexLogger } from '../services/read-index.js';
 import { LORE_VERSION } from '../validation/fingerprint.js';
 import type { SearchObserver } from './tools/search.js';
-import { buildToolModules, registerTools } from './tool-registry.js';
+import { buildToolModules, registerTools, requireReadIndex } from './tool-registry.js';
 
 export { registerTools } from './tool-registry.js';
-export type { ToolModule, ToolDefinition } from './tool-registry.js';
+export type { ToolDependencies, ToolModule, ToolDefinition } from './tool-registry.js';
 export type { SearchObservation, SearchObserver } from '../queries/search.js';
 
 const LORE_MCP_INSTRUCTIONS =
@@ -56,22 +56,15 @@ export interface LoreServerOptions {
 
 /**
  * Create and return a fully-configured `McpServer` with all Lore tools registered.
- *
- * @param db       Read-only SQLite connection to the knowledge-base.
- * @param embedder Optional live embedding provider for semantic/fused search.
- * @param options  Optional server configuration (e.g. search observer).
  */
 export async function createLoreMcpServer(
-  db: Database.Database,
-  embedder?: EmbeddingProvider,
+  read: ReadIndex,
   options?: LoreServerOptions,
 ): Promise<McpServer> {
-  const log = options?.logger ?? getLogger();
-
-  // Programmatic callers must not be able to bypass the same compatibility
-  // gate used by the CLI. This runs before tools are registered or readiness
-  // can be signalled.
-  assertLoreSchemaCompatible(db, 'Lore MCP server');
+  requireReadIndex(read);
+  const inspection = read.health.schema();
+  if (inspection.status !== 'current') throw new LoreSchemaCompatibilityError(inspection, 'Lore MCP server');
+  const log = options?.logger ?? getReadIndexLogger(read) ?? getLogger();
 
   const server = new McpServer(
     { name: 'lore-server', version: LORE_VERSION },
@@ -79,7 +72,7 @@ export async function createLoreMcpServer(
   );
 
   const toolModules = buildToolModules();
-  registerTools(server, toolModules, { db, embedder, searchObserver: options?.searchObserver, logger: log });
+  registerTools(server, toolModules, { read, searchObserver: options?.searchObserver, logger: log });
 
   return server;
 }

@@ -8,7 +8,7 @@ import type { Freshness, RunReport } from '../../src/queries/index.js';
 import { openDb } from '../../src/db/schema.js';
 import { clearQueryEmbeddingCache } from '../../src/embeddings/query-cache.js';
 import type { EmbeddingProvider } from '../../src/embeddings/embedder.js';
-import { adaptReadIndex } from '../../src/services/read-index.js';
+import { readIndexForTest } from '../helpers/read-index.js';
 
 it('exports health result types from the query entry point', () => {
   expectTypeOf<Freshness>().toHaveProperty('scope');
@@ -60,7 +60,7 @@ it('relocates live blame to an explicit checkout without changing persisted resu
       .run(oldRoot);
     db.prepare("INSERT INTO files (path, branch, language, source, layer, generation) VALUES (?, 'main', 'typescript', 'export const example = 1;', 'baseline', 1)")
       .run(persisted);
-    const read = adaptReadIndex(db, { checkoutRoot: root });
+    const read = readIndexForTest(db, { checkoutRoot: root });
     const result = await read.git.blame({ path: 'src/example.ts', line: 1, branch: 'main' });
     expect(result.path).toBe(persisted);
     expect(result.lines[0]?.text).toBe('export const example = 1;');
@@ -84,7 +84,7 @@ it('prefers the longest checkout suffix when no branch root was recorded', async
     db.prepare("INSERT INTO baseline_generations (branch, generation) VALUES ('main', 1)").run();
     db.prepare("INSERT INTO files (path, branch, language, source, layer, generation) VALUES (?, 'main', 'typescript', 'nested copy', 'baseline', 1)")
       .run(persisted);
-    const read = adaptReadIndex(db, { checkoutRoot: root });
+    const read = readIndexForTest(db, { checkoutRoot: root });
     const result = await read.git.blame({ path: persisted, line: 1, branch: 'main' });
     expect(result.path).toBe(persisted);
     expect(result.lines[0]?.text).toBe('nested copy');
@@ -112,7 +112,7 @@ it('does not use another branch root when checkout suffix matching is needed', a
       .run();
     db.prepare("INSERT INTO files (path, branch, language, source, layer, generation) VALUES (?, 'feature', 'typescript', 'nested copy', 'baseline', 1)")
       .run(persisted);
-    const read = adaptReadIndex(db, { checkoutRoot: root });
+    const read = readIndexForTest(db, { checkoutRoot: root });
     const result = await read.git.blame({ path: persisted, line: 1, branch: 'feature' });
     expect(result.path).toBe(persisted);
     expect(result.lines[0]?.text).toBe('nested copy');
@@ -145,7 +145,7 @@ it('honors relative checkout symlink aliases for deleted files', async () => {
       .run(root);
     db.prepare("INSERT INTO files (path, branch, language, source, layer, generation) VALUES (?, 'main', 'typescript', 'aliased copy', 'baseline', 1)")
       .run(persisted);
-    const read = adaptReadIndex(db, { checkoutRoot: relative(process.cwd(), alias) });
+    const read = readIndexForTest(db, { checkoutRoot: relative(process.cwd(), alias) });
     const result = await read.git.blame({ path: persisted, line: 1, branch: 'main' });
     expect(result.lines[0]?.text).toBe('aliased copy');
   } finally {
@@ -170,7 +170,7 @@ it('honors direct checkout paths nested under a recorded root', async () => {
       .run(root);
     db.prepare("INSERT INTO files (path, branch, language, source, layer, generation) VALUES (?, 'main', 'typescript', 'nested checkout', 'baseline', 1)")
       .run(persisted);
-    const read = adaptReadIndex(db, { checkoutRoot: checkout });
+    const read = readIndexForTest(db, { checkoutRoot: checkout });
     const result = await read.git.blame({ path: persisted, line: 1, branch: 'main' });
     expect(result.path).toBe(persisted);
     expect(result.lines[0]?.text).toBe('nested checkout');
@@ -187,8 +187,8 @@ it('isolates search caches per handle while honoring the global reset', async ()
     const provider: EmbeddingProvider = {
       modelName: 'same', dims: 2, embed, init: async () => {}, dispose: async () => {},
     };
-    const a = adaptReadIndex(db, { embedder: provider });
-    const b = adaptReadIndex(db, { embedder: provider });
+    const a = readIndexForTest(db, { embedder: provider });
+    const b = readIndexForTest(db, { embedder: provider });
     await a.search.symbols({ query: 'same', mode: 'semantic' });
     await b.search.symbols({ query: 'same', mode: 'semantic' });
     expect(embed).toHaveBeenCalledTimes(2);

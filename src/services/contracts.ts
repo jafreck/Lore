@@ -6,6 +6,7 @@ import type { LoreSchemaInspection } from '../db/schema-info.js';
 import type { FileEntry, WalkerConfig } from '../discovery/walker.js';
 import type { ResolvedProjectUnits } from '../discovery/units.js';
 import type { EmbeddingProvider } from '../embeddings/embedder.js';
+import type { QueryEmbeddingCache } from '../embeddings/query-cache.js';
 import type { IndexExecutionOptions, ResolvedIndexExecutionPolicy } from '../execution-policy.js';
 import type { GitHistoryOptions } from '../git/history.js';
 import type { InstallGitHooksOptions } from '../git/hooks.js';
@@ -75,6 +76,8 @@ export interface ReadIndexOptions {
   logger?: LoreLogger;
   /** Explicit live Git checkout; persisted paths and history remain database-owned. */
   checkoutRoot?: string;
+  /** Optional explicitly shared query cache; each handle otherwise owns its cache. */
+  searchCache?: QueryEmbeddingCache;
 }
 
 export interface Lore {

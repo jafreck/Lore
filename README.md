@@ -281,10 +281,11 @@ database-owned.
 
 Additional package entry points and helpers:
 
-- **MCP serving**: `createLoreMcpServer(db, embedder?, options?)` for
-  stdio/custom transports, and `LoreHttpServer` for multi-session Streamable
-  HTTP on `127.0.0.1` backed by a shared read-only DB connection. Import these
-  from `@jafreck/lore/mcp`, not the package root.
+- **MCP serving**: `createLoreMcpServer(read, options?)` for stdio/custom
+  transports. `LoreHttpServer` serves multi-session Streamable HTTP on `127.0.0.1` with
+  a shared read-only `ReadIndex`; use `{ dbPath, readOptions, ...httpOptions }`
+  or the positional constructor. Import these from `@jafreck/lore/mcp`,
+  not the package root.
 - **Read-only queries**: `@jafreck/lore/db/read-only` (`openReadOnly`,
   `getFreshness(db, branch?)`, global by default) and query helpers from `@jafreck/lore` (`listFiles`,
   `listSymbols`, `listResolvedEdges`, `listTypeRefs`,
@@ -296,6 +297,13 @@ Additional package entry points and helpers:
   These accept an already-open read-only database; they do not start MCP or
   any indexer. The CLI owns process signals and auto-indexing; library callers
   own their own lifecycle.
+- **Read services**: `openReadIndex(dbPath, options?)` opens an existing
+  schema-compatible database synchronously and returns `catalog`, `graph`,
+  `search`, `architecture`, `health`, and `git`. The caller owns `close()`;
+  injected embedders and loggers remain borrowed. `search.clearCache()` clears
+  only that handle's query cache; free query functions retain their shared
+  legacy cache. Pass `checkoutRoot` explicitly to relocate live Git blame to a
+  contained checkout; persisted paths and history remain database-owned.
 - **Validation & fingerprinting**: `validateIndex()`,
   `formatIndexHealthReport()`, `computeIndexFingerprints()`,
   `hasPersistedEmbeddings()`.
@@ -394,9 +402,9 @@ a `freshness` object (`source`, `baseline_age_s`, `dirty_file_count`,
 last two report snapshots in the effective overlay with no structural symbols;
 deleted paths are not snapshots. `lore doctor` reports the same branch-scoped
 coverage as `freshness.overlaySymbolLessFiles` and `overlaySymbolLessPaths`.
-MCP freshness scopes to an explicit `branch`, or to `new_branch` for
-`lore_diff`; without one it remains a global aggregate. Empty state maps to
-the legacy `baseline` source value.
+MCP freshness scopes to an explicit `branch`, or to the resolved `new_branch`
+for `lore_diff`; without one it remains a database-global aggregate. Empty
+state maps to the legacy `baseline` source value.
 
 Key behavior and limits:
 
