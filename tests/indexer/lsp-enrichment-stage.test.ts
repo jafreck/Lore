@@ -1,13 +1,18 @@
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
-import { mkdtempSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, realpathSync, writeFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { openDb, type Database } from '../../src/db/schema.js';
-import { enrichProjectRefs, LspEnrichmentStage } from '../../src/indexer/stages/lsp-enrichment.js';
+import { LspEnrichmentStage } from '../../src/indexer/stages/lsp-enrichment.js';
+import { DefaultLspProvider } from '../../src/indexer/providers/lsp.js';
+import { legacyProviderInput } from '../../src/indexer/stages/lsp-helpers.js';
+import { legacyStructuralReader } from '../../src/indexer/legacy-fact-adapter.js';
+import { getPipelineFactStore } from '../../src/indexer/fact-store.js';
 import { LspEnrichmentCoordinator, type LspClientFactory } from '../../src/lsp/enrichment.js';
 import type { EffectiveLspSettings } from '../../src/lsp/config.js';
 import { FakeLspClient } from '../helpers/fakeLspClient.js';
+import { testPipelineContext } from '../helpers/pipeline-context.js';
 
 // Helper: create a minimal LSP-settings-like object
 function fakeLspSettings(): EffectiveLspSettings {
@@ -37,14 +42,14 @@ function fakeCoordinator(fakeClient: FakeLspClient, tmpDir: string): LspEnrichme
   );
 }
 
-describe('enrichProjectRefs', () => {
+describe('LSP enrichment facts', () => {
   let db: Database.Database;
   let tmpDir: string;
   let fakeClient: FakeLspClient;
   let coordinator: LspEnrichmentCoordinator;
 
   beforeEach(() => {
-    tmpDir = mkdtempSync(join(tmpdir(), 'lore-enrich-'));
+    tmpDir = realpathSync(mkdtempSync(join(tmpdir(), 'lore-enrich-')));
     db = openDb(':memory:');
     db.prepare(
       "INSERT INTO baseline_generations (branch, generation) VALUES ('main', 1)",
@@ -58,6 +63,19 @@ describe('enrichProjectRefs', () => {
     db.close();
     rmSync(tmpDir, { recursive: true, force: true });
   });
+
+  async function enrich(files: Array<{ path: string; language: string }>, sourceCache = new Map<string, string>()): Promise<void> {
+    const context = testPipelineContext({
+      db, dbPath: ':memory:', walkerConfig: { rootDir: tmpDir }, branch: 'main', layer: 'baseline', generation: 1,
+      lsp: fakeLspSettings(), scip: null, embedder: null, history: false, sourceCache, files,
+      log: { indexing() {}, warn() {}, error() {} } as any,
+    });
+    const provider = new DefaultLspProvider({
+      settings: fakeLspSettings(), reader: legacyStructuralReader(context), coordinatorFactory: () => coordinator,
+    });
+    const batch = await provider.enrich(legacyProviderInput(context, files));
+    getPipelineFactStore(context).apply(batch.facts);
+  }
 
   // Helper: insert test data
   function insertFile(filePath: string, lang = 'typescript'): number {
@@ -113,7 +131,7 @@ describe('enrichProjectRefs', () => {
     });
 
     const sourceCache = new Map([[filePath, 'function greet(): string { return "hi"; }']]);
-    await enrichProjectRefs(db, 'main', [{ path: filePath, language: 'typescript' }], coordinator, sourceCache);
+    await enrich([{ path: filePath, language: 'typescript' }], sourceCache);
 
     const row = db.prepare('SELECT resolved_type_signature, definition_path FROM symbols WHERE id = ?').get(symId) as any;
     expect(row.resolved_type_signature).toContain('greet');
@@ -134,7 +152,7 @@ describe('enrichProjectRefs', () => {
     });
 
     const sourceCache = new Map([[filePath, 'import { foo } from "./foo";\nfoo();']]);
-    await enrichProjectRefs(db, 'main', [{ path: filePath, language: 'typescript' }], coordinator, sourceCache);
+    await enrich([{ path: filePath, language: 'typescript' }], sourceCache);
 
     const row = db.prepare('SELECT definition_path, definition_line, definition_character FROM symbol_refs WHERE id = ?').get(refId) as any;
     expect(row.definition_path).toBe(defPath);
@@ -155,7 +173,7 @@ describe('enrichProjectRefs', () => {
     });
 
     const sourceCache = new Map([[filePath, 'const x: MyType = {};']]);
-    await enrichProjectRefs(db, 'main', [{ path: filePath, language: 'typescript' }], coordinator, sourceCache);
+    await enrich([{ path: filePath, language: 'typescript' }], sourceCache);
 
     const row = db.prepare('SELECT resolved_type_signature, definition_line FROM type_refs WHERE id = ?').get(trId) as any;
     expect(row.resolved_type_signature).toContain('MyType');
@@ -174,7 +192,7 @@ describe('enrichProjectRefs', () => {
     });
 
     const sourceCache = new Map([[filePath, 'class Foo extends Bar {}']]);
-    await enrichProjectRefs(db, 'main', [{ path: filePath, language: 'typescript' }], coordinator, sourceCache);
+    await enrich([{ path: filePath, language: 'typescript' }], sourceCache);
 
     const row = db.prepare('SELECT definition_path, definition_line, definition_character FROM symbol_relationships WHERE id = ?').get(relId) as any;
     expect(row.definition_path).toBe(filePath);
@@ -188,7 +206,7 @@ describe('enrichProjectRefs', () => {
     insertSymbol(fileId, 'fn', 0);
 
     // No writeFileSync — file doesn't exist
-    await enrichProjectRefs(db, 'main', [{ path: filePath, language: 'typescript' }], coordinator);
+    await enrich([{ path: filePath, language: 'typescript' }]);
     // Should not throw, symbols remain unenriched
     const row = db.prepare('SELECT resolved_type_signature FROM symbols WHERE file_id = ?').get(fileId) as any;
     expect(row.resolved_type_signature).toBeNull();
@@ -206,7 +224,7 @@ describe('enrichProjectRefs', () => {
     });
 
     const sourceCache = new Map([[filePath, 'cached function content']]);
-    await enrichProjectRefs(db, 'main', [{ path: filePath, language: 'typescript' }], coordinator, sourceCache);
+    await enrich([{ path: filePath, language: 'typescript' }], sourceCache);
 
     const row = db.prepare('SELECT resolved_type_signature FROM symbols WHERE id = ?').get(symId) as any;
     expect(row.resolved_type_signature).toBe('cached function');
@@ -218,7 +236,7 @@ describe('enrichProjectRefs', () => {
     insertFile(filePath);
     // No symbols, refs, or relationships inserted
 
-    await enrichProjectRefs(db, 'main', [{ path: filePath, language: 'typescript' }], coordinator);
+    await enrich([{ path: filePath, language: 'typescript' }]);
     expect(fakeClient.requests).toHaveLength(0);
   });
 
@@ -239,7 +257,7 @@ describe('enrichProjectRefs', () => {
       hover: { contents: { value: 'some type' } },
     });
 
-    await enrichProjectRefs(db, 'main', files, coordinator, sourceCache);
+    await enrich(files, sourceCache);
     // All 5 files should have been opened (one didOpen per file)
     expect(fakeClient.openedDocuments).toHaveLength(5);
   });
@@ -252,7 +270,7 @@ describe('enrichProjectRefs', () => {
 
     // No responses configured — coordinator returns nulls
     const sourceCache = new Map([[filePath, 'function nothing() {}']]);
-    await enrichProjectRefs(db, 'main', [{ path: filePath, language: 'typescript' }], coordinator, sourceCache);
+    await enrich([{ path: filePath, language: 'typescript' }], sourceCache);
 
     const row = db.prepare('SELECT resolved_type_signature, definition_path FROM symbols WHERE id = ?').get(symId) as any;
     expect(row.resolved_type_signature).toBeNull();
@@ -261,6 +279,10 @@ describe('enrichProjectRefs', () => {
 });
 
 describe('LspEnrichmentStage', () => {
+  let db: Database.Database;
+  beforeEach(() => { db = openDb(':memory:'); });
+  afterEach(() => { db.close(); });
+
   it('has correct name', () => {
     const stage = new LspEnrichmentStage();
     expect(stage.name).toBe('lsp-enrichment');
@@ -269,11 +291,10 @@ describe('LspEnrichmentStage', () => {
   it('clears sourceCache and returns early when lsp is null', async () => {
     const stage = new LspEnrichmentStage();
     const sourceCache = new Map([['a', 'b']]);
-    const ctx = {
-      lsp: null,
-      files: [{ path: '/a', language: 'ts' }],
-      sourceCache,
-    } as any;
+    const ctx = testPipelineContext({
+      db, dbPath: ':memory:', walkerConfig: { rootDir: process.cwd() }, lsp: null, scip: null,
+      embedder: null, history: false, sourceCache, log: { indexing() {}, warn() {}, error() {} } as any,
+    });
     await stage.execute(ctx, 'build');
     expect(sourceCache.size).toBe(0);
   });
@@ -281,11 +302,10 @@ describe('LspEnrichmentStage', () => {
   it('clears sourceCache and returns early when files is empty', async () => {
     const stage = new LspEnrichmentStage();
     const sourceCache = new Map([['a', 'b']]);
-    const ctx = {
-      lsp: { enabled: true },
-      run: { kind: 'baseline', scope: { files: [] } },
-      sourceCache,
-    } as any;
+    const ctx = testPipelineContext({
+      db, dbPath: ':memory:', walkerConfig: { rootDir: process.cwd() }, lsp: fakeLspSettings(), scip: null,
+      embedder: null, history: false, sourceCache, log: { indexing() {}, warn() {}, error() {} } as any,
+    });
     await stage.execute(ctx, 'build');
     expect(sourceCache.size).toBe(0);
   });

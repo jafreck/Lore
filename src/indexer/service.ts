@@ -9,7 +9,7 @@ import {
 import type { IndexExecutionOptions } from '../execution-policy.js';
 import { repoPath } from '../services/keys.js';
 import type {
-  IndexPublication, IndexRunOptions, IndexService, IndexServiceOptions, RefreshResult,
+  IndexPublication, IndexRunOptions, IndexService, IndexServiceOptions, ProviderOverrides, RefreshResult,
 } from '../services/contracts.js';
 import {
   IndexConfiguration, type ResolvedIndexBuilderConfiguration,
@@ -18,7 +18,11 @@ import { collectRefreshChanges, resolveIndexBranch } from './refresh.js';
 import { IndexRunCoordinator, type IndexRunPreparation } from './run-coordinator.js';
 
 /** Host-only execution grants can be supplied separately from indexing requests. */
-export type IndexServiceFactoryOptions = IndexServiceOptions & { execution?: IndexExecutionOptions };
+export type IndexServiceFactoryOptions = IndexServiceOptions & {
+  execution?: IndexExecutionOptions;
+  providers?: ProviderOverrides;
+};
+export type IndexRunEmbedderResolver = (db: Database.Database) => { provider: EmbeddingProvider | null; owned: boolean };
 
 /** Concrete service; the public `IndexService` interface exposes no storage handles. */
 export class DefaultIndexService implements IndexService {
@@ -31,6 +35,7 @@ export class DefaultIndexService implements IndexService {
     private readonly walkerConfig: WalkerConfig,
     embedder?: EmbeddingProvider,
     options: IndexServiceFactoryOptions = {},
+    resolveRunEmbedder?: IndexRunEmbedderResolver,
   ) {
     this.configuration = new IndexConfiguration(walkerConfig, options);
     this.pipelineTimeoutMs = options.pipelineTimeoutMs !== undefined
@@ -45,7 +50,9 @@ export class DefaultIndexService implements IndexService {
       responseFileLimits: options.responseFileLimits,
       pipelineTimeoutMs: this.pipelineTimeoutMs,
       signal: options.signal,
-      resolveRunEmbedder: (db) => resolveIndexRunEmbedder(db, options, embedder),
+      plan: options.plan,
+      providers: options.providers,
+      resolveRunEmbedder: resolveRunEmbedder ?? ((db) => resolveIndexRunEmbedder(db, options, embedder)),
     });
   }
 
@@ -120,8 +127,9 @@ export function createIndexService(
   walkerConfig: WalkerConfig,
   embedder?: EmbeddingProvider,
   options: IndexServiceFactoryOptions = {},
+  resolveRunEmbedder?: IndexRunEmbedderResolver,
 ): DefaultIndexService {
-  return new DefaultIndexService(dbPath, walkerConfig, embedder, options);
+  return new DefaultIndexService(dbPath, walkerConfig, embedder, options, resolveRunEmbedder);
 }
 
 /** Resolve the per-run provider while preserving caller ownership. */

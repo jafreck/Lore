@@ -60,6 +60,11 @@ import type { ResponseFileLimits } from '../scip/compdb.js';
 import type { ResolvedScipScope } from '../scip/scope.js';
 import type { IndexPublication, IndexPublicationBase, IndexRequest } from '../services/contracts.js';
 import type { ResolvedIndexBuilderConfiguration } from './configuration.js';
+import type { IndexPlan, IndexStage, ProviderOverrides } from '../services/contracts.js';
+import { getPipelineFactStore } from './fact-store.js';
+import { getPipelineSourceReader } from './source-reader.js';
+import { createWorkspaceService } from '../services/workspace.js';
+import { legacyStageContext } from './stages/lsp-helpers.js';
 
 export interface RunIndexPipelineParams {
   dbPath: string;
@@ -77,6 +82,8 @@ export interface RunIndexPipelineParams {
     provider: EmbeddingProvider | null;
     owned: boolean;
   };
+  plan?: IndexPlan;
+  providers?: ProviderOverrides;
 }
 
 /**
@@ -107,6 +114,7 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
   let generation: number | undefined = baselineRun ? undefined : 0;
   let runId: string | undefined;
   let context: PipelineContext | undefined;
+  let pipeline: IndexPipeline | undefined;
   let stagingViewsInstalled = false;
   let committed = false;
   let runDegradation: { degraded: boolean; fallbackDegraded: boolean } | undefined;
@@ -144,7 +152,6 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
       headSha,
       config: buildRunConfigSnapshot(params),
     });
-    const pipeline = createIndexPipeline();
     context = createPipelineContext({
       db,
       runId,
@@ -156,8 +163,7 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
       log,
       params,
     });
-
-    const pipelineLabel = request.mode === 'update' ? 'update' : 'build';
+    pipeline = createIndexPipeline(context, params.plan);
 
     if (baselineRun) {
       installStagingEffectiveViews(db, branch, generation!);
@@ -168,7 +174,7 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
     // prevents subprocess and LSP waits from holding a SQLite writer lock.
     if (!baselineRun) db.exec('BEGIN IMMEDIATE');
 
-    await pipeline.run(context, pipelineLabel);
+    await pipeline.run(legacyStageContext(context));
     const degradation = readRunDegradation(db, runId);
     runDegradation = degradation;
     const finalStatus = degradation.degraded ? 'degraded' : 'succeeded';
@@ -244,7 +250,7 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
       writerGeneration: writerLease?.generation,
       runId,
       stagingViewsInstalled,
-      failedStage: context?.failedStage,
+      failedStage: pipeline?.failedStage,
       runDegradation,
       error,
     });
@@ -345,8 +351,8 @@ function buildRunConfigSnapshot(params: RunIndexPipelineParams): Record<string, 
   };
 }
 
-function createIndexPipeline(): IndexPipeline {
-  const stages: (PipelineStage | PipelineStage[])[] = [
+function createIndexPipeline(context: PipelineContext, plan?: IndexPlan): IndexPipeline {
+  const builtins: (PipelineStage | PipelineStage[])[] = [
     new ScipIndexerStage(),
     new FileDiscoveryStage(),
     new LspExtractionStage(),
@@ -358,7 +364,75 @@ function createIndexPipeline(): IndexPipeline {
     new EmbeddingStage(),
     new FtsRefreshStage(),
   ];
-  return new IndexPipeline(stages);
+  const stages = builtins.map(entry => Array.isArray(entry)
+    ? entry.map(stage => builtinStage(stage, context))
+    : builtinStage(entry, context));
+  if (!plan) return new IndexPipeline(stages);
+  const core = new Set(stages.flatMap(stage => Array.isArray(stage) ? stage.map(item => item.name) : [stage.name]));
+  const supplied = plan.entries.flatMap(entry => Array.isArray(entry) ? entry : [entry]);
+  const names = new Set<string>();
+  for (const stage of supplied) {
+    if (names.has(stage.name)) throw new Error(`Duplicate pipeline stage: ${stage.name}`);
+    names.add(stage.name);
+  }
+  const replacements = new Map(supplied.filter(stage => core.has(stage.name)).map(stage => [stage.name, stage]));
+  const single = (entry: IndexStage | readonly IndexStage[]): entry is IndexStage => 'name' in entry;
+  if (replacements.size === core.size) {
+    const groups = new Map<string, number>();
+    for (const [index, entry] of plan.entries.entries()) {
+      for (const stage of single(entry) ? [entry] : entry) groups.set(stage.name, index);
+    }
+    let previous = -1;
+    for (const entry of stages) {
+      const members = Array.isArray(entry) ? entry : [entry];
+      const positions = members.map(stage => groups.get(stage.name)!);
+      if (positions.some(position => position <= previous)) {
+        throw new Error(`Pipeline core stage ${members[0]!.name} must preserve the default order`);
+      }
+      if (positions.some(position => position !== positions[0])) {
+        throw new Error(`Pipeline core stages ${members.map(stage => stage.name).join(' and ')} must share a parallel group`);
+      }
+      previous = positions[0]!;
+    }
+    return new IndexPipeline(plan);
+  }
+  for (const entry of plan.entries) {
+    if (!Array.isArray(entry)) continue;
+    const hasCore = entry.some(stage => core.has(stage.name));
+    const hasAdditional = entry.some(stage => !core.has(stage.name));
+    if (hasCore && hasAdditional) {
+      throw new Error('Partial pipeline plans cannot group core replacements with additional stages');
+    }
+  }
+  const composed = stages.map(entry => Array.isArray(entry)
+    ? entry.map(stage => replacements.get(stage.name) ?? stage)
+    : replacements.get(entry.name) ?? entry);
+  const additions = plan.entries.flatMap(entry => Array.isArray(entry)
+    ? [entry.filter(stage => !core.has(stage.name))]
+    : single(entry) && !core.has(entry.name) ? [entry] : []).filter(entry => !Array.isArray(entry) || entry.length > 0);
+  return new IndexPipeline([...composed, ...additions]);
+}
+
+/** Adapt only the known built-ins; custom stages always receive the typed context directly. */
+function builtinStage(stage: PipelineStage, context: PipelineContext): IndexStage {
+  return {
+    name: stage.name, reads: stage.reads, writes: stage.writes,
+    execute: async typed => {
+      const group = new Proxy(context, {
+        get(target, property, receiver) {
+          if (property === 'signal') return typed.control.signal;
+          if (property === 'control') return typed.control;
+          return Reflect.get(target, property, receiver);
+        },
+        set(target, property, value) {
+          if (property === 'signal' || property === 'control') return true;
+          return Reflect.set(target, property, value);
+        },
+      });
+      await stage.execute(group, typed.run.layer === 'baseline' ? 'build' : 'update');
+    },
+    ...(stage.dispose && { dispose: () => stage.dispose!() }),
+  };
 }
 
 function createPipelineContext(input: {
@@ -393,10 +467,12 @@ function createPipelineContext(input: {
     ? { kind: 'baseline', generation }
     : { kind: 'overlay', changedFiles: request.mode === 'update' ? request.paths : [] },
   { files: [], selectedFiles: walkedFiles });
-  return {
+  const context: PipelineContext = {
     db,
     run,
+    runMode: request.mode,
     runId,
+    transaction: work => db.inTransaction ? work() : db.transaction(work)(),
     dbPath,
     walkerConfig: { ...walkerConfig, rootDir: canonicalRootDir },
     lsp: configuration.lsp,
@@ -409,6 +485,8 @@ function createPipelineContext(input: {
     log,
     history,
     sourceCache: new ByteBudgetLRU(),
+    execution: configuration.execution,
+    ...(params.providers && { providers: params.providers }),
     ...(baselineRun && { stagedMetadata: new Map<string, string | null>() }),
     ...(runSignal && { signal: runSignal }),
     ...(writerLease && {
@@ -419,6 +497,13 @@ function createPipelineContext(input: {
       deadlineAt: Date.now() + pipelineTimeoutMs,
     }),
   };
+  context.stagePorts = {
+    workspace: createWorkspaceService({ ...walkerConfig, rootDir: canonicalRootDir, branch, units: configuration.units ?? undefined },
+      configuration.execution, responseFileLimits),
+    sources: getPipelineSourceReader(context),
+    facts: getPipelineFactStore(context),
+  };
+  return context;
 }
 
 function validateCandidateRun(input: {

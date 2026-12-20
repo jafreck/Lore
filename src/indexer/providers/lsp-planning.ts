@@ -1,7 +1,6 @@
-import type { Database } from '../../db/schema.js';
 import type { ProjectUnit, ProjectUnitTier } from '../../discovery/units.js';
 import type { DocumentSymbol } from '../../lsp/client.js';
-import { lookupFileUnit } from './lsp-helpers.js';
+import { lookupFileUnit } from './lsp-pooling.js';
 
 const TIER_ORDER: readonly ProjectUnitTier[] = ['required', 'best-effort'];
 
@@ -28,13 +27,16 @@ export interface BaselineSupplementationOptions {
 }
 
 export interface BaselineSupplementationFile {
-  fileId: number;
   path: string;
   language: string;
   reasons: BaselineSupplementationReason[];
   symbolCount: number;
   degenerateSymbolCount: number;
   scipSourced: boolean;
+}
+
+export interface LspPlanningFileState {
+  symbols: readonly { kind: string; range: { startLine: number; endLine: number } }[];
 }
 
 export interface BaselineSupplementationPlan {
@@ -50,26 +52,15 @@ export interface BaselineSupplementationPlan {
   options: BaselineSupplementationOptions;
 }
 
-interface PlannerRow {
-  file_id: number;
-  path: string;
-  language: string;
-  symbol_id: number | null;
-  kind: string | null;
-  start_line: number | null;
-  end_line: number | null;
-}
-
 /**
  * Select the small, explicit set of baseline files for which LSP can add
  * structural information. SCIP-sourced files outside the C family are never
  * reconsidered: their indexer is authoritative and does not need the
  * scip-clang span workaround.
  */
-export function planBaselineLspSupplementation(
-  db: Database.Database,
-  branch: string,
+export function planLspSupplementation(
   files: ReadonlyArray<{ path: string; language: string }>,
+  state: ReadonlyMap<string, LspPlanningFileState>,
   scipSourcedFiles: ReadonlySet<string> | undefined,
   options: BaselineSupplementationOptions,
   fileToUnit?: ReadonlyMap<string, ProjectUnit>,
@@ -80,23 +71,6 @@ export function planBaselineLspSupplementation(
     strict: options.strict,
   };
   const uniqueFiles = new Map(files.map((file) => [file.path, file]));
-  const rows = db.prepare(
-    `SELECT f.id AS file_id, f.path, f.language,
-            s.id AS symbol_id, s.kind, s.start_line, s.end_line
-    FROM effective_files f
-    LEFT JOIN effective_symbols s ON s.file_id = f.id
-     WHERE f.branch = ? AND f.layer = 'baseline'
-     ORDER BY f.path, s.id`,
-  ).all(branch) as PlannerRow[];
-
-  const rowsByPath = new Map<string, PlannerRow[]>();
-  for (const row of rows) {
-    if (!uniqueFiles.has(row.path)) continue;
-    const grouped = rowsByPath.get(row.path) ?? [];
-    grouped.push(row);
-    rowsByPath.set(row.path, grouped);
-  }
-
   const eligible: BaselineSupplementationFile[] = [];
   let skippedScipFiles = 0;
   let unsourcedFiles = 0;
@@ -104,12 +78,11 @@ export function planBaselineLspSupplementation(
   let degenerateSpanFiles = 0;
 
   for (const file of uniqueFiles.values()) {
-    const fileRows = rowsByPath.get(file.path) ?? [];
-    const fileId = fileRows[0]?.file_id;
-    if (fileId === undefined) continue;
+    const fileState = state.get(file.path);
+    if (!fileState) continue;
 
     const scipSourced = scipSourcedFiles?.has(file.path) === true;
-    const symbolRows = fileRows.filter((row) => row.symbol_id !== null);
+    const symbolRows = fileState.symbols;
     const reasons: BaselineSupplementationReason[] = [];
     let degenerateSymbolCount = 0;
 
@@ -121,7 +94,9 @@ export function planBaselineLspSupplementation(
         reasons.push('zero-symbols');
         zeroSymbolFiles++;
       } else {
-        degenerateSymbolCount = symbolRows.filter(spanNeedsRepair).length;
+        degenerateSymbolCount = symbolRows.filter(symbol => spanNeedsRepair({
+          kind: symbol.kind, start_line: symbol.range.startLine, end_line: symbol.range.endLine,
+        })).length;
         if (degenerateSymbolCount > 0) {
           reasons.push('degenerate-spans');
           degenerateSpanFiles++;
@@ -133,7 +108,6 @@ export function planBaselineLspSupplementation(
 
     if (reasons.length === 0) continue;
     eligible.push({
-      fileId,
       path: file.path,
       language: file.language,
       reasons,

@@ -169,8 +169,8 @@ describe('IndexService', () => {
     let release!: () => void;
     const stagedPromise = new Promise<void>((resolve) => { staged = resolve; });
     const releasePromise = new Promise<void>((resolve) => { release = resolve; });
-    vi.spyOn(IndexPipeline.prototype, 'run').mockImplementationOnce(async function (this: IndexPipeline, context, mode) {
-      await originalRun.call(this, context, mode);
+    vi.spyOn(IndexPipeline.prototype, 'run').mockImplementationOnce(async function (this: IndexPipeline, context) {
+      await originalRun.call(this, context);
       staged();
       await releasePromise;
     });
@@ -251,8 +251,8 @@ describe('IndexService', () => {
     let release!: () => void;
     const stagedPromise = new Promise<void>((resolve) => { staged = resolve; });
     const releasePromise = new Promise<void>((resolve) => { release = resolve; });
-    vi.spyOn(IndexPipeline.prototype, 'run').mockImplementationOnce(async function (this: IndexPipeline, context, mode) {
-      await originalRun.call(this, context, mode);
+    vi.spyOn(IndexPipeline.prototype, 'run').mockImplementationOnce(async function (this: IndexPipeline, context) {
+      await originalRun.call(this, context);
       staged();
       await releasePromise;
       throw new Error('simulated overlay failure');

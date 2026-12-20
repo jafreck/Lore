@@ -170,13 +170,26 @@ describe('architectural boundaries', () => {
 
   it('shares fact persistence, graph queries, and SQL scope primitives', () => {
     const source = (file: string) => fs.readFileSync(path.join(srcRoot, file), 'utf8');
-    expect(source('indexer/stages/scip-indexer.ts')).toContain('new IndexWriter');
-    expect(source('indexer/stages/lsp-extraction.ts')).toContain('new IndexWriter');
+    expect(source('indexer/stages/scip-indexer.ts')).toContain('applyLegacyProviderBatch');
+    expect(source('indexer/stages/lsp-extraction.ts')).toContain('applyLegacyProviderBatch');
+    expect(source('indexer/stages/scip-indexer.ts')).not.toMatch(/IndexWriter|db\.prepare/u);
+    expect(source('indexer/stages/lsp-extraction.ts')).not.toMatch(/IndexWriter|db\.prepare/u);
     expect(source('queries/graph.ts')).toContain('new GraphStore');
     expect(source('queries/trace.ts')).toContain('new GraphStore');
     expect(source('queries/dependents.ts')).toContain('new GraphStore');
     expect(source('queries/search.ts')).toContain('appendFileScope');
     expect(source('queries/architecture.ts')).toContain('batches(');
+  });
+
+  it('exposes only typed custom stages and keeps provider interpretation storage-free', () => {
+    const source = (file: string) => fs.readFileSync(path.join(srcRoot, file), 'utf8');
+    expect(source('index.ts')).not.toMatch(/\b(PipelineContext|PipelineStage|ScipIndexerStage|FileDiscoveryStage|LspEnrichmentStage)\b/u);
+    expect(source('index.ts')).not.toMatch(/\b(IndexWriter|FileFact|SymbolFact|CallFact|TypeFact|RelationshipFact|ImportFact)\b/u);
+    expect(source('indexer/pipeline.ts')).not.toMatch(/execute\.length|stageApi/u);
+    expect(source('indexer/legacy-fact-adapter.ts')).not.toContain('LegacyFactAdapter');
+    for (const file of ['indexer/providers/scip.ts', 'indexer/providers/lsp.ts', 'indexer/providers/facts.ts']) {
+      expect(source(file), file).not.toMatch(/db\/schema|\.prepare\(|SELECT |INSERT |UPDATE |DELETE /u);
+    }
   });
 
   it('keeps run state sole-owned and dependents free of SQL specifications', () => {

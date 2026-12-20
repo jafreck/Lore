@@ -2,7 +2,8 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, unlinkSync, 
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { openDb, type Database } from '../../src/db/schema.js';
-import { createFactStore } from '../../src/indexer/fact-store.js';
+import { applyFactBatch, createFactStore } from '../../src/indexer/fact-store.js';
+import { legacyFactStore } from '../../src/indexer/legacy-fact-adapter.js';
 import { IndexWriter } from '../../src/indexer/fact-writer.js';
 import { createIndexRun, OverlayDelta } from '../../src/indexer/run-state.js';
 import { FileDiscoveryStage } from '../../src/indexer/stages/source-index.js';
@@ -34,6 +35,88 @@ function provider(file: FileKey | undefined, id: string): SymbolKey {
 }
 
 describe('logical FactStore', () => {
+  it('uses canonical storage for standalone SQLite contexts and infers a single-file provider key', () => {
+    const context = testPipelineContext({
+      db, dbPath: ':memory:', walkerConfig: { rootDir: dir }, lsp: null, scip: null,
+      embedder: null, log: new LoreLogger({ level: LogLevel.SILENT }), history: false, sourceCache: new Map(),
+      branch: 'main', layer: 'baseline', generation: 1,
+    });
+    const store = legacyFactStore(context);
+    const file = { branch: 'main', path: 'global.ts' as FileKey['path'] };
+    const global = provider(undefined, 'global');
+    store.apply({ files: [{ file, language: 'typescript', source: 'global' }],
+      symbols: [{ key: global, name: 'global', kind: 'function', startLine: 0, endLine: 0 }] });
+    expect(store.symbolId(global)).toEqual(expect.any(Number));
+    expect(store.symbolId({ ...global, file })).toBe(store.symbolId(global));
+    expect(db.prepare('SELECT path FROM files').get()).toEqual({ path: join(dir, 'global.ts') });
+  });
+
+  it('bounds synchronous fact transactions without holding them across provider awaits', () => {
+    const a = key('a.ts');
+    const store = createFactStore(db, 'baseline', 1, { rootDir: dir, branch: 'main' });
+    const transaction = vi.spyOn(db, 'transaction');
+    applyFactBatch(store, {
+      files: [{ file: a, language: 'typescript', source: 'a' }],
+      symbols: Array.from({ length: 201 }, (_, index) => ({
+        key: local(a, `symbol${index}`, 'function', index), name: `symbol${index}`, kind: 'function',
+        startLine: index, endLine: index,
+      })),
+    });
+    expect(transaction).toHaveBeenCalledTimes(2);
+    expect(db.inTransaction).toBe(false);
+    expect(db.prepare('SELECT COUNT(*) AS count FROM symbols').get()).toEqual({ count: 201 });
+  });
+
+  it('materializes dispatch after all ordinary edge chunks', () => {
+    const a = key('a.ts');
+    const caller = local(a, 'caller');
+    const iface = local(a, 'iface', 'method', 1);
+    const concrete = local(a, 'concrete', 'method', 2);
+    const store = createFactStore(db, 'baseline', 1, { rootDir: dir, branch: 'main' });
+    store.apply({ files: [{ file: a, language: 'typescript', source: 'a' }], symbols: [
+      { key: caller, name: 'caller', kind: 'function', startLine: 0, endLine: 0 },
+      { key: iface, name: 'iface', kind: 'method', startLine: 1, endLine: 1 },
+      { key: concrete, name: 'concrete', kind: 'method', startLine: 2, endLine: 2 },
+    ] });
+    const calls = Array.from({ length: 205 }, (_, index) => ({
+      kind: 'call' as const, file: a, source: caller, target: { kind: 'symbol' as const, key: iface },
+      data: { targetName: 'iface', line: index, method: 'scip_definition' as const },
+    }));
+    applyFactBatch(store, { edges: [{
+      kind: 'dispatch', interfaceMethod: iface, concreteMethod: concrete,
+      data: { concreteName: 'concrete', concreteDefUri: null, concreteDefPath: null, concreteDefLine: null, concreteDefChar: null },
+    }, ...calls] });
+    expect(db.prepare("SELECT COUNT(*) AS count FROM symbol_refs WHERE call_kind = 'virtual_dispatch'").get()).toEqual({ count: 205 });
+  });
+
+  it('preserves unscoped provider identity across bounded batches and files', () => {
+    const a = key('a.ts');
+    const b = key('b.ts');
+    const caller = local(a, 'caller');
+    const global = provider(undefined, 'global');
+    const store = createFactStore(db, 'baseline', 1, { rootDir: dir, branch: 'main' });
+    const declarations = (file: FileKey, prefix: string) => Array.from({ length: 200 }, (_, index) => ({
+      key: local(file, `${prefix}${index}`, 'function', index + 1), name: `${prefix}${index}`, kind: 'function',
+      startLine: index + 1, endLine: index + 1,
+    }));
+    applyFactBatch(store, {
+      files: [{ file: a, language: 'typescript', source: 'a' }],
+      symbols: [{ key: caller, name: 'caller', kind: 'function', startLine: 0, endLine: 0 }, ...declarations(a, 'a'),
+        { key: global, name: 'global', kind: 'function', startLine: 0, endLine: 0 }],
+      edges: [{ kind: 'call', file: a, source: caller, target: { kind: 'symbol', key: global },
+        data: { targetName: 'global', line: 0, method: 'scip_definition' } }],
+    });
+    const id = store.symbolId(global);
+    applyFactBatch(store, {
+      files: [{ file: b, language: 'typescript', source: 'b' }],
+      symbols: [...declarations(b, 'b'), { key: global, name: 'global', kind: 'function', startLine: 0, endLine: 0 }],
+    });
+    expect(store.symbolId(global)).toBe(id);
+    expect(db.prepare("SELECT COUNT(*) AS count FROM symbols WHERE name = 'global'").get()).toEqual({ count: 1 });
+    expect(db.prepare('SELECT callee_id, resolution_method FROM symbol_refs').get())
+      .toEqual({ callee_id: id, resolution_method: 'scip_definition' });
+  });
+
   it('persists files, provider/local symbols, edges, imports, and enrichment without exposing numeric IDs', () => {
     const a = key('a.ts');
     const b = key('b.ts');

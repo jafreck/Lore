@@ -17,6 +17,7 @@ export function createLore(options: LoreOptions): Lore {
     scipScope: indexing?.scipScope ?? workspace.scipScope,
     units: indexing?.units ?? workspace.units,
     execution,
+    ...(providers && { providers }),
   });
   const workspaceService = createWorkspaceService(
     workspace, execution, indexing?.responseFileLimits, () => index.resolveConfiguration(),

@@ -45,9 +45,13 @@ export interface WorkspaceOptions extends WalkerConfig {
   units?: UnitsSettingsOverrides;
 }
 
-export type IndexServiceOptions = Omit<IndexBuilderOptions, 'execution'>;
+export type IndexServiceOptions = Omit<IndexBuilderOptions, 'execution'> & {
+  plan?: IndexPlan;
+};
 
 export interface ProviderOverrides {
+  scip?: ScipProvider;
+  lsp?: LspProvider;
   embedding?: EmbeddingProvider;
 }
 
@@ -290,6 +294,12 @@ export interface IndexStage {
 }
 
 export interface IndexPlan {
+  /**
+   * A full plan supplies every core stage and may reorder or group them while
+   * preserving core dependency order. A partial plan keeps the default core
+   * stages and appends non-core stages in declaration order; an entry may not
+   * mix core replacements with additional stages.
+   */
   readonly entries: readonly (IndexStage | readonly IndexStage[])[];
 }
 

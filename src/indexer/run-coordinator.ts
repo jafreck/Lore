@@ -3,7 +3,7 @@ import type { WalkerConfig } from '../discovery/walker.js';
 import type { EmbeddingProvider } from '../embeddings/embedder.js';
 import type { ResponseFileLimits } from '../scip/compdb.js';
 import type { ResolvedScipScope } from '../scip/scope.js';
-import type { IndexPublication, IndexRequest, IndexRunOptions, RunCoordinator } from '../services/contracts.js';
+import type { IndexPlan, IndexPublication, IndexRequest, IndexRunOptions, ProviderOverrides, RunCoordinator } from '../services/contracts.js';
 import type { ResolvedIndexBuilderConfiguration } from './configuration.js';
 import { runIndexPipeline } from './run-pipeline.js';
 import { withDbWriter, type DbWriterLease } from './writer-queue.js';
@@ -22,6 +22,8 @@ interface IndexRunCoordinatorOptions {
   responseFileLimits?: Partial<ResponseFileLimits>;
   pipelineTimeoutMs?: number;
   signal?: AbortSignal;
+  plan?: IndexPlan;
+  providers?: ProviderOverrides;
   resolveRunEmbedder(db: Database.Database): { provider: EmbeddingProvider | null; owned: boolean };
 }
 
@@ -87,6 +89,8 @@ export class IndexRunCoordinator implements RunCoordinator {
       responseFileLimits: this.options.responseFileLimits,
       pipelineTimeoutMs: this.options.pipelineTimeoutMs,
       runSignal,
+      plan: this.options.plan,
+      providers: this.options.providers,
       writerLease,
       resolveRunEmbedder: (db) => this.options.resolveRunEmbedder(db),
     });

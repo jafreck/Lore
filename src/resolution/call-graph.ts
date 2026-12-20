@@ -14,49 +14,9 @@ import type { Database } from '../db/schema.js';
 import { getLanguageEcosystem } from '../languages/registry.js';
 import type { ResolutionMethod } from './resolution-method.js';
 import { reconcileEffectiveTargets } from './effective-targets.js';
+import { normalizeTypeName } from './type-name.js';
 
-// ─── normalizeTypeName ────────────────────────────────────────────────────────
-
-/**
- * Produces a bare type name from a raw type reference for fallback matching.
- *
- * Steps:
- * 1. Strip CV qualifiers
- * 2. Strip type-intro keywords (struct, enum, union, class)
- * 3. Strip Rust reference/lifetime syntax
- * 4. Strip pointer/reference suffixes
- * 5. Truncate at first `<`
- * 6. Take the last segment after `::` or `.`
- * 7. Trim whitespace
- */
-export function normalizeTypeName(raw: string): string {
-  let s = raw;
-  // 1. Strip CV qualifiers (word-bounded)
-  s = s.replace(/\b(const|volatile|restrict|mutable)\b/g, '');
-  // 2. Strip type-intro keywords (word-bounded)
-  s = s.replace(/\b(struct|enum|union|class)\b/g, '');
-  // 3. Strip Rust reference/lifetime syntax: &'lifetime_name, &mut, &
-  s = s.replace(/^&'[a-zA-Z_]\w*\s+(mut\s+)?/, '');
-  s = s.replace(/^&mut\s+/, '');
-  s = s.replace(/^&/, '');
-  // 4. Strip pointer/reference suffixes and nullable `?` (Kotlin, C#, Swift)
-  s = s.replace(/[\*&\[\]?]+$/, '');
-  // 4b. Function pointer syntax — if there's a remaining (*) pattern, it's not a named type
-  if (/\(\s*\*\s*\)/.test(s)) return '';
-  // 5. Truncate at first `<`
-  const ltIdx = s.indexOf('<');
-  if (ltIdx !== -1) s = s.slice(0, ltIdx);
-  // 6. Take last segment after `::` or `.`
-  const colonIdx = s.lastIndexOf('::');
-  if (colonIdx !== -1) {
-    s = s.slice(colonIdx + 2);
-  } else {
-    const dotIdx = s.lastIndexOf('.');
-    if (dotIdx !== -1) s = s.slice(dotIdx + 1);
-  }
-  // 7. Trim
-  return s.trim();
-}
+export { normalizeTypeName } from './type-name.js';
 
 /**
  * Extract the bare method/function name from a member-access callee,

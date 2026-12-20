@@ -10,7 +10,7 @@
  * ScipIndexerStage → FileDiscoveryStage → LspExtractionStage
  *   → ImportResolutionStage
  *   → [LspEnrichmentStage + git-history]
- *   → symbol-resolution → ReverseDepsStage
+ *   → symbol-resolution → ReverseDepsStage → MetricsStage
  *   → EmbeddingStage → FtsRefreshStage
  * ```
  *
@@ -38,6 +38,18 @@ import type { LoreLogger } from '../logger.js';
 import { getLogger } from '../logger.js';
 import { deleteLoreMeta, setLoreMeta } from '../db/meta.js';
 import type { IndexRun } from './run-state.js';
+import type {
+  IndexPlan, IndexStage, LspProvider, RunControl, ScipProvider, StageContext,
+} from '../services/contracts.js';
+import type { LspStructuralReader } from './providers/lsp-state.js';
+import type { ResolvedIndexExecutionPolicy } from '../execution-policy.js';
+
+export type { IndexPlan, IndexStage, RunControl, StageContext } from '../services/contracts.js';
+
+export const DEFAULT_STAGE_ORDER = Object.freeze([
+  'scip-indexer', 'file-discovery', 'lsp-extraction', 'import-resolution',
+  ['lsp-enrichment', 'git-history'], 'symbol-resolution', 'reverse-deps', 'metrics', 'embedding', 'fts-refresh',
+] as const);
 
 // ─── Stage interface ──────────────────────────────────────────────────────────
 
@@ -48,6 +60,7 @@ import type { IndexRun } from './run-state.js';
 export interface PipelineContext {
   /** Sole run/scope/coverage contract for built-in and custom stages. */
   run: IndexRun;
+  runMode?: 'build' | 'update' | 'rebuild';
   /** Read-write database handle. */
   db: Database.Database;
   /** Persistent index_runs identifier for provenance emitted by stages. */
@@ -85,6 +98,22 @@ export interface PipelineContext {
   /** Optional absolute wall-clock deadline (milliseconds since epoch). */
   deadlineAt?: number;
 
+  /** Immutable scheduler-supplied control for built-in stages. */
+  control?: RunControl;
+
+  /** Coordinator-owned synchronous transaction for bounded fact writes. */
+  transaction?: <T>(work: () => T) => T;
+
+  /** Host-injected structural providers; repository config cannot grant execution. */
+  providers?: { scip?: ScipProvider; lsp?: LspProvider };
+
+  execution?: ResolvedIndexExecutionPolicy;
+
+  /** Optional typed ports supplied by a service coordinator. */
+  stagePorts?: Partial<Pick<StageContext, 'workspace' | 'sources' | 'facts' | 'provenance'>> & {
+    lspReader?: LspStructuralReader;
+  };
+
   /** Assert that this process still owns the database-backed writer fence. */
   assertWriterLease?: () => void;
 
@@ -98,9 +127,6 @@ export interface PipelineContext {
    */
   stagedMetadata?: Map<string, string | null>;
 
-  /** Name of the stage that most recently failed, retained for provenance. */
-  failedStage?: string;
-
   /** History ingestion policy. */
   history: boolean | { depth?: number; all?: boolean };
 
@@ -112,19 +138,17 @@ export interface PipelineContext {
    */
   sourceCache: Map<string, string>;
 
-  // ── Incremental (baseline + overlay) fields ───────────────────────────────
-
 }
 
 /**
- * A composable pipeline stage.
- *
- * Each stage receives the shared `PipelineContext`, performs its work, and
- * may mutate the run's scope or coverage.
+ * Internal built-in stage shape. The coordinator explicitly adapts these to
+ * the public `IndexStage` shape; custom stages always receive `StageContext`.
  */
 export interface PipelineStage {
   /** Human-readable stage name (used in logging). */
   readonly name: string;
+  readonly reads?: readonly string[];
+  readonly writes?: readonly string[];
 
   /**
    * Execute this stage.
@@ -143,8 +167,12 @@ export interface PipelineStage {
 
 /** Throw between bounded units of work when a pipeline run was cancelled. */
 export function throwIfPipelineCancelled(
-  context: Pick<PipelineContext, 'signal' | 'deadlineAt' | 'assertWriterLease'>,
+  context: Pick<PipelineContext, 'signal' | 'deadlineAt' | 'assertWriterLease' | 'control'>,
 ): void {
+  if (context.control) {
+    context.control.checkpoint();
+    return;
+  }
   context.assertWriterLease?.();
   if (context.signal?.aborted) {
     const reason = context.signal.reason;
@@ -178,13 +206,70 @@ export function deletePipelineLoreMeta(context: PipelineContext, key: string): v
  * concurrently.  Parallel stages must be independent (write to disjoint
  * tables, read disjoint inputs).
  */
-export type PipelineEntry = PipelineStage | PipelineStage[];
+export type PipelineEntry = IndexStage | readonly IndexStage[];
+
+function stageEntries(entry: PipelineEntry): readonly IndexStage[] {
+  return Array.isArray(entry) ? entry as readonly IndexStage[] : [entry as IndexStage];
+}
+
+function validateEntries(entries: readonly PipelineEntry[]): void {
+  const names = new Map<string, number>();
+  const producers = new Map<string, number[]>();
+  for (const [group, entry] of entries.entries()) {
+    const members = stageEntries(entry);
+    const writes = new Set<string>();
+    for (const stage of members) {
+      if (names.has(stage.name)) throw new Error(`Duplicate pipeline stage: ${stage.name}`);
+      names.set(stage.name, group);
+      for (const resource of stage.writes ?? []) {
+        if (writes.has(resource)) throw new Error(`Parallel pipeline stages write ${resource}: ${stage.name}`);
+        writes.add(resource);
+        const groups = producers.get(resource) ?? [];
+        groups.push(group);
+        producers.set(resource, groups);
+      }
+    }
+  }
+  for (const [group, entry] of entries.entries()) {
+    for (const stage of stageEntries(entry)) {
+      for (const dependency of stage.reads ?? []) {
+        const named = names.get(dependency);
+        const producersForRead = producers.get(dependency) ?? [];
+        if (named !== undefined && named >= group) {
+          throw new Error(`Pipeline dependency ${dependency} must precede ${stage.name}`);
+        }
+        if (producersForRead.length > 0 && (
+          (!producersForRead.some(producer => producer < group) && producersForRead.some(producer => producer > group))
+          || (producersForRead.includes(group) && !stage.writes?.includes(dependency))
+        )) {
+          throw new Error(`Pipeline dependency ${dependency} must precede ${stage.name}`);
+        }
+      }
+    }
+  }
+}
+
+export function groupControl(base: RunControl, signal?: AbortSignal): RunControl {
+  const combined = signal && base.signal ? AbortSignal.any([base.signal, signal]) : signal ?? base.signal;
+  return Object.freeze({
+    signal: combined,
+    deadlineAt: base.deadlineAt,
+    checkpoint() {
+      base.checkpoint();
+      if (combined?.aborted) {
+        const reason = combined.reason;
+        throw reason instanceof Error ? reason : new Error('Indexing cancelled');
+      }
+      if (base.deadlineAt !== undefined && Date.now() >= base.deadlineAt) throw new Error('Indexing deadline exceeded');
+    },
+  });
+}
 
 // ─── IndexPipeline ────────────────────────────────────────────────────────────
 
 /**
- * Orchestrates a sequence of `PipelineEntry` instances through a shared
- * `PipelineContext`.
+ * Orchestrates typed stages through the narrow `StageContext`.
+ * Parallel groups receive immutable control.
  *
  * Each entry is either a single stage or an array of stages that run
  * concurrently.  Entries are executed in order; within a parallel group
@@ -192,113 +277,99 @@ export type PipelineEntry = PipelineStage | PipelineStage[];
  *
  * @example
  * ```ts
- * const pipeline = new IndexPipeline([
- *   new ScipIndexerStage(),
- *   new FileDiscoveryStage(),
- *   new ImportResolutionStage(),
- *   new EmbeddingStage(),
- * ]);
- * await pipeline.run(context, 'build');
+ * const pipeline = new IndexPipeline({ entries: [stageA, [stageB, stageC]] });
+ * await pipeline.run(context);
  * ```
  */
 export class IndexPipeline {
-  private readonly entries: PipelineEntry[];
+  private readonly entries: readonly PipelineEntry[];
+  readonly cleanupErrors: Array<{ stage: string; error: unknown }> = [];
+  failedStage?: string;
 
-  constructor(entries: PipelineEntry[]) {
-    this.entries = entries;
+  constructor(entries: readonly PipelineEntry[] | IndexPlan) {
+    this.entries = Array.isArray(entries) ? entries : (entries as IndexPlan).entries;
+    validateEntries(this.entries);
   }
 
   /**
    * Execute all entries in order.  If any stage throws, the remaining entries
    * are skipped but every stage's `dispose()` hook is still called.
    */
-  async run(context: PipelineContext, mode: 'build' | 'update'): Promise<void> {
+  async run(context: StageContext): Promise<void> {
     const log = context.log ?? getLogger();
     const startMs = performance.now();
+    this.cleanupErrors.length = 0;
+    this.failedStage = undefined;
+    const mode = context.run.layer === 'baseline' ? 'build' : 'update';
+    const base = groupControl(context.control);
+    let primary: unknown;
+    let failed = false;
 
     try {
       for (const entry of this.entries) {
-        throwIfPipelineCancelled(context);
-        const stages = Array.isArray(entry) ? entry : [entry];
-
-        if (stages.length === 1) {
-          // Single stage — run directly.
-          const stage = stages[0]!;
-          const stageStart = performance.now();
+        base.checkpoint();
+        const stages = stageEntries(entry);
+        if (stages.length === 0) continue;
+        const group = stages.length > 1;
+        const names = stages.map(stage => stage.name).join(', ');
+        const groupStart = performance.now();
+        if (group) log.indexing(`stage-group started: [${names}]`);
+        const controller = group ? new AbortController() : undefined;
+        const control = controller ? groupControl(base, controller.signal) : base;
+        const stageContext = Object.freeze({ ...context, control });
+        let firstError: unknown;
+        let hasError = false;
+        // Wait for peers before disposal or closing any shared SQLite handle.
+        await Promise.allSettled(stages.map(async stage => {
+          const start = performance.now();
           log.indexing(`stage:${stage.name} started`);
           try {
-            await stage.execute(context, mode);
+            await stage.execute(stageContext);
+            control.checkpoint();
+            log.indexing(`stage:${stage.name} complete`, { durationMs: Math.round(performance.now() - start) });
           } catch (error) {
-            context.failedStage = stage.name;
+            if (!hasError) { firstError = error; hasError = true; this.failedStage ??= stage.name; }
+            if (controller && !controller.signal.aborted) controller.abort(error);
             throw error;
           }
-          throwIfPipelineCancelled(context);
-          const durationMs = Math.round(performance.now() - stageStart);
-          log.indexing(`stage:${stage.name} complete`, { durationMs });
-        } else {
-          // Parallel group — run all concurrently.
-          const groupNames = stages.map(s => s.name).join(', ');
-          log.indexing(`stage-group started: [${groupNames}]`);
-          const groupStart = performance.now();
-
-          const priorSignal = context.signal;
-          const groupController = new AbortController();
-          context.signal = priorSignal
-            ? AbortSignal.any([priorSignal, groupController.signal])
-            : groupController.signal;
-          let firstError: unknown;
-          const settled = await Promise.allSettled(
-            stages.map(async (stage) => {
-              const stageStart = performance.now();
-              log.indexing(`stage:${stage.name} started`);
-              try {
-                await stage.execute(context, mode);
-                throwIfPipelineCancelled(context);
-                const durationMs = Math.round(performance.now() - stageStart);
-                log.indexing(`stage:${stage.name} complete`, { durationMs });
-              } catch (error) {
-                context.failedStage ??= stage.name;
-                firstError ??= error;
-                if (!groupController.signal.aborted) groupController.abort(error);
-                throw error;
-              }
-            }),
-          );
-          context.signal = priorSignal;
-
-          // `allSettled` is load-bearing: no stage may still access shared
-          // context/database state when disposal and connection teardown begin.
-          if (firstError !== undefined) throw firstError;
-          const rejected = settled.find(
-            (result): result is PromiseRejectedResult => result.status === 'rejected',
-          );
-          if (rejected) throw rejected.reason;
-
-          const groupMs = Math.round(performance.now() - groupStart);
-          log.indexing(`stage-group complete: [${groupNames}]`, { durationMs: groupMs });
-        }
+        }));
+        if (hasError) throw firstError;
+        if (group) log.indexing(`stage-group complete: [${names}]`, {
+          durationMs: Math.round(performance.now() - groupStart),
+        });
       }
+    } catch (error) {
+      primary = error;
+      failed = true;
+      throw error;
     } finally {
       // Always clean up, even on failure.
-      const allStages = this.entries.flatMap(e => Array.isArray(e) ? e : [e]);
+      const allStages = this.entries.flatMap(stageEntries);
       for (const stage of allStages) {
         if (stage.dispose) {
           try {
             await stage.dispose();
-          } catch {
-            /* best-effort cleanup */
+          } catch (error) {
+            const failure = { stage: stage.name, error };
+            this.cleanupErrors.push(failure);
+            log.warn?.('indexing', `stage:${stage.name} dispose failed`, { error: error instanceof Error ? error.message : String(error) });
           }
         }
       }
 
       const totalMs = Math.round(performance.now() - startMs);
-      const stageCount = this.entries.flatMap(e => Array.isArray(e) ? e : [e]).length;
+      const stageCount = allStages.length;
       log.indexing('pipeline complete', { mode, totalStages: stageCount, durationMs: totalMs });
+      if (this.cleanupErrors.length > 0) {
+        const message = failed && primary instanceof Error ? primary.message : 'Pipeline cleanup failed';
+        throw new AggregateError(failed ? [primary, ...this.cleanupErrors.map(failure => failure.error)] : this.cleanupErrors.map(failure => failure.error),
+          message, { cause: failed ? primary : undefined });
+      }
     }
   }
 
   /** Returns the ordered list of stage names (useful for introspection / tests). */
   get stageNames(): string[] {
-    return this.entries.flatMap(e => Array.isArray(e) ? e.map(s => s.name) : [e.name]);
+    return this.entries.flatMap(stageEntries).map(stage => stage.name);
   }
 }

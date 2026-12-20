@@ -91,6 +91,7 @@ export class SqliteFactStore implements FactStore {
   private readonly sql;
 
   private readonly providerGlobal = new Map<string, Set<number>>();
+  private readonly symbolKeys = new Map<number, SymbolKey>();
   private readonly providerKeysById = new Map<number, Set<string>>();
   /** Run-local identities also cover children whose parent is not yet resolvable. */
   private readonly declarationIds = new Map<string, number>();
@@ -120,6 +121,10 @@ export class SqliteFactStore implements FactStore {
 
   apply(batch: FactBatch): void {
     const fallbackFile = batch.files?.length === 1 ? batch.files[0]!.file : undefined;
+    this.applyWithFallback(batch, fallbackFile);
+  }
+
+  applyWithFallback(batch: FactBatch, fallbackFile?: FileKey): void {
     this.applying++;
     try {
       this.applyBatch(batch, fallbackFile);
@@ -127,6 +132,10 @@ export class SqliteFactStore implements FactStore {
       this.applying--;
       if (this.applying === 0) this.flushChanged();
     }
+  }
+
+  transaction<T>(work: () => T): T {
+    return this.db.inTransaction ? work() : this.db.transaction(work)();
   }
 
   private applyBatch(batch: FactBatch, fallbackFile?: FileKey): void {
@@ -191,7 +200,8 @@ export class SqliteFactStore implements FactStore {
     return row && { id: row.id, hash: row.last_hash };
   }
 
-  fileId(file: FileKey): number | undefined {
+  fileId(file: FileKey, effective = false): number | undefined {
+    if (effective) return this.effectiveFile(file)?.id;
     const path = this.absolutePath(file);
     const own = this.sql.file.get(path, file.branch, this.layer, this.generation) as { id: number } | undefined;
     if (own) return own.id;
@@ -245,6 +255,18 @@ export class SqliteFactStore implements FactStore {
     }
     return undefined;
   }
+
+  keyForId(id: number): SymbolKey | undefined {
+    const known = this.symbolKeys.get(id);
+    if (known) return known;
+    const row = this.sql.symbol.get(id) as StoredSymbol | undefined;
+    if (!row) return undefined;
+    const key = this.localKey(row);
+    if (key) this.symbolKeys.set(id, key);
+    return key;
+  }
+
+  staleKey(id: number): SymbolKey | undefined { return this.keyForId(id); }
 
   /** Overlay unit assignments come from promoted storage, never from new unit rows. */
   effectiveUnits(branch: string, rootDir: string, files: readonly { path: string; language: string }[]): {
@@ -420,6 +442,7 @@ export class SqliteFactStore implements FactStore {
       }
       const local = this.localKey(row);
       if (local) {
+        this.symbolKeys.set(row.id, local);
         if (this.options.staleSymbols) this.options.staleSymbols({ id: row.id, key: local });
         this.markSymbolChanged(local);
       }
@@ -475,6 +498,7 @@ export class SqliteFactStore implements FactStore {
   }
 
   private registerSymbol(key: SymbolKey, id: number, changed = true): void {
+    this.symbolKeys.set(id, key);
     if (key.kind === 'provider') {
       const token = providerToken(key);
       let keys = this.providerKeysById.get(id);
@@ -509,7 +533,9 @@ export class SqliteFactStore implements FactStore {
       ?? (declaration.definitionPath && this.options.rootDir && this.options.branch
         ? this.definitionFile(declaration.definitionPath, this.options.branch) : undefined);
     const key = declarationKey(declaration, file);
-    const known = this.ownSymbolId(key);
+    const global = declaration.key.kind === 'provider' && !declaration.key.file
+      ? this.ownSymbolId(declaration.key) : undefined;
+    const known = global ?? this.ownSymbolId(key);
     if (known !== undefined) {
       this.reconcileSymbolSpan(known, declaration);
       this.rememberDeclaration(key, known, declaration.key);
@@ -825,6 +851,47 @@ export class SqliteFactStore implements FactStore {
 
 export function createFactStore(db: Database.Database, layer: string, generation: number, options?: FactStoreOptions): SqliteFactStore {
   return new SqliteFactStore(db, layer, generation, options);
+}
+
+/** Apply provider facts in bounded synchronous transactions without spanning awaits. */
+export function applyFactBatch(
+  store: FactStore, batch: FactBatch, transaction?: <T>(work: () => T) => T,
+): void {
+  const files = batch.files ?? [];
+  const symbols = batch.symbols ?? [];
+  const edges = batch.edges ?? [];
+  const imports = batch.imports ?? [];
+  const enrichments = batch.enrichments ?? [];
+  const ordinaryEdges = edges.filter(edge => edge.kind !== 'dispatch');
+  const dispatch = edges.filter(edge => edge.kind === 'dispatch');
+  const total = files.length + symbols.length + edges.length + imports.length + enrichments.length;
+  const apply = (part: FactBatch): void => {
+    const write = (): void => {
+      if (store instanceof SqliteFactStore) store.applyWithFallback(part, files.length === 1 ? files[0]!.file : undefined);
+      else store.apply(part);
+    };
+    if (transaction) transaction(write);
+    else if (store instanceof SqliteFactStore) store.transaction(write);
+    else write();
+  };
+  if (total <= 200) {
+    if (total > 0) apply({ ...batch, ...(batch.edges && { edges: [...ordinaryEdges, ...dispatch] }) });
+    return;
+  }
+  if (!(store instanceof SqliteFactStore)) { apply(batch); return; }
+  if (files.length === 1) {
+    apply({ files, symbols: symbols.slice(0, 199) });
+  } else {
+    for (let offset = 0; offset < files.length; offset += 200) apply({ files: files.slice(offset, offset + 200) });
+    for (let offset = 0; offset < symbols.length; offset += 200) apply({ symbols: symbols.slice(offset, offset + 200) });
+  }
+  if (files.length === 1) {
+    for (let offset = 199; offset < symbols.length; offset += 200) apply({ symbols: symbols.slice(offset, offset + 200) });
+  }
+  for (let offset = 0; offset < ordinaryEdges.length; offset += 200) apply({ edges: ordinaryEdges.slice(offset, offset + 200) });
+  for (let offset = 0; offset < dispatch.length; offset += 200) apply({ edges: dispatch.slice(offset, offset + 200) });
+  for (let offset = 0; offset < imports.length; offset += 200) apply({ imports: imports.slice(offset, offset + 200) });
+  for (let offset = 0; offset < enrichments.length; offset += 200) apply({ enrichments: enrichments.slice(offset, offset + 200) });
 }
 
 export { SqliteFactStore as SQLiteFactStore };
