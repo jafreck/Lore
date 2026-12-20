@@ -1,10 +1,20 @@
 import type { ResolvedProjectUnits } from '../discovery/units.js';
+import type { FileKey, SymbolKey } from '../services/contracts.js';
 
 interface RunContext { run: IndexRun; }
 
+/** Legacy stages may still supply bare paths; discovery adds the logical fields when available. */
+export interface IndexScopeFile {
+  path: string;
+  language: string;
+  key?: FileKey;
+  absolutePath?: string;
+  unit?: string;
+}
+
 export interface IndexScope {
-  readonly files: Array<{ path: string; language: string }>;
-  readonly selectedFiles?: ReadonlyArray<{ path: string; language: string }>;
+  readonly files: IndexScopeFile[];
+  readonly selectedFiles?: readonly IndexScopeFile[];
   units?: ResolvedProjectUnits;
   unitRowIds?: ReadonlyMap<string, number>;
 }
@@ -24,9 +34,11 @@ export class OverlayDelta {
   private readonly changedSet = new Set<string>();
   private readonly affectedSet = new Set<string>();
   private readonly staleIds = new Set<number>();
+  private readonly staleKeys = new Map<string, SymbolKey>();
   get changedPaths(): ReadonlySet<string> { return this.changedSet; }
   get affectedPaths(): ReadonlySet<string> { return this.affectedSet; }
   get staleSymbolIds(): ReadonlySet<number> { return this.staleIds; }
+  get staleSymbols(): readonly SymbolKey[] { return [...this.staleKeys.values()]; }
 
   constructor(readonly requestedPaths: readonly string[] = []) {}
 
@@ -42,6 +54,18 @@ export class OverlayDelta {
   stale(ids: Iterable<number>): void {
     for (const id of ids) if (Number.isSafeInteger(id) && id > 0) this.staleIds.add(id);
   }
+
+  staleSymbol(id: number, key: SymbolKey): void {
+    this.stale([id]);
+    const token = symbolToken(key);
+    if (!this.staleKeys.has(token)) this.staleKeys.set(token, key);
+  }
+}
+
+function symbolToken(key: SymbolKey): string {
+  if (key.kind === 'provider') return JSON.stringify(['provider', key.provider, key.id, key.file ? [key.file.branch, key.file.path] : null]);
+  return JSON.stringify(['local', key.file.branch, key.file.path, key.name, key.symbolKind,
+    key.selection.line, key.selection.character, key.parent ? symbolToken(key.parent) : null]);
 }
 
 export type IndexRun =

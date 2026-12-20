@@ -214,6 +214,20 @@ describe('scoped baseline validation', () => {
     expect(health().ok).toBe(true);
   });
 
+  it('uses indexing unit exclusions when validating a scoped baseline', async () => {
+    writeFileSync(join(rootDir, 'CMakeLists.txt'), 'project(root C)');
+    writeFileSync(join(rootDir, 'lib', 'CMakeLists.txt'), 'project(lib C)');
+    const index = builder({
+      scipScope: { units: ['c-family:.', 'c-family:lib'] },
+      units: { exclude: ['lib'] },
+    });
+    const publication = await index.build();
+    expect(publication.validation!.ok).toBe(true);
+    expect(publication.validation!.provenance.scipScope?.unitCounts).toEqual({ 'c-family:.': 1 });
+    expect(validateIndex(dbPath, { rootDir, branch: 'main', profile: 'migration-grade',
+      scipScope: { units: ['c-family:.', 'c-family:lib'] } }).ok).toBe(true);
+  });
+
   it('fails for every uncovered in-scope file even if another file in that language succeeded', async () => {
     writeFileSync(join(rootDir, 'lib/uncovered.c'), 'int uncovered(void) { return 2; }\n');
     const index = builder();

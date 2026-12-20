@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { IndexConfiguration } from '../../src/indexer/configuration.js';
 import { createIndexService } from '../../src/indexer/service.js';
 import type { IndexService } from '../../src/services/contracts.js';
 import { DEFAULT_LSP_SERVER_REGISTRY } from '../../src/lsp/registry.js';
@@ -167,5 +168,29 @@ describe('index service default settings', () => {
       builder = createIndexService(path.join(root, 'lore.db'), { rootDir: root });
     }).not.toThrow();
     await expect(builder!.resolveConfiguration()).rejects.toThrow('Invalid .lore.config');
+  });
+
+  it.each(['explicit', 'repository'] as const)('uses %s unit exclusions when resolving actual indexing scope', async (source) => {
+    const root = createRoot();
+    const nested = path.join(root, 'packages', 'nested');
+    fs.mkdirSync(nested, { recursive: true });
+    fs.writeFileSync(path.join(root, 'package.json'), '{}');
+    fs.writeFileSync(path.join(root, 'a.ts'), 'export const a = 1;');
+    fs.writeFileSync(path.join(nested, 'package.json'), '{}');
+    fs.writeFileSync(path.join(nested, 'b.ts'), 'export const b = 2;');
+    if (source === 'repository') {
+      fs.writeFileSync(path.join(root, '.lore.config'), JSON.stringify({ units: { exclude: ['packages/nested'] } }));
+    }
+    const configuration = new IndexConfiguration({ rootDir: root }, {
+      scip: false, lsp: false,
+      scipScope: { units: ['js-ts:.', 'js-ts:packages/nested'] },
+      ...(source === 'explicit' && { units: { exclude: ['packages/nested'] } }),
+    });
+    const resolved = await configuration.resolve();
+    const scope = await configuration.resolveRunScipScope(resolved);
+    expect(scope?.unitCounts).toEqual({ 'js-ts:.': 2 });
+    expect(scope?.effectiveFiles).toEqual([
+      { path: 'a.ts', language: 'typescript' }, { path: 'packages/nested/b.ts', language: 'typescript' },
+    ]);
   });
 });

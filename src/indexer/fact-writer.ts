@@ -2,7 +2,6 @@ import { createHash } from 'node:crypto';
 import type { Database } from '../db/schema.js';
 import { extractReturnType } from '../enrichment-types.js';
 import type { ResolutionMethod } from '../resolution/resolution-method.js';
-import { createFileDeleter, type FileDeleterOptions } from './stages/stage-helpers.js';
 
 export interface FileFact {
   path: string;
@@ -86,6 +85,43 @@ export interface VirtualDispatchMapping {
   concreteDefPath: string | null;
   concreteDefLine: number | null;
   concreteDefChar: number | null;
+}
+
+export interface FileDeleterOptions {
+  requeueTargets?: boolean;
+  staleSymbolIds?: (id: number) => void;
+}
+
+/** Low-level prepared deletion shared by logical and numeric fact adapters. */
+export function createFileDeleter(db: Database.Database, options: FileDeleterOptions = {}): (fileId: number) => void {
+  const selectSymbols = options.staleSymbolIds ? db.prepare('SELECT id FROM symbols WHERE file_id = ?') : null;
+  const deleteRelationships = db.prepare('DELETE FROM symbol_relationships WHERE file_id = ?');
+  const deleteTypes = db.prepare('DELETE FROM type_refs WHERE file_id = ?');
+  const clearCalls = db.prepare(options.requeueTargets
+    ? "UPDATE symbol_refs SET callee_id = NULL, resolution_method = 'unresolved' WHERE callee_id IN (SELECT id FROM symbols WHERE file_id = ?)"
+    : 'UPDATE symbol_refs SET callee_id = NULL WHERE callee_id IN (SELECT id FROM symbols WHERE file_id = ?)');
+  const clearTypes = db.prepare(options.requeueTargets
+    ? "UPDATE type_refs SET type_id = NULL, resolution_method = 'unresolved' WHERE type_id IN (SELECT id FROM symbols WHERE file_id = ?)"
+    : 'UPDATE type_refs SET type_id = NULL WHERE type_id IN (SELECT id FROM symbols WHERE file_id = ?)');
+  const clearRelationships = options.requeueTargets
+    ? db.prepare("UPDATE symbol_relationships SET target_symbol_id = NULL, resolution_method = 'unresolved' WHERE target_symbol_id IN (SELECT id FROM symbols WHERE file_id = ?)")
+    : null;
+  const deleteSymbols = db.prepare('DELETE FROM symbols WHERE file_id = ?');
+  const deleteImports = db.prepare('DELETE FROM file_imports WHERE file_id = ?');
+  const deleteFile = db.prepare('DELETE FROM files WHERE id = ?');
+  return (fileId) => {
+    if (selectSymbols && options.staleSymbolIds) {
+      for (const row of selectSymbols.all(fileId) as Array<{ id: number }>) options.staleSymbolIds(row.id);
+    }
+    deleteRelationships.run(fileId);
+    deleteTypes.run(fileId);
+    clearCalls.run(fileId);
+    clearTypes.run(fileId);
+    clearRelationships?.run(fileId);
+    deleteSymbols.run(fileId);
+    deleteImports.run(fileId);
+    deleteFile.run(fileId);
+  };
 }
 
 /** Prepared, provider-independent persistence for one generation. Transactions remain caller-owned. */
@@ -176,12 +212,14 @@ export class IndexWriter {
 
   virtualDispatch(mappings: readonly VirtualDispatchMapping[]): number {
     if (mappings.length === 0) return 0;
+    const unique = new Map<string, VirtualDispatchMapping>();
+    for (const mapping of mappings) unique.set(`${mapping.interfaceMethodId}:${mapping.concreteMethodId}`, mapping);
     this.db.exec(`CREATE TEMP TABLE _vdispatch_map (
       iface_method_id INTEGER NOT NULL, concrete_method_id INTEGER NOT NULL, concrete_name TEXT NOT NULL,
       concrete_def_uri TEXT, concrete_def_path TEXT, concrete_def_line INTEGER, concrete_def_char INTEGER)`);
     try {
       const insert = this.db.prepare('INSERT INTO _vdispatch_map VALUES (?, ?, ?, ?, ?, ?, ?)');
-      for (const m of mappings) insert.run(m.interfaceMethodId, m.concreteMethodId, m.concreteName,
+      for (const m of unique.values()) insert.run(m.interfaceMethodId, m.concreteMethodId, m.concreteName,
         m.concreteDefUri, m.concreteDefPath, m.concreteDefLine, m.concreteDefChar);
       return this.db.prepare(`INSERT INTO symbol_refs (caller_id, file_id, callee_id, callee_name, call_line, call_character,
         call_kind, resolution_method, resolved_type_signature, resolved_return_type, definition_uri, definition_path, definition_line, definition_character, layer, generation)
