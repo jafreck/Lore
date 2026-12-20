@@ -85,6 +85,7 @@ it('resolves workspace units and SCIP scope from the same repository configurati
       const snapshot = await lore.workspace.snapshot();
       expect(snapshot.units.unitById.has('js-ts:packages/nested')).toBe(false);
       expect(snapshot.units.unitById.has('js-ts:.')).toBe(true);
+      expect(snapshot.scipScope?.unitCounts).toEqual({ 'js-ts:.': 2 });
     } finally {
       await lore.close();
     }
