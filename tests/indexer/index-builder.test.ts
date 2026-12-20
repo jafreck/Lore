@@ -12,10 +12,10 @@ import {
   LORE_META_GENERATION_PENDING,
 } from '../../src/db/meta.js';
 import { getFreshness } from '../../src/db/read-only.js';
-import { IndexBuilder } from '../../src/indexer/index.js';
+import { createIndexService } from '../../src/indexer/service.js';
 import { runIndexPipeline } from '../../src/indexer/run-pipeline.js';
 import type { EmbeddingProvider } from '../../src/embeddings/embedder.js';
-import { IndexValidationError } from '../../src/validation/index-health.js';
+import { IndexValidationError, validateIndex } from '../../src/validation/index-health.js';
 import { initLogger, LogLevel, resetLogger } from '../../src/logger.js';
 
 let tmpDir: string;
@@ -32,18 +32,21 @@ afterEach(() => {
   fs.rmSync(tmpDir, { recursive: true, force: true });
 });
 
-describe('IndexBuilder', () => {
-  it('does not reuse persisted embedding configuration when explicitly disabled', () => {
+describe('index service and pipeline', () => {
+  it('does not reuse persisted embedding configuration when explicitly disabled', async () => {
     const db = openDb(dbPath);
     try {
       db.prepare("INSERT INTO lore_meta (key, value) VALUES ('embedding_model', 'persisted-model')").run();
-      const builder = new IndexBuilder(dbPath, { rootDir: tmpDir }, undefined, {
+      const index = createIndexService(dbPath, { rootDir: tmpDir }, undefined, {
         embeddings: false,
+        lsp: false,
+        scip: false,
       });
-      expect((builder as any).resolveRunEmbedder(db)).toEqual({
-        provider: null,
-        owned: false,
-      });
+      await index.build();
+      expect(db.prepare("SELECT value FROM lore_meta WHERE key = 'embedding_model'").get())
+        .toEqual({ value: 'persisted-model' });
+      expect(db.prepare("SELECT COUNT(*) AS count FROM indexer_runs WHERE provider = 'embedding' AND status = 'succeeded'").get())
+        .toEqual({ count: 0 });
     } finally {
       db.close();
     }
@@ -72,7 +75,7 @@ describe('IndexBuilder', () => {
       // git may not be available, that's ok — branch will fall back to 'HEAD'
     }
 
-    const builder = new IndexBuilder(dbPath, { rootDir: tmpDir }, undefined, {
+    const builder = createIndexService(dbPath, { rootDir: tmpDir }, undefined, {
       lsp: false,
       scip: false,
       validation: false,
@@ -113,7 +116,7 @@ describe('IndexBuilder', () => {
       // git not available
     }
 
-    const builder = new IndexBuilder(dbPath, { rootDir: tmpDir }, undefined, {
+    const builder = createIndexService(dbPath, { rootDir: tmpDir }, undefined, {
       lsp: false,
       scip: false,
       validation: false,
@@ -154,7 +157,7 @@ describe('IndexBuilder', () => {
     git('add', 'app.ts');
     git('commit', '-m', 'main');
     const mainSha = git('rev-parse', 'HEAD');
-    const main = new IndexBuilder(dbPath, { rootDir: tmpDir, branch: 'main' }, undefined, {
+    const main = createIndexService(dbPath, { rootDir: tmpDir, branch: 'main' }, undefined, {
       lsp: false, scip: false, validation: false,
     });
     await main.build();
@@ -164,7 +167,7 @@ describe('IndexBuilder', () => {
     git('add', 'app.ts');
     git('commit', '-m', 'feature');
     const featureSha = git('rev-parse', 'HEAD');
-    const feature = new IndexBuilder(dbPath, { rootDir: tmpDir, branch: 'feature' }, undefined, {
+    const feature = createIndexService(dbPath, { rootDir: tmpDir, branch: 'feature' }, undefined, {
       lsp: false, scip: false, validation: false,
     });
     await feature.build();
@@ -206,8 +209,8 @@ describe('IndexBuilder', () => {
       expect(getFreshness(db, 'main').dirty_file_count).toBe(0);
       expect(getFreshness(db, 'feature').dirty_file_count).toBe(1);
       expect(getFreshness(db).dirty_file_count).toBe(1);
-      expect(main.validate().freshness.baselineHeadSha).toBe(mainSha);
-      expect(feature.validate().freshness.baselineHeadSha).toBe(featureSha);
+      expect(validateIndex(dbPath, { rootDir: tmpDir, branch: 'main' }).freshness.baselineHeadSha).toBe(mainSha);
+      expect(validateIndex(dbPath, { rootDir: tmpDir, branch: 'feature' }).freshness.baselineHeadSha).toBe(featureSha);
       expect(db.prepare("SELECT source FROM effective_files WHERE branch = 'feature' AND path = ?").get(fs.realpathSync(file)))
         .toEqual({ source: 'export const feature = 2;\n' });
       const attempts = db.prepare(
@@ -232,7 +235,7 @@ describe('IndexBuilder', () => {
       // git not available
     }
 
-    const builder = new IndexBuilder(dbPath, { rootDir: tmpDir }, undefined, {
+    const builder = createIndexService(dbPath, { rootDir: tmpDir }, undefined, {
       lsp: false,
       scip: false,
       validation: false,
@@ -262,7 +265,7 @@ describe('IndexBuilder', () => {
       db.close();
     }
 
-    const builder = new IndexBuilder(dbPath, { rootDir: tmpDir, branch: 'main' }, undefined, {
+    const builder = createIndexService(dbPath, { rootDir: tmpDir, branch: 'main' }, undefined, {
       lsp: false,
       scip: false,
       validation: false,
@@ -296,7 +299,7 @@ describe('IndexBuilder', () => {
       // git not available
     }
 
-    const builder = new IndexBuilder(dbPath, { rootDir: tmpDir }, undefined, {
+    const builder = createIndexService(dbPath, { rootDir: tmpDir }, undefined, {
       lsp: false,
       scip: false,
       validation: false,
@@ -328,7 +331,7 @@ describe('IndexBuilder', () => {
       execution: { allowedCwdRoots: [fixtureIndexRoot] },
       validation: false as const,
     };
-    await new IndexBuilder(dbPath, walker, undefined, options).build();
+    await createIndexService(dbPath, walker, undefined, options).build();
 
     let signalStarted!: () => void;
     let releaseEmbedding!: () => void;
@@ -346,7 +349,7 @@ describe('IndexBuilder', () => {
       },
     };
 
-    const rebuilding = new IndexBuilder(dbPath, walker, embedder, options).baselineRebuild();
+    const rebuilding = createIndexService(dbPath, walker, embedder, options).rebuild();
     await started;
 
     const observer = new Database(dbPath);
@@ -412,12 +415,16 @@ describe('IndexBuilder', () => {
       seeded.close();
     }
 
-    const builder = new IndexBuilder(dbPath, { rootDir: tmpDir, branch: 'main' }, undefined, {
+    const builder = createIndexService(dbPath, { rootDir: tmpDir, branch: 'main' }, undefined, {
       lsp: false,
       scip: false,
       validation: 'strict',
     });
-    await expect(builder.build()).rejects.toBeInstanceOf(IndexValidationError);
+    const failed = builder.build();
+    await expect(failed).rejects.toBeInstanceOf(IndexValidationError);
+    await expect(failed).rejects.toMatchObject({
+      report: { freshness: { baselineHeadSha: candidateSha } },
+    });
 
     const inspected = openDb(dbPath);
     try {
@@ -435,7 +442,6 @@ describe('IndexBuilder', () => {
       expect(getBranchRevision(inspected, 'main')).toEqual({
         branch: 'main', baselineHeadSha: priorSha, overlayHeadSha: null, pendingGeneration: null,
       });
-      expect(builder.lastValidationReport?.freshness.baselineHeadSha).toBe(candidateSha);
       expect(inspected.prepare(
         "SELECT COUNT(*) AS count FROM indexer_runs WHERE run_id = ? AND provider = 'discovery'",
       ).get(failedRun.id)).toEqual({ count: 1 });
@@ -445,7 +451,7 @@ describe('IndexBuilder', () => {
   });
 
   it('clears pending generation and disposes owned embedder on pre-pipeline failure', async () => {
-    const configBuilder = new IndexBuilder(dbPath, { rootDir: tmpDir, branch: 'main' }, undefined, {
+    const configBuilder = createIndexService(dbPath, { rootDir: tmpDir, branch: 'main' }, undefined, {
       lsp: false,
       scip: false,
       validation: false,
@@ -460,7 +466,7 @@ describe('IndexBuilder', () => {
         dbPath: missingDbPath,
         walkerConfig: { rootDir: missingRoot, branch: 'main' },
         branch: 'main',
-        mode: { kind: 'build' },
+        request: { mode: 'build' },
         configuration,
         scipScope: undefined,
         history: false,
@@ -469,15 +475,14 @@ describe('IndexBuilder', () => {
         runSignal: undefined,
         writerLease: null,
         resolveRunEmbedder: () => ({ provider: null, owned: false }),
-        onValidationReport: () => {},
       }),
     ).rejects.toThrow();
     expect(fs.existsSync(missingDbPath)).toBe(false);
 
-    // Via IndexBuilder.build(), the DB may exist from writer-lease acquisition,
+    // Via the service, the DB may exist from writer-lease acquisition,
     // but no generation_pending or index_runs row is leaked.
     const missingBuilderDbPath = path.join(tmpDir, 'missing-root-builder.db');
-    const missingBuilder = new IndexBuilder(
+    const missingBuilder = createIndexService(
       missingBuilderDbPath,
       { rootDir: missingRoot, branch: 'main' },
       undefined,
@@ -522,7 +527,7 @@ describe('IndexBuilder', () => {
         dbPath,
         walkerConfig: { rootDir: tmpDir, branch: 'main' },
         branch: 'main',
-        mode: { kind: 'build' },
+        request: { mode: 'build' },
         configuration,
         scipScope: undefined,
         history: false,
@@ -531,7 +536,6 @@ describe('IndexBuilder', () => {
         runSignal: undefined,
         writerLease: null,
         resolveRunEmbedder: () => ({ provider: ownedProvider, owned: true }),
-        onValidationReport: () => {},
       }),
     ).rejects.toThrow(/simulated beginIndexRun failure/u);
 

@@ -13,7 +13,7 @@ const mocks = vi.hoisted(() => ({
   watcherStop: vi.fn(),
   pollerStart: vi.fn(),
   pollerStop: vi.fn(),
-  indexBuilderRefresh: vi.fn().mockResolvedValue([]),
+  indexBuilderRefresh: vi.fn().mockResolvedValue({ changedPaths: [], publication: null }),
   indexBuilderUpdate: vi.fn().mockResolvedValue(undefined),
   indexBuilderBaselineRebuild: vi.fn().mockResolvedValue(undefined),
   embedderDispose: vi.fn().mockResolvedValue(undefined),
@@ -34,12 +34,12 @@ vi.mock('../src/discovery/poller.js', () => ({
   }),
 }));
 
-vi.mock('../src/indexer/index.js', () => ({
-  IndexBuilder: vi.fn().mockImplementation(function (this: any) {
-    this.refresh = mocks.indexBuilderRefresh;
-    this.update = mocks.indexBuilderUpdate;
-    this.baselineRebuild = mocks.indexBuilderBaselineRebuild;
-  }),
+vi.mock('../src/indexer/service.js', () => ({
+  createIndexService: vi.fn().mockImplementation(() => ({
+    refresh: mocks.indexBuilderRefresh,
+    update: mocks.indexBuilderUpdate,
+    rebuild: mocks.indexBuilderBaselineRebuild,
+  })),
 }));
 
 vi.mock('../src/embeddings/embedder.js', () => ({

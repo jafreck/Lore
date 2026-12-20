@@ -57,33 +57,15 @@ import {
   installStagingEffectiveViews,
 } from './staging-views.js';
 import type { ResponseFileLimits } from '../scip/compdb.js';
-import type { ResolvedScipScope, ScipScope } from '../scip/scope.js';
-import type { EffectiveLspSettings } from '../lsp/config.js';
-import type { EffectiveScipSettings } from '../scip/config.js';
-import type { UnitsSettingsOverrides } from '../config/units-config.js';
-import type { ResolvedIndexExecutionPolicy } from '../execution-policy.js';
-import type { ResolvedIndexValidationPolicy } from '../validation/config.js';
-
-/** Resolved settings snapshot used by one builder instance. */
-export interface ResolvedIndexBuilderConfiguration {
-  lsp: EffectiveLspSettings | null;
-  scip: EffectiveScipSettings | null;
-  scipScope: ScipScope | null;
-  units: UnitsSettingsOverrides | null;
-  execution: ResolvedIndexExecutionPolicy;
-  validation: ResolvedIndexValidationPolicy | null;
-}
-
-export type IndexRunMode =
-  | { kind: 'build' }
-  | { kind: 'update'; changedFiles: string[] }
-  | { kind: 'rebuild' };
+import type { ResolvedScipScope } from '../scip/scope.js';
+import type { IndexPublication, IndexPublicationBase, IndexRequest } from '../services/contracts.js';
+import type { ResolvedIndexBuilderConfiguration } from './configuration.js';
 
 export interface RunIndexPipelineParams {
   dbPath: string;
   walkerConfig: WalkerConfig;
   branch: string;
-  mode: IndexRunMode;
+  request: IndexRequest;
   configuration: ResolvedIndexBuilderConfiguration;
   scipScope: ResolvedScipScope | undefined;
   history: boolean | { depth?: number; all?: boolean };
@@ -95,20 +77,18 @@ export interface RunIndexPipelineParams {
     provider: EmbeddingProvider | null;
     owned: boolean;
   };
-  onValidationReport: (report: IndexHealthReport) => void;
-  onRunStarted?: (runId: string) => void;
 }
 
 /**
  * Execute one build, overlay update, or baseline rebuild run with staging
  * views, validation, atomic promotion/commit, rollback, and provenance.
  */
-export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<void> {
+export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<IndexPublication> {
   const {
     dbPath,
     walkerConfig,
     branch,
-    mode,
+    request,
     configuration,
     writerLease,
     resolveRunEmbedder,
@@ -119,7 +99,7 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
   const startTime = performance.now();
   const canonicalRootDir = fs.realpathSync(walkerConfig.rootDir);
 
-  const baselineRun = mode.kind !== 'update';
+  const baselineRun = request.mode !== 'update';
   const layer: 'baseline' | 'overlay' = baselineRun ? 'baseline' : 'overlay';
   const db = openDb(dbPath);
 
@@ -130,6 +110,7 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
   let stagingViewsInstalled = false;
   let committed = false;
   let runDegradation: { degraded: boolean; fallbackDegraded: boolean } | undefined;
+  let publication: IndexPublication | undefined;
 
   try {
     writerLease?.assertCurrent(db);
@@ -143,9 +124,9 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
       generation = reserveBaselineGeneration(db, branch, writerLease?.generation);
     }
 
-    if (mode.kind === 'rebuild') {
+    if (request.mode === 'rebuild') {
       log.indexing('baseline rebuild started', { generation });
-    } else if (mode.kind === 'build') {
+    } else if (request.mode === 'build') {
       log.indexing('build started', {
         dbPath,
         branch,
@@ -155,7 +136,7 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
     }
 
     runId = beginIndexRun(db, {
-      mode: mode.kind,
+      mode: request.mode,
       rootDir: canonicalRootDir,
       branch,
       layer,
@@ -163,8 +144,6 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
       headSha,
       config: buildRunConfigSnapshot(params),
     });
-    params.onRunStarted?.(runId);
-
     const pipeline = createIndexPipeline();
     context = createPipelineContext({
       db,
@@ -178,7 +157,7 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
       params,
     });
 
-    const pipelineLabel = mode.kind === 'update' ? 'update' : 'build';
+    const pipelineLabel = request.mode === 'update' ? 'update' : 'build';
 
     if (baselineRun) {
       installStagingEffectiveViews(db, branch, generation!);
@@ -193,9 +172,10 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
     const degradation = readRunDegradation(db, runId);
     runDegradation = degradation;
     const finalStatus = degradation.degraded ? 'degraded' : 'succeeded';
+    let validation: IndexHealthReport | undefined;
 
     if (validationPolicy) {
-      validateCandidateRun({
+      validation = validateCandidateRun({
         db,
         params,
         baselineRun,
@@ -221,6 +201,16 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
       stagingViewsInstalled,
     });
     committed = true;
+    const publicationFields: IndexPublicationBase = {
+      runId,
+      branch,
+      status: finalStatus,
+      fallbackDegraded: degradation.fallbackDegraded,
+      ...(validation && { validation }),
+    };
+    publication = baselineRun
+      ? { ...publicationFields, kind: 'baseline', generation: generation! }
+      : { ...publicationFields, kind: 'overlay', generation: 0 };
 
     if (baselineRun) {
       try {
@@ -233,9 +223,10 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
       }
     }
 
-    logPostCommitSummary(db, mode.kind, dbPath, generation, runEmbedder.provider, context.run.scope.files.length, startTime, log);
+    logPostCommitSummary(db, request.mode, dbPath, generation, runEmbedder.provider, context.run.scope.files.length, startTime, log);
+    return publication;
   } catch (error) {
-    if (committed) {
+    if (committed && publication) {
       try {
         log.warn('indexing', 'post-commit reporting failed', {
           error: error instanceof Error ? error.message : String(error),
@@ -243,7 +234,7 @@ export async function runIndexPipeline(params: RunIndexPipelineParams): Promise<
       } catch {
         // The index is already committed; observability must not change the result.
       }
-      return;
+      return publication;
     }
     stagingViewsInstalled = rollbackFailedRun({
       db,
@@ -386,7 +377,7 @@ function createPipelineContext(input: {
     dbPath,
     walkerConfig,
     branch,
-    mode,
+    request,
     configuration,
     scipScope,
     history,
@@ -400,7 +391,7 @@ function createPipelineContext(input: {
   }));
   const run = createIndexRun(branch, baselineRun
     ? { kind: 'baseline', generation }
-    : { kind: 'overlay', changedFiles: mode.kind === 'update' ? mode.changedFiles : [] },
+    : { kind: 'overlay', changedFiles: request.mode === 'update' ? request.paths : [] },
   { files: [], selectedFiles: walkedFiles });
   return {
     db,
@@ -438,7 +429,7 @@ function validateCandidateRun(input: {
   runId: string;
   finalStatus: 'succeeded' | 'degraded';
   degradation: { degraded: boolean; fallbackDegraded: boolean };
-}): void {
+}): IndexHealthReport {
   const { db, params, baselineRun, generation, runId, finalStatus, degradation } = input;
   const report = validateIndex(db, {
     rootDir: params.walkerConfig.rootDir,
@@ -454,7 +445,6 @@ function validateCandidateRun(input: {
       candidateFallbackDegraded: degradation.fallbackDegraded,
     }),
   });
-  params.onValidationReport(report);
   if (!report.ok) {
     const validationError = report.errors
       .map((issue) => `${issue.code}: ${issue.message}`)
@@ -465,11 +455,12 @@ function validateCandidateRun(input: {
     }
     throw new IndexValidationError(report);
   }
+  return report;
 }
 
 function logPostCommitSummary(
   db: Database.Database,
-  modeKind: IndexRunMode['kind'],
+  modeKind: IndexRequest['mode'],
   dbPath: string,
   generation: number | undefined,
   embedder: EmbeddingProvider | null,
