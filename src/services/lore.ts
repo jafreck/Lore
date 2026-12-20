@@ -18,7 +18,9 @@ export function createLore(options: LoreOptions): Lore {
     units: indexing?.units ?? workspace.units,
     execution,
   });
-  const workspaceService = createWorkspaceService(workspace, execution, indexing?.responseFileLimits);
+  const workspaceService = createWorkspaceService(
+    workspace, execution, indexing?.responseFileLimits, () => index.resolveConfiguration(),
+  );
   const git = createGitIngestionService(dbPath, workspace.rootDir);
   let runtimeService: LoreRuntime | undefined;
 
