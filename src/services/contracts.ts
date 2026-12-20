@@ -45,23 +45,14 @@ export interface WorkspaceOptions extends WalkerConfig {
   units?: UnitsSettingsOverrides;
 }
 
-export type IndexServiceOptions = Omit<IndexBuilderOptions, 'execution'> & {
-  plan?: IndexPlan;
-};
+export type IndexServiceOptions = Omit<IndexBuilderOptions, 'execution'>;
 
 export interface ProviderOverrides {
-  scip?: ScipProvider;
-  lsp?: LspProvider;
   embedding?: EmbeddingProvider;
 }
 
 export interface RuntimeOptions {
   refreshMode?: 'none' | 'watch' | 'poll';
-  debounceMs?: number;
-  intervalMs?: number;
-  retryDelayMs?: number;
-  scipQuietPeriodMs?: number;
-  changeSource?: { start(): void; stop(): void };
 }
 
 export interface LoreOptions {

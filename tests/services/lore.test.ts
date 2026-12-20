@@ -1,4 +1,4 @@
-import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { expect, it, vi } from 'vitest';
@@ -63,4 +63,32 @@ it('reports exact invocations under concurrent builds and no publication for unc
     expect(refresh.publication).toMatchObject({ kind: 'overlay', generation: 0 });
     await lore.close();
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+it('resolves workspace units and SCIP scope from the same repository configuration as indexing', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'lore-workspace-config-'));
+  try {
+    const nested = join(root, 'packages', 'nested');
+    mkdirSync(nested, { recursive: true });
+    writeFileSync(join(root, 'package.json'), '{}');
+    writeFileSync(join(root, 'a.ts'), 'export const a = 1;\n');
+    writeFileSync(join(nested, 'package.json'), '{}');
+    writeFileSync(join(nested, 'b.ts'), 'export const b = 2;\n');
+    writeFileSync(join(root, '.lore.config'), JSON.stringify({ units: { exclude: ['packages/nested'] } }));
+    const scope = { units: ['js-ts:.', 'js-ts:packages/nested'] };
+    const lore = createLore({
+      dbPath: join(root, 'index.db'),
+      workspace: { rootDir: root, branch: 'main', scipScope: scope },
+      indexing: { scip: false, lsp: false, validation: false, scipScope: scope },
+    });
+    try {
+      const snapshot = await lore.workspace.snapshot();
+      expect(snapshot.units.unitById.has('js-ts:packages/nested')).toBe(false);
+      expect(snapshot.units.unitById.has('js-ts:.')).toBe(true);
+    } finally {
+      await lore.close();
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

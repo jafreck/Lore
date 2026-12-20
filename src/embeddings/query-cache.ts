@@ -19,7 +19,7 @@ const DEFAULT_MAX_SIZE = 256;
 const DEFAULT_TTL_MS = 5 * 60 * 1000; // 5 minutes
 
 let providerCaches = new WeakMap<EmbeddingProvider, Map<string, CacheEntry>>();
-const scopedCaches = new WeakMap<EmbeddingProvider, Map<string, CacheEntry>>();
+let scopedCaches = new WeakMap<EmbeddingProvider, Map<string, CacheEntry>>();
 const scopedProviders = new WeakSet<EmbeddingProvider>();
 
 function getProviderCache(embedder: EmbeddingProvider): Map<string, CacheEntry> {
@@ -94,5 +94,6 @@ export function clearQueryEmbeddingCache(embedder?: EmbeddingProvider): void {
     else providerCaches.delete(embedder);
   } else {
     providerCaches = new WeakMap();
+    scopedCaches = new WeakMap();
   }
 }

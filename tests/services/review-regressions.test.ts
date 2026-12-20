@@ -180,7 +180,7 @@ it('honors direct checkout paths nested under a recorded root', async () => {
   }
 });
 
-it('isolates search caches per handle while preserving the legacy global reset', async () => {
+it('isolates search caches per handle while honoring the global reset', async () => {
   const db = openDb(':memory:');
   try {
     const embed = vi.fn(async () => [[1, 0]]);
@@ -194,10 +194,10 @@ it('isolates search caches per handle while preserving the legacy global reset',
     expect(embed).toHaveBeenCalledTimes(2);
     clearQueryEmbeddingCache();
     await b.search.symbols({ query: 'same', mode: 'semantic' });
-    expect(embed).toHaveBeenCalledTimes(2);
+    expect(embed).toHaveBeenCalledTimes(3);
     a.search.clearCache();
     await a.search.symbols({ query: 'same', mode: 'semantic' });
     await b.search.symbols({ query: 'same', mode: 'semantic' });
-    expect(embed).toHaveBeenCalledTimes(3);
+    expect(embed).toHaveBeenCalledTimes(4);
   } finally { db.close(); }
 });
