@@ -178,7 +178,8 @@ function resolveSymbolIds(
       `f.path IN (${paths.map(() => '?').join(', ')})`,
       's.name = ?',
       's.kind = ?',
-      '((s.selection_line = ? AND s.selection_character = ?) OR (s.selection_line IS NULL AND s.start_line = ? AND (s.start_character = ? OR (s.start_character IS NULL AND ? = 0))))',
+      'COALESCE(s.selection_line, s.start_line) = ?',
+      'COALESCE(s.selection_character, s.start_character, 0) = ?',
       'NOT EXISTS (SELECT 1 FROM effective_symbols current WHERE current.id = s.id)',
     ];
     const params: Array<string | number> = [
@@ -187,9 +188,6 @@ function resolveSymbolIds(
       key.name,
       key.symbolKind,
       key.selection.line,
-      key.selection.character,
-      key.selection.line,
-      key.selection.character,
       key.selection.character,
     ];
     if (parentIds) {
@@ -293,6 +291,9 @@ export function overlayInvalidation(options: DerivedStoreOptions, input: Overlay
 }
 
 export function cleanupInvalidation(options: DerivedStoreOptions, input: GenerationCleanup): DerivedInvalidation {
+  if (input.generation === 0 && input.staleSymbols.length === 0) {
+    return { staleSymbolIds: [], affectedFileIds: [], changedPaths: [], effectiveFileIds: [] };
+  }
   const promoted = options.db
     .prepare('SELECT generation FROM baseline_generations WHERE branch = ?')
     .get(input.branch) as { generation: number } | undefined;
