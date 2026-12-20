@@ -1,4 +1,5 @@
 import type { EmbeddingProvider } from '../embeddings/embedder.js';
+import type { ResolvedIndexBuilderConfiguration } from '../indexer/configuration.js';
 import { resolveIndexBranch } from '../indexer/refresh.js';
 import { createIndexService } from '../indexer/service.js';
 import { LoreRuntime } from '../runtime.js';
@@ -19,6 +20,7 @@ import type { ResponseFileLimits } from '../scip/compdb.js';
 
 function createWorkspaceAdapter(
   options: WorkspaceOptions,
+  resolveConfiguration: () => Promise<ResolvedIndexBuilderConfiguration>,
   execution?: LoreOptions['execution'],
   responseFileLimits?: Partial<ResponseFileLimits>,
 ): WorkspaceService {
@@ -28,17 +30,21 @@ function createWorkspaceAdapter(
     repoPath: (input) => repoPath(options.rootDir, input),
     async snapshot(runOptions) {
       runOptions?.signal?.throwIfAborted();
+      const configuration = await resolveConfiguration();
+      runOptions?.signal?.throwIfAborted();
       const compdb = discoverCompilationDatabase(options.rootDir, undefined, {
         approvedExternalRoots: policy.allowedCwdRoots, responseFileLimits,
       });
       runOptions?.signal?.throwIfAborted();
       const files = await walkFiles(options, { compilationDatabase: compdb.database });
       runOptions?.signal?.throwIfAborted();
-      const units = discoverProjectUnits(options.rootDir, files, { config: options.units });
+      const units = discoverProjectUnits(options.rootDir, files, { config: configuration.units ?? undefined });
       runOptions?.signal?.throwIfAborted();
       const branch = resolveIndexBranch(options);
       const rootDir = realpathSync(options.rootDir);
-      const scipScope = options.scipScope ? resolveScipScope(options, options.scipScope, files) : undefined;
+      const scipScope = configuration.scipScope
+        ? resolveScipScope(options, configuration.scipScope, files)
+        : undefined;
       runOptions?.signal?.throwIfAborted();
       return {
         rootDir, branch,
@@ -52,10 +58,14 @@ function createWorkspaceAdapter(
     },
     async compilationDatabase(unit, opts) {
       opts?.signal?.throwIfAborted();
+      const configuration = await resolveConfiguration();
+      opts?.signal?.throwIfAborted();
       let root = options.rootDir;
       if (unit) {
         const files = await walkFiles(options);
-        const matched = discoverProjectUnits(options.rootDir, files, { config: options.units }).unitById.get(unit);
+        const matched = discoverProjectUnits(options.rootDir, files, {
+          config: configuration.units ?? undefined,
+        }).unitById.get(unit);
         if (!matched) throw new Error(`Unknown project unit: ${unit}`);
         root = matched.absRootPath;
       }
@@ -86,7 +96,9 @@ export function createLore(options: LoreOptions): Lore {
     units: indexing?.units ?? workspace.units,
     execution,
   });
-  const workspaceService = createWorkspaceAdapter(workspace, execution, indexing?.responseFileLimits);
+  const workspaceService = createWorkspaceAdapter(
+    workspace, () => index.resolveConfiguration(), execution, indexing?.responseFileLimits,
+  );
   const git = createGitIngestionService(dbPath, workspace.rootDir);
   let runtimeService: LoreRuntime | undefined;
 
