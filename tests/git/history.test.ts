@@ -5,6 +5,7 @@ import * as os from 'node:os';
 import { execSync } from 'node:child_process';
 import { openDb } from '../../src/db/schema.js';
 import { ingestGitHistory } from '../../src/git/history.js';
+import { createGitIngestionService } from '../../src/services/git-ingestion.js';
 
 let tmpDir: string;
 
@@ -178,5 +179,48 @@ describe('ingestGitHistory', () => {
     expect(commitsAfter.c).toBe(2);
 
     db.close();
+  });
+});
+
+describe('GitIngestionService', () => {
+  it('explicitly persists global history without publishing a baseline', async () => {
+    mkFile('a.txt', 'a');
+    git('add .');
+    git('commit -m "first"');
+    mkFile('a.txt', 'b');
+    git('add .');
+    git('commit -m "second"');
+
+    const dbPath = path.join(tmpDir, 'lore.db');
+    const service = createGitIngestionService(dbPath, tmpDir);
+    expect(Object.keys(service).sort()).toEqual(['ingest', 'installHooks']);
+    await service.ingest({ depth: 1 });
+
+    const db = openDb(dbPath);
+    try {
+      expect(db.prepare('SELECT message FROM commits').all()).toEqual([{ message: 'second' }]);
+      expect(db.prepare('SELECT COUNT(*) AS count FROM baseline_generations').get()).toEqual({ count: 0 });
+    } finally {
+      db.close();
+    }
+  });
+
+  it('fills hook paths from the composition and honors an explicit Git repository', () => {
+    const rootDir = path.join(tmpDir, 'nested');
+    fs.mkdirSync(rootDir);
+    const dbPath = path.join(rootDir, 'index.db');
+    const service = createGitIngestionService(dbPath, rootDir);
+
+    const result = service.installHooks({
+      repoRoot: tmpDir,
+      includeHistory: true,
+      loreCommand: ['/opt/node', '/opt/lore/cli.js'],
+    });
+    expect(result.installed).toContain('post-commit');
+    const hook = fs.readFileSync(path.join(tmpDir, '.git', 'hooks', 'post-commit'), 'utf8');
+    expect(hook).toContain(`'${rootDir}'`);
+    expect(hook).toContain(`'${dbPath}'`);
+    expect(hook).toContain('--history');
+    expect(hook).not.toContain('--allow-subprocess-execution');
   });
 });

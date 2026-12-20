@@ -34,14 +34,12 @@ export async function runHooksCommand(args: string[], _log: LoreLogger): Promise
   const lspSupplementationEnabled = explicitLspSupplementation(parsedArgs);
   const scipEnabled = explicitScipEnabled(parsedArgs);
 
-  const { installGitHooks } = await import('../../git/hooks.js');
+  const { createGitIngestionService } = await import('../../services/git-ingestion.js');
   const cliEntry = process.argv[1];
   if (!cliEntry) throw new Error('Cannot determine the current Lore CLI executable');
   const pinnedCliEntry = realpathSync(resolve(cliEntry));
-  const result = installGitHooks({
-    repoRoot: rootDir,
-    rootDir,
-    dbPath,
+  const git = createGitIngestionService(dbPath, rootDir);
+  const result = git.installHooks({
     includeHistory: historyEnabled,
     historyDepth,
     historyAll,

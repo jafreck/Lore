@@ -30,19 +30,21 @@ export async function runAnalyzeCommand(args: string[], _log: LoreLogger): Promi
   } = await import('../../resolution/graph-analysis.js');
 
   const db = openReadOnly(dbPath);
-  const opts = { edgeKinds, branch };
-
-  let result: unknown;
-  if (mode === 'cycles') {
-    result = detectSymbolCycles(db, opts);
-  } else if (mode === 'components') {
-    result = findConnectedComponents(db, { ...opts, scope: 'symbol' });
-  } else if (mode === 'clusters') {
-    result = clusterSymbols(db, { ...opts, maxLinesPerCluster: maxLines });
-  } else {
-    result = buildCodebaseSummary(db, { ...opts, maxLinesPerModule: maxLines });
+  try {
+    // These raw graph shapes are the CLI contract, distinct from MCP architecture output.
+    const opts = { edgeKinds, branch };
+    let result: unknown;
+    if (mode === 'cycles') {
+      result = detectSymbolCycles(db, opts);
+    } else if (mode === 'components') {
+      result = findConnectedComponents(db, { ...opts, scope: 'symbol' });
+    } else if (mode === 'clusters') {
+      result = clusterSymbols(db, { ...opts, maxLinesPerCluster: maxLines });
+    } else {
+      result = buildCodebaseSummary(db, { ...opts, maxLinesPerModule: maxLines });
+    }
+    console.log(JSON.stringify(result, null, 2));
+  } finally {
+    db.close();
   }
-
-  db.close();
-  console.log(JSON.stringify(result, null, 2));
 }

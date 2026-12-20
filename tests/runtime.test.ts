@@ -6,6 +6,9 @@ import { LoreRuntime, type RuntimeConfig } from '../src/runtime.js';
 import { installRuntimeSignalHandlers } from '../src/cli/signals.js';
 import { initLogger, LogLevel, resetLogger } from '../src/logger.js';
 import { openDb } from '../src/db/schema.js';
+import type { EmbeddingProvider } from '../src/embeddings/embedder.js';
+import type { IndexPublication, IndexService } from '../src/services/contracts.js';
+import { resolveIndexExecutionPolicy } from '../src/execution-policy.js';
 
 // ── Hoisted mock fns (available inside vi.mock factories) ────────────────────
 const mocks = vi.hoisted(() => ({
@@ -54,6 +57,12 @@ vi.mock('../src/process-tracker.js', () => ({
 }));
 
 function makeConfig(overrides?: Partial<RuntimeConfig>): RuntimeConfig {
+  const indexService = overrides?.indexService ?? (overrides?.createIndexService ? undefined : makeIndexService({
+    refresh: vi.fn(async () => {
+      await mocks.indexBuilderRefresh();
+      return { changedPaths: [], publication: null };
+    }),
+  }));
   return {
     dbPath: '/tmp/test-lore.db',
     rootDir: '/tmp/test-project',
@@ -62,7 +71,36 @@ function makeConfig(overrides?: Partial<RuntimeConfig>): RuntimeConfig {
     scip: null,
     history: false,
     refreshMode: 'none',
+    ...(indexService && { indexService }),
     ...overrides,
+  };
+}
+
+const baseline: IndexPublication = {
+  kind: 'baseline', runId: 'run', branch: 'main', generation: 1, status: 'succeeded', fallbackDegraded: false,
+};
+
+function makeIndexService(overrides?: Partial<IndexService>): IndexService {
+  return {
+    resolveConfiguration: vi.fn().mockResolvedValue({
+      lsp: null, scip: null, scipScope: null, units: null,
+      execution: resolveIndexExecutionPolicy(), validation: null,
+    }),
+    build: vi.fn().mockResolvedValue(baseline),
+    update: vi.fn().mockResolvedValue({ ...baseline, kind: 'overlay', generation: 0 }),
+    rebuild: vi.fn().mockResolvedValue(baseline),
+    refresh: vi.fn().mockResolvedValue({ changedPaths: [], publication: null }),
+    ...overrides,
+  };
+}
+
+function makeBorrowedProvider(): EmbeddingProvider {
+  return {
+    modelName: 'borrowed',
+    dims: 2,
+    init: vi.fn().mockResolvedValue(undefined),
+    embed: vi.fn().mockResolvedValue([]),
+    dispose: vi.fn().mockResolvedValue(undefined),
   };
 }
 
@@ -347,6 +385,202 @@ describe('LoreRuntime', () => {
 
       await expect(runtime.shutdown()).resolves.not.toThrow();
       expect(runtime.embedder).toBeUndefined();
+    });
+  });
+
+  describe('injected composition', () => {
+    it('uses one injected index service and wires a preconstructed change source', async () => {
+      const indexService = makeIndexService();
+      let listener: ((paths: string[]) => void | Promise<void>) | undefined;
+      const unsubscribe = vi.fn();
+      const changeSource = {
+        start: vi.fn(),
+        stop: vi.fn(),
+        subscribe: vi.fn((callback: (paths: string[]) => void | Promise<void>) => {
+          listener = callback;
+          return unsubscribe;
+        }),
+      };
+      const runtime = new LoreRuntime(makeConfig({
+        refreshMode: 'watch',
+        indexService,
+        changeSource,
+        scipQuietPeriodMs: 0,
+      }));
+
+      await runtime.start();
+      expect(indexService.refresh).toHaveBeenCalledOnce();
+      expect(vi.mocked(indexService.refresh).mock.invocationCallOrder[0])
+        .toBeLessThan(changeSource.start.mock.invocationCallOrder[0]!);
+      await listener!(['/repo/a.ts']);
+      expect(indexService.update).toHaveBeenCalledWith(['/repo/a.ts']);
+      await runtime.shutdown();
+      expect(unsubscribe).toHaveBeenCalledOnce();
+      expect(changeSource.stop).toHaveBeenCalledOnce();
+    });
+
+    it('forwards refresh timings and shares the index with a refresher factory', async () => {
+      const indexService = makeIndexService();
+      const source = { start: vi.fn(), stop: vi.fn(), onChanges: vi.fn() };
+      const refresher = { start: vi.fn(), stop: vi.fn() };
+      const createRefresher = vi.fn(() => refresher);
+      const runtime = new LoreRuntime(makeConfig({
+        refreshMode: 'poll',
+        indexService,
+        changeSource: source,
+        debounceMs: 15,
+        intervalMs: 25,
+        retryDelayMs: 35,
+        scipQuietPeriodMs: 45,
+        createRefresher,
+      }));
+
+      await runtime.start();
+      expect(createRefresher).toHaveBeenCalledWith(expect.objectContaining({
+        mode: 'poll', indexService, changeSource: source,
+        debounceMs: 15, intervalMs: 25, retryDelayMs: 35, scipQuietPeriodMs: 45,
+      }));
+      expect(refresher.start).toHaveBeenCalledOnce();
+      await runtime.shutdown();
+      expect(refresher.stop).toHaveBeenCalledOnce();
+    });
+
+    it('borrows an explicit provider, including when baseline startup fails', async () => {
+      const provider = makeBorrowedProvider();
+      const refresh = vi.fn().mockRejectedValueOnce(new Error('baseline failed'))
+        .mockResolvedValue({ changedPaths: [], publication: null });
+      const indexService = makeIndexService({ refresh });
+      const source = { start: vi.fn(), stop: vi.fn(), onChanges: vi.fn() };
+      const runtime = new LoreRuntime(makeConfig({
+        refreshMode: 'watch', indexService, embedder: provider, embeddingModel: 'ignored', changeSource: source,
+      }));
+
+      await expect(runtime.start()).rejects.toThrow('Cannot start watch refresh without a valid baseline: baseline failed');
+      expect(provider.dispose).not.toHaveBeenCalled();
+      expect(source.start).not.toHaveBeenCalled();
+      expect(runtime.started).toBe(false);
+
+      await runtime.start();
+      expect(runtime.embedder).toBe(provider);
+      await runtime.shutdown();
+      expect(provider.dispose).not.toHaveBeenCalled();
+      expect(mocks.embedderDispose).not.toHaveBeenCalled();
+    });
+
+    it('lets embeddings:false suppress an explicitly borrowed provider', async () => {
+      const provider = makeBorrowedProvider();
+      const runtime = new LoreRuntime(makeConfig({
+        indexService: makeIndexService(), embedder: provider, embeddings: false,
+      }));
+      await runtime.start();
+      expect(runtime.embedder).toBeUndefined();
+      await runtime.shutdown();
+      expect(provider.dispose).not.toHaveBeenCalled();
+    });
+
+    it('creates a service once through the resource factory', async () => {
+      const indexService = makeIndexService();
+      const createIndexService = vi.fn().mockResolvedValue(indexService);
+      const source = { start: vi.fn(), stop: vi.fn(), onChanges: vi.fn() };
+      const responseFileLimits = { maxBytesPerFile: 4096 };
+      const runtime = new LoreRuntime(makeConfig({
+        refreshMode: 'watch', createIndexService, changeSource: source,
+        embeddings: false, responseFileLimits, lsp: null,
+      }));
+      await runtime.start();
+      await runtime.shutdown();
+      await runtime.start();
+      await runtime.shutdown();
+
+      expect(createIndexService).toHaveBeenCalledOnce();
+      expect(createIndexService).toHaveBeenCalledWith('/tmp/test-lore.db', { rootDir: '/tmp/test-project' },
+        undefined, expect.objectContaining({ embeddings: false, responseFileLimits, lsp: false }));
+      expect(indexService.refresh).toHaveBeenCalledTimes(2);
+    });
+
+    it('recreates factory-owned index services when an owned embedder is replaced', async () => {
+      const providers = [makeBorrowedProvider(), makeBorrowedProvider()];
+      const services = [makeIndexService(), makeIndexService()];
+      const createEmbedder = vi.fn().mockResolvedValueOnce(providers[0]).mockResolvedValueOnce(providers[1]);
+      const createIndexService = vi.fn().mockResolvedValueOnce(services[0]).mockResolvedValueOnce(services[1]);
+      const source = { start: vi.fn(), stop: vi.fn(), onChanges: vi.fn() };
+      const runtime = new LoreRuntime(makeConfig({
+        refreshMode: 'watch', embeddingModel: 'owned', createEmbedder, createIndexService, changeSource: source,
+      }));
+      await runtime.start();
+      await runtime.shutdown();
+      await runtime.start();
+      await runtime.shutdown();
+      expect(createIndexService).toHaveBeenCalledTimes(2);
+      expect(createIndexService.mock.calls[0]?.[2]).toBe(providers[0]);
+      expect(createIndexService.mock.calls[1]?.[2]).toBe(providers[1]);
+      expect(providers[0]!.dispose).toHaveBeenCalledOnce();
+      expect(providers[1]!.dispose).toHaveBeenCalledOnce();
+    });
+
+    it('recreates factory-owned index services when a borrowed embedder changes', async () => {
+      const providers = [makeBorrowedProvider(), makeBorrowedProvider()];
+      const services = [makeIndexService(), makeIndexService()];
+      const createEmbedder = vi.fn().mockResolvedValueOnce(providers[0]).mockResolvedValueOnce(providers[1]);
+      const createIndexService = vi.fn().mockResolvedValueOnce(services[0]).mockResolvedValueOnce(services[1]);
+      const source = { start: vi.fn(), stop: vi.fn(), onChanges: vi.fn() };
+      const runtime = new LoreRuntime(makeConfig({
+        refreshMode: 'watch', embeddingModel: 'borrowed', ownsCreatedEmbedder: false,
+        createEmbedder, createIndexService, changeSource: source,
+      }));
+      await runtime.start();
+      await runtime.shutdown();
+      await runtime.start();
+      await runtime.shutdown();
+      expect(createIndexService).toHaveBeenCalledTimes(2);
+      expect(createIndexService.mock.calls[0]?.[2]).toBe(providers[0]);
+      expect(createIndexService.mock.calls[1]?.[2]).toBe(providers[1]);
+      expect(providers[0]!.dispose).not.toHaveBeenCalled();
+      expect(providers[1]!.dispose).not.toHaveBeenCalled();
+    });
+
+    it('keeps an injected index service across restarts while replacing its runtime-owned embedder', async () => {
+      const providers = [makeBorrowedProvider(), makeBorrowedProvider()];
+      const indexService = makeIndexService();
+      const createEmbedder = vi.fn().mockResolvedValueOnce(providers[0]).mockResolvedValueOnce(providers[1]);
+      const source = { start: vi.fn(), stop: vi.fn(), onChanges: vi.fn() };
+      const runtime = new LoreRuntime(makeConfig({
+        refreshMode: 'watch', indexService, embeddingModel: 'owned', createEmbedder, changeSource: source,
+      }));
+
+      await runtime.start();
+      expect(runtime.embedder).toBe(providers[0]);
+      await runtime.shutdown();
+      expect(providers[0]!.dispose).toHaveBeenCalledOnce();
+      await runtime.start();
+      expect(runtime.embedder).toBe(providers[1]);
+      await runtime.shutdown();
+
+      expect(indexService.refresh).toHaveBeenCalledTimes(2);
+      expect(createEmbedder).toHaveBeenCalledTimes(2);
+      expect(providers[1]!.dispose).toHaveBeenCalledOnce();
+    });
+
+    it('preserves explicit SCIP disablement', async () => {
+      const indexService = makeIndexService({
+        resolveConfiguration: vi.fn().mockResolvedValue({
+          lsp: null, scip: { enabled: true }, scipScope: null, units: null,
+          execution: resolveIndexExecutionPolicy(), validation: null,
+        }),
+      });
+      const source = { start: vi.fn(), stop: vi.fn(), onChanges: vi.fn() };
+      const runtime = new LoreRuntime(makeConfig({
+        refreshMode: 'watch', indexService, changeSource: source, scip: null,
+      }));
+      await runtime.start();
+      expect((runtime.refresher as any).scip).toBeUndefined();
+      await runtime.shutdown();
+    });
+
+    it('accepts null as an omitted logger', async () => {
+      const runtime = new LoreRuntime(makeConfig(), null);
+      await expect(runtime.start()).resolves.toBeUndefined();
+      await runtime.shutdown();
     });
   });
 

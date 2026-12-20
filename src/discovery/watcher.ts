@@ -37,6 +37,7 @@ export class FileWatcher {
   private readonly debounceMs: number;
   private readonly enabled: boolean;
   private readonly onChangesCb: ((changedPaths: string[]) => void | Promise<void>) | undefined;
+  private readonly subscribers = new Set<(changedPaths: string[]) => void | Promise<void>>();
   private readonly log: LoreLogger;
 
   private watcher: fs.FSWatcher | null = null;
@@ -65,7 +66,7 @@ export class FileWatcher {
         if (!filename) return;
         if (isExcludedPath(filename, this.walkerConfig)) return;
 
-        const absPath = path.join(this.walkerConfig.rootDir, filename);
+        const absPath = resolveWatcherPath(this.walkerConfig.rootDir, filename);
         this.pendingPaths.add(absPath);
         this.scheduleFlush();
       },
@@ -83,10 +84,16 @@ export class FileWatcher {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
     }
+
     if (this.watcher) {
       this.watcher.close();
       this.watcher = null;
     }
+  }
+
+  subscribe(listener: (changedPaths: string[]) => void | Promise<void>): () => void {
+    this.subscribers.add(listener);
+    return () => { this.subscribers.delete(listener); };
   }
 
   // ─── Private helpers ──────────────────────────────────────────────────────
@@ -110,11 +117,11 @@ export class FileWatcher {
       this.pendingPaths.clear();
       if (paths.length === 0) return;
 
-      try {
-        await this.onChangesCb?.(paths);
-      } catch (err) {
-        this.log.error('FileWatcher', String(err));
-      }
+      const listeners = [...(this.onChangesCb ? [this.onChangesCb] : []), ...this.subscribers];
+      const settled = await Promise.allSettled(listeners.map(listener => {
+        try { return Promise.resolve(listener(paths)); } catch (error) { return Promise.reject(error); }
+      }));
+      for (const result of settled) if (result.status === 'rejected') this.log.error('FileWatcher', String(result.reason));
     } finally {
       this.flushRunning = false;
       if (!this.stopped && this.pendingPaths.size > 0) {
@@ -122,4 +129,9 @@ export class FileWatcher {
       }
     }
   }
+}
+
+/** Resolve watcher-emitted filenames from the process working directory, not the configured root. */
+export function resolveWatcherPath(rootDir: string, filename: string): string {
+  return path.resolve(rootDir, filename);
 }

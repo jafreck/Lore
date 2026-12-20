@@ -14,8 +14,9 @@ import {
   explicitScipEnabled,
   walkerConfigFromArgs,
 } from '../args.js';
-import type { ResolvedIndexBuilderConfiguration } from '../../indexer/index.js';
+import type { IndexService, ResolvedIndexConfiguration } from '../../services/contracts.js';
 import type { LoreLogger } from '../../logger.js';
+import { createRuntimeIndexService } from '../../runtime-index-service.js';
 import { installRuntimeSignalHandlers } from '../signals.js';
 
 export async function runServeCommand(args: string[], log: LoreLogger): Promise<void> {
@@ -48,17 +49,16 @@ export async function runServeCommand(args: string[], log: LoreLogger): Promise<
     throw new CliArgumentError('--root <dir> is required when configuring indexing providers for mcp');
   }
   const walkerConfig = walkerConfigFromArgs(parsedArgs, rootDir ?? '.');
-  let configuration: ResolvedIndexBuilderConfiguration | null = null;
-  let indexBuilder: import('../../indexer/index.js').IndexBuilder | null = null;
+  let configuration: ResolvedIndexConfiguration | null = null;
+  let indexService: IndexService | null = null;
   if (rootDir) {
     try {
-      const { IndexBuilder } = await import('../../indexer/index.js');
-      indexBuilder = new IndexBuilder(dbPath, walkerConfig, undefined, {
+      indexService = await createRuntimeIndexService(dbPath, walkerConfig, undefined, {
         execution,
         ...(lsp !== undefined && { lsp }),
         ...(scip !== undefined && { scip }),
       });
-      configuration = await indexBuilder.resolveConfiguration();
+      configuration = await indexService.resolveConfiguration();
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       console.error(`Error: ${message}\n`);
@@ -76,7 +76,7 @@ export async function runServeCommand(args: string[], log: LoreLogger): Promise<
     const { join } = await import('node:path');
     const dir = join(dbPath, '..');
     if (!fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
-    await indexBuilder!.build();
+    await indexService!.build();
     log.startup('auto-index complete', { dbPath });
   } else if (!fs.existsSync(dbPath)) {
     console.error(`Error: database file not found: ${dbPath}\nProvide --root <dir> to auto-index, or create the DB first with \`lore index\`.\n`);
@@ -99,29 +99,30 @@ export async function runServeCommand(args: string[], log: LoreLogger): Promise<
   const { getLoreMeta } = await import('../../db/meta.js');
 
   const db = openReadOnly(dbPath);
+  let totalFiles: number;
+  let totalSymbols: number;
+  let totalEdges = 0;
+  let commitCount: number | undefined;
+  let modelName: string | undefined;
   try {
     assertLoreSchemaCompatible(db, 'Lore MCP server');
-  } catch (error) {
+    // These exact global counts and persisted model are not exposed by ReadIndex.
+    totalFiles = (db.prepare('SELECT COUNT(*) AS cnt FROM effective_files').get() as { cnt: number }).cnt;
+    totalSymbols = (db.prepare('SELECT COUNT(*) AS cnt FROM effective_symbols').get() as { cnt: number }).cnt;
+    try {
+      totalEdges = (db.prepare('SELECT COUNT(*) AS cnt FROM effective_symbol_refs').get() as { cnt: number }).cnt;
+    } catch { /* table may not exist */ }
+    try {
+      commitCount = (db.prepare('SELECT COUNT(*) AS cnt FROM commits').get() as { cnt: number }).cnt;
+    } catch { /* commits table may not exist */ }
+    modelName = getLoreMeta(db, 'embedding_model');
+  } finally {
     db.close();
-    throw error;
   }
-
-  // Gather DB stats for startup log
-  const totalFiles = (db.prepare('SELECT COUNT(*) AS cnt FROM effective_files').get() as { cnt: number }).cnt;
-  const totalSymbols = (db.prepare('SELECT COUNT(*) AS cnt FROM effective_symbols').get() as { cnt: number }).cnt;
-  let totalEdges = 0;
-  try {
-    totalEdges = (db.prepare('SELECT COUNT(*) AS cnt FROM effective_symbol_refs').get() as { cnt: number }).cnt;
-  } catch { /* table may not exist */ }
-  let commitCount: number | undefined;
-  try {
-    commitCount = (db.prepare('SELECT COUNT(*) AS cnt FROM commits').get() as { cnt: number }).cnt;
-  } catch { /* commits table may not exist */ }
   const dbSizeBytes = fs.existsSync(dbPath) ? fs.statSync(dbPath).size : undefined;
 
   // Build optional embedder from model recorded at index time.
   let embedder: import('../../embeddings/embedder.js').EmbeddingProvider | undefined;
-  const modelName = getLoreMeta(db, 'embedding_model') as string | undefined;
 
   // ── Optional live-index watcher/poller (shares the same embedder) ────
   const { LoreRuntime } = await import('../../runtime.js');
@@ -129,6 +130,15 @@ export async function runServeCommand(args: string[], log: LoreLogger): Promise<
     dbPath,
     rootDir: rootDir ?? '.',
     walkerConfig,
+    ...(indexService && (!(watchMode || pollMode) || !modelName) && { indexService }),
+    ...((watchMode || pollMode) && !!modelName && {
+      createIndexService: (path, walker, provider, defaults) =>
+        createRuntimeIndexService(path, walker, provider, {
+          ...defaults, execution,
+          ...(lsp !== undefined && { lsp }),
+          ...(scip !== undefined && { scip }),
+        }),
+    }),
     lsp: configuration?.lsp ?? null,
     scip: configuration?.scip ?? null,
     execution,
@@ -155,7 +165,6 @@ export async function runServeCommand(args: string[], log: LoreLogger): Promise<
   const port = parsedArgs.int('--port') ?? 0;
 
   if (httpMode) {
-    db.close();
     const { LoreHttpServer } = await import('../../server/http-server.js');
     const httpServer = new LoreHttpServer(dbPath, embedder, undefined, undefined, { port });
     await httpServer.start();
@@ -167,11 +176,15 @@ export async function runServeCommand(args: string[], log: LoreLogger): Promise<
     return;
   }
 
-  db.close();
-  const server = await createLoreMcpServer(openReadIndex(dbPath, { embedder, logger: log }));
-
-  const transport = new StdioServerTransport();
-  await server.connect(transport);
+  const read = openReadIndex(dbPath, { embedder, logger: log });
+  try {
+    const server = await createLoreMcpServer(read, { logger: log });
+    const transport = new StdioServerTransport();
+    await server.connect(transport);
+  } catch (error) {
+    read.close();
+    throw error;
+  }
 
   log.startup('mcp server ready', { transport: 'stdio' });
 

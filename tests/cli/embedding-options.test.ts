@@ -12,7 +12,8 @@ const mocks = vi.hoisted(() => ({
   refresh: vi.fn().mockResolvedValue({ changedPaths: [], publication: null }),
 }));
 
-vi.mock('../../src/indexer/service.js', () => ({
+vi.mock('../../src/indexer/service.js', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../src/indexer/service.js')>(),
   createIndexService: vi.fn().mockImplementation((...args: unknown[]) => {
     mocks.constructorArgs.push(args);
     return { build: mocks.build, refresh: mocks.refresh };

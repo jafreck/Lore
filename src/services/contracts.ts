@@ -58,6 +58,16 @@ export interface ProviderOverrides {
 
 export interface RuntimeOptions {
   refreshMode?: 'none' | 'watch' | 'poll';
+  debounceMs?: number;
+  intervalMs?: number;
+  retryDelayMs?: number;
+  scipQuietPeriodMs?: number;
+  changeSource?: {
+    start(): void | Promise<void>;
+    stop(): void | Promise<void>;
+    onChanges?: (paths: string[]) => void | Promise<void>;
+    subscribe?(onChanges: (paths: string[]) => void | Promise<void>): void | (() => void);
+  };
 }
 
 export interface LoreOptions {
@@ -297,12 +307,6 @@ export interface IndexStage {
 }
 
 export interface IndexPlan {
-  /**
-   * A full plan supplies every core stage and may reorder or group them while
-   * preserving core dependency order. A partial plan keeps the default core
-   * stages and appends non-core stages in declaration order; an entry may not
-   * mix core replacements with additional stages.
-   */
   readonly entries: readonly (IndexStage | readonly IndexStage[])[];
 }
 

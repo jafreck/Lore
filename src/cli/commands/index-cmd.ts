@@ -33,7 +33,7 @@ export async function runIndexCommand(args: string[], _log: LoreLogger): Promise
   const validation = validationPolicyFromArgs(parsedArgs, { includeScope: true });
   const walkerConfig = walkerConfigFromArgs(parsedArgs, rootDir);
 
-  const { IndexBuilder } = await import('../../indexer/index.js');
+  const { createIndexService } = await import('../../indexer/service.js');
 
   // Create an embedding provider when embeddings are enabled.
   let embedder: import('../../embeddings/embedder.js').EmbeddingProvider | undefined;
@@ -42,11 +42,17 @@ export async function runIndexCommand(args: string[], _log: LoreLogger): Promise
     embedder = new LazyEmbeddingProvider(commonOptions.embeddingModel ?? DEFAULT_EMBEDDING_MODEL);
   }
 
-  const builder = new IndexBuilder(dbPath, walkerConfig, embedder, {
-    ...commonOptions,
-    scipScope: scipScopeFromArgs(parsedArgs),
-    embeddings: embeddingsEnabled,
-    ...(validation && { validation }),
-  });
-  await builder.build();
+  try {
+    const index = createIndexService(dbPath, walkerConfig, embedder, {
+      ...commonOptions,
+      scipScope: scipScopeFromArgs(parsedArgs),
+      embeddings: embeddingsEnabled,
+      ...(validation && { validation }),
+    });
+    await index.build();
+  } finally {
+    if (embedder) {
+      try { await embedder.dispose(); } catch { /* best-effort */ }
+    }
+  }
 }

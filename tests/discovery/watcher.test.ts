@@ -2,7 +2,7 @@ import { describe, it, expect, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { FileWatcher } from '../../src/discovery/watcher.js';
+import { FileWatcher, resolveWatcherPath } from '../../src/discovery/watcher.js';
 import type { WalkerConfig } from '../../src/discovery/walker.js';
 import { initLogger, LogLevel, resetLogger } from '../../src/logger.js';
 
@@ -44,6 +44,11 @@ describe('FileWatcher', () => {
         fs.rmSync(tmpDir, { recursive: true });
       }
     });
+
+    it('resolves watcher-emitted names as cwd-absolute paths for relative roots', () => {
+      expect(resolveWatcherPath('repo', 'src/a.ts')).toBe(path.resolve('repo', 'src/a.ts'));
+      expect(resolveWatcherPath('/repo', 'src/a.ts')).toBe('/repo/src/a.ts');
+    });
   });
 
   describe('debounced flush behavior', () => {
@@ -68,6 +73,36 @@ describe('FileWatcher', () => {
       const watcher = new FileWatcher(walkerConfig, { onChanges });
       await (watcher as any).flush();
       expect(onChanges).not.toHaveBeenCalled();
+      watcher.stop();
+    });
+
+    it('supports subscriptions for preconstructed change sources', async () => {
+      const watcher = new FileWatcher(walkerConfig);
+      const listener = vi.fn();
+      const unsubscribe = watcher.subscribe(listener);
+      (watcher as any).pendingPaths.add('/tmp/src/file.ts');
+      await (watcher as any).flush();
+      expect(listener).toHaveBeenCalledWith(['/tmp/src/file.ts']);
+      unsubscribe();
+      (watcher as any).pendingPaths.add('/tmp/src/again.ts');
+      await (watcher as any).flush();
+      expect(listener).toHaveBeenCalledOnce();
+      watcher.stop();
+    });
+
+    it('notifies subscribers without waiting for a slow constructor callback', async () => {
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const watcher = new FileWatcher(walkerConfig, { onChanges: () => gate });
+      const listener = vi.fn();
+      watcher.subscribe(listener);
+      (watcher as any).pendingPaths.add('/tmp/src/file.ts');
+      const flushing = (watcher as any).flush();
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(listener).toHaveBeenCalledOnce();
+      release();
+      await flushing;
       watcher.stop();
     });
 
