@@ -26,7 +26,13 @@ Lore may:
 - discover, parse, validate, and use an existing `compile_commands.json`;
 - perform SQLite-only import, edge, reverse-dependency, complexity-metric, FTS,
   validation, and promotion work; and
-- read Git data when the process owner explicitly selected history ingestion.
+- read Git history when the process owner explicitly selected history ingestion.
+
+Index runs also observe checkout HEAD without running indexers or language
+servers. Branch-local baseline/overlay revision fields record successful
+publication; failed candidates retain their attempted HEAD only in run
+provenance. A missing Git revision is `null`, and a recorded HEAD never
+certifies a clean checkout or grants execution authority.
 
 Lore does not:
 

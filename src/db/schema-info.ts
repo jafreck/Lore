@@ -65,9 +65,10 @@ const VALIDATION_SCHEMA: Readonly<Record<string, readonly string[]>> = {
   external_deps: ['file_id', 'package'],
   lore_meta: ['key', 'value'],
   baseline_generations: ['branch', 'generation'],
+  branch_revisions: ['branch', 'baseline_head_sha', 'overlay_head_sha', 'pending_generation'],
   dirty_files: ['path', 'branch', 'dirty_since', 'overlay_gen'],
   index_runs: [
-    'id', 'mode', 'root_dir', 'branch', 'layer', 'generation', 'started_at',
+    'id', 'mode', 'root_dir', 'branch', 'layer', 'generation', 'head_sha', 'started_at',
     'completed_at', 'status', 'fallback_degraded', 'error', 'config_json',
   ],
   indexer_runs: [

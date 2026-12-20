@@ -14,6 +14,7 @@ import {
   cleanupSupersededBaselineRows,
 } from '../../src/indexer/baseline-promotion.js';
 import { EmbeddingStage } from '../../src/indexer/stages/embedding.js';
+import { reserveBaselineGeneration, setBranchBaselineRevision, setBranchOverlayRevision } from '../../src/db/meta.js';
 import type { PipelineContext } from '../../src/indexer/pipeline.js';
 import { initLogger, LogLevel, resetLogger } from '../../src/logger.js';
 
@@ -398,10 +399,32 @@ describe('baseline promotion and cleanup', () => {
     })).immediate();
     cleanupSupersededBaselineRows(db, 'main', 2);
 
-    // Verify HEAD SHA was stored
-    const meta = db.prepare("SELECT value FROM lore_meta WHERE key = 'baseline_head_sha'").get() as { value: string } | undefined;
-    expect(meta).toBeDefined();
-    expect(meta!.value).toBe('abc123def456');
+    const revision = db.prepare(
+      "SELECT baseline_head_sha, overlay_head_sha FROM branch_revisions WHERE branch = 'main'",
+    ).get();
+    expect(revision).toEqual({ baseline_head_sha: 'abc123def456', overlay_head_sha: null });
+    expect(db.prepare("SELECT value FROM lore_meta WHERE key = 'baseline_head_sha'").get())
+      .toBeUndefined();
+  });
+
+  it('clears only its branch reservation and nulls an unavailable baseline HEAD', () => {
+    setBranchBaselineRevision(db, 'main', 'old-main');
+    setBranchOverlayRevision(db, 'main', 'main-overlay');
+    setBranchBaselineRevision(db, 'feature', 'feature-sha');
+    const mainGeneration = reserveBaselineGeneration(db, 'main');
+    const featureGeneration = reserveBaselineGeneration(db, 'feature');
+
+    db.transaction(() => applyBaselinePromotion(db, 'main', {
+      newGeneration: mainGeneration,
+      rebuildStartedAt: Math.floor(Date.now() / 1000),
+    })).immediate();
+
+    expect(db.prepare('SELECT * FROM branch_revisions WHERE branch = ?').get('main')).toEqual({
+      branch: 'main', baseline_head_sha: null, overlay_head_sha: 'main-overlay', pending_generation: null,
+    });
+    expect(db.prepare('SELECT * FROM branch_revisions WHERE branch = ?').get('feature')).toEqual({
+      branch: 'feature', baseline_head_sha: 'feature-sha', overlay_head_sha: null, pending_generation: featureGeneration,
+    });
   });
 });
 

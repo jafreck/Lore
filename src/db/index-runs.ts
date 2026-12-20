@@ -26,6 +26,7 @@ export interface BeginIndexRunOptions {
   branch: string;
   layer: 'baseline' | 'overlay';
   generation: number;
+  headSha?: string | null;
   config?: unknown;
 }
 
@@ -33,6 +34,16 @@ export interface FinishIndexRunOptions {
   status: Exclude<IndexRunStatus, 'running'>;
   fallbackDegraded?: boolean;
   error?: string;
+}
+
+export interface IndexRunPublicationRow {
+  id: string;
+  mode: string;
+  branch: string;
+  layer: string;
+  generation: number;
+  status: string;
+  fallback_degraded: number;
 }
 
 export interface RecordIndexerRunOptions {
@@ -63,8 +74,8 @@ export function beginIndexRun(
   const id = randomUUID();
   db.prepare(
     `INSERT INTO index_runs
-       (id, mode, root_dir, branch, layer, generation, started_at, status, config_json)
-     VALUES (?, ?, ?, ?, ?, ?, unixepoch(), 'running', ?)`,
+       (id, mode, root_dir, branch, layer, generation, head_sha, started_at, status, config_json)
+     VALUES (?, ?, ?, ?, ?, ?, ?, unixepoch(), 'running', ?)`,
   ).run(
     id,
     options.mode,
@@ -72,6 +83,7 @@ export function beginIndexRun(
     options.branch,
     options.layer,
     options.generation,
+    options.headSha ?? null,
     stringifyJson(options.config),
   );
   return id;
@@ -92,6 +104,13 @@ export function finishIndexRun(
     options.error ?? null,
     runId,
   );
+}
+
+export function readIndexRunPublication(db: Database.Database, runId: string): IndexRunPublicationRow | undefined {
+  return db.prepare(
+    `SELECT id, mode, branch, layer, generation, status, fallback_degraded
+       FROM index_runs WHERE id = ?`,
+  ).get(runId) as IndexRunPublicationRow | undefined;
 }
 
 export function recordIndexerRun(

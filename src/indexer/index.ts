@@ -104,6 +104,8 @@ export interface IndexBuilderOptions {
 export interface IndexBuilderRunOptions {
   /** Cooperatively cancel this invocation between batches and active subprocesses. */
   signal?: AbortSignal;
+  /** @internal Observe the exact run belonging to this invocation. */
+  onRunStarted?: (runId: string) => void;
 }
 
 // ─── IndexBuilder (façade) ────────────────────────────────────────────────────
@@ -131,6 +133,7 @@ export class IndexBuilder {
   private readonly pipelineTimeoutMs: number | undefined;
   private _resolvedConfiguration: ResolvedIndexBuilderConfiguration | null = null;
   private _lastValidationReport: IndexHealthReport | null = null;
+  private _lastRunId: string | null = null;
 
   constructor(
     dbPath: string,
@@ -234,7 +237,7 @@ export class IndexBuilder {
    * chain structurally (by stage ordering), not by convention.
    */
   async build(runOptions?: IndexBuilderRunOptions): Promise<void> {
-    return this._enqueue((lease) => this._run({ kind: 'build' }, lease, runOptions?.signal));
+    return this._enqueue((lease) => this._run({ kind: 'build' }, lease, runOptions?.signal, runOptions?.onRunStarted));
   }
 
   /**
@@ -243,7 +246,7 @@ export class IndexBuilder {
    * @param changedFiles  Absolute paths of files that have changed.
    */
   async update(changedFiles: string[], runOptions?: IndexBuilderRunOptions): Promise<void> {
-    return this._enqueue((lease) => this._run({ kind: 'update', changedFiles }, lease, runOptions?.signal));
+    return this._enqueue((lease) => this._run({ kind: 'update', changedFiles }, lease, runOptions?.signal, runOptions?.onRunStarted));
   }
 
   /**
@@ -253,7 +256,7 @@ export class IndexBuilder {
    * stale overlay rows.
    */
   async baselineRebuild(runOptions?: IndexBuilderRunOptions): Promise<void> {
-    return this._enqueue((lease) => this._run({ kind: 'rebuild' }, lease, runOptions?.signal));
+    return this._enqueue((lease) => this._run({ kind: 'rebuild' }, lease, runOptions?.signal, runOptions?.onRunStarted));
   }
 
   /**
@@ -262,6 +265,7 @@ export class IndexBuilder {
    */
   async refresh(runOptions?: IndexBuilderRunOptions): Promise<string[]> {
     return this._enqueue(async (lease) => {
+      this._lastRunId = null;
       const configuration = await this.resolveConfiguration();
       const scipScope = await this.resolveRunScipScope(configuration);
       const effectiveSignal = this.combineSignals(runOptions?.signal);
@@ -291,9 +295,9 @@ export class IndexBuilder {
       }
 
       if (!hasBaseline) {
-        await this._run({ kind: 'build' }, lease, runOptions?.signal);
+        await this._run({ kind: 'build' }, lease, runOptions?.signal, runOptions?.onRunStarted);
       } else if (changedFiles.length > 0) {
-        await this._run({ kind: 'update', changedFiles }, lease, runOptions?.signal);
+        await this._run({ kind: 'update', changedFiles }, lease, runOptions?.signal, runOptions?.onRunStarted);
       }
       return changedFiles;
     });
@@ -304,12 +308,18 @@ export class IndexBuilder {
     return this._lastValidationReport;
   }
 
+  /** @internal Run identifier for the most recent invocation on this builder. */
+  get lastRunId(): string | null {
+    return this._lastRunId;
+  }
+
   /** Run the public doctor API against this builder's database. */
   validate(policy: IndexValidationPolicy | ValidationProfile = {}): IndexHealthReport {
     return validateIndex(this.dbPath, {
       rootDir: this.walkerConfig.rootDir,
       scipScope: this.options.scipScope,
       walkerConfig: this.walkerConfig,
+      branch: this.resolveBranch(),
       policy: typeof policy === 'string' ? { profile: policy } : policy,
     });
   }
@@ -343,7 +353,9 @@ export class IndexBuilder {
     mode: IndexRunMode,
     writerLease: DbWriterLease | null,
     callSignal?: AbortSignal,
+    onRunStarted?: (runId: string) => void,
   ): Promise<void> {
+    this._lastRunId = null;
     const runSignal = this.combineSignals(callSignal);
     runSignal?.throwIfAborted();
     const configuration = await this.resolveConfiguration();
@@ -366,6 +378,7 @@ export class IndexBuilder {
       onValidationReport: (report) => {
         this._lastValidationReport = report;
       },
+      onRunStarted: (runId) => { this._lastRunId = runId; onRunStarted?.(runId); },
     });
   }
 

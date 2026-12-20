@@ -1,9 +1,8 @@
 /**
  * @module db/meta
  *
- * Key-value metadata API backed by the `lore_meta` table.
- * Provides getters, setters, and generation counter helpers used
- * by the indexer and server layers.
+ * Global key-value metadata and branch revision helpers used by the indexer
+ * and server layers.
  */
 
 import type Database from 'better-sqlite3';
@@ -11,17 +10,26 @@ import type Database from 'better-sqlite3';
 // ─── lore_meta key constants ────────────────────────────────────────────────
 
 export const LORE_META_INDEX_CHECKPOINT = 'index_checkpoint';
+/** Global diagnostic observation; never an authority for branch revisions. */
 export const LORE_META_LAST_HEAD_SHA = 'last_known_head_sha';
 export const LORE_META_SCIP_C_CPP_REPRODUCIBILITY = 'scip_c_cpp_reproducibility';
 
 // Incremental indexing metadata keys
 export const LORE_META_GENERATION = 'generation';
-export const LORE_META_GENERATION_PENDING = 'generation_pending';
 export const LORE_META_GENERATION_SEQUENCE = 'generation_sequence';
 export const LORE_META_WRITER_GENERATION = 'writer_generation';
 export const LORE_META_OVERLAY_DIRTY_FILES = 'overlay_dirty_files';
+// Legacy global keys; pending and revision state now belong to branch_revisions.
+export const LORE_META_GENERATION_PENDING = 'generation_pending';
 export const LORE_META_BASELINE_HEAD_SHA = 'baseline_head_sha';
 export const LORE_META_OVERLAY_HEAD_SHA = 'overlay_head_sha';
+
+export interface BranchRevision {
+  branch: string;
+  baselineHeadSha: string | null;
+  overlayHeadSha: string | null;
+  pendingGeneration: number | null;
+}
 
 // ─── lore_meta helpers ─────────────────────────────────────────────────────
 
@@ -101,10 +109,53 @@ export function getPromotedGeneration(db: Database.Database, branch: string): nu
   return promoted?.generation ?? 0;
 }
 
+/** Return branch revision state without falling back to global metadata. */
+export function getBranchRevision(db: Database.Database, branch: string): BranchRevision {
+  const row = db.prepare(
+    `SELECT branch, baseline_head_sha, overlay_head_sha, pending_generation
+       FROM branch_revisions WHERE branch = ?`,
+  ).get(branch) as {
+    branch: string;
+    baseline_head_sha: string | null;
+    overlay_head_sha: string | null;
+    pending_generation: number | null;
+  } | undefined;
+  return {
+    branch,
+    baselineHeadSha: row?.baseline_head_sha ?? null,
+    overlayHeadSha: row?.overlay_head_sha ?? null,
+    pendingGeneration: row?.pending_generation ?? null,
+  };
+}
+
+/** Publish an observed baseline HEAD, including null when Git is unavailable. */
+export function setBranchBaselineRevision(
+  db: Database.Database,
+  branch: string,
+  headSha: string | null,
+): void {
+  db.prepare(
+    `INSERT INTO branch_revisions (branch, baseline_head_sha) VALUES (?, ?)
+     ON CONFLICT(branch) DO UPDATE SET baseline_head_sha = excluded.baseline_head_sha`,
+  ).run(branch, headSha);
+}
+
+/** Publish an observed successful overlay HEAD; never update it on failure. */
+export function setBranchOverlayRevision(
+  db: Database.Database,
+  branch: string,
+  headSha: string | null,
+): void {
+  db.prepare(
+    `INSERT INTO branch_revisions (branch, overlay_head_sha) VALUES (?, ?)
+     ON CONFLICT(branch) DO UPDATE SET overlay_head_sha = excluded.overlay_head_sha`,
+  ).run(branch, headSha);
+}
+
 /**
  * Reserve a generation number without making it visible. The pending marker
- * is diagnostic only; promotion happens later inside the complete build
- * transaction.
+ * belongs to this branch; promotion happens later inside the complete build
+ * transaction. The sequence itself remains database-global.
  */
 export function reserveBaselineGeneration(
   db: Database.Database,
@@ -123,31 +174,37 @@ export function reserveBaselineGeneration(
          SELECT generation FROM baseline_generations
        )`,
     ).get() as { generation: number | null };
-    const pending = readNonNegativeInteger(getLoreMeta(db, LORE_META_GENERATION_PENDING));
+    const pending = db.prepare(
+      'SELECT MAX(pending_generation) AS generation FROM branch_revisions',
+    ).get() as { generation: number | null };
     const sequence = readNonNegativeInteger(getLoreMeta(db, LORE_META_GENERATION_SEQUENCE));
     const lastPromoted = getGeneration(db);
     const next = Math.max(
       promoted,
       storedMaximum.generation ?? 0,
-      pending,
+      pending.generation ?? 0,
       sequence,
       lastPromoted,
     ) + 1;
     if (!Number.isSafeInteger(next)) throw new Error('Baseline generation is exhausted');
     setLoreMeta(db, LORE_META_GENERATION_SEQUENCE, String(next));
-    setLoreMeta(db, LORE_META_GENERATION_PENDING, String(next));
+    db.prepare(
+      `INSERT INTO branch_revisions (branch, pending_generation) VALUES (?, ?)
+       ON CONFLICT(branch) DO UPDATE SET pending_generation = excluded.pending_generation`,
+    ).run(branch, next);
     return next;
   }).immediate();
 }
 
-/** Remove the reservation only when it still belongs to this run. */
+/** Remove the branch reservation only when it still belongs to this run. */
 export function clearPendingBaselineGeneration(
   db: Database.Database,
+  branch: string,
   generation: number,
 ): void {
   db.prepare(
-    'DELETE FROM lore_meta WHERE key = ? AND value = ?',
-  ).run(LORE_META_GENERATION_PENDING, String(generation));
+    'UPDATE branch_revisions SET pending_generation = NULL WHERE branch = ? AND pending_generation = ?',
+  ).run(branch, generation);
 }
 
 function readNonNegativeInteger(value: string | undefined): number {

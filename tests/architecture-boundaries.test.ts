@@ -68,18 +68,19 @@ const ALLOWED_CROSS_LAYER_DEPS: Readonly<Record<string, ReadonlySet<string>>> = 
   embeddings: new Set(['root', 'languages']),
   git: new Set(['root', 'db', 'languages']),
   resolution: new Set(['root', 'db', 'languages']),
-  queries: new Set(['root', 'db', 'embeddings', 'git', 'languages', 'resolution']),
+  queries: new Set(['root', 'db', 'embeddings', 'git', 'languages', 'resolution', 'services']),
   // Extraction & validation layers
   lsp: new Set(['root', 'config', 'languages']),
   scip: new Set(['root', 'config', 'discovery', 'languages']),
   validation: new Set(['root', 'config', 'db', 'discovery', 'languages', 'resolution', 'scip']),
   discovery: new Set(['root', 'db', 'embeddings', 'indexer', 'languages', 'lsp', 'scip']),
-  indexer: new Set(['root', 'config', 'db', 'discovery', 'embeddings', 'git', 'languages', 'lsp', 'resolution', 'scip', 'validation']),
+  indexer: new Set(['root', 'config', 'db', 'discovery', 'embeddings', 'git', 'languages', 'lsp', 'resolution', 'scip', 'services', 'validation']),
+  services: new Set(['root', 'config', 'db', 'discovery', 'embeddings', 'git', 'indexer', 'languages', 'lsp', 'queries', 'resolution', 'scip', 'validation']),
   // Read-only serving layer (must NEVER depend on writers, indexers, LSP, SCIP, discovery, CLI)
-  server: new Set(['root', 'db', 'embeddings', 'git', 'languages', 'queries', 'resolution', 'validation']),
+  server: new Set(['root', 'db', 'embeddings', 'git', 'languages', 'queries', 'resolution', 'services', 'validation']),
   // Outer composition layers
-  cli: new Set(['root', 'config', 'db', 'discovery', 'embeddings', 'git', 'indexer', 'languages', 'lsp', 'queries', 'resolution', 'scip', 'server', 'validation']),
-  root: new Set(['cli', 'config', 'db', 'discovery', 'embeddings', 'git', 'indexer', 'languages', 'lsp', 'queries', 'resolution', 'scip', 'validation']),
+  cli: new Set(['root', 'config', 'db', 'discovery', 'embeddings', 'git', 'indexer', 'languages', 'lsp', 'queries', 'resolution', 'scip', 'server', 'services', 'validation']),
+  root: new Set(['cli', 'config', 'db', 'discovery', 'embeddings', 'git', 'indexer', 'languages', 'lsp', 'queries', 'resolution', 'scip', 'services', 'validation']),
 };
 
 describe('architectural boundaries', () => {

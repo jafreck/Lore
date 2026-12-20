@@ -2,9 +2,16 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as os from 'node:os';
+import { execFileSync } from 'node:child_process';
 import Database from 'better-sqlite3';
 import { openDb } from '../../src/db/schema.js';
-import { getLoreMeta, LORE_META_GENERATION_PENDING } from '../../src/db/meta.js';
+import {
+  getBranchRevision,
+  getLoreMeta,
+  setBranchBaselineRevision,
+  LORE_META_GENERATION_PENDING,
+} from '../../src/db/meta.js';
+import { getFreshness } from '../../src/db/read-only.js';
 import { IndexBuilder } from '../../src/indexer/index.js';
 import { runIndexPipeline } from '../../src/indexer/run-pipeline.js';
 import type { EmbeddingProvider } from '../../src/embeddings/embedder.js';
@@ -130,6 +137,87 @@ describe('IndexBuilder', () => {
       });
       expect(db.prepare('SELECT overlay_gen FROM dirty_files WHERE path = ?').get(fs.realpathSync(filePath)))
         .toEqual({ overlay_gen: 0 });
+    } finally {
+      db.close();
+    }
+  });
+
+  it('records distinct branch revisions and only commits successful overlay HEADs', async () => {
+    const git = (...args: string[]) => execFileSync('git', args, {
+      cwd: tmpDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    git('init', '-b', 'main');
+    git('config', 'user.name', 'Test');
+    git('config', 'user.email', 'test@example.com');
+    const file = path.join(tmpDir, 'app.ts');
+    fs.writeFileSync(file, 'export const main = 1;\n');
+    git('add', 'app.ts');
+    git('commit', '-m', 'main');
+    const mainSha = git('rev-parse', 'HEAD');
+    const main = new IndexBuilder(dbPath, { rootDir: tmpDir, branch: 'main' }, undefined, {
+      lsp: false, scip: false, validation: false,
+    });
+    await main.build();
+
+    git('checkout', '-b', 'feature');
+    fs.writeFileSync(file, 'export const feature = 1;\n');
+    git('add', 'app.ts');
+    git('commit', '-m', 'feature');
+    const featureSha = git('rev-parse', 'HEAD');
+    const feature = new IndexBuilder(dbPath, { rootDir: tmpDir, branch: 'feature' }, undefined, {
+      lsp: false, scip: false, validation: false,
+    });
+    await feature.build();
+    expect(featureSha).not.toBe(mainSha);
+
+    git('commit', '--allow-empty', '-m', 'feature overlay revision');
+    const overlaySha = git('rev-parse', 'HEAD');
+    fs.writeFileSync(file, 'export const feature = 2;\n');
+    await feature.update([file]);
+
+    git('commit', '--allow-empty', '-m', 'failed overlay revision');
+    const failedSha = git('rev-parse', 'HEAD');
+    fs.writeFileSync(file, 'export const feature = 3;\n');
+    const seeded = openDb(dbPath);
+    try {
+      seeded.exec(`
+        CREATE TRIGGER fail_overlay
+        BEFORE INSERT ON files WHEN NEW.layer = 'overlay'
+        BEGIN SELECT RAISE(ABORT, 'overlay failed'); END;
+      `);
+    } finally {
+      seeded.close();
+    }
+    await expect(feature.update([file])).rejects.toThrow('overlay failed');
+
+    const db = openDb(dbPath);
+    try {
+      expect(getBranchRevision(db, 'main')).toEqual({
+        branch: 'main', baselineHeadSha: mainSha, overlayHeadSha: null, pendingGeneration: null,
+      });
+      expect(getBranchRevision(db, 'feature')).toEqual({
+        branch: 'feature', baselineHeadSha: featureSha, overlayHeadSha: overlaySha, pendingGeneration: null,
+      });
+      expect(db.prepare("SELECT generation FROM baseline_generations WHERE branch = 'main'").get())
+        .toEqual({ generation: 1 });
+      expect(db.prepare("SELECT generation FROM baseline_generations WHERE branch = 'feature'").get())
+        .toEqual({ generation: 2 });
+      expect(getLoreMeta(db, 'generation_sequence')).toBe('2');
+      expect(getFreshness(db, 'main').dirty_file_count).toBe(0);
+      expect(getFreshness(db, 'feature').dirty_file_count).toBe(1);
+      expect(getFreshness(db).dirty_file_count).toBe(1);
+      expect(main.validate().freshness.baselineHeadSha).toBe(mainSha);
+      expect(feature.validate().freshness.baselineHeadSha).toBe(featureSha);
+      expect(db.prepare("SELECT source FROM effective_files WHERE branch = 'feature' AND path = ?").get(fs.realpathSync(file)))
+        .toEqual({ source: 'export const feature = 2;\n' });
+      const attempts = db.prepare(
+        `SELECT branch, layer, head_sha, status FROM index_runs
+         WHERE branch = 'feature' AND layer = 'overlay' ORDER BY rowid`,
+      ).all();
+      expect(attempts).toEqual([
+        { branch: 'feature', layer: 'overlay', head_sha: overlaySha, status: 'degraded' },
+        { branch: 'feature', layer: 'overlay', head_sha: failedSha, status: 'failed' },
+      ]);
     } finally {
       db.close();
     }
@@ -294,7 +382,21 @@ describe('IndexBuilder', () => {
 
   it('preserves the prior baseline and failed provider provenance when validation rejects a candidate', async () => {
     const filePath = path.join(tmpDir, 'app.ts');
+    execFileSync('git', ['init', '-b', 'main'], { cwd: tmpDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: tmpDir, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: tmpDir, stdio: 'ignore' });
+    fs.writeFileSync(filePath, 'export const prior = 1;\n');
+    execFileSync('git', ['add', 'app.ts'], { cwd: tmpDir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'prior'], { cwd: tmpDir, stdio: 'ignore' });
+    const priorSha = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: tmpDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
     fs.writeFileSync(filePath, 'export const current = 2;\n');
+    execFileSync('git', ['add', 'app.ts'], { cwd: tmpDir, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'candidate'], { cwd: tmpDir, stdio: 'ignore' });
+    const candidateSha = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: tmpDir, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
     const canonicalPath = fs.realpathSync(filePath);
     const seeded = openDb(dbPath);
     try {
@@ -305,6 +407,7 @@ describe('IndexBuilder', () => {
       seeded.prepare(
         "INSERT INTO baseline_generations (branch, generation) VALUES ('main', 1)",
       ).run();
+      setBranchBaselineRevision(seeded, 'main', priorSha);
     } finally {
       seeded.close();
     }
@@ -325,9 +428,14 @@ describe('IndexBuilder', () => {
         "SELECT COUNT(*) AS count FROM files WHERE branch = 'main' AND generation = 2",
       ).get()).toEqual({ count: 0 });
       const failedRun = inspected.prepare(
-        "SELECT id, status FROM index_runs WHERE branch = 'main' ORDER BY rowid DESC LIMIT 1",
-      ).get() as { id: string; status: string };
+        "SELECT id, status, head_sha FROM index_runs WHERE branch = 'main' ORDER BY rowid DESC LIMIT 1",
+      ).get() as { id: string; status: string; head_sha: string };
       expect(failedRun.status).toBe('failed');
+      expect(failedRun.head_sha).toBe(candidateSha);
+      expect(getBranchRevision(inspected, 'main')).toEqual({
+        branch: 'main', baselineHeadSha: priorSha, overlayHeadSha: null, pendingGeneration: null,
+      });
+      expect(builder.lastValidationReport?.freshness.baselineHeadSha).toBe(candidateSha);
       expect(inspected.prepare(
         "SELECT COUNT(*) AS count FROM indexer_runs WHERE run_id = ? AND provider = 'discovery'",
       ).get(failedRun.id)).toEqual({ count: 1 });
@@ -379,6 +487,7 @@ describe('IndexBuilder', () => {
     const missingChecked = openDb(missingBuilderDbPath);
     try {
       expect(getLoreMeta(missingChecked, LORE_META_GENERATION_PENDING)).toBeUndefined();
+      expect(getBranchRevision(missingChecked, 'main').pendingGeneration).toBeNull();
       expect(missingChecked.prepare('SELECT COUNT(*) AS count FROM index_runs').get()).toEqual({ count: 0 });
     } finally {
       missingChecked.close();
@@ -430,6 +539,7 @@ describe('IndexBuilder', () => {
     const inspected = openDb(dbPath);
     try {
       expect(getLoreMeta(inspected, LORE_META_GENERATION_PENDING)).toBeUndefined();
+      expect(getBranchRevision(inspected, 'main').pendingGeneration).toBeNull();
     } finally {
       inspected.close();
     }

@@ -58,7 +58,7 @@ export function openReadOnly(
 
 /** Freshness info describing the data source for a query result. */
 export interface FreshnessInfo {
-  /** 'baseline' = all data from last full SCIP build.
+  /** 'baseline' = no dirty selectors, including empty state.
       'mixed'    = some files use overlay data. */
   source: 'baseline' | 'mixed';
   /** Seconds since the baseline was last rebuilt. */
@@ -72,22 +72,25 @@ export interface FreshnessInfo {
 }
 
 /**
- * Compute freshness metadata for the current database state.
- * Call this to include with MCP tool responses.
+ * Compute legacy freshness metadata for the database, or just one branch.
+ * The global default remains an aggregate across all branches.
  */
-export function getFreshness(db: Database.Database): FreshnessInfo {
-  const dirtyRow = db.prepare('SELECT COUNT(*) AS cnt FROM dirty_files').get() as { cnt: number } | undefined;
+export function getFreshness(db: Database.Database, branch?: string): FreshnessInfo {
+  const dirtyRow = db.prepare(
+    `SELECT COUNT(*) AS cnt FROM dirty_files${branch !== undefined ? ' WHERE branch = ?' : ''}`,
+  ).get(...(branch !== undefined ? [branch] : [])) as { cnt: number } | undefined;
   const dirtyCount = dirtyRow?.cnt ?? 0;
 
   const baselineRow = db.prepare(
-    "SELECT MAX(indexed_at) AS latest FROM effective_files WHERE layer = 'baseline'",
-  ).get() as { latest: number | null } | undefined;
+    `SELECT MAX(indexed_at) AS latest FROM effective_files WHERE layer = 'baseline'
+     ${branch !== undefined ? 'AND branch = ?' : ''}`,
+  ).get(...(branch !== undefined ? [branch] : [])) as { latest: number | null } | undefined;
   const baselineAgeS = baselineRow?.latest
     ? Math.max(0, Math.floor(Date.now() / 1000) - baselineRow.latest)
     : 0;
 
   const source: FreshnessInfo['source'] = dirtyCount === 0 ? 'baseline' : 'mixed';
-  const gaps = readOverlayStructuralGaps(db);
+  const gaps = readOverlayStructuralGaps(db, branch);
   return {
     source,
     baseline_age_s: baselineAgeS,

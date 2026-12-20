@@ -17,6 +17,9 @@ export type {
   IndexBuilderRunOptions,
   ResolvedIndexBuilderConfiguration,
 } from './indexer/index.js';
+export type * from './services/contracts.js';
+export { createLore } from './services/lore.js';
+export { openReadIndex } from './services/read-index.js';
 export {
   resolveIndexExecutionPolicy,
   resolveApprovedCommandCwd,

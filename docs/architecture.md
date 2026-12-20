@@ -93,15 +93,25 @@ issue rather than changing it; incompatible databases must be rebuilt with
 | Source | `project_units`, `files`, `symbols` | Manifest-anchored indexing units, absolute source paths, branches, snapshots, hashes, spans, signatures, and enrichment metadata |
 | Edges | `symbol_refs`, `type_refs`, `symbol_relationships` | Calls, type use, inheritance/implementation, target IDs, coordinates, and resolution provenance |
 | Imports | `file_imports`, `external_deps` | Raw imports/includes, internal file targets, and external package classification |
-| Visibility | `baseline_generations`, `dirty_files` | Branch promotion pointers and path-level overlay selectors |
+| Visibility | `baseline_generations`, `branch_revisions`, `dirty_files` | Branch promotion pointers, branch revision/pending state, and path-level overlay selectors |
 | Derived | `symbols_fts`, `reverse_deps`, `symbol_metrics` | FTS5 symbol retrieval (with doc comments and split identifier tokens), file-level reverse dependencies, and per-symbol complexity metrics |
-| Provenance | `index_runs`, `indexer_runs`, `lore_meta` | Run status, provider attempts, configuration, generation, model, and compdb details |
+| Provenance | `index_runs`, `indexer_runs`, `lore_meta` | Run status and observed HEAD, provider attempts, configuration, generation, model, and compdb details |
 | Git | `commits`, `commit_files`, `commit_refs` | Commit metadata, touched-file statistics, and branch/tag refs |
 | Optional vectors | `symbol_embeddings`, `commit_embeddings` | `sqlite-vec` tables created after an embedding provider reports dimensions |
 
 `annotations` remains a schema/query surface, but the active pipeline does not
 populate it. `MetricsStage` populates `symbol_metrics` from persisted source
 snapshots, spans, and signatures.
+
+`branch_revisions` owns the branch's `baseline_head_sha`, `overlay_head_sha`,
+and `pending_generation`. `index_runs.head_sha` records the observed checkout
+HEAD for each attempt, including failed candidates and non-Git runs (`null`).
+Baseline promotion updates that branch's HEAD and generation pointer atomically;
+successful overlays publish their own observed HEAD, and failed overlays retain
+the prior value. The global `last_known_head_sha` is diagnostic only and never
+supplies branch revision fields. HEAD does not certify that working-tree
+snapshots are clean Git contents. Generation reservation remains globally
+monotonic; embedding model and dimensions remain database-global.
 
 ## Effective and staging views
 
@@ -154,13 +164,15 @@ Baseline builds and reconciliations cannot hold a writer transaction across
 SCIP processes, LSP requests, and model calls. They therefore use a fenced
 generation lifecycle:
 
-1. reserve a globally increasing generation and record an `index_runs` row;
+1. reserve a globally increasing generation, record branch pending state, and
+     begin an `index_runs` row with its observed HEAD;
 2. write bounded batches into the hidden generation through staging views;
 3. compute provider degradation and validate the candidate when a policy is
      configured;
 4. drop the TEMP views and, in one short immediate transaction, assert the
      writer fence, advance the branch promotion pointer, clear branch dirty
-     selectors, publish staged metadata and HEAD state, and finalize the run;
+     selectors, publish staged metadata and branch HEAD, clear the branch
+     reservation, and finalize the run;
 5. reclaim inactive baseline and overlay file rows in batches of 200.
 
 If pipeline or validation fails, candidate source rows and their derived symbol
@@ -509,9 +521,11 @@ semantic history falls back to recent commits without them.
 `buildToolModules()` registers a fixed list of 13 statically imported tool
 modules with direct Zod input schemas; it does not scan a directory. Every
 handler returns one MCP text item containing
-JSON, wrapped with structured logging and `{source, baseline_age_s, dirty_file_count}`
-freshness injection on object results. See [README.md](../README.md#mcp-tools)
-for user-facing descriptions and usage limits.
+JSON, wrapped with structured logging and legacy freshness injection on object
+results. An explicit `branch` scopes freshness (`new_branch` for `lore_diff`);
+without one it remains a database-global aggregate. The legacy `baseline`
+source value also represents empty state. See
+[README.md](../README.md#mcp-tools) for user-facing descriptions and usage limits.
 
 | Tool | Primary data sources and caps |
 |---|---|

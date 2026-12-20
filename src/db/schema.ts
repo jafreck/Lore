@@ -292,6 +292,7 @@ CREATE TABLE IF NOT EXISTS index_runs (
   branch            TEXT NOT NULL DEFAULT '',
   layer             TEXT NOT NULL,
   generation        INTEGER NOT NULL DEFAULT 0,
+  head_sha          TEXT,
   started_at        INTEGER NOT NULL DEFAULT (unixepoch()),
   completed_at      INTEGER,
   status            TEXT NOT NULL DEFAULT 'running',
@@ -393,6 +394,14 @@ CREATE INDEX IF NOT EXISTS idx_symbol_relationships_layer ON symbol_relationship
 CREATE TABLE IF NOT EXISTS baseline_generations (
   branch     TEXT PRIMARY KEY,
   generation INTEGER NOT NULL
+);
+
+-- Branch-local observed revisions and the pending baseline reservation.
+CREATE TABLE IF NOT EXISTS branch_revisions (
+  branch             TEXT PRIMARY KEY NOT NULL,
+  baseline_head_sha  TEXT,
+  overlay_head_sha   TEXT,
+  pending_generation INTEGER
 );
 
 -- Tracks files with active overlay data.

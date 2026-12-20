@@ -8,6 +8,7 @@ import {
   setLoreMeta,
   validateIndex,
 } from '../../src/index.js';
+import { setBranchBaselineRevision } from '../../src/db/meta.js';
 
 let tempDir: string | undefined;
 
@@ -25,7 +26,9 @@ describe('validateIndex — expectedHeadSha and requireExecutedCompilerDiagnosti
       db.prepare("INSERT OR IGNORE INTO baseline_generations (branch, generation) VALUES ('', 1)").run();
       db.prepare("INSERT INTO files (path, language, branch, layer, generation) VALUES ('src/a.ts', 'typescript', '', 'baseline', 1)").run();
       db.prepare("INSERT INTO symbols (file_id, name, kind, start_line, end_line, layer, generation) VALUES (1, 'fn', 'function', 0, 5, 'baseline', 1)").run();
-      setLoreMeta(db, 'baseline_head_sha', 'aaaa1111');
+      setBranchBaselineRevision(db, '', 'aaaa1111');
+      setLoreMeta(db, 'baseline_head_sha', 'wrong-global-sha');
+      setLoreMeta(db, 'last_known_head_sha', 'wrong-last-sha');
 
       const mismatch = validateIndex(db, { expectedHeadSha: 'bbbb2222' });
       expect(mismatch.ok).toBe(false);

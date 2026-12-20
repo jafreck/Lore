@@ -42,6 +42,7 @@ import {
   excessCount,
   invalidSpanReason,
   ratio,
+  readCandidateBranch,
   readDuplicatePaths,
   readDuplicateSymbols,
   readFileCoverage,
@@ -163,8 +164,12 @@ function validateOpenDatabase(
   };
   const policy = resolveIndexValidationPolicy({}, explicitPolicy);
   const maxSamples = normalizeSampleLimit(options.maxSamples);
-  let provenance = readProvenance(db, options.branch);
+  const candidateBranch = options.branch === undefined
+    ? readCandidateBranch(db, options.candidateGeneration, options.candidateRunId)
+    : undefined;
+  let provenance = readProvenance(db, options.branch ?? candidateBranch);
   const branch = options.branch
+    ?? candidateBranch
     ?? provenance.latestRun?.branch
     ?? readOnlyBranch(db);
   if (options.branch === undefined && branch !== undefined) {
@@ -266,6 +271,7 @@ function validateOpenDatabase(
     db,
     branch,
     options.candidateGeneration,
+    options.candidateRunId,
   );
   if (options.candidateGeneration !== undefined
     && freshness.pendingGeneration === options.candidateGeneration) {

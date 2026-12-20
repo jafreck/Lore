@@ -199,6 +199,44 @@ describe('registerTools', () => {
     db.close();
   });
 
+  it('uses explicit branch freshness, maps diff new_branch, and keeps global legacy JSON', async () => {
+    const db = openDb(':memory:');
+    const handlers = new Map<string, (args: unknown) => Promise<{ content: Array<{ text: string }> }>>();
+    const mockServer = {
+      tool: (name: string, _description: string, _shape: unknown, handler: (args: unknown) => Promise<{ content: Array<{ text: string }> }>) => {
+        handlers.set(name, handler);
+      },
+    } as any;
+    const deps: ToolDependencies = {
+      db,
+      logger: { toolCall: () => {} } as any,
+    };
+    const modules = ['lore_lookup', 'lore_diff'].map((name): ToolModule => ({
+      def: { name, description: name, inputSchema: {} },
+      handlerFactory: () => () => ({ result: true }),
+    }));
+    try {
+      db.prepare("INSERT INTO baseline_generations (branch, generation) VALUES ('main', 1), ('feature', 2)").run();
+      db.prepare("INSERT INTO dirty_files (path, branch) VALUES ('feature.ts', 'feature'), ('feature2.ts', 'feature')").run();
+      registerTools(mockServer, modules, deps);
+      const parse = async (name: string, args: unknown) => JSON.parse((await handlers.get(name)!(args)).content[0]!.text);
+
+      expect((await parse('lore_lookup', { branch: 'main' })).freshness).toEqual({
+        source: 'baseline', baseline_age_s: 0, dirty_file_count: 0,
+        overlay_symbol_less_files: 0, overlay_symbol_less_paths: [],
+      });
+      expect((await parse('lore_lookup', {})).freshness).toMatchObject({ source: 'mixed', dirty_file_count: 2 });
+      expect((await parse('lore_diff', { old_branch: 'main', new_branch: 'feature' })).freshness)
+        .toMatchObject({ source: 'mixed', dirty_file_count: 2 });
+      expect((await parse('lore_diff', { old_branch: 'feature', new_branch: 'main' })).freshness)
+        .toMatchObject({ source: 'baseline', dirty_file_count: 0 });
+      expect((await parse('lore_diff', { old_branch: 'main' })).freshness)
+        .toMatchObject({ source: 'mixed', dirty_file_count: 2 });
+    } finally {
+      db.close();
+    }
+  });
+
   it('loggedHandler wrapper propagates errors and logs them', async () => {
     const db = openDb(':memory:');
     const toolCalls: any[] = [];

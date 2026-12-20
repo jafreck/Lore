@@ -68,6 +68,44 @@ describe('read-only', () => {
       });
     });
 
+    it('scopes counts and gaps by branch without changing the global legacy shape', () => {
+      const now = Math.floor(Date.now() / 1000);
+      db.prepare("INSERT INTO baseline_generations (branch, generation) VALUES ('main', 1), ('feature', 2)").run();
+      db.prepare(
+        `INSERT INTO files (id, path, branch, language, indexed_at, layer, generation) VALUES
+         (1, 'main.ts', 'main', 'typescript', ?, 'baseline', 1),
+         (2, 'feature.ts', 'feature', 'typescript', ?, 'baseline', 2),
+         (3, 'feature-overlay.ts', 'feature', 'typescript', ?, 'overlay', 0)`,
+      ).run(now - 60, now - 120, now);
+      db.prepare(
+        `INSERT INTO dirty_files (path, branch, dirty_since, overlay_gen) VALUES
+         ('feature-overlay.ts', 'feature', 1, 0), ('feature-deleted.ts', 'feature', 1, 0)`,
+      ).run();
+
+      expect(getFreshness(db, 'main')).toEqual({
+        source: 'baseline',
+        baseline_age_s: expect.any(Number),
+        dirty_file_count: 0,
+        overlay_symbol_less_files: 0,
+        overlay_symbol_less_paths: [],
+      });
+      expect(getFreshness(db, 'main').baseline_age_s).toBeGreaterThanOrEqual(59);
+      expect(getFreshness(db, 'main').baseline_age_s).toBeLessThan(65);
+      expect(getFreshness(db, 'feature')).toMatchObject({
+        source: 'mixed', dirty_file_count: 2,
+        overlay_symbol_less_files: 1, overlay_symbol_less_paths: ['feature-overlay.ts'],
+      });
+      expect(getFreshness(db)).toMatchObject({
+        source: 'mixed', dirty_file_count: 2,
+        overlay_symbol_less_files: 1, overlay_symbol_less_paths: ['feature-overlay.ts'],
+      });
+      expect(getFreshness(db, 'unknown')).toEqual({
+        source: 'baseline', baseline_age_s: 0, dirty_file_count: 0,
+        overlay_symbol_less_files: 0, overlay_symbol_less_paths: [],
+      });
+      expect(getFreshness(db)).toEqual(getFreshness(db, undefined));
+    });
+
     it('computes baseline_age_s from baseline file indexed_at', () => {
       const now = Math.floor(Date.now() / 1000);
       db.prepare(
@@ -172,6 +210,20 @@ describe('read-only', () => {
           raw.exec(`CREATE VIEW effective_files AS SELECT * FROM files`);
         },
         expectedMissing: 'table:dirty_files',
+      },
+      {
+        label: 'branch_revisions table',
+        mutate: (raw: DbType.Database) => {
+          raw.exec('DROP TABLE branch_revisions');
+        },
+        expectedMissing: 'table:branch_revisions',
+      },
+      {
+        label: 'index_runs.head_sha column',
+        mutate: (raw: DbType.Database) => {
+          raw.exec('ALTER TABLE index_runs DROP COLUMN head_sha');
+        },
+        expectedMissing: 'column:index_runs.head_sha',
       },
       {
         label: 'effective_annotations view',

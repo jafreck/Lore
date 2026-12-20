@@ -107,6 +107,8 @@ export interface IndexRunInfo {
   branch: string;
   layer: string;
   generation: number;
+  /** Observed checkout HEAD for the attempt; null when Git is unavailable. */
+  headSha: string | null;
   startedAt: number;
   completedAt: number | null;
   status: string;
@@ -240,7 +242,7 @@ export interface ValidateIndexOptions extends IndexValidationPolicy {
   scipScope?: ScipScope;
   walkerConfig?: WalkerConfig;
   branch?: string;
-  /** Optional expected Git HEAD SHA for the baseline; mismatch emits SOURCE_REVISION_MISMATCH. */
+  /** Expected baseline HEAD (candidate HEAD before publication); mismatch emits SOURCE_REVISION_MISMATCH. */
   expectedHeadSha?: string;
   profile?: ValidationProfile;
   policy?: IndexValidationPolicy;

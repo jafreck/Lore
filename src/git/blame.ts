@@ -5,7 +5,8 @@
  */
 
 import { execFile as execFileCb, spawn } from 'node:child_process';
-import { dirname, relative } from 'node:path';
+import { existsSync, realpathSync, statSync } from 'node:fs';
+import { dirname, isAbsolute, relative, sep } from 'node:path';
 import { expandRenamePathVariants, type CommitWithFiles } from '../db/queries/commits.js';
 
 export { expandRenamePathVariants };
@@ -85,8 +86,18 @@ function execFileAsync(
   });
 }
 
-export async function resolveGitPath(filePath: string): Promise<GitPath> {
-  const dir = dirname(filePath);
+function existingDirectory(path: string): string {
+  let dir = path;
+  for (;;) {
+    if (existsSync(dir) && statSync(dir).isDirectory()) return realpathSync(dir);
+    const parent = dirname(dir);
+    if (parent === dir) return dir;
+    dir = parent;
+  }
+}
+
+export async function resolveGitPath(filePath: string, checkoutRoot?: string): Promise<GitPath> {
+  const dir = checkoutRoot ? realpathSync(checkoutRoot) : existingDirectory(dirname(filePath));
   const cached = gitRootCache.get(dir);
   let repoRoot = '';
   if (cached) {
@@ -104,7 +115,7 @@ export async function resolveGitPath(filePath: string): Promise<GitPath> {
   }
 
   const relPath = relative(repoRoot, filePath);
-  if (relPath.startsWith('..')) {
+  if (isAbsolute(relPath) || relPath === '..' || relPath.startsWith(`..${sep}`)) {
     throw new Error(`Path is outside git repository root: ${filePath}`);
   }
   return { repoRoot, relPath };

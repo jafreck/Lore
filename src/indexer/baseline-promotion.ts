@@ -16,9 +16,9 @@ import {
   clearPendingBaselineGeneration,
   deleteLoreMeta,
   getGeneration,
+  setBranchBaselineRevision,
   setLoreMeta,
   LORE_META_GENERATION,
-  LORE_META_BASELINE_HEAD_SHA,
 } from '../db/meta.js';
 
 export interface BaselinePromotionOptions {
@@ -27,7 +27,7 @@ export interface BaselinePromotionOptions {
   /** Unix timestamp when the baseline rebuild started. */
   rebuildStartedAt: number;
   /** HEAD SHA of the new baseline. */
-  headSha?: string;
+  headSha?: string | null;
   /** Metadata produced while the generation was hidden. */
   stagedMetadata?: ReadonlyMap<string, string | null>;
 }
@@ -64,8 +64,8 @@ export function applyBaselinePromotion(
     setLoreMeta(db, LORE_META_GENERATION, String(newGeneration));
   }
   db.prepare('DELETE FROM dirty_files WHERE branch = ?').run(branch);
-  clearPendingBaselineGeneration(db, newGeneration);
-  if (headSha) setLoreMeta(db, LORE_META_BASELINE_HEAD_SHA, headSha);
+  setBranchBaselineRevision(db, branch, headSha ?? null);
+  clearPendingBaselineGeneration(db, branch, newGeneration);
 
   for (const [key, value] of stagedMetadata ?? []) {
     if (value === null) deleteLoreMeta(db, key);
@@ -152,7 +152,7 @@ export function cleanupFailedBaselineGeneration(
     db.prepare(
       'DELETE FROM project_units WHERE branch = ? AND generation = ?',
     ).run(branch, generation);
-    clearPendingBaselineGeneration(db, generation);
+    clearPendingBaselineGeneration(db, branch, generation);
   }).immediate();
 }
 
