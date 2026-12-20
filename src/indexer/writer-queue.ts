@@ -45,7 +45,7 @@ const OWNER_FILE = 'owner.json';
  * Process-wide advisory queues keyed by canonical SQLite path.
  *
  * SQLite serializes individual writes, but an index run spans many statements
- * and asynchronous stages. Keeping the queue outside `IndexBuilder` prevents
+ * and asynchronous stages. Keeping the queue outside the index service prevents
  * separate builders (watcher, poller, deferred SCIP flush, and API callers)
  * from interleaving logical runs against the same database.
  */

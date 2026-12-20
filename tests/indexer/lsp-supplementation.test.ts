@@ -101,6 +101,7 @@ describe('planLspSupplementation', () => {
     expect(plan.skippedByCap).toBe(1);
     expect(plan.complete).toBe(false);
   });
+
 });
 
 describe('stableMatchSymbols', () => {

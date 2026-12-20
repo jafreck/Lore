@@ -1,13 +1,25 @@
 import { existsSync, readFileSync, readdirSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { describe, expect, it } from 'vitest';
+import { describe, expect, expectTypeOf, it } from 'vitest';
 import {
   parseCliArgs,
   type CliSubcommand,
 } from '../src/cli/args.js';
 import { buildToolModules } from '../src/server/tool-registry.js';
 import { CURRENT_LORE_SCHEMA_VERSION } from '../src/db/schema-info.js';
+import type {
+  CatalogService, GitIngestionService, GitService, HealthService, IndexPublication, IndexService, Lore,
+  ReadIndex, RuntimeService, WorkspaceService,
+} from '../src/index.js';
+import type {
+  DerivedIndexService, FactStore, IndexPlan, IndexStage, LspProvider, RunCoordinator,
+  ScipProvider, StageContext,
+} from '../src/indexing.js';
+import type { Lore as PackageLore } from '@jafreck/lore';
+import type { ReadIndex as PackageReadIndex } from '@jafreck/lore/queries';
+import type { IndexStage as PackageIndexStage } from '@jafreck/lore/indexing';
 
 const rootDir = fileURLToPath(new URL('../', import.meta.url));
 const readmePath = resolve(rootDir, 'README.md');
@@ -20,7 +32,8 @@ const claude = readFileSync(claudePath, 'utf8');
 const architecture = readFileSync(architecturePath, 'utf8');
 const executionTrust = readFileSync(executionTrustPath, 'utf8');
 const fixturesDoc = readFileSync(fixturesDocPath, 'utf8');
-
+const source = (path: string): string => readFileSync(resolve(rootDir, path), 'utf8');
+const packageJson = JSON.parse(source('package.json')) as { exports: Record<string, unknown> };
 const CLI_COMMANDS: ReadonlyArray<{
   command: CliSubcommand;
   requiredArgs: string[];
@@ -185,16 +198,18 @@ describe('documentation contracts', () => {
   });
 
   it('documents branch revision ownership and global compatibility', () => {
-    for (const content of [readme, architecture]) {
+    for (const content of [readme, architecture, executionTrust]) {
       expect(content).toContain('branch_revisions');
       expect(content).toContain('index_runs.head_sha');
-      expect(content).toMatch(/generation[\s\S]{0,50}global/iu);
-      expect(content).toMatch(/embedding model[\s\S]{0,50}database-global/iu);
+      expect(content).toMatch(/no (?:in-place|legacy) migration/iu);
     }
-    expect(readme).toContain('getFreshness(db, branch?)');
+    expect(readme).toContain('lore index --root <dir> --db <fresh-path>');
+    expect(readme).toContain('baseline_head_sha');
+    expect(readme).toContain('overlay_head_sha');
+    expect(readme).toContain('pending_generation');
     expect(readme).toContain('`new_branch`');
     expect(architecture).toContain('last_known_head_sha');
-    expect(executionTrust).toContain('failed candidates');
+    expect(architecture).toContain('database-global');
   });
 
   it('keeps key MCP input and limitation docs aligned with tool definitions', () => {
@@ -230,23 +245,131 @@ describe('documentation contracts', () => {
     expect(architecture).toContain('src/queries');
     expect(architecture).toContain('lsp.supplementation.enabled');
     expect(architecture).toContain('IndexRun');
-    expect(architecture).toContain('IndexWriter');
     expect(architecture).toContain('GraphStore');
     expect(architecture).toContain('sole stage state contract');
     expect(architecture).toContain('DerivedIndexService');
+    expect(architecture).toContain('createDerivedIndexService()');
+    expect(architecture).toContain('service.indexes');
     expect(architecture).toContain('WriteResolutionService');
     expect(readme).toMatch(/old\s+vectors inert/u);
     expect(executionTrust).toContain('DerivedIndexService');
     expect(executionTrust).toContain('@jafreck/lore/mcp');
   });
 
-  it('documents read-service ownership and MCP compatibility composition', () => {
+  it('documents read-service ownership and MCP composition', () => {
     expect(readme).toContain('openReadIndex');
     expect(readme).toContain('search.clearCache()');
     expect(readme).toContain('checkoutRoot');
     expect(architecture).toContain('src/db/queries/graph.ts');
-    expect(architecture).toContain('openReadIndex()');
     expect(architecture).toContain('ReadIndex');
     expect(executionTrust).toContain('checkoutRoot');
+  });
+
+  it('documents the service entry points and advanced typed ports', () => {
+    for (const entry of ['.', './queries', './indexing', './mcp', './db/read-only']) {
+      expect(Object.keys(packageJson.exports)).toContain(entry);
+    }
+    expect(Object.keys(packageJson.exports)).not.toContain('./services');
+    for (const content of [readme, architecture]) {
+      for (const entry of [
+        '@jafreck/lore/queries', '@jafreck/lore/indexing', '@jafreck/lore/mcp',
+        '@jafreck/lore/db/read-only',
+      ]) expect(content).toContain(entry);
+      for (const name of [
+        'createLore', 'openReadIndex', 'IndexService', 'WorkspaceService',
+        'RunCoordinator', 'FactStore', 'DerivedIndexService', 'CatalogService',
+        'GraphService', 'SearchService', 'ArchitectureService', 'HealthService',
+        'GitService', 'GitIngestionService', 'RuntimeService',
+      ]) expect(content).toContain(name);
+    }
+    expect(readme).toMatch(/no MCP import/iu);
+    expect(architecture).toMatch(/imports no writers, indexers, LSP, or MCP/iu);
+    expect(executionTrust).toContain('indexing contracts, not');
+    expect(readme).toContain('typed');
+    expect(architecture).toContain('disjoint parallel writes');
+    expect(architecture).toContain('typed-only');
+    expect(readme).toContain('IndexValidationError');
+    expect(readme).toContain('read.health.validate()');
+    expect(readme).not.toContain('IndexBuilder');
+    expect(architecture).not.toContain('adaptReadIndex');
+    expect(readme).toContain('registerTools(server, modules,');
+    expect(readme).toContain('QueryEmbeddingCache');
+  });
+
+  it('publishes runtime and declaration targets for package consumers', () => {
+    const exports = packageJson.exports as Record<string, { types: string; default: string }>;
+    expect(Object.keys(exports).sort()).toEqual(
+      ['.', './queries', './indexing', './mcp', './db/read-only'].sort(),
+    );
+    for (const entry of ['.', './queries', './indexing', './mcp', './db/read-only']) {
+      expect(exports[entry]?.types).toMatch(/^\.\/dist\/.+\.d\.ts$/u);
+      expect(exports[entry]?.default).toMatch(/^\.\/dist\/.+\.js$/u);
+      expect(existsSync(resolve(rootDir, exports[entry]!.types))).toBe(true);
+      expect(existsSync(resolve(rootDir, exports[entry]!.default))).toBe(true);
+    }
+    const env = { ...process.env };
+    // Compiled self-imports must not double-count source-mapped V8 coverage.
+    delete env.NODE_V8_COVERAGE;
+    const output = execFileSync(process.execPath, ['--input-type=module', '-e', `
+      import assert from 'node:assert/strict';
+      const root = await import('@jafreck/lore');
+      const queries = await import('@jafreck/lore/queries');
+      const mcp = await import('@jafreck/lore/mcp');
+      const database = await import('@jafreck/lore/db/read-only');
+      await import('@jafreck/lore/indexing');
+      assert.equal(typeof root.createLore, 'function');
+      assert.equal(typeof root.openReadIndex, 'function');
+      assert.equal(queries.openReadIndex, root.openReadIndex);
+      assert.equal(typeof mcp.createLoreMcpServer, 'function');
+      assert.equal(typeof mcp.LoreHttpServer, 'function');
+      assert.equal(typeof database.openReadOnly, 'function');
+      assert.equal(typeof database.getFreshness, 'function');
+      console.log('ok');
+    `], { cwd: rootDir, env, encoding: 'utf8', timeout: 15_000 });
+    expect(output.trim()).toBe('ok');
+    expectTypeOf<PackageLore>().toHaveProperty('index');
+    expectTypeOf<PackageReadIndex>().toHaveProperty('health');
+    expectTypeOf<PackageIndexStage>().toHaveProperty('execute');
+  }, 15_000);
+
+  it('exposes typed service ownership without a raw read handle', () => {
+    expectTypeOf<ReadIndex>().not.toHaveProperty('db');
+    expectTypeOf<ReadIndex>().not.toHaveProperty('dbPath');
+    expectTypeOf<ReadIndex>().toHaveProperty('catalog').toEqualTypeOf<CatalogService>();
+    expectTypeOf<ReadIndex>().toHaveProperty('health').toEqualTypeOf<HealthService>();
+    expectTypeOf<ReadIndex>().toHaveProperty('git').toEqualTypeOf<GitService>();
+    expectTypeOf<Lore>().toHaveProperty('index').toEqualTypeOf<IndexService>();
+    expectTypeOf<Lore>().toHaveProperty('workspace').toEqualTypeOf<WorkspaceService>();
+    expectTypeOf<Lore>().toHaveProperty('git').toEqualTypeOf<GitIngestionService>();
+    expectTypeOf<Lore>().toHaveProperty('runtime').toEqualTypeOf<RuntimeService>();
+    expectTypeOf<IndexPlan>().toHaveProperty('entries');
+    expectTypeOf<IndexStage>().toHaveProperty('execute');
+    expectTypeOf<StageContext>().toHaveProperty('facts').toEqualTypeOf<FactStore>();
+    expectTypeOf<StageContext>().not.toHaveProperty('db');
+    expectTypeOf<RunCoordinator>().toHaveProperty('run');
+    expectTypeOf<DerivedIndexService>().toHaveProperty('applyOverlay');
+    expectTypeOf<DerivedIndexService>().toHaveProperty('indexes');
+    expectTypeOf<DerivedIndexService>().not.toHaveProperty('index');
+    expectTypeOf<ScipProvider>().toHaveProperty('baseline');
+    expectTypeOf<LspProvider>().toHaveProperty('extract');
+    expectTypeOf<IndexPublication>().toHaveProperty('runId');
+    expectTypeOf<IndexPublication>().toHaveProperty('validation');
+  });
+
+  it('documents unchanged CLI and MCP behavior alongside the active stage order', () => {
+    expect(readme).toMatch(/does not add, rename, or remove CLI commands or flags/iu);
+    expect(readme).toMatch(/tool names, inputs, result field\s+names, and coordinate conventions are unchanged/iu);
+    const stages = ['ScipIndexerStage', 'FileDiscoveryStage', 'LspExtractionStage', 'ImportResolutionStage',
+      'LspEnrichmentStage', 'git-history', 'symbol-resolution', 'ReverseDepsStage', 'MetricsStage',
+      'EmbeddingStage', 'FtsRefreshStage'];
+    for (const content of [readme, architecture]) {
+      let offset = -1;
+      for (const stage of stages) {
+        const next = content.indexOf(stage, offset + 1);
+        expect(next, stage).toBeGreaterThan(offset);
+        offset = next;
+      }
+      expect(content).toMatch(/promotion is not a\s+stage|promotion is not an active pipeline stage/iu);
+    }
   });
 });

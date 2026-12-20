@@ -11,7 +11,7 @@ export interface RefreshChangeOptions {
   selectedFiles?: readonly FileEntry[];
 }
 
-/** Resolve the branch exactly as `IndexBuilder` does. */
+/** Resolve the branch used by indexing and refresh operations. */
 export function resolveIndexBranch(config: WalkerConfig): string {
   if (config.branch) return config.branch;
   try {

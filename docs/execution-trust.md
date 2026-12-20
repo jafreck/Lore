@@ -1,10 +1,13 @@
 # Execution trust
 
-The library's query entry point (`@jafreck/lore/queries`) opens no writers
-and starts no providers. MCP serving is explicitly imported from
-`@jafreck/lore/mcp`; it never starts indexers or language servers. The CLI
-alone owns process signals and may auto-index when `--root` is provided.
-The public `IndexWriter` and `OverlayDelta` are indexing contracts, not
+`@jafreck/lore` exposes the lazy writable `createLore()` composition and the
+synchronous read-only `openReadIndex()` root without importing MCP. The
+`@jafreck/lore/queries` entry point exposes the same read root and query
+functions; it opens no writers and starts no providers. MCP serving is
+explicitly imported from `@jafreck/lore/mcp`; it accepts `ReadIndex` and never
+starts indexers or language servers. The CLI alone owns process signals and may
+auto-index when `--root` is provided. `FactStore`, `RunCoordinator`, and
+provider ports are indexing contracts, not
 execution grants; provider commands still require the host capabilities below.
 `openReadIndex()` opens only an existing schema-compatible database and
 borrows injected embedders and loggers. `checkoutRoot` is an explicit live-Git
@@ -55,7 +58,15 @@ not guarantee structural symbols.
 
 ## Host grants
 
-| Capability | CLI grant | `IndexBuilderOptions.execution` |
+`LoreOptions.execution` is host-only and never read from `.lore.config`.
+An injected `ScipProvider`, `LspProvider`, or `EmbeddingProvider` is a
+host-owned implementation, not permission to execute repository commands. It
+is borrowed: `Lore.close()`, `ReadIndex.close()`, and runtime shutdown never
+dispose a caller-injected provider. The runtime owns only resources it starts.
+Custom `IndexStage` objects receive only typed `StageContext` ports; they
+cannot access raw SQLite or grant execution.
+
+| Capability | CLI grant | `LoreOptions.execution` |
 |---|---|---|
 | Built-in SCIP indexers and LSP servers | `--allow-subprocess-execution` | `allowSubprocessExecution: true` |
 | Custom SCIP command, arguments, or cwd | `--allow-custom-indexer-commands` | `allowCustomIndexerCommands: true` |
@@ -77,7 +88,7 @@ Repository booleans can narrow a host grant. For example,
 authority. Custom registry entries are ignored unless their corresponding
 custom-command grant is present.
 
-`IndexBuilderOptions.scipScope` is a separate host-owned coverage boundary.
+`WorkspaceOptions.scipScope` is a separate host-owned coverage boundary.
 Only programmatic options or explicit `--scip-scope-language`,
 `--scip-scope-unit`, `--scip-scope-include`, and `--scip-scope-exclude` flags
 supply it. Repository fields cannot broaden, narrow, or supply this scope, and
@@ -179,27 +190,38 @@ it does not relocate Lore's generated `.lore-compdb` directory.
 
 ## Programmatic hosts
 
-The fourth `IndexBuilder` constructor argument accepts provider requests and a
-separate host-owned execution object:
+`createLore()` is lazy and performs no I/O. Its `index`, `workspace`, `git`
+ingestion, and `runtime` services share one composition; `openRead()` returns a
+separately caller-owned `ReadIndex`. The read-only root
+`openReadIndex(dbPath, options?)` asserts schema compatibility before returning,
+does not create a database, and does not expose raw SQLite or ingestion.
+`ReadIndex.close()` closes only its owned connection. Optional `checkoutRoot`
+is explicit and containment-checked for live blame: it never relocates
+persisted source paths or history to `cwd`. `GitIngestionService.installHooks()`
+fills root and database from the composition; hook `execution` must be
+explicitly supplied in hook options and is never copied from `LoreOptions`.
+
+Use `createLore()` for indexing. Provider requests and host grants are separate:
 
 ```ts
-import { IndexBuilder } from '@jafreck/lore';
+import { createLore } from '@jafreck/lore';
 
-const builder = new IndexBuilder('lore.db', { rootDir: checkout }, undefined, {
-  scip: { indexDir: '.ci/scip', timeoutMs: 120_000 },
-  lsp: false,
+const lore = createLore({
+  dbPath: 'lore.db', workspace: { rootDir: checkout },
+  indexing: { scip: { indexDir: '.ci/scip', timeoutMs: 120_000 }, lsp: false },
   execution: {},
 });
 
-await builder.build(); // reads precomputed data and starts no provider process
+await lore.index.build(); // reads precomputed data and starts no provider process
+await lore.close();
 ```
 
 A trusted host can grant only what it needs:
 
 ```ts
-const builder = new IndexBuilder('lore.db', { rootDir: checkout }, undefined, {
-  scip: true,
-  lsp: true,
+const lore = createLore({
+  dbPath: 'lore.db', workspace: { rootDir: checkout },
+  indexing: { scip: true, lsp: true },
   execution: {
     allowSubprocessExecution: true,
     allowBuildExecution: false,
@@ -208,12 +230,28 @@ const builder = new IndexBuilder('lore.db', { rootDir: checkout }, undefined, {
   },
 });
 
-await builder.build();
+await lore.index.build();
+await lore.close();
 ```
 
-Constructing `IndexBuilder` does not parse repository configuration or open the
-database. `resolveConfiguration()` validates and returns effective settings;
-`build()`, `refresh()`, and `baselineRebuild()` resolve them on first use.
+Constructing `Lore` does not parse repository configuration or open the
+database. `index.resolveConfiguration()` validates and returns effective
+settings; `build()`, `refresh()`, and `rebuild()` resolve them on first use.
+The advanced `@jafreck/lore/indexing` ports grant no extra execution authority.
+
+## Revision data is not a trust grant
+
+Schema v1 stores branch-scoped `baseline_head_sha`, `overlay_head_sha`, and
+`pending_generation` in `branch_revisions`; `index_runs.head_sha` is nullable
+and records each attempted run, including failed candidates and non-Git runs.
+`last_known_head_sha` is not an authority for branch revisions. Baseline HEAD
+is published with the generation pointer; failed overlays leave prior overlay
+HEAD intact. `expectedHeadSha` checks a candidate run before promotion and the
+promoted branch revision otherwise. A HEAD is an observed checkout revision,
+not proof that working-tree snapshots match a clean Git commit or that a
+checkout is trusted. Both v1 schema markers and revision capabilities are
+required; incompatible non-empty databases must be moved aside or rebuilt at
+a fresh path with `lore index` (no in-place migration).
 
 ## HTTP MCP serving boundary
 

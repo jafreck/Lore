@@ -73,4 +73,23 @@ describe('index fact and run contracts', () => {
       expect(db.prepare("SELECT COUNT(*) AS count FROM symbol_refs WHERE call_kind = 'virtual_dispatch'").get()).toEqual({ count: 1 });
     } finally { db.close(); }
   });
+
+  it('keeps dispatch writes atomic and drops temporary mappings on failure', () => {
+    const db = openDb(':memory:');
+    try {
+      const writer = new IndexWriter(db, 'baseline', 1);
+      const file = writer.file({ path: '/repo/a.ts', branch: 'main', language: 'typescript', source: 'a' });
+      const caller = writer.symbol(file, { name: 'caller', kind: 'function', startLine: 0, endLine: 0 });
+      const iface = writer.symbol(file, { name: 'iface', kind: 'method', startLine: 1, endLine: 1 });
+      const concrete = writer.symbol(file, { name: 'concrete', kind: 'method', startLine: 2, endLine: 2 });
+      writer.call(file, { callerId: caller, targetId: iface, targetName: 'iface', line: 10, method: 'scip_definition' });
+      db.exec(`CREATE TRIGGER fail_dispatch BEFORE INSERT ON symbol_refs
+        WHEN NEW.call_kind = 'virtual_dispatch' BEGIN SELECT RAISE(ABORT, 'dispatch failed'); END`);
+      expect(() => writer.virtualDispatch([{ interfaceMethodId: iface, concreteMethodId: concrete, concreteName: 'concrete',
+        concreteDefUri: null, concreteDefPath: null, concreteDefLine: null, concreteDefChar: null }])).toThrow('dispatch failed');
+      expect(db.inTransaction).toBe(false);
+      expect(db.prepare("SELECT COUNT(*) AS count FROM symbol_refs WHERE call_kind = 'virtual_dispatch'").get()).toEqual({ count: 0 });
+      expect(db.prepare("SELECT name FROM sqlite_temp_master WHERE name = '_vdispatch_map'").get()).toBeUndefined();
+    } finally { db.close(); }
+  });
 });

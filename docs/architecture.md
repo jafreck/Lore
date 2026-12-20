@@ -7,50 +7,89 @@ indexing, and serving internals.
 ## System boundaries
 
 - `src/cli.ts` parses one of eight commands and dispatches to command handlers.
-- `@jafreck/lore` is the MCP-free library entry point; `@jafreck/lore/queries`
-    exposes transport-independent query operations and `@jafreck/lore/mcp`
-    exports MCP serving, HTTP hosting, and registration. The 13 `src/server/tools`
-    modules are adapters containing Zod schemas and forwarding to `src/queries`.
-    The CLI owns process signals and auto-indexing; `LoreRuntime` owns only
-    resources it starts and exposes `start()`/`shutdown()`.
-- `openReadIndex()` composes caller-owned read-only `catalog`, `graph`,
-    `search`, `architecture`, `health`, and `git` services without starting
-    indexing or MCP. Search caches belong to their handle; free query functions use
-    the shared legacy cache. Injected embedders and loggers are borrowed.
-- `IndexBuilder` owns configuration resolution, writer serialization, database
-    lifetime, pipeline construction, validation, and baseline promotion.
-- `IndexPipeline` executes ordered `PipelineStage` entries. An array entry runs
-    concurrently with `Promise.allSettled`; every stage is disposed after success
-    or failure.
+    The CLI is unchanged and alone owns process signals and auto-indexing.
+- `@jafreck/lore` is the MCP-free library entry point. `createLore()` is the
+    lazy writable composition root; `openReadIndex()` is a synchronous,
+    schema-checked read-only root. `@jafreck/lore/queries` exports the same
+    read root and read-service types plus transport-independent query functions;
+    it imports no writers, indexers, LSP, or MCP. `@jafreck/lore/indexing`
+    exports advanced typed ports; `@jafreck/lore/mcp` exports MCP serving,
+    HTTP hosting, and registration. The 13 `src/server/tools` modules are
+    Zod adapters that forward to `ReadIndex`, not to writers or index-time
+    providers. MCP tool names, inputs, result field names, and coordinate
+    conventions are unchanged. `@jafreck/lore/db/read-only` remains the
+    low-level handle API.
+- `Lore` exposes `index`, `workspace`, `git` (ingestion), `runtime`, and
+    `openRead()`. `ReadIndex` exposes `catalog`, `graph`, `search`,
+    `architecture`, `health`, and `git` (history/live blame); it exposes no
+    raw SQLite handle, writer, indexer, or LSP. Returned read handles are
+    caller-owned; `Lore.close()` closes only resources it created. Borrowed
+    embedders, loggers, and observers are never disposed by these handles.
+- `IndexService` owns public operations and configuration; `RunCoordinator`
+    owns one logical writer lease, fencing, transactions, staging views,
+    provenance, validation, publication, rollback, and cleanup. `IndexPlan`
+    is the advanced composition seam, not a second pipeline engine.
+- The active pipeline executes ordered internal stage entries. An array entry
+    runs concurrently with `Promise.allSettled`; every stage is disposed after
+    success or failure. The public `IndexPipeline` is typed-only; the
+    `IndexStage`/`StageContext` ports carry typed
+    `RunControl`, `StageScope`, `CoverageRead`, `OverlayDeltaRead`,
+    `WorkspaceService`, `SourceReader`, `FactStore`, and `RunProvenance`,
+    not a raw database, mutable signal, or global staged metadata. Custom
+    stages use only `execute(context: StageContext)`. Plans preserve core
+    dependencies and declare disjoint parallel writes; parallel groups share
+    immutable control and stage names are unique. The built-in pipeline adapts
+    internal stages where needed; concrete stages and run-state helpers are not
+    public extensions.
 - `IndexRun` separates baseline/overlay state, selected files and project units
     (`IndexScope`), and SCIP/LSP coverage (`ProviderCoverage`). `OverlayDelta`
     owns changed snapshots, affected paths (including deletions), and stale
     symbol IDs; discovery writes it and derived stages consume it. It is the
-    sole stage state contract: `PipelineContext.run` is required, and legacy
-    branch/layer/generation/file/coverage mirrors are removed.
-- `IndexWriter` is the prepared, provider-independent fact writer. SCIP and
-    LSP share file replacement and symbol/call persistence; SCIP type,
-    relationship, import, and bulk virtual-dispatch writes also use it.
-    Provider interpretation and transaction boundaries remain with their stages.
-- `GraphStore` (`src/db/queries/graph.ts`) owns effective edge adjacency and
-    typed callers, importers, subclasses, type references, and file symbol
-    lookup; dependents supplies presentation only. `src/queries/graph-store.ts`
-    remains a compatibility forwarder. `graph-traversal.ts` supplies frontier, DFS, and shortest-path
-    strategies. Shared file scope and bounded ID batching live in
+    sole stage state contract; branch/layer/generation/file/coverage mirrors
+    are removed.
+- `WorkspaceService` owns physical discovery, canonical paths, project units,
+    and compilation-database discovery; `FactStore` owns persisted snapshots,
+    fact writes, replacement/deletion, stale IDs, and target repair. `FileKey`
+    is branch plus canonical `RepoPath`; `SymbolKey` is a provider/local
+    reconciliation key, not a permanent SQLite identity. Providers interpret
+    protocols and own process lifecycles; they return facts/diagnostics and
+    never take raw SQLite handles or IDs. The file deleter belongs to
+    storage, not stages.
+- `DerivedIndexService` composes FTS, vectors, metrics, and reverse
+    dependencies over a single overlay invalidation input; it does not decide
+    publication. SQL transactions stay in `RunCoordinator`.
+- `CatalogService` owns anchors, roots, and paths; `GraphService` composes
+    traversal and `GraphStore` (`src/db/queries/graph.ts`) for effective
+    adjacency, callers, importers, subclasses, type references, and
+    file-symbol lookup. `src/queries/graph-traversal.ts` supplies pure
+    frontier, DFS, and shortest-path strategies.
+    `ArchitectureService` composes graph reads and analysis. `SearchService`
+    owns FTS/vector fusion and its query cache. `HealthService` owns schema,
+    freshness, validation, and run reports. `GitService` owns persisted history
+    and live blame; `GitIngestionService` separately owns writes and hooks.
+    Shared file scope and bounded ID batching live in
     `src/db/queries/helpers.ts`; symbol and file anchors live in `src/paths.ts`.
-- `LoreRuntime` owns long-lived embedding and watch/poll resources. Index-time
-    LSP coordinators remain stage-owned.
+    `openReadIndex()` composes caller-owned services; search caches belong to
+    each handle.
+- `RuntimeService` and `LoreRuntime` own only long-lived embedding and
+    watch/poll resources they start; injected providers and change sources are
+    borrowed. `LiveRefresher` receives `IndexService` and resource factories
+    instead of creating a builder per event. Index-time LSP process pools are
+    provider-owned, not started by MCP.
 - `createLoreMcpServer()` opens no writers. It requires a schema-compatible
-    `ReadIndex`, reports `LORE_VERSION` and agent
-    usage `instructions`, and registers a fixed list of 13 tool modules.
+    `ReadIndex`, reports `LORE_VERSION` and agent usage `instructions`, and
+    registers a fixed list of 13 tool modules. Raw SQLite overloads and
+    legacy tool adapters are not public; custom registration takes
+    `registerTools(server, modules, { read, logger })`.
 - `src/paths.ts` bridges canonical absolute `files.path`
     entries, repo-relative `commit_files.file_path` entries, and caller-supplied
     repo-relative paths using recorded `index_runs.root_dir`.
-    `src/server/path-resolution.ts` forwards to it for compatibility.
+    `src/server/path-resolution.ts` forwards to it.
 - `LoreHttpServer` hosts `createLoreMcpServer()` over multi-session Streamable
-    HTTP (`127.0.0.1`) backed by a single shared read-only SQLite connection and
-    optional embedder, enforcing `Host` validation, payload limits, session caps,
-    idle eviction, and bounded shutdown. `lore mcp --http` exposes this mode on
+    HTTP (`127.0.0.1`) backed by a single shared read-only `ReadIndex` and
+    optional borrowed embedder, enforcing `Host` validation, payload limits,
+    session caps, idle eviction, and bounded shutdown. The object constructor
+    accepts `dbPath` and `readOptions`. `lore mcp --http` exposes this mode on
     the CLI.
 - `src/validation/fingerprint.ts` computes deterministic input fingerprints
     (`computeIndexFingerprints`) and checks persisted embeddings
@@ -58,14 +97,49 @@ indexing, and serving internals.
 - `src/scip/registry.ts` resolves SCIP indexers across `PATH`, `~/.lore/bin`,
     and hoisted ancestor `node_modules/.bin` directories
     (`collectHoistedBinDirs` / `resolveScipExecutablePath`).
-- `IndexBuilder.build()`, `update()`, `baselineRebuild()`, and `refresh()`
-    accept per-call `{ signal?: AbortSignal }` combined with constructor
-    `signal` and `pipelineTimeoutMs`. `validateIndex()` supports
+- `IndexService.build()`, `update()`, `rebuild()`, and `refresh()` accept
+    per-call `{ signal?: AbortSignal }` combined with composition `signal`
+    and `pipelineTimeoutMs`. `validateIndex()` supports
     `expectedHeadSha` (`SOURCE_REVISION_MISMATCH`) and
     `requireExecutedCompilerDiagnostics` for strict C/C++ certification.
 
 The source index stores recognized file snapshots alongside SCIP- and
 LSP-derived structural facts.
+
+## Service lifecycle and read behavior
+
+`createLore(options)` performs no I/O; `IndexService.resolveConfiguration()`
+resolves and caches repository requests and host grants lazily for that
+composition. `Lore.index` owns build, update, rebuild and refresh; `refresh()`
+hashes the configured scope, builds when no baseline exists, otherwise applies
+only changes/deletions, and returns `publication: null` when nothing ran.
+`IndexService.update()` accepts repo-relative or absolute paths and rejects
+escapes. `WorkspaceService.repoPath()` brands canonical
+repository-relative POSIX paths and rejects symlink escapes. `FileKey` pairs
+that path with a branch; `SymbolKey` uses provider IDs or local
+path/selection/kind/parent evidence, not a permanent database primary key.
+Publication and exact run IDs are returned by `IndexService`; policy reports
+are on `IndexPublication.validation` or `IndexValidationError.report`.
+Read-only doctor checks use `HealthService.validate()` or `validateIndex()`.
+
+`openReadIndex(dbPath, options?)` opens a read-only SQLite connection, asserts
+schema compatibility synchronously, and never creates a database or starts
+indexing. `Lore.openRead(options?)` opens a caller-owned handle separately from
+the composition. `ReadIndex.close()` closes only its handle; embedders,
+loggers, and search observers are borrowed. `SearchService.clearCache()` clears
+that handle's cache; `QueryEmbeddingCache` can be explicitly shared.
+
+Read selectors consistently apply branch, language, unit and path-prefix scope.
+Numeric symbol IDs are global, but an explicitly supplied scope must match:
+catalog resolution reports absence or ambiguity, while graph behavior
+preserves empty edges for an out-of-scope explicit ID. Query result shapes and
+snake_case fields remain stable; new catalog selector fields use camelCase.
+`GitService.history()` reads persisted data; `GitService.blame()` can read the
+live checkout when explicitly configured via `checkoutRoot`. That root is
+containment-checked and never relocates persisted paths or history to `cwd`.
+`GitIngestionService.installHooks()` fills root and database from the
+composition; hook execution grants must be explicit in hook options and are
+not copied from `LoreOptions`.
 
 ## SQLite schema v1
 
@@ -88,8 +162,11 @@ indexes, triggers, and `effective_*` views—and then run capability inspection.
 
 `lore doctor` and its `lore validate` alias open the database read-only. They
 return a structured `SCHEMA_MISSING`, `SCHEMA_OUTDATED`, or `SCHEMA_NEWER`
-issue rather than changing it; incompatible databases must be rebuilt with
-`lore index`. The MCP server also uses the read-only compatibility gate.
+issue rather than changing it; incompatible non-empty databases must be moved
+aside (including SQLite sidecars) or replaced with a fresh path and rebuilt
+with `lore index --root <dir> --db <fresh-path>`. There are no in-place
+migrations, even if both version markers are `1` but revision capabilities
+are missing. The MCP server also uses the read-only compatibility gate.
 
 ### Table groups
 
@@ -100,7 +177,7 @@ issue rather than changing it; incompatible databases must be rebuilt with
 | Imports | `file_imports`, `external_deps` | Raw imports/includes, internal file targets, and external package classification |
 | Visibility | `baseline_generations`, `branch_revisions`, `dirty_files` | Branch promotion pointers, branch revision/pending state, and path-level overlay selectors |
 | Derived | `symbols_fts`, `reverse_deps`, `symbol_metrics` | FTS5 symbol retrieval (with doc comments and split identifier tokens), file-level reverse dependencies, and per-symbol complexity metrics |
-| Provenance | `index_runs`, `indexer_runs`, `lore_meta` | Run status and observed HEAD, provider attempts, configuration, generation, model, and compdb details |
+| Provenance | `index_runs`, `indexer_runs`, `lore_meta` | Run status and observed HEAD (including failed attempts), provider attempts, configuration, generation, model, and compdb details |
 | Git | `commits`, `commit_files`, `commit_refs` | Commit metadata, touched-file statistics, and branch/tag refs |
 | Optional vectors | `symbol_embeddings`, `commit_embeddings` | `sqlite-vec` tables created after an embedding provider reports dimensions |
 
@@ -108,15 +185,35 @@ issue rather than changing it; incompatible databases must be rebuilt with
 populate it. `MetricsStage` populates `symbol_metrics` from persisted source
 snapshots, spans, and signatures.
 
-`branch_revisions` owns the branch's `baseline_head_sha`, `overlay_head_sha`,
-and `pending_generation`. `index_runs.head_sha` records the observed checkout
-HEAD for each attempt, including failed candidates and non-Git runs (`null`).
-Baseline promotion updates that branch's HEAD and generation pointer atomically;
-successful overlays publish their own observed HEAD, and failed overlays retain
-the prior value. The global `last_known_head_sha` is diagnostic only and never
-supplies branch revision fields. HEAD does not certify that working-tree
-snapshots are clean Git contents. Generation reservation remains globally
-monotonic; embedding model and dimensions remain database-global.
+### Branch revisions and rebuilds
+
+`branch_revisions` has `branch` as its primary key and owns
+`baseline_head_sha`, `overlay_head_sha`, and `pending_generation`.
+`baseline_generations` remains the sole owner of the branch's promoted
+generation. `index_runs.head_sha` is nullable and records the checkout HEAD
+observed by each attempted run, including failed candidates and non-Git/null
+cases. The generation sequence stays database-global. Embedding model and
+dimensions remain database-global; switching models still requires a fresh
+database.
+
+Reservation and clearing record the branch pending generation in the same
+transaction. Promotion updates baseline HEAD and the promotion generation
+pointer in the same transaction. A successful overlay commit writes overlay
+HEAD only for its branch; failed overlays leave the prior overlay HEAD intact.
+`last_known_head_sha` is not an authority for either branch field. Validation
+before publication reads candidate HEAD from the candidate run; otherwise
+`HealthService` reads the branch's promoted revision. `expectedHeadSha` never
+reads another branch's global metadata and reports `SOURCE_REVISION_MISMATCH`
+for a mismatch. HEAD is an observed checkout revision, not proof that
+working-tree snapshots match a clean Git commit.
+
+`HealthService.freshness({ branch })` and MCP tool freshness use that branch's
+selectors and revision state; a dirty selector for another branch cannot leak
+into the result. `getFreshness(db, branch?)` is database-global by default;
+an optional branch argument narrows it. For `lore_diff`, MCP `freshness`
+describes `new_branch`. The service can report
+`source: 'empty'`; MCP preserves `baseline` for that state and the existing
+snake_case fields without service-only additions.
 
 ## Effective and staging views
 
@@ -150,7 +247,7 @@ views and the promoted generation.
 
 ## Writer coordination and run atomicity
 
-Every `IndexBuilder` writer operation enters `withDbWriter()`:
+Every `IndexService` writer operation enters `RunCoordinator`/`withDbWriter()`:
 
 1. a process-wide queue serializes operations by canonical database path;
 2. a filesystem lease directory records a random owner token and PID, receives
@@ -173,11 +270,11 @@ generation lifecycle:
      begin an `index_runs` row with its observed HEAD;
 2. write bounded batches into the hidden generation through staging views;
 3. compute provider degradation and validate the candidate when a policy is
-     configured;
+     configured, using the candidate run's HEAD for revision checks;
 4. drop the TEMP views and, in one short immediate transaction, assert the
      writer fence, advance the branch promotion pointer, clear branch dirty
-     selectors, publish staged metadata and branch HEAD, clear the branch
-     reservation, and finalize the run;
+     selectors and pending reservation, publish staged metadata and baseline
+     HEAD for that branch, and finalize the run;
 5. reclaim inactive baseline and overlay file rows in batches of 200.
 
 If pipeline or validation fails, candidate source rows and their derived symbol
@@ -185,6 +282,11 @@ rows are removed while the prior promoted baseline remains visible. Provider
 provenance and the failed run remain available for diagnosis. Cleanup after a
 successful visibility switch is retryable and cannot turn the published run
 into a failure.
+
+Successful `IndexService` runs return `IndexPublication` (`baseline` or
+`overlay`, `runId`, branch, generation, `succeeded`/`degraded` status,
+`fallbackDegraded`, and optional validation). Failed runs throw. A refresh with
+no changes returns `publication: null` instead of inventing a publication.
 
 The atomic visibility claim applies to generation-scoped source state. Git
 history tables and provider-run rows are global rather than generation-scoped;
@@ -210,27 +312,31 @@ ScipIndexerStage
     → baseline promotion (baseline runs only)
 ```
 
-Promotion and post-promotion garbage collection are managed by `IndexBuilder`
+Promotion and post-promotion garbage collection are managed by `RunCoordinator`
 after the pipeline via `src/indexer/baseline-promotion.ts` and are not entries
-in the active builder pipeline.
+in the active builder pipeline. Promotion is not an active pipeline stage.
+Baseline validation is also outside the list.
 
 | Stage | Current responsibility |
 |---|---|
-| `ScipIndexerStage` | Baseline only. Discover/persist `project_units`, read per-unit or repo precomputed indexes or run authorized indexers per unit with bounded concurrency (`scip.concurrency`); normalize coordinates; infer `symbols.is_exported` via `export-detection.ts`; write files (with `unit_id`), symbols, imports, calls, type refs, relationships, enrichment metadata, and virtual-dispatch calls. |
-| `FileDiscoveryStage` | Canonicalize symlinked roots, walk the configured source scope, ensure/persist `project_units`, store snapshots and SHA-256 hashes (with `unit_id`) for files not already inserted by SCIP, populate the byte-budget source cache, handle overlay replacements/deletions, and reconcile hidden targets. |
-| `LspExtractionStage` | For baseline supplementation (tier-ordered round-robin across `(unit, language)` buckets) or changed overlay files, run unit-rooted language servers in a bounded pool (`lsp.maxConcurrentServers`) using `documentSymbol`, outgoing call hierarchy, hover, and definition requests to write symbols (with `is_exported` inference), call refs, and metadata. It does not create general type refs, imports, or annotations. |
+| `ScipIndexerStage` | Baseline only. Discover/persist `project_units`, read per-unit or repo precomputed indexes or run authorized indexers per unit with bounded concurrency (`scip.concurrency`); normalize coordinates; infer `symbols.is_exported` via `export-detection.ts`; write files (with `unit_id`), symbols, imports, calls, type refs, relationships, enrichment metadata, and virtual-dispatch calls through the SCIP provider/fact ports. |
+| `FileDiscoveryStage` | Canonicalize symlinked roots, walk the configured source scope through `WorkspaceService`, ensure/persist `project_units`, store snapshots and SHA-256 hashes (with `unit_id`) for files not already inserted by SCIP through `FactStore`, populate the byte-budget source cache, handle overlay replacements/deletions, and reconcile hidden targets. |
+| `LspExtractionStage` | For baseline supplementation (tier-ordered round-robin across `(unit, language)` buckets) or changed overlay files, run unit-rooted language servers through the LSP provider in a bounded pool (`lsp.maxConcurrentServers`) using `documentSymbol`, outgoing call hierarchy, hover, and definition requests to write symbols (with `is_exported` inference), call refs, and metadata. It does not create general type refs, imports, or annotations. |
 | `ImportResolutionStage` | Extract literal C/C++ includes missing from SCIP, resolve effective imports relative to each file's owning `project_unit` against the indexed file set, and use per-unit validated compdb include paths before bounded path heuristics. |
 | `LspEnrichmentStage` | Enrich remaining eligible non-SCIP symbols and edges with hover/definition metadata using pooled unit-rooted language servers. Overlay extraction already enriches ordinary changed files. |
 | Git history | When requested, upsert commits, per-file change statistics, refs, and the ingestion watermark concurrently with LSP enrichment. |
 | Symbol resolution | Reconcile effective targets, then resolve still-unresolved call, type, and relationship edges. |
-| `ReverseDepsStage` | Build candidate reverse dependencies for baselines or refresh outgoing and inbound rows for affected overlay paths. |
-| `MetricsStage` | Compute deterministic `line_count`, `param_count`, `cyclomatic`, and `max_nesting` for callable symbols from persisted source snapshots, spans, and signatures. |
-| `EmbeddingStage` | When a provider exists, embed eligible effective symbols (kind, name, signature, type, and doc comment) and optional commit messages; overlay work deletes hidden IDs and hashes inputs to skip unchanged text. |
-| `FtsRefreshStage` | Insert candidate FTS rows (including `doc_comment` and camelCase/snake_case split identifier tokens) for a baseline or replace only stale/changed overlay symbol rows. |
+| `ReverseDepsStage` | Build candidate reverse dependencies for baselines or refresh outgoing and inbound rows for affected overlay paths through `DerivedIndexService`. |
+| `MetricsStage` | Compute deterministic `line_count`, `param_count`, `cyclomatic`, and `max_nesting` for callable symbols from persisted source snapshots, spans, and signatures through `DerivedIndexService`. |
+| `EmbeddingStage` | When a provider exists, embed eligible effective symbols (kind, name, signature, type, and doc comment) and optional commit messages; overlay work deletes hidden IDs and hashes inputs to skip unchanged text through `DerivedIndexService`. |
+| `FtsRefreshStage` | Insert candidate FTS rows (including `doc_comment` and camelCase/snake_case split identifier tokens) for a baseline or replace only stale/changed overlay symbol rows through `DerivedIndexService`. |
 
 `DerivedIndexService` (`src/indexer/derived-indexes.ts`) composes reverse
 dependencies, metrics, embeddings, and FTS behind the same branch/generation
-and overlay invalidation inputs. Stages are thin adapters to that service.
+and overlay invalidation inputs. The concrete class is `DerivedIndexService`;
+`createDerivedIndexService()` constructs it. Stages are thin adapters that
+select individual indexes through `service.indexes` rather than a separate
+name-lookup method.
 Candidate writes use distinct baseline IDs without clearing active rows; cleanup
 is explicit and retryable. On overlays without an embedding provider, old
 vectors remain inert and effective-symbol joins hide them. `WriteResolutionService`
@@ -402,7 +508,7 @@ reference loss.
 ### LSP extraction and enrichment
 
 LSP is enabled as a request by default, but a server starts only with a host
-grant and an available executable. One stage-owned coordinator multiplexes
+grant and an available executable. One provider-owned coordinator multiplexes
 servers by language and disposes them at the end of the stage.
 
 For a baseline, `planBaselineLspSupplementation()` selects:
@@ -537,9 +643,9 @@ semantic history falls back to recent commits without them.
 `buildToolModules()` registers a fixed list of 13 statically imported tool
 modules with direct Zod input schemas; it does not scan a directory. Every
 handler returns one MCP text item containing
-JSON, wrapped with structured logging and legacy freshness injection on object
+JSON, wrapped with structured logging and freshness injection on object
 results. An explicit `branch` scopes freshness (the resolved `new_branch` for
-`lore_diff`); without one it remains a database-global aggregate. The legacy
+`lore_diff`); without one it remains a database-global aggregate. The
 `baseline` source value also represents empty state. Built-in tool registration
 receives `ReadIndex`. See [README.md](../README.md#mcp-tools) for user-facing descriptions
 and usage limits.

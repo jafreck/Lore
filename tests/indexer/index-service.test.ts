@@ -62,9 +62,9 @@ async function failedReport(run: Promise<unknown>): Promise<IndexHealthReport> {
 }
 
 describe('IndexService', () => {
-  it('exposes the canonical Lore composition alongside the compatibility builder facade', () => {
+  it('exposes the canonical Lore composition rather than the old builder facade', () => {
     expect(publicApi.createLore).toBeTypeOf('function');
-    expect(publicApi.IndexBuilder).toBeTypeOf('function');
+    expect(publicApi).not.toHaveProperty('IndexBuilder');
     const index = service();
     expect(index).not.toHaveProperty('lastRunId');
     expect(index).not.toHaveProperty('lastValidationReport');

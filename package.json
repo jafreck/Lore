@@ -25,10 +25,6 @@
     "./indexing": {
       "types": "./dist/indexing.d.ts",
       "default": "./dist/indexing.js"
-    },
-    "./server/tools/*": {
-      "types": "./dist/server/tools/*.d.ts",
-      "default": "./dist/server/tools/*.js"
     }
   },
   "bin": {
