@@ -66,6 +66,12 @@ describe('LiveRefresher', () => {
     })).toThrow('LiveRefresher requires an index service or factory');
   });
 
+  it('rejects preconstructed change sources without an event hook', () => {
+    const source: ChangeSource = { start: vi.fn(), stop: vi.fn() };
+    expect(() => new LiveRefresher(makeOptions({ changeSource: source })))
+      .toThrow('must provide subscribe() or an onChanges property');
+  });
+
   it('runs overlay update and schedules deferred SCIP baseline rebuild after quiet period', async () => {
     const onUpdate = vi.fn().mockResolvedValue({ ...baseline, kind: 'overlay', generation: 0 });
     const onBaselineRebuild = vi.fn().mockResolvedValue(baseline);

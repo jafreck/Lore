@@ -146,7 +146,7 @@ export class LoreRuntime implements RuntimeService {
 
   private async startResources(): Promise<void> {
     // ── Embedder ─────────────────────────────────────────────────────────────
-    const borrowed = this.config.embedder;
+    const borrowed = this.config.embeddings === false ? undefined : this.config.embedder;
     if (borrowed) {
       this._embedder = borrowed;
     } else {

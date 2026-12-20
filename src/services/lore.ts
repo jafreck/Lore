@@ -59,7 +59,7 @@ export function createLore(options: LoreOptions): Lore {
     responseFileLimits: indexing?.responseFileLimits,
     refreshMode: runtime?.refreshMode ?? 'none',
     indexService: index,
-    ...(providers?.embedding && { embedder: providers.embedding }),
+    ...(providers?.embedding && indexing?.embeddings !== false && { embedder: providers.embedding }),
     ...(!providers?.embedding && indexing?.embeddings !== false && { createEmbedder: sharedEmbedder, ownsCreatedEmbedder: false }),
     ...(runtime?.debounceMs !== undefined && { debounceMs: runtime.debounceMs }),
     ...(runtime?.intervalMs !== undefined && { intervalMs: runtime.intervalMs }),
