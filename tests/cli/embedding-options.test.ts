@@ -5,7 +5,10 @@ import type { LoreLogger } from '../../src/logger.js';
 
 const mocks = vi.hoisted(() => ({
   constructorArgs: [] as unknown[][],
-  build: vi.fn().mockResolvedValue(undefined),
+  build: vi.fn().mockResolvedValue({
+    runId: 'test-run', branch: 'main', status: 'succeeded', fallbackDegraded: false,
+    kind: 'baseline', generation: 1,
+  }),
   refresh: vi.fn().mockResolvedValue({ changedPaths: [], publication: null }),
 }));
 
