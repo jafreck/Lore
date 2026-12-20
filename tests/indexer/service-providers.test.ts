@@ -88,3 +88,15 @@ it('rejects duplicate core overrides in a partial custom plan', async () => {
     await lore.close();
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+it('rejects partial plans that mix core replacements with additional stages', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'lore-service-mixed-plan-'));
+  try {
+    const stage = (name: string): IndexStage => ({ name, execute: async () => {} });
+    const lore = createLore({ dbPath: join(root, 'index.db'), workspace: { rootDir: root, branch: 'main' },
+      indexing: { scip: false, lsp: false, validation: false,
+        plan: { entries: [[stage('file-discovery'), stage('custom-before-files')]] } } });
+    await expect(lore.index.build()).rejects.toThrow('cannot group core replacements with additional stages');
+    await lore.close();
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

@@ -89,6 +89,9 @@ export class LiveRefresher {
 
     if (options.changeSource) {
       this.source = options.changeSource;
+      if (typeof this.source.subscribe !== 'function' && !('onChanges' in this.source)) {
+        throw new Error('A preconstructed change source must provide subscribe() or an onChanges property');
+      }
     } else if (options.createSource) {
       this.source = options.createSource(this.handleSourceChanges);
     } else if (!options.walkerConfig) {

@@ -9,10 +9,8 @@
 
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import type { ZodType } from 'zod';
-import { getFreshness } from '../db/read-only.js';
 import type { LoreLogger } from '../logger.js';
 import type { Freshness, ReadIndex } from '../services/contracts.js';
-import { getReadIndexResources } from '../services/read-index.js';
 import * as architecture from './tools/architecture.js';
 import * as blame from './tools/blame.js';
 import * as cohesion from './tools/cohesion.js';
@@ -102,9 +100,7 @@ function serviceFreshness(freshness: Freshness): Record<string, unknown> {
   };
 }
 
-function toolFreshness(read: ReadIndex, branch?: string): ReturnType<typeof getFreshness> | Record<string, unknown> | undefined {
-  const db = getReadIndexResources(read)?.db;
-  if (db) return getFreshness(db, branch);
+function toolFreshness(read: ReadIndex, branch?: string): Record<string, unknown> {
   return serviceFreshness(read.health.freshness(branch === undefined ? undefined : { branch }));
 }
 

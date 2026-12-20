@@ -298,6 +298,9 @@ describe('documentation contracts', () => {
 
   it('publishes runtime and declaration targets for package consumers', () => {
     const exports = packageJson.exports as Record<string, { types: string; default: string }>;
+    expect(Object.keys(exports).sort()).toEqual(
+      ['.', './queries', './indexing', './mcp', './db/read-only'].sort(),
+    );
     for (const entry of ['.', './queries', './indexing', './mcp', './db/read-only']) {
       expect(exports[entry]?.types).toMatch(/^\.\/dist\/.+\.d\.ts$/u);
       expect(exports[entry]?.default).toMatch(/^\.\/dist\/.+\.js$/u);

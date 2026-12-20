@@ -3,7 +3,6 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import { openDb } from '../../src/db/schema.js';
-import { getFreshness } from '../../src/db/read-only.js';
 import { openPromotedTestDb } from '../helpers/promotedDb.js';
 import { LoreLogger, LogLevel } from '../../src/logger.js';
 import type { Freshness, ReadIndex } from '../../src/services/contracts.js';
@@ -69,7 +68,7 @@ describe('MCP read-service wiring', () => {
     } finally { db.close(); }
   });
 
-  it('routes all 13 built-ins through ReadIndex and preserves legacy JSON freshness', async () => {
+  it('routes all 13 built-ins through ReadIndex and derives legacy JSON freshness from health', async () => {
     const db = openPromotedTestDb(':memory:');
     const read = readIndexForTest(db);
     const architecture = vi.spyOn(read.architecture, 'analyze').mockReturnValue({ mode: 'overview' } as never);
@@ -114,16 +113,15 @@ describe('MCP read-service wiring', () => {
       for (const spy of [architecture, cohesion, structure, metrics, snippet, diff, edges, trace, dependents, lookup, search, history, blame]) {
         expect(spy).toHaveBeenCalledOnce();
       }
-      expect(health).not.toHaveBeenCalled();
+      expect(health).toHaveBeenCalledTimes(13);
       expect(JSON.parse(diffResponse.content[0]!.text).freshness).toEqual({
-        source: 'baseline', baseline_age_s: 0, dirty_file_count: 0, overlay_symbol_less_files: 0,
-        overlay_symbol_less_paths: [],
+        source: 'mixed', baseline_age_s: 0, dirty_file_count: 3, overlay_symbol_less_files: 1,
+        overlay_symbol_less_paths: ['src/a.ts'],
       });
-      expect(JSON.parse(diffResponse.content[0]!.text).freshness).toEqual(getFreshness(db, 'feature'));
     } finally { read.close(); db.close(); }
   });
 
-  it('uses exact legacy freshness for composed handles, including dirty deletions and effective baseline age', async () => {
+  it('uses ReadIndex health freshness for composed handles, including dirty deletions and effective baseline age', async () => {
     const db = openPromotedTestDb(':memory:');
     try {
       db.prepare("INSERT INTO files (id, path, branch, language, indexed_at) VALUES (1, '/repo/hidden.ts', 'main', 'typescript', ?)").run(Math.floor(Date.now() / 1000) - 120);
@@ -131,10 +129,17 @@ describe('MCP read-service wiring', () => {
       const read = readIndexForTest(db);
       const calls = capturedTools({ ...read });
       const parse = async (args: unknown) => JSON.parse((await calls.get('lore_lookup')!(args)).content[0]!.text);
-      expect(read.health.freshness({ branch: 'main' }).baselineAgeSeconds).toBeGreaterThanOrEqual(120);
-      expect((await parse({ kind: 'file', query: '', branch: 'main' })).freshness).toEqual(getFreshness(db, 'main'));
-      expect((await parse({ kind: 'file', query: '', branch: 'main' })).freshness).toMatchObject({ source: 'mixed', baseline_age_s: 0, dirty_file_count: 1 });
-      expect((await parse({ kind: 'file', query: '' })).freshness).toEqual(getFreshness(db));
+      const mainFreshness = read.health.freshness({ branch: 'main' });
+      expect(mainFreshness.baselineAgeSeconds).toBeGreaterThanOrEqual(120);
+      expect((await parse({ kind: 'file', query: '', branch: 'main' })).freshness).toEqual({
+        source: 'mixed', baseline_age_s: mainFreshness.baselineAgeSeconds,
+        dirty_file_count: mainFreshness.dirtyFiles,
+        overlay_symbol_less_files: mainFreshness.overlaySymbolLessFiles,
+        overlay_symbol_less_paths: mainFreshness.overlaySymbolLessPaths,
+      });
+      expect((await parse({ kind: 'file', query: '', branch: 'main' })).freshness)
+        .toMatchObject({ source: 'mixed', baseline_age_s: mainFreshness.baselineAgeSeconds, dirty_file_count: 1 });
+      expect((await parse({ kind: 'file', query: '' })).freshness).toMatchObject({ source: 'mixed', dirty_file_count: 2 });
     } finally { db.close(); }
   });
 

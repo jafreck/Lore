@@ -2,7 +2,7 @@ import { describe, it, expect, vi } from 'vitest';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
-import { FileWatcher } from '../../src/discovery/watcher.js';
+import { FileWatcher, resolveWatcherPath } from '../../src/discovery/watcher.js';
 import type { WalkerConfig } from '../../src/discovery/walker.js';
 import { initLogger, LogLevel, resetLogger } from '../../src/logger.js';
 
@@ -43,6 +43,11 @@ describe('FileWatcher', () => {
       } finally {
         fs.rmSync(tmpDir, { recursive: true });
       }
+    });
+
+    it('resolves watcher-emitted names as cwd-absolute paths for relative roots', () => {
+      expect(resolveWatcherPath('repo', 'src/a.ts')).toBe(path.resolve('repo', 'src/a.ts'));
+      expect(resolveWatcherPath('/repo', 'src/a.ts')).toBe('/repo/src/a.ts');
     });
   });
 

@@ -44,7 +44,9 @@ export function createLore(options: LoreOptions): Lore {
       ?? (indexing?.embeddings === true ? DEFAULT_EMBEDDING_MODEL : undefined);
     return { provider: model ? sharedEmbedder(model) : null, owned: false };
   });
-  const workspaceService = createWorkspaceService(workspace, execution, indexing?.responseFileLimits);
+  const workspaceService = createWorkspaceService(
+    workspace, execution, indexing?.responseFileLimits, () => index.resolveConfiguration(),
+  );
   const git = createGitIngestionService(dbPath, workspace.rootDir);
   let runtimeService: LoreRuntime | undefined;
 
@@ -57,7 +59,7 @@ export function createLore(options: LoreOptions): Lore {
     responseFileLimits: indexing?.responseFileLimits,
     refreshMode: runtime?.refreshMode ?? 'none',
     indexService: index,
-    ...(providers?.embedding && { embedder: providers.embedding }),
+    ...(providers?.embedding && indexing?.embeddings !== false && { embedder: providers.embedding }),
     ...(!providers?.embedding && indexing?.embeddings !== false && { createEmbedder: sharedEmbedder, ownsCreatedEmbedder: false }),
     ...(runtime?.debounceMs !== undefined && { debounceMs: runtime.debounceMs }),
     ...(runtime?.intervalMs !== undefined && { intervalMs: runtime.intervalMs }),

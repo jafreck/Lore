@@ -61,7 +61,7 @@ function noSql(selected: readonly string[]): string[] {
 }
 
 describe('service boundaries', () => {
-  it('discovers active core stages and checks their recursive helper graph', () => {
+  it('discovers active core stages and checks recursive imports between stage files', () => {
     const registry = source('src/indexer/run-pipeline.ts');
     const implementations = stageFiles.filter((file) => /\bimplements\s+(?:PipelineStage|IndexStage)\b/u.test(code(file)));
     for (const stage of coreStages) {

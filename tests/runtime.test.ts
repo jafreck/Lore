@@ -421,7 +421,7 @@ describe('LoreRuntime', () => {
 
     it('forwards refresh timings and shares the index with a refresher factory', async () => {
       const indexService = makeIndexService();
-      const source = { start: vi.fn(), stop: vi.fn() };
+      const source = { start: vi.fn(), stop: vi.fn(), onChanges: vi.fn() };
       const refresher = { start: vi.fn(), stop: vi.fn() };
       const createRefresher = vi.fn(() => refresher);
       const runtime = new LoreRuntime(makeConfig({
@@ -450,7 +450,7 @@ describe('LoreRuntime', () => {
       const refresh = vi.fn().mockRejectedValueOnce(new Error('baseline failed'))
         .mockResolvedValue({ changedPaths: [], publication: null });
       const indexService = makeIndexService({ refresh });
-      const source = { start: vi.fn(), stop: vi.fn() };
+      const source = { start: vi.fn(), stop: vi.fn(), onChanges: vi.fn() };
       const runtime = new LoreRuntime(makeConfig({
         refreshMode: 'watch', indexService, embedder: provider, embeddingModel: 'ignored', changeSource: source,
       }));
@@ -467,10 +467,21 @@ describe('LoreRuntime', () => {
       expect(mocks.embedderDispose).not.toHaveBeenCalled();
     });
 
+    it('lets embeddings:false suppress an explicitly borrowed provider', async () => {
+      const provider = makeBorrowedProvider();
+      const runtime = new LoreRuntime(makeConfig({
+        indexService: makeIndexService(), embedder: provider, embeddings: false,
+      }));
+      await runtime.start();
+      expect(runtime.embedder).toBeUndefined();
+      await runtime.shutdown();
+      expect(provider.dispose).not.toHaveBeenCalled();
+    });
+
     it('creates a service once through the resource factory', async () => {
       const indexService = makeIndexService();
       const createIndexService = vi.fn().mockResolvedValue(indexService);
-      const source = { start: vi.fn(), stop: vi.fn() };
+      const source = { start: vi.fn(), stop: vi.fn(), onChanges: vi.fn() };
       const responseFileLimits = { maxBytesPerFile: 4096 };
       const runtime = new LoreRuntime(makeConfig({
         refreshMode: 'watch', createIndexService, changeSource: source,
@@ -492,7 +503,7 @@ describe('LoreRuntime', () => {
       const services = [makeIndexService(), makeIndexService()];
       const createEmbedder = vi.fn().mockResolvedValueOnce(providers[0]).mockResolvedValueOnce(providers[1]);
       const createIndexService = vi.fn().mockResolvedValueOnce(services[0]).mockResolvedValueOnce(services[1]);
-      const source = { start: vi.fn(), stop: vi.fn() };
+      const source = { start: vi.fn(), stop: vi.fn(), onChanges: vi.fn() };
       const runtime = new LoreRuntime(makeConfig({
         refreshMode: 'watch', embeddingModel: 'owned', createEmbedder, createIndexService, changeSource: source,
       }));
@@ -512,7 +523,7 @@ describe('LoreRuntime', () => {
       const services = [makeIndexService(), makeIndexService()];
       const createEmbedder = vi.fn().mockResolvedValueOnce(providers[0]).mockResolvedValueOnce(providers[1]);
       const createIndexService = vi.fn().mockResolvedValueOnce(services[0]).mockResolvedValueOnce(services[1]);
-      const source = { start: vi.fn(), stop: vi.fn() };
+      const source = { start: vi.fn(), stop: vi.fn(), onChanges: vi.fn() };
       const runtime = new LoreRuntime(makeConfig({
         refreshMode: 'watch', embeddingModel: 'borrowed', ownsCreatedEmbedder: false,
         createEmbedder, createIndexService, changeSource: source,
@@ -532,7 +543,7 @@ describe('LoreRuntime', () => {
       const providers = [makeBorrowedProvider(), makeBorrowedProvider()];
       const indexService = makeIndexService();
       const createEmbedder = vi.fn().mockResolvedValueOnce(providers[0]).mockResolvedValueOnce(providers[1]);
-      const source = { start: vi.fn(), stop: vi.fn() };
+      const source = { start: vi.fn(), stop: vi.fn(), onChanges: vi.fn() };
       const runtime = new LoreRuntime(makeConfig({
         refreshMode: 'watch', indexService, embeddingModel: 'owned', createEmbedder, changeSource: source,
       }));
@@ -557,7 +568,7 @@ describe('LoreRuntime', () => {
           execution: resolveIndexExecutionPolicy(), validation: null,
         }),
       });
-      const source = { start: vi.fn(), stop: vi.fn() };
+      const source = { start: vi.fn(), stop: vi.fn(), onChanges: vi.fn() };
       const runtime = new LoreRuntime(makeConfig({
         refreshMode: 'watch', indexService, changeSource: source, scip: null,
       }));

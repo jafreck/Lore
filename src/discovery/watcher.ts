@@ -66,7 +66,7 @@ export class FileWatcher {
         if (!filename) return;
         if (isExcludedPath(filename, this.walkerConfig)) return;
 
-        const absPath = path.join(this.walkerConfig.rootDir, filename);
+        const absPath = resolveWatcherPath(this.walkerConfig.rootDir, filename);
         this.pendingPaths.add(absPath);
         this.scheduleFlush();
       },
@@ -129,4 +129,9 @@ export class FileWatcher {
       }
     }
   }
+}
+
+/** Resolve watcher-emitted filenames from the process working directory, not the configured root. */
+export function resolveWatcherPath(rootDir: string, filename: string): string {
+  return path.resolve(rootDir, filename);
 }
