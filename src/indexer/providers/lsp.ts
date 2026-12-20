@@ -136,6 +136,7 @@ export class DefaultLspProvider implements LspProvider {
             const ready = prepared.filter((file): file is PreparedFile => file !== null);
             const callable: CallableWork[] = [];
             const localTargets = new Map<string, LspEnrichmentTarget[]>();
+            const callOccurrences = new Map<string, number>();
             for (const file of ready) {
               const existing = reader.file(file.key)?.symbols ?? [];
               const result = interpretSymbols(file, existing, facts.symbols, metrics);
@@ -152,7 +153,9 @@ export class DefaultLspProvider implements LspProvider {
             }));
             for (const { work, calls } of outgoing) {
               for (const call of calls) {
-                metrics.callRefsInserted += outgoingEdges(input, reader, known, call, work, facts.edges);
+                metrics.callRefsInserted += outgoingEdges(
+                  input, reader, known, call, work, facts.edges, localTargets, callOccurrences,
+                );
               }
             }
             if (metrics.fallbackFiles.length > 0) {
@@ -370,6 +373,8 @@ function interpretSymbols(
 function outgoingEdges(
   input: ProviderInput, reader: LspStructuralReader, known: ReadonlyMap<string, KnownSymbol[]>,
   call: CallHierarchyOutgoingCall, work: CallableWork, facts: EdgeFact[],
+  targets: Map<string, LspEnrichmentTarget[]>,
+  occurrences: Map<string, number>,
 ): number {
   const uri = call.to.uri;
   const calleePath = uri ? uriToFilePath(uri) : null;
@@ -396,8 +401,20 @@ function outgoingEdges(
     : { kind: 'name', name: call.to.name, ...(definition && { definition: { path: definition, position, ...(uri && { uri }) } }) };
   let inserted = 0;
   for (const from of call.fromRanges) {
+    const position = { line: from.start.line, character: from.start.character };
+    const occurrenceKey = stableKey([work.file.key, position.line, position.character]);
+    const occurrence = occurrences.get(occurrenceKey) ?? 0;
+    occurrences.set(occurrenceKey, occurrence + 1);
+    const fileKey = stableKey(work.file.key);
+    const fileTargets = targets.get(fileKey) ?? [];
+    fileTargets.push({
+      key: { file: work.file.key, kind: 'call', position, occurrence },
+      line: position.line,
+      character: position.character,
+    });
+    targets.set(fileKey, fileTargets);
     facts.push({ kind: 'call', file: work.file.key, source: work.caller, target: edgeTarget,
-      data: { targetName: call.to.name, line: from.start.line, character: from.start.character, kind: 'direct', method,
+      data: { targetName: call.to.name, line: position.line, character: position.character, kind: 'direct', method,
         definitionUri: uri, definitionPath: calleePath, definitionLine: position.line, definitionCharacter: position.character } });
     inserted++;
   }

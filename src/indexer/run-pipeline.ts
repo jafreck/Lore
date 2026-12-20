@@ -396,6 +396,14 @@ function createIndexPipeline(context: PipelineContext, plan?: IndexPlan): IndexP
     }
     return new IndexPipeline(plan);
   }
+  for (const entry of plan.entries) {
+    if (!Array.isArray(entry)) continue;
+    const hasCore = entry.some(stage => core.has(stage.name));
+    const hasAdditional = entry.some(stage => !core.has(stage.name));
+    if (hasCore && hasAdditional) {
+      throw new Error('Partial pipeline plans cannot group core replacements with additional stages');
+    }
+  }
   const composed = stages.map(entry => Array.isArray(entry)
     ? entry.map(stage => replacements.get(stage.name) ?? stage)
     : replacements.get(entry.name) ?? entry);
