@@ -175,7 +175,7 @@ describe('read index service composition', () => {
     } finally { db.close(); }
   });
 
-  it('isolates search caches per handle, shares explicit caches and retains the legacy global adapter', async () => {
+  it('isolates search caches per handle while honoring global and per-handle clears', async () => {
     const db = fixture();
     const provider = embedder();
     const one = readIndexForTest(db, { embedder: provider });
@@ -189,17 +189,17 @@ describe('read index service composition', () => {
       expect(provider.embed).toHaveBeenCalledTimes(2);
       clearQueryEmbeddingCache();
       await one.search.symbols({ query: 'entry', mode: 'semantic' });
-      expect(provider.embed).toHaveBeenCalledTimes(2);
+      expect(provider.embed).toHaveBeenCalledTimes(3);
       one.search.clearCache();
       await one.search.symbols({ query: 'entry', mode: 'semantic' });
       await two.search.symbols({ query: 'entry', mode: 'semantic' });
-      expect(provider.embed).toHaveBeenCalledTimes(3);
+      expect(provider.embed).toHaveBeenCalledTimes(5);
       await searchSymbols(db, { query: 'entry', mode: 'semantic' }, provider);
       await lookup(db, { kind: 'symbol', query: 'entry', mode: 'semantic' }, provider);
-      expect(provider.embed).toHaveBeenCalledTimes(4);
+      expect(provider.embed).toHaveBeenCalledTimes(6);
       clearQueryEmbeddingCache();
       await searchSymbols(db, { query: 'entry', mode: 'semantic' }, provider);
-      expect(provider.embed).toHaveBeenCalledTimes(5);
+      expect(provider.embed).toHaveBeenCalledTimes(7);
     } finally {
       one.close(); two.close(); db.close(); clearQueryEmbeddingCache();
     }

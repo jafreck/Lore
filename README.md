@@ -282,10 +282,9 @@ database-owned.
 Additional package entry points and helpers:
 
 - **MCP serving**: `createLoreMcpServer(read, options?)` for stdio/custom
-  transports; the legacy `(db, embedder?, options?)` overload remains available.
-  `LoreHttpServer` serves multi-session Streamable HTTP on `127.0.0.1` with
+  transports. `LoreHttpServer` serves multi-session Streamable HTTP on `127.0.0.1` with
   a shared read-only `ReadIndex`; use `{ dbPath, readOptions, ...httpOptions }`
-  or the legacy positional constructor. Import these from `@jafreck/lore/mcp`,
+  or the positional constructor. Import these from `@jafreck/lore/mcp`,
   not the package root.
 - **Read-only queries**: `@jafreck/lore/db/read-only` (`openReadOnly`,
   `getFreshness(db, branch?)`, global by default) and query helpers from `@jafreck/lore` (`listFiles`,

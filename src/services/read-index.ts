@@ -20,9 +20,7 @@ import { createSearchService } from './search.js';
 
 export type { IndexHealthReport, IndexRunInfo, IndexerRunInfo, ValidateIndexOptions } from '../validation/types.js';
 
-interface ReadResources { db: Database.Database; logger?: LoreLogger }
-
-const resources = new WeakMap<object, ReadResources>();
+const loggers = new WeakMap<object, LoreLogger>();
 
 function serviceObjects(read: ReadIndex): object[] {
   if (!read || typeof read !== 'object') return [];
@@ -69,8 +67,8 @@ export function openReadIndex(dbPath: string, options: ReadIndexOptions = {}): R
       db.close();
     },
   };
-  for (const service of serviceObjects(read)) {
-    resources.set(service, { db, logger: options.logger });
+  if (options.logger) {
+    for (const service of serviceObjects(read)) loggers.set(service, options.logger);
   }
   return read;
 }
@@ -86,11 +84,11 @@ function blameService(db: Database.Database, checkoutRoot?: string): GitService[
   return blame;
 }
 
-/** Internal transport plumbing; arbitrary injected ReadIndex values need not expose these resources. */
-export function getReadIndexResources(read: ReadIndex): ReadResources | undefined {
+/** Internal logger lookup for the MCP package; arbitrary injected handles may omit it. */
+export function getReadIndexLogger(read: ReadIndex): LoreLogger | undefined {
   for (const service of serviceObjects(read)) {
-    const resource = resources.get(service);
-    if (resource) return resource;
+    const logger = loggers.get(service);
+    if (logger) return logger;
   }
   return undefined;
 }
