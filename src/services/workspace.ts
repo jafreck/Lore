@@ -14,6 +14,7 @@ import {
 } from '../scip/compdb.js';
 import { resolveScipScope } from '../scip/scope.js';
 import type { IndexRunOptions, RepoPath, WorkspaceFile, WorkspaceOptions, WorkspaceService, WorkspaceSnapshot } from './contracts.js';
+import type { ResolvedIndexBuilderConfiguration } from '../indexer/configuration.js';
 import { fileKey, repoPath } from './keys.js';
 
 /** Filesystem ownership for a configured checkout. Construction performs no I/O. */
@@ -21,8 +22,9 @@ export function createWorkspaceService(
   options: WorkspaceOptions,
   execution: IndexExecutionOptions = {},
   responseFileLimits?: Partial<ResponseFileLimits>,
+  resolveConfiguration?: () => Promise<ResolvedIndexBuilderConfiguration>,
 ): WorkspaceService {
-  return new Workspace(options, execution, responseFileLimits);
+  return new Workspace(options, execution, responseFileLimits, resolveConfiguration);
 }
 
 export function discoverWorkspaceUnits(
@@ -54,6 +56,7 @@ class Workspace implements WorkspaceService {
     private readonly options: WorkspaceOptions,
     private readonly execution: IndexExecutionOptions,
     private readonly responseFileLimits?: Partial<ResponseFileLimits>,
+    private readonly resolveConfiguration?: () => Promise<ResolvedIndexBuilderConfiguration>,
   ) {}
 
   get rootDir(): string { return this.options.rootDir; }
@@ -64,6 +67,8 @@ class Workspace implements WorkspaceService {
 
   async snapshot(options?: IndexRunOptions): Promise<WorkspaceSnapshot> {
     options?.signal?.throwIfAborted();
+    const configuration = await this.resolveConfiguration?.();
+    options?.signal?.throwIfAborted();
     const rootDir = realpathSync(this.rootDir);
     const branch = resolveBranch(this.options);
     const walker: WalkerConfig = { ...this.options, rootDir };
@@ -71,15 +76,18 @@ class Workspace implements WorkspaceService {
     options?.signal?.throwIfAborted();
     const walked = await walkWorkspaceFiles(walker, compilation.database);
     options?.signal?.throwIfAborted();
-    const units = discoverWorkspaceUnits(rootDir, walked, { config: this.options.units });
+    const units = discoverWorkspaceUnits(rootDir, walked, {
+      config: configuration?.units ?? this.options.units,
+    });
     const files: WorkspaceFile[] = walked.map((file) => ({
       ...file,
       key: fileKey(branch, this.repoPath(file.path)),
       absolutePath: file.path,
       ...(units.fileToUnit.has(file.path) && { unit: units.fileToUnit.get(file.path)!.id }),
     }));
-    const scipScope = this.options.scipScope
-      ? resolveScipScope(walker, this.options.scipScope, walked, units)
+    const requestedScope = configuration ? configuration.scipScope : this.options.scipScope;
+    const scipScope = requestedScope
+      ? resolveScipScope(walker, requestedScope, walked, units)
       : undefined;
     options?.signal?.throwIfAborted();
     return { rootDir, branch, files, units, ...(scipScope && { scipScope }) };
@@ -123,9 +131,12 @@ class Workspace implements WorkspaceService {
     const relativePath = this.repoPath(selector);
     if (relativePath === '.' && (ecosystem === undefined || ecosystem === 'c-family')) return root;
     signal?.throwIfAborted();
+    const configuration = await this.resolveConfiguration?.();
     const files = await walkWorkspaceFiles({ ...this.options, rootDir: root }, null);
     signal?.throwIfAborted();
-    const units = discoverWorkspaceUnits(root, files, { config: this.options.units });
+    const units = discoverWorkspaceUnits(root, files, {
+      config: configuration?.units ?? this.options.units,
+    });
     if (ecosystem !== undefined) {
       const match = units.unitById.get(`${ecosystem}:${relativePath}`);
       if (match) return match.absRootPath;

@@ -12,9 +12,14 @@ export class DispatchFacts {
   private readonly rules = new Map<string, Dispatch>();
   private readonly dependencies = new Map<string, Set<Dispatch>>();
   private readonly byId = new Map<number, Set<Dispatch>>();
+  private readonly materialized = new Map<Dispatch, { interfaceId: number; concreteId: number }>();
   private readonly exists;
 
-  constructor(db: Database.Database) {
+  constructor(
+    private readonly db: Database.Database,
+    private readonly layer: string,
+    private readonly generation: number,
+  ) {
     this.exists = db.prepare('SELECT 1 FROM symbols WHERE id = ?');
   }
 
@@ -33,7 +38,9 @@ export class DispatchFacts {
     const interfaceId = this.cache(work, 'interfaceId', resolve(edge.interfaceMethod));
     const concreteId = this.cache(work, 'concreteId', resolve(edge.concreteMethod));
     return {
-      ...(interfaceId !== undefined && concreteId !== undefined && { mapping: { ...edge.data, interfaceMethodId: interfaceId, concreteMethodId: concreteId } }),
+      ...(this.mapping(work, interfaceId, concreteId) && {
+        mapping: { ...edge.data, interfaceMethodId: interfaceId!, concreteMethodId: concreteId! },
+      }),
       unresolved: [...(interfaceId === undefined ? [edge.interfaceMethod] : []), ...(concreteId === undefined ? [edge.concreteMethod] : [])],
     };
   }
@@ -41,6 +48,10 @@ export class DispatchFacts {
   invalidate(id: number): SymbolKey[] {
     const changed: SymbolKey[] = [];
     for (const work of [...(this.byId.get(id) ?? [])]) {
+      const previous = this.materialized.get(work);
+      if (previous && (previous.interfaceId === id || previous.concreteId === id)) {
+        this.retract(work);
+      }
       if (work.interfaceId === id) { this.cache(work, 'interfaceId', undefined); changed.push(work.edge.interfaceMethod); }
       if (work.concreteId === id) { this.cache(work, 'concreteId', undefined); changed.push(work.edge.concreteMethod); }
     }
@@ -76,7 +87,9 @@ export class DispatchFacts {
         };
         const interfaceId = get(work.edge.interfaceMethod, 'interfaceId');
         const concreteId = get(work.edge.concreteMethod, 'concreteId');
-        if (interfaceId !== undefined && concreteId !== undefined) mappings.push({ ...work.edge.data, interfaceMethodId: interfaceId, concreteMethodId: concreteId });
+        if (this.mapping(work, interfaceId, concreteId)) {
+          mappings.push({ ...work.edge.data, interfaceMethodId: interfaceId!, concreteMethodId: concreteId! });
+        }
       }
     }
     return { mappings, unresolved, resolved };
@@ -99,5 +112,41 @@ export class DispatchFacts {
       this.byId.set(id, works);
     }
     return id;
+  }
+
+  private mapping(work: Dispatch, interfaceId: number | undefined, concreteId: number | undefined): boolean {
+    const previous = this.materialized.get(work);
+    if (interfaceId !== undefined && concreteId !== undefined) {
+      if (!previous || previous.interfaceId !== interfaceId || previous.concreteId !== concreteId) {
+        if (previous) this.deleteMapping(previous);
+        this.materialized.set(work, { interfaceId, concreteId });
+      }
+      return true;
+    }
+    if (previous) this.retract(work);
+    return false;
+  }
+
+  private retract(work: Dispatch): void {
+    const previous = this.materialized.get(work);
+    if (!previous) return;
+    this.deleteMapping(previous);
+    this.materialized.delete(work);
+  }
+
+  private deleteMapping(mapping: { interfaceId: number; concreteId: number }): void {
+    this.db.prepare(`
+      DELETE FROM symbol_refs
+      WHERE call_kind = 'virtual_dispatch' AND layer = ? AND generation = ?
+        AND callee_id = ?
+        AND EXISTS (
+          SELECT 1 FROM symbol_refs direct
+          WHERE direct.caller_id = symbol_refs.caller_id
+            AND direct.file_id = symbol_refs.file_id
+            AND direct.call_line = symbol_refs.call_line
+            AND direct.call_character IS symbol_refs.call_character
+            AND direct.callee_id = ?
+        )
+    `).run(this.layer, this.generation, mapping.concreteId, mapping.interfaceId);
   }
 }
