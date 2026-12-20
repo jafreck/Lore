@@ -190,6 +190,23 @@ describe('DerivedIndexService', () => {
     expect(db.prepare('SELECT rowid FROM symbol_embeddings_hashes WHERE rowid = ?').get(old)).toBeUndefined();
   });
 
+  it('matches nullable selection coordinates using the FactStore key normalization', async () => {
+    const a = file('/repo/a.ts');
+    const old = symbol(a, 'same', { selectionCharacter: null });
+    const service = createDerivedIndexService(db, { rootDir: '/repo', embedder: embedder() });
+    await service.rebuild(baseline());
+    const replacement = file('/repo/a.ts', { layer: 'overlay', generation: 0 });
+    const current = symbol(replacement, 'same', { layer: 'overlay', generation: 0 });
+    db.prepare("INSERT INTO dirty_files (path, branch, overlay_gen) VALUES ('/repo/a.ts', 'main', 0)").run();
+
+    await service.applyOverlay(overlay({ changed: ['/repo/a.ts'], stale: [local('a.ts', 'same')] }));
+
+    expect(fts()).toEqual([{ rowid: current, name: 'same' }]);
+    expect(fts().some((row) => row.rowid === old)).toBe(false);
+    expect(metrics().map((row) => row.symbol_id)).toEqual([current]);
+    expect(vectorIds()).toEqual([current]);
+  });
+
   it('does not invalidate a sole effective local-key match in an overlay', async () => {
     const a = file('/repo/a.ts');
     const live = symbol(a, 'live');
@@ -355,6 +372,20 @@ describe('DerivedIndexService', () => {
     expect(metrics().map((row) => row.symbol_id)).toEqual([live]);
     expect(vectorIds()).toEqual([live]);
     expect(db.prepare('SELECT rowid FROM symbol_embeddings_hashes').all()).toEqual([{ rowid: live }]);
+  });
+
+  it('does not wipe live overlay rows during an empty generation-0 cleanup', async () => {
+    const a = file('/repo/a.ts', { layer: 'overlay', generation: 0 });
+    const live = symbol(a, 'live', { layer: 'overlay', generation: 0 });
+    db.prepare("INSERT INTO dirty_files (path, branch, overlay_gen) VALUES ('/repo/a.ts', 'main', 0)").run();
+    const service = createDerivedIndexService(db, { rootDir: '/repo', embedder: embedder() });
+    await service.applyOverlay(overlay({ changed: ['/repo/a.ts'] }));
+
+    service.cleanup({ branch: 'main', generation: 0, staleSymbols: [] });
+
+    expect(fts()).toEqual([{ rowid: live, name: 'live' }]);
+    expect(metrics().map((row) => row.symbol_id)).toEqual([live]);
+    expect(vectorIds()).toEqual([live]);
   });
 
   it('forwards logical keys and numeric bridges through pipeline stages', async () => {

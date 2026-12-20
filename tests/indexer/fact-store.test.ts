@@ -626,6 +626,74 @@ describe('logical FactStore', () => {
       .toEqual({ callee_id: store.symbolId(concrete) });
   });
 
+  it('retracts materialized virtual dispatch rows when an active interface is removed', () => {
+    const ifaceFile = key('iface.ts');
+    const callerFile = key('caller.ts');
+    const concreteFile = key('concrete.ts');
+    const iface = local(ifaceFile, 'iface', 'method');
+    const caller = local(callerFile, 'caller');
+    const concrete = local(concreteFile, 'concrete', 'method');
+    const store = createFactStore(db, 'baseline', 1, { rootDir: dir, branch: 'main' });
+    store.apply({
+      files: [
+        { file: ifaceFile, language: 'typescript', source: 'iface' },
+        { file: callerFile, language: 'typescript', source: 'caller' },
+        { file: concreteFile, language: 'typescript', source: 'concrete' },
+      ],
+      symbols: [
+        { key: iface, name: 'iface', kind: 'method', startLine: 0, endLine: 0 },
+        { key: caller, name: 'caller', kind: 'function', startLine: 0, endLine: 0 },
+      ],
+      edges: [
+        { kind: 'call', file: callerFile, source: caller, target: { kind: 'symbol', key: iface },
+          data: { targetName: 'iface', line: 0, method: 'scip_definition' } },
+        { kind: 'dispatch', interfaceMethod: iface, concreteMethod: concrete,
+          data: { concreteName: 'concrete', concreteDefUri: null, concreteDefPath: null, concreteDefLine: null, concreteDefChar: null } },
+      ],
+    });
+    store.apply({ symbols: [{ key: concrete, name: 'concrete', kind: 'method', startLine: 0, endLine: 0 }] });
+    expect(db.prepare("SELECT COUNT(*) AS count FROM symbol_refs WHERE call_kind = 'virtual_dispatch'").get())
+      .toEqual({ count: 1 });
+
+    store.removeFile(ifaceFile);
+    expect(db.prepare("SELECT COUNT(*) AS count FROM symbol_refs WHERE call_kind = 'virtual_dispatch'").get())
+      .toEqual({ count: 0 });
+  });
+
+  it('retracts materialized virtual dispatch rows when the active concrete is removed', () => {
+    const ifaceFile = key('iface.ts');
+    const callerFile = key('caller.ts');
+    const concreteFile = key('concrete.ts');
+    const iface = local(ifaceFile, 'iface', 'method');
+    const caller = local(callerFile, 'caller');
+    const concrete = local(concreteFile, 'concrete', 'method');
+    const store = createFactStore(db, 'baseline', 1, { rootDir: dir, branch: 'main' });
+    store.apply({
+      files: [
+        { file: ifaceFile, language: 'typescript', source: 'iface' },
+        { file: callerFile, language: 'typescript', source: 'caller' },
+        { file: concreteFile, language: 'typescript', source: 'concrete' },
+      ],
+      symbols: [
+        { key: iface, name: 'iface', kind: 'method', startLine: 0, endLine: 0 },
+        { key: caller, name: 'caller', kind: 'function', startLine: 0, endLine: 0 },
+        { key: concrete, name: 'concrete', kind: 'method', startLine: 0, endLine: 0 },
+      ],
+      edges: [
+        { kind: 'call', file: callerFile, source: caller, target: { kind: 'symbol', key: iface },
+          data: { targetName: 'iface', line: 0, method: 'scip_definition' } },
+        { kind: 'dispatch', interfaceMethod: iface, concreteMethod: concrete,
+          data: { concreteName: 'concrete', concreteDefUri: null, concreteDefPath: null, concreteDefLine: null, concreteDefChar: null } },
+      ],
+    });
+    expect(db.prepare("SELECT COUNT(*) AS count FROM symbol_refs WHERE call_kind = 'virtual_dispatch'").get())
+      .toEqual({ count: 1 });
+
+    store.removeFile(concreteFile);
+    expect(db.prepare("SELECT COUNT(*) AS count FROM symbol_refs WHERE call_kind = 'virtual_dispatch'").get())
+      .toEqual({ count: 0 });
+  });
+
   it('does not bind the first provider candidate when ambiguity is present in one batch', () => {
     const a = key('a.ts');
     const b = key('b.ts');

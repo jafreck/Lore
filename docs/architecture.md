@@ -15,8 +15,7 @@ indexing, and serving internals.
     resources it starts and exposes `start()`/`shutdown()`.
 - `openReadIndex()` composes caller-owned read-only `catalog`, `graph`,
     `search`, `architecture`, `health`, and `git` services without starting
-    indexing or MCP. The legacy `adaptReadIndex()` adapter borrows an existing
-    connection. Search caches belong to their handle; free query functions use
+    indexing or MCP. Search caches belong to their handle; free query functions use
     the shared legacy cache. Injected embedders and loggers are borrowed.
 - `IndexBuilder` owns configuration resolution, writer serialization, database
     lifetime, pipeline construction, validation, and baseline promotion.
@@ -42,7 +41,7 @@ indexing, and serving internals.
 - `LoreRuntime` owns long-lived embedding and watch/poll resources. Index-time
     LSP coordinators remain stage-owned.
 - `createLoreMcpServer()` opens no writers. It requires a schema-compatible
-    `ReadIndex` or a legacy read-only database, reports `LORE_VERSION` and agent
+    `ReadIndex`, reports `LORE_VERSION` and agent
     usage `instructions`, and registers a fixed list of 13 tool modules.
 - `src/paths.ts` bridges canonical absolute `files.path`
     entries, repo-relative `commit_files.file_path` entries, and caller-supplied
@@ -542,8 +541,7 @@ JSON, wrapped with structured logging and legacy freshness injection on object
 results. An explicit `branch` scopes freshness (the resolved `new_branch` for
 `lore_diff`); without one it remains a database-global aggregate. The legacy
 `baseline` source value also represents empty state. Built-in tool registration
-receives `ReadIndex`; legacy custom tools can explicitly adapt a raw SQLite
-dependency. See [README.md](../README.md#mcp-tools) for user-facing descriptions
+receives `ReadIndex`. See [README.md](../README.md#mcp-tools) for user-facing descriptions
 and usage limits.
 
 | Tool | Primary data sources and caps |

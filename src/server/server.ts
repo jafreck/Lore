@@ -23,7 +23,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { LoreSchemaCompatibilityError } from '../db/schema-info.js';
 import { getLogger, type LoreLogger } from '../logger.js';
 import type { ReadIndex } from '../services/contracts.js';
-import { getReadIndexResources } from '../services/read-index.js';
+import { getReadIndexLogger } from '../services/read-index.js';
 import { LORE_VERSION } from '../validation/fingerprint.js';
 import type { SearchObserver } from './tools/search.js';
 import { buildToolModules, registerTools, requireReadIndex } from './tool-registry.js';
@@ -64,7 +64,7 @@ export async function createLoreMcpServer(
   requireReadIndex(read);
   const inspection = read.health.schema();
   if (inspection.status !== 'current') throw new LoreSchemaCompatibilityError(inspection, 'Lore MCP server');
-  const log = options?.logger ?? getReadIndexResources(read)?.logger ?? getLogger();
+  const log = options?.logger ?? getReadIndexLogger(read) ?? getLogger();
 
   const server = new McpServer(
     { name: 'lore-server', version: LORE_VERSION },

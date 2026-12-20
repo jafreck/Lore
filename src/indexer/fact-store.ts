@@ -115,7 +115,7 @@ export class SqliteFactStore implements FactStore {
   ) {
     this.writer = new IndexWriter(db, layer, generation, { requeueTargets: options.requeueTargets ?? false });
     this.deleteFacts = createFileDeleter(db, { requeueTargets: options.requeueTargets ?? true });
-    this.dispatch = new DispatchFacts(db);
+    this.dispatch = new DispatchFacts(db, layer, generation);
     this.sql = prepareFactSql(db);
   }
 
