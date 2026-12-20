@@ -34,6 +34,10 @@ publication; failed candidates retain their attempted HEAD only in run
 provenance. A missing Git revision is `null`, and a recorded HEAD never
 certifies a clean checkout or grants execution authority.
 
+The write-side `DerivedIndexService` and `WriteResolutionService` do not start
+providers. Embedding work runs only through a configured embedding provider;
+on overlays without one, stale vectors stay inert and are hidden by effective-symbol joins.
+
 Lore does not:
 
 - start a SCIP indexer or language server;

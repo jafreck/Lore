@@ -134,6 +134,11 @@ server via the active Node runtime—no separate `typescript-language-server`
 install is required. See [docs/architecture.md](docs/architecture.md) for the
 complete pipeline stage order and storage design.
 
+Derived indexes share one invalidation record: FTS, metrics, reverse
+dependencies, and configured embeddings refresh for changed or affected
+symbols and files. On overlays, a missing embedding provider leaves old
+vectors inert rather than deleting them from the index.
+
 Discovery and the default LSP registry recognize 24 languages:
 
 > Bash, C, C++, C#, Dart, Elixir, Elm, Go, Haskell, Java, JavaScript, Julia,

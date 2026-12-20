@@ -233,6 +233,10 @@ describe('documentation contracts', () => {
     expect(architecture).toContain('IndexWriter');
     expect(architecture).toContain('GraphStore');
     expect(architecture).toContain('sole stage state contract');
+    expect(architecture).toContain('DerivedIndexService');
+    expect(architecture).toContain('WriteResolutionService');
+    expect(readme).toMatch(/old\s+vectors inert/u);
+    expect(executionTrust).toContain('DerivedIndexService');
     expect(executionTrust).toContain('@jafreck/lore/mcp');
   });
 });
