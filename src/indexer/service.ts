@@ -30,7 +30,7 @@ export class DefaultIndexService implements IndexService {
     dbPath: string,
     private readonly walkerConfig: WalkerConfig,
     embedder?: EmbeddingProvider,
-    private readonly options: IndexServiceFactoryOptions = {},
+    options: IndexServiceFactoryOptions = {},
   ) {
     this.configuration = new IndexConfiguration(walkerConfig, options);
     this.pipelineTimeoutMs = options.pipelineTimeoutMs !== undefined
@@ -55,24 +55,20 @@ export class DefaultIndexService implements IndexService {
   }
 
   async build(options?: IndexRunOptions): Promise<IndexPublication> {
-    this.assertPlanSupported();
     return this.coordinator.run({ mode: 'build' }, options);
   }
 
   async update(paths: readonly string[], options?: IndexRunOptions): Promise<IndexPublication> {
-    this.assertPlanSupported();
     const canonicalPaths = paths.map((input) => this.absolutePath(input));
     return this.coordinator.run({ mode: 'update', paths: canonicalPaths }, options);
   }
 
   async rebuild(options?: IndexRunOptions): Promise<IndexPublication> {
-    this.assertPlanSupported();
     return this.coordinator.run({ mode: 'rebuild' }, options);
   }
 
   /** Hash and conditionally run under the same writer lease; unchanged refreshes publish nothing. */
   async refresh(options?: IndexRunOptions): Promise<RefreshResult> {
-    this.assertPlanSupported();
     return this.coordinator.withWriter(async (writer) => {
       const prepared = await this.prepareRun();
       const signal = this.coordinator.combineSignals(options?.signal);
@@ -116,11 +112,6 @@ export class DefaultIndexService implements IndexService {
     return resolve(realpathSync(this.walkerConfig.rootDir), key);
   }
 
-  private assertPlanSupported(): void {
-    if (this.options.plan !== undefined) {
-      throw new Error('Custom index plans are not supported by the default indexing coordinator');
-    }
-  }
 }
 
 /** Construct a lazy indexing service without starting any writer or provider. */
