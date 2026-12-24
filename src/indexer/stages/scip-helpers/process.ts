@@ -1029,7 +1029,7 @@ function createPrivateScipOutputDirectory(): string {
   try {
     fs.chmodSync(directory, 0o700);
     const stat = fs.lstatSync(directory);
-    if (!stat.isDirectory() || stat.isSymbolicLink() || (stat.mode & 0o777) !== 0o700) {
+    if (!stat.isDirectory() || stat.isSymbolicLink() || (process.platform !== 'win32' && (stat.mode & 0o777) !== 0o700)) {
       throw new Error('Could not establish a private SCIP output directory');
     }
     return directory;
