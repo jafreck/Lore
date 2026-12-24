@@ -128,8 +128,18 @@ export function createDefaultScipProcessIO(): ScipProcessIO {
       const currentPath = process.env.PATH ?? '';
       const pathEntries = currentPath.split(delimiter).filter(Boolean);
       const mergedPath = [...new Set([...hoistedBins, ...pathEntries])].join(delimiter);
-      return execFileAsync(cmd, args, {
+      const isWinBatch = process.platform === 'win32' && /\.(?:cmd|bat)$/iu.test(cmd);
+      const quoteCmdArg = (arg: string) => {
+        const escaped = arg.replaceAll('"', '""');
+        return arg.length === 0 || /[\s&()<>^|"%!]/u.test(escaped) ? `"${escaped}"` : escaped;
+      };
+      const execCmd = isWinBatch ? (process.env.ComSpec || process.env.COMSPEC || 'cmd.exe') : cmd;
+      const execArgs = isWinBatch
+        ? ['/d', '/s', '/c', `"${[cmd, ...args].map(quoteCmdArg).join(' ')}"`]
+        : args;
+      return execFileAsync(execCmd, execArgs, {
         ...opts,
+        ...(isWinBatch ? { windowsVerbatimArguments: true } : {}),
         env: { ...process.env, PATH: mergedPath },
         encoding: 'utf8',
         maxBuffer: MAX_SCIP_PROCESS_OUTPUT_BYTES,
