@@ -173,7 +173,7 @@ export function resolveScipScope(
     ignore: [...DEFAULT_EXCLUDES, ...(walkerConfig.excludeGlobs ?? []), ...requested.excludeGlobs],
     dot: false,
   });
-  const matchingPathSet = new Set(matchingPaths);
+  const matchingPathSet = new Set(matchingPaths.map((filePath) => resolve(filePath)));
   const selectedPaths = new Set<string>();
   let walkerPaths: Set<string> | undefined;
   for (const filePath of matchingPaths) {
@@ -183,8 +183,8 @@ export function resolveScipScope(
       && effectiveLanguages.some(candidate => candidate === 'c' || candidate === 'cpp');
     if (!language || (!effectiveLanguages.includes(language) && !cFamilyHeader)) continue;
     if (canonicalPath !== rootDir && !canonicalPath.startsWith(rootDir + sep)) {
-      walkerPaths ??= new Set(walkFilePathsSync({ ...walkerConfig, rootDir }));
-      if (walkerPaths.has(filePath)) canonicalScopedPath(rootDir, filePath);
+      walkerPaths ??= new Set(walkFilePathsSync({ ...walkerConfig, rootDir }).map((walked) => resolve(walked)));
+      if (walkerPaths.has(resolve(filePath))) canonicalScopedPath(rootDir, filePath);
       continue;
     }
     if (unitAllowedPaths && !unitAllowedPaths.has(canonicalPath)) continue;
