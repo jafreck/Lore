@@ -38,6 +38,7 @@ export interface UnitRecord {
   rootPath: string;
   ecosystem: string;
   manifestPath: string | null;
+  manifestHash: string | null;
   indexer: string | null;
   status: UnitStatus;
   error: string | null;

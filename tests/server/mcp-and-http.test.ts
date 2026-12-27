@@ -215,6 +215,14 @@ describe('LoreHttpServer (minimal loopback Streamable HTTP)', () => {
       });
       expect(badPost.status).toBe(400);
 
+      // Invalid JSON POST -> 400
+      const invalidJson = await fetch(httpServer.url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{not valid json',
+      });
+      expect(invalidJson.status).toBe(400);
+
       // Bad Host header -> 403 (via raw node:http so Host isn't overwritten by fetch)
       const forbiddenStatus = await new Promise<number>((resolveStatus, rejectStatus) => {
         import('node:http').then(({ default: httpMod }) => {

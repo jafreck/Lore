@@ -99,7 +99,11 @@ function makeDocument(init: DocumentInit): Document {
   });
 }
 
-export function buildScipIndex(documents: DocumentInit[], meta?: MetadataInit): Index {
+export function buildScipIndex(
+  documents: DocumentInit[],
+  meta?: MetadataInit,
+  externalSymbols: SymbolInfoInit[] = [],
+): Index {
   return create(IndexSchema, {
     metadata: meta
       ? create(MetadataSchema, {
@@ -114,9 +118,14 @@ export function buildScipIndex(documents: DocumentInit[], meta?: MetadataInit): 
         })
       : undefined,
     documents: documents.map(makeDocument),
+    externalSymbols: externalSymbols.map(makeSymbolInfo),
   });
 }
 
-export function buildScipBuffer(documents: DocumentInit[], meta?: MetadataInit): Uint8Array {
-  return toBinary(IndexSchema, buildScipIndex(documents, meta));
+export function buildScipBuffer(
+  documents: DocumentInit[],
+  meta?: MetadataInit,
+  externalSymbols: SymbolInfoInit[] = [],
+): Uint8Array {
+  return toBinary(IndexSchema, buildScipIndex(documents, meta, externalSymbols));
 }

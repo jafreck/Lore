@@ -17,14 +17,14 @@ import {
   removeDbFiles,
   setMeta,
 } from '../db/schema.js';
-import { splitIdentifierTokens } from '../db/tokenize.js';
 import { discoverUnits } from '../discovery/units.js';
 import { walkWorkspace } from '../discovery/walker.js';
 import { ingestScipIndexes } from '../scip/ingest.js';
 import { collectScipIndexes, type CollectScipOptions } from '../scip/runner.js';
-import type { IndexOptions, IndexResult } from '../types.js';
+import type { IndexOptions, IndexResult, UnitRecord } from '../types.js';
+import { LORE_VERSION } from '../version.js';
 
-export const LORE_VERSION = '0.8.4';
+export { LORE_VERSION };
 
 export interface InternalIndexOptions extends IndexOptions {
   /** Optional test seams forwarded to the SCIP runner. */
@@ -68,51 +68,50 @@ export async function indexCodebase(options: InternalIndexOptions): Promise<Inde
   const db = createFreshDb(stagingPath);
   try {
     const insertUnit = db.prepare(`
-      INSERT INTO units (id, root_path, ecosystem, manifest_path, indexer, status, error)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
+      INSERT INTO units (id, root_path, ecosystem, manifest_path, manifest_hash, indexer, status, error)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const insertFile = db.prepare(`
-      INSERT INTO files (path, language, unit_id, hash, size_bytes, line_count, source, scip_indexed)
-      VALUES (?, ?, ?, ?, ?, ?, ?, 0)
+      INSERT INTO files (path, language, unit_id, hash, mtime_ms, size_bytes, line_count, source, scip_indexed)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
     `);
 
     db.transaction(() => {
       for (const u of collected.unitRecords) {
-        insertUnit.run(u.id, u.rootPath, u.ecosystem, u.manifestPath, u.indexer, u.status, u.error);
+        insertUnit.run(u.id, u.rootPath, u.ecosystem, u.manifestPath, u.manifestHash, u.indexer, u.status, u.error);
       }
       for (const f of files) {
-        insertFile.run(f.path, f.language, fileToUnitId.get(f.path) ?? null, f.hash, f.sizeBytes, f.lineCount, f.source);
+        insertFile.run(f.path, f.language, fileToUnitId.get(f.path) ?? null, f.hash, f.mtimeMs, f.sizeBytes, f.lineCount, f.source);
       }
     })();
 
     const ingestStats = ingestScipIndexes(db, canonicalRoot, collected.indexes, filesByPath);
 
-    // Step 4: Build FTS5 index, record metadata, and atomically swap DB
-    const insertFts = db.prepare(`
-      INSERT INTO symbols_fts (symbol_id, name, qualified_name, tokens, signature, documentation)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `);
-    const symbolRows = db.prepare(
-      'SELECT id, name, qualified_name, signature, documentation FROM symbols',
-    ).all() as Array<{
-      id: string;
-      name: string;
-      qualified_name: string;
-      signature: string | null;
-      documentation: string | null;
-    }>;
+    // Step 4: Reconcile precomputed unit statuses, write metadata, and atomically swap DB
+    // (symbols_fts is maintained automatically via SQLite triggers on `symbols`).
+    const scipCountByUnit = new Map<string, number>();
+    const unitScipRows = db.prepare(
+      'SELECT unit_id, COUNT(*) AS c FROM files WHERE scip_indexed = 1 AND unit_id IS NOT NULL GROUP BY unit_id',
+    ).all() as Array<{ unit_id: string; c: number }>;
+    for (const row of unitScipRows) scipCountByUnit.set(row.unit_id, row.c);
+
+    const updateUnitStatus = db.prepare('UPDATE units SET status = ?, indexer = ? WHERE id = ?');
+    const finalUnits: UnitRecord[] = collected.unitRecords.map((u) => {
+      if (u.indexer === 'precomputed' && u.status === 'unindexed') {
+        const covered = (scipCountByUnit.get(u.id) ?? 0) > 0;
+        return covered
+          ? { ...u, status: 'indexed' }
+          : { ...u, indexer: null, status: 'unindexed' };
+      }
+      return u;
+    });
 
     db.transaction(() => {
-      for (const row of symbolRows) {
-        const tokens = splitIdentifierTokens(`${row.name} ${row.qualified_name}`);
-        insertFts.run(
-          row.id,
-          row.name,
-          row.qualified_name,
-          tokens,
-          row.signature ?? '',
-          row.documentation ?? '',
-        );
+      for (const u of finalUnits) {
+        if (u.indexer !== collected.unitRecords.find((orig) => orig.id === u.id)?.indexer
+            || u.status !== collected.unitRecords.find((orig) => orig.id === u.id)?.status) {
+          updateUnitStatus.run(u.status, u.indexer, u.id);
+        }
       }
       setMeta(db, 'lore_version', LORE_VERSION);
       setMeta(db, 'root_dir', canonicalRoot);
@@ -133,7 +132,7 @@ export async function indexCodebase(options: InternalIndexOptions): Promise<Inde
       symbols: ingestStats.symbols,
       edges: ingestStats.edges,
       imports: ingestStats.imports,
-      units: collected.unitRecords,
+      units: finalUnits,
     };
   } catch (error) {
     try { db.close(); } catch { /* ignore */ }

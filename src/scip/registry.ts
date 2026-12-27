@@ -9,7 +9,10 @@
 import { accessSync, constants, realpathSync, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { ScipIndexerSpec } from '../types.js';
+
+const PACKAGE_ROOT_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
 
 export const DEFAULT_SCIP_INDEXERS: readonly ScipIndexerSpec[] = Object.freeze([
   {
@@ -26,7 +29,7 @@ export const DEFAULT_SCIP_INDEXERS: readonly ScipIndexerSpec[] = Object.freeze([
     ecosystem: 'python',
     manifests: ['pyproject.toml', 'pyrightconfig.json', 'setup.py'],
     command: 'scip-python',
-    args: ['index', '.', '--project-name', 'project', '--output', '{output}'],
+    args: ['index', '.', '--project-name', '{projectName}', '--output', '{output}'],
   },
   {
     id: 'scip-go',
@@ -129,10 +132,14 @@ export function findIndexerForLanguages(
   return null;
 }
 
-/** Resolve an executable across Lore-managed bin dirs, ancestor `node_modules/.bin`, and `PATH`. */
+/**
+ * Resolve an executable across Lore-managed bin dirs (`~/.lore/bin`,
+ * `~/.lore/npm/node_modules/.bin`), Lore's own hoisted `node_modules/.bin`,
+ * and `PATH`. Never searches an indexed repository's `node_modules/.bin`.
+ */
 export function resolveExecutable(
   command: string,
-  options: { env?: NodeJS.ProcessEnv; cwd?: string } = {},
+  options: { env?: NodeJS.ProcessEnv; cwd?: string; extraDirs?: readonly string[] } = {},
 ): string | null {
   if (!command.trim()) return null;
   const env = options.env ?? process.env;
@@ -143,9 +150,10 @@ export function resolveExecutable(
   }
 
   const extraDirs = [
+    ...(options.extraDirs ?? []),
     getLoreBinDir(),
     join(getLoreNpmDir(), 'node_modules', '.bin'),
-    ...collectHoistedBinDirs(options.cwd ? [options.cwd, process.cwd()] : [process.cwd()]),
+    ...collectHoistedBinDirs([PACKAGE_ROOT_DIR]),
   ];
   const pathDirs = (env.PATH ?? '').split(delimiter).filter(Boolean);
   const dirs = deduplicateDirs([...extraDirs, ...pathDirs]);
@@ -160,6 +168,15 @@ export function resolveExecutable(
     }
   }
   return null;
+}
+
+/** Return the trusted executable search directories owned by Lore (never a target repo). */
+export function getTrustedBinDirs(): string[] {
+  return deduplicateDirs([
+    getLoreBinDir(),
+    join(getLoreNpmDir(), 'node_modules', '.bin'),
+    ...collectHoistedBinDirs([PACKAGE_ROOT_DIR]),
+  ]);
 }
 
 /** Collect existing ancestor `node_modules/.bin` directories starting from `startDirs`. */

@@ -9,6 +9,7 @@
  * natural boundary for future unit-level incremental indexing.
  */
 
+import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { LANGUAGES, getEcosystem } from './languages.js';
@@ -25,6 +26,8 @@ export interface DiscoveredUnit {
   readonly languages: readonly string[];
   /** Repo-relative POSIX path to the anchoring manifest, or `null` for root fallback. */
   readonly manifestPath: string | null;
+  /** SHA-256 hash of the anchoring manifest file (for future incremental invalidation), or `null`. */
+  readonly manifestHash: string | null;
   /** Repo-relative POSIX paths of files owned by this unit. */
   readonly files: readonly string[];
 }
@@ -83,6 +86,7 @@ export function discoverUnits(
     absRootPath: string;
     ecosystem: string;
     manifestPath: string | null;
+    manifestAbsPath: string | null;
     languages: Set<string>;
     files: string[];
   }>();
@@ -107,6 +111,7 @@ export function discoverUnits(
         absRootPath: unitAbsRoot,
         ecosystem,
         manifestPath,
+        manifestAbsPath: owner.manifest,
         languages: new Set(),
         files: [],
       };
@@ -124,6 +129,7 @@ export function discoverUnits(
       absRootPath: acc.absRootPath,
       ecosystem: acc.ecosystem,
       manifestPath: acc.manifestPath,
+      manifestHash: acc.manifestAbsPath ? hashFile(acc.manifestAbsPath) : null,
       languages: [...acc.languages].sort(),
       files: [...new Set(acc.files)].sort(),
     }))
@@ -240,6 +246,14 @@ function findManifest(dir: string, pattern: string, cache: Cache): string | null
     cache.isFile.set(full, ok);
   }
   return ok ? full : null;
+}
+
+function hashFile(filePath: string): string | null {
+  try {
+    return crypto.createHash('sha256').update(fs.readFileSync(filePath)).digest('hex');
+  } catch {
+    return null;
+  }
 }
 
 function fileMatches(filePath: string, regex: RegExp, cache: Cache): boolean {

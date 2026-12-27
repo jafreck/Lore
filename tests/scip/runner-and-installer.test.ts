@@ -38,6 +38,7 @@ describe('scip/runner', () => {
       ecosystem: 'js-ts',
       languages: ['typescript'],
       manifestPath: 'tsconfig.json',
+      manifestHash: null,
       files: ['a.ts'],
     };
 
@@ -48,7 +49,7 @@ describe('scip/runner', () => {
       runIndexers: false,
     });
     expect(res.indexes).toHaveLength(1);
-    expect(res.unitRecords[0]!.status).toBe('indexed');
+    expect(res.unitRecords[0]!.status).toBe('unindexed');
     expect(res.unitRecords[0]!.indexer).toBe('precomputed');
 
     const emptySkip = await collectScipIndexes({
@@ -83,6 +84,7 @@ describe('scip/runner', () => {
       ecosystem: 'zig',
       languages: ['zig'],
       manifestPath: 'build.zig',
+      manifestHash: null,
       files: ['app.zig'],
     };
 
@@ -107,22 +109,31 @@ describe('scip/runner', () => {
     fs.mkdirSync(join(dir, 'c-with-db'), { recursive: true });
     fs.writeFileSync(join(dir, 'c-with-db', 'compile_commands.json'), '[]');
     fs.mkdirSync(join(dir, 'c-no-db'), { recursive: true });
+    fs.mkdirSync(join(dir, 'js-only'), { recursive: true });
+    fs.writeFileSync(join(dir, 'js-only', 'package.json'), '{}');
+    fs.mkdirSync(join(dir, 'py-svc'), { recursive: true });
 
     const units: DiscoveredUnit[] = [
-      { id: 'js-ts:.', rootPath: '.', absRootPath: dir, ecosystem: 'js-ts', languages: ['typescript'], manifestPath: 'tsconfig.json', files: ['a.ts'] },
-      { id: 'go:go', rootPath: 'go', absRootPath: dir, ecosystem: 'go', languages: ['go'], manifestPath: 'go/go.mod', files: ['go/main.go'] },
-      { id: 'python:py', rootPath: 'py', absRootPath: dir, ecosystem: 'python', languages: ['python'], manifestPath: null, files: ['py/a.py'] },
-      { id: 'rust:rs', rootPath: 'rs', absRootPath: dir, ecosystem: 'rust', languages: ['rust'], manifestPath: 'rs/Cargo.toml', files: ['rs/lib.rs'] },
-      { id: 'c-family:c-no-db', rootPath: 'c-no-db', absRootPath: join(dir, 'c-no-db'), ecosystem: 'c-family', languages: ['c'], manifestPath: null, files: ['c-no-db/a.c'] },
-      { id: 'c-family:c-with-db', rootPath: 'c-with-db', absRootPath: join(dir, 'c-with-db'), ecosystem: 'c-family', languages: ['c'], manifestPath: 'c-with-db/compile_commands.json', files: ['c-with-db/a.c'] },
-      { id: 'bash:sh', rootPath: 'sh', absRootPath: dir, ecosystem: 'bash', languages: ['bash'], manifestPath: null, files: ['sh/run.sh'] },
+      { id: 'js-ts:.', rootPath: '.', absRootPath: dir, ecosystem: 'js-ts', languages: ['typescript'], manifestPath: 'tsconfig.json', manifestHash: null, files: ['a.ts'] },
+      { id: 'js-ts:js-only', rootPath: 'js-only', absRootPath: join(dir, 'js-only'), ecosystem: 'js-ts', languages: ['javascript'], manifestPath: 'js-only/package.json', manifestHash: null, files: ['js-only/a.js'] },
+      { id: 'go:go', rootPath: 'go', absRootPath: dir, ecosystem: 'go', languages: ['go'], manifestPath: 'go/go.mod', manifestHash: null, files: ['go/main.go'] },
+      { id: 'python:py', rootPath: 'py', absRootPath: dir, ecosystem: 'python', languages: ['python'], manifestPath: null, manifestHash: null, files: ['py/a.py'] },
+      { id: 'python:py-svc', rootPath: 'py-svc', absRootPath: join(dir, 'py-svc'), ecosystem: 'python', languages: ['python'], manifestPath: 'py-svc/pyproject.toml', manifestHash: null, files: ['py-svc/a.py'] },
+      { id: 'rust:rs', rootPath: 'rs', absRootPath: dir, ecosystem: 'rust', languages: ['rust'], manifestPath: 'rs/Cargo.toml', manifestHash: null, files: ['rs/lib.rs'] },
+      { id: 'c-family:c-no-db', rootPath: 'c-no-db', absRootPath: join(dir, 'c-no-db'), ecosystem: 'c-family', languages: ['c'], manifestPath: null, manifestHash: null, files: ['c-no-db/a.c'] },
+      { id: 'c-family:c-with-db', rootPath: 'c-with-db', absRootPath: join(dir, 'c-with-db'), ecosystem: 'c-family', languages: ['c'], manifestPath: 'c-with-db/compile_commands.json', manifestHash: null, files: ['c-with-db/a.c'] },
+      { id: 'bash:sh', rootPath: 'sh', absRootPath: dir, ecosystem: 'bash', languages: ['bash'], manifestPath: null, manifestHash: null, files: ['sh/run.sh'] },
     ];
+
+    fs.writeFileSync(join(dir, 'tsconfig.json'), '{}');
+    const capturedArgs = new Map<string, string[]>();
 
     const res = await collectScipIndexes({
       canonicalRoot: dir,
       units,
-      resolveCommand: (cmd) => (cmd === 'scip-python' ? null : `/bin/${cmd}`),
-      exec: async (cmd, args) => {
+      resolveCommand: (cmd, cwd) => (cmd === 'scip-python' && cwd === dir ? null : `/bin/${cmd}`),
+      exec: async (cmd, args, opts) => {
+        capturedArgs.set(`${cmd}@${opts.cwd}`, args);
         if (cmd.endsWith('rust-analyzer')) throw new Error('cargo check failed');
         if (cmd.endsWith('scip-go')) return; // exits without writing output file
         const outArg = args.find((a) => a.includes('index.scip'))!;
@@ -136,16 +147,21 @@ describe('scip/runner', () => {
 
     const byId = new Map(res.unitRecords.map((u) => [u.id, u]));
     expect(byId.get('js-ts:.')?.status).toBe('indexed');
+    expect(byId.get('js-ts:js-only')?.status).toBe('indexed');
+    expect(capturedArgs.get(`/bin/scip-typescript@${join(dir, 'js-only')}`)).toContain('--infer-tsconfig');
+    expect(capturedArgs.get(`/bin/scip-typescript@${dir}`)).not.toContain('--infer-tsconfig');
+    expect(capturedArgs.get(`/bin/scip-python@${join(dir, 'py-svc')}`)).toContain('py-svc');
     expect(byId.get('go:go')?.status).toBe('failed');
     expect(byId.get('go:go')?.error).toContain('without writing');
     expect(byId.get('python:py')?.status).toBe('skipped');
+    expect(byId.get('python:py-svc')?.status).toBe('indexed');
     expect(byId.get('rust:rs')?.status).toBe('failed');
     expect(byId.get('rust:rs')?.error).toContain('cargo check failed');
     expect(byId.get('c-family:c-no-db')?.status).toBe('skipped');
     expect(byId.get('c-family:c-no-db')?.error).toContain('compile_commands.json not found');
     expect(byId.get('c-family:c-with-db')?.status).toBe('indexed');
     expect(byId.get('bash:sh')?.status).toBe('unindexed');
-    expect(res.indexes).toHaveLength(2);
+    expect(res.indexes).toHaveLength(4);
   });
 });
 
@@ -194,12 +210,31 @@ describe('scip/installer', () => {
     expect(byCmd.get('rust-analyzer')?.installed).toBe(false);
     expect(byCmd.get('rust-analyzer')?.error).toContain('Manual install required');
 
-    // Linux x64 asset naming coverage
+    // Linux x64 & Windows x64 asset naming coverage
     const linuxRes = await installScipIndexers({
       languages: ['c', 'ruby', 'go'],
       io: makeMockIO({ getPlatformArch: () => ({ os: 'linux', cpu: 'x64' }) }),
     });
     expect(linuxRes.every((r) => r.installed)).toBe(true);
+
+    const winFiles = new Set<string>();
+    const winRes = await installScipIndexers({
+      languages: ['go'],
+      io: makeMockIO({
+        getPlatformArch: () => ({ os: 'win32', cpu: 'x64' }),
+        existsSync: (p) => winFiles.has(p),
+        downloadFile: async (_u, dest) => { winFiles.add(dest); },
+        unlinkSync: (p) => { winFiles.delete(p); },
+        execFile: async (cmd, args) => {
+          if (cmd === 'tar') {
+            const destIdx = args.indexOf('-C');
+            if (destIdx >= 0) winFiles.add(join(args[destIdx + 1]!, 'scip-go.exe'));
+          }
+        },
+      }),
+    });
+    expect(winRes[0]!.installed).toBe(true);
+    expect(winRes[0]!.path).toContain('scip-go.exe');
 
     // Already-available & language filter
     const filtered = await installScipIndexers({

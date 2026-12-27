@@ -52,7 +52,7 @@ describe('discovery/walker', () => {
     const outside = makeTmpDir();
     writeFiles(outside, { 'secret.ts': 'export const secret = 1;\n' });
     writeFiles(root, {
-      '.gitignore': 'ignored_dir/\n*.gen.ts\n!keep.gen.ts\n/root-only.ts\n',
+      '.gitignore': 'ignored_dir/\n*.gen.ts\n!keep.gen.ts\n/root-only.ts\n[Bb]uild/\n*.py[cod]\n',
       'root-only.ts': 'export const r = 1;\n',
       'sub/root-only.ts': 'export const s = 2;\n',
       'src/index.ts': 'export function main() {}\n',
@@ -61,19 +61,24 @@ describe('discovery/walker', () => {
       'src/.gitignore': 'local-ignore.ts\n',
       'src/local-ignore.ts': 'export const z = 3;\n',
       'ignored_dir/a.ts': 'export const a = 1;\n',
+      'Build/out.ts': 'export const b = 1;\n',
+      'build/out.ts': 'export const b2 = 1;\n',
+      '..dotdot.ts': 'export const dd = 1;\n',
       'node_modules/pkg/index.js': 'module.exports = 1;\n',
       'src/binary.ts': Buffer.from([0x61, 0x00, 0x62]),
       'src/huge.ts': 'x'.repeat(200),
       'src/README.md': '# doc\n',
+      'pkg/generated/auto.ts': 'export const g = 1;\n',
     });
     fs.symlinkSync(join(outside, 'secret.ts'), join(root, 'src/escape.ts'));
     fs.symlinkSync(join(root, 'src/index.ts'), join(root, 'src/index-link.ts'));
 
-    const res = walkWorkspace(root, { maxFileBytes: 100 });
+    const res = walkWorkspace(root, { maxFileBytes: 100, exclude: ['**/generated/**'] });
     const paths = res.files.map((f) => f.path);
-    expect(paths).toEqual(['src/index.ts', 'src/keep.gen.ts', 'sub/root-only.ts']);
+    expect(paths).toEqual(['..dotdot.ts', 'src/index.ts', 'src/keep.gen.ts', 'sub/root-only.ts']);
     expect(res.files[0]!.lineCount).toBe(1);
     expect(res.files[0]!.hash).toHaveLength(64);
+    expect(res.files[0]!.mtimeMs).toBeGreaterThan(0);
 
     // Opt-out of .gitignore + explicit caller exclude
     const noGi = walkWorkspace(root, { respectGitignore: false, exclude: ['**/local-ignore.ts'], maxFileBytes: 100 });
@@ -112,12 +117,14 @@ describe('discovery/units', () => {
     const byId = new Map(units.map((u) => [u.id, u]));
 
     expect(byId.get('js-ts:packages/web')?.manifestPath).toBe('packages/web/tsconfig.json');
+    expect(byId.get('js-ts:packages/web')?.manifestHash).toHaveLength(64);
     expect(byId.get('python:services/ml')?.manifestPath).toBe('services/ml/pyproject.toml');
     expect(byId.get('rust:rust-ws')?.manifestPath).toBe('rust-ws/Cargo.toml');
     expect(byId.get('jvm:jvm-ws')?.manifestPath).toBe('jvm-ws/settings.gradle.kts');
     expect(byId.get('c-family:native')?.manifestPath).toBe('native/build/compile_commands.json');
     expect(byId.get('dotnet:dotnet')?.manifestPath).toBe('dotnet/App.csproj');
     expect(byId.get('bash:.')?.manifestPath).toBeNull();
+    expect(byId.get('bash:.')?.manifestHash).toBeNull();
     expect(fileToUnitId.get('rust-ws/crates/core/src/lib.rs')).toBe('rust:rust-ws');
 
     expect(findCompilationDatabase(join(canonicalRoot, 'native'))).toBe(

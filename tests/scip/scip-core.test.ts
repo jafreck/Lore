@@ -60,7 +60,7 @@ describe('scip/registry', () => {
     expect(findIndexerForLanguages(['unknown-lang'], reg)).toBeNull();
   });
 
-  it('resolves executables on PATH and hoisted node_modules/.bin', () => {
+  it('resolves executables on PATH and trusted dirs without executing target-repo node_modules/.bin', () => {
     const dir = makeTmpDir();
     const binDir = join(dir, 'node_modules', '.bin');
     fs.mkdirSync(binDir, { recursive: true });
@@ -68,7 +68,11 @@ describe('scip/registry', () => {
     fs.writeFileSync(fakeBin, '#!/bin/sh\necho ok\n', { mode: 0o755 });
 
     expect(collectHoistedBinDirs([join(dir, 'sub')])).toContain(binDir);
-    expect(resolveExecutable('fake-scip', { cwd: dir, env: { PATH: '' } })).toBe(fakeBin);
+    // Security invariant: passing a target repo `cwd` must NOT auto-execute its node_modules/.bin
+    expect(resolveExecutable('fake-scip', { cwd: dir, env: { PATH: '' } })).toBeNull();
+    // Explicit extraDirs or PATH resolves cleanly
+    expect(resolveExecutable('fake-scip', { extraDirs: [binDir], env: { PATH: '' } })).toBe(fakeBin);
+    expect(resolveExecutable('fake-scip', { env: { PATH: binDir } })).toBe(fakeBin);
     expect(resolveExecutable(fakeBin)).toBe(fakeBin);
     expect(resolveExecutable('   ')).toBeNull();
     expect(resolveExecutable('nonexistent-lore-bin-xyz', { env: { PATH: '' } })).toBeNull();
@@ -112,7 +116,7 @@ describe('scip/documents', () => {
     fs.writeFileSync(join(root, 'pkg-a', 'src', 'shared.h'), 'int f();\n');
 
     const idx1 = buildScipIndex([{
-      relativePath: 'src/shared.h',
+      relativePath: './src/shared.h',
       language: 'c',
       symbols: [{ symbol: 'scip-clang . . . f.', displayName: 'f', relationships: [{ symbol: 'scip-clang . . . base#', isReference: true }] }],
       occurrences: [{ range: [0, 4, 5], symbol: 'scip-clang . . . f.', symbolRoles: SymbolRole.Definition }],
@@ -204,6 +208,7 @@ describe('scip/symbols', () => {
     expect(inferSymbolKind('s m p v x/', '', 0)).toBe('module');
     expect(inferSymbolKind('s m p v x:', '', 0)).toBe('property');
     expect(inferSymbolKind('s m p v (p)', '', 0)).toBe('parameter');
+    expect(inferSymbolKind('s m p v Foo#[T]', '', 0)).toBe('parameter');
     expect(inferSymbolKind('s m p v x.', 'const x', 0)).toBe('constant');
     expect(inferSymbolKind('s m p v x.', '(property) x', 0)).toBe('property');
     expect(inferSymbolKind('s m p v x.', '(enum member) x', 0)).toBe('enum_member');
@@ -255,6 +260,32 @@ describe('scip/spans', () => {
 
     const goSource = 'func run() {\n  s := `}`\n  _ = s\n}\n';
     expect(recoverBraceSpan(goSource, 'go', 'function', 0, 5)).toEqual({
+      startLine: 0,
+      endLine: 3,
+      endCharacter: 1,
+    });
+
+    const rustSource = [
+      "pub fn borrow<'a>(input: &'a str) -> &'a str {",
+      "  let ch = '}';",
+      "  let esc = '\\'';",
+      '  let _ = (ch, esc);',
+      '  input',
+      '}',
+    ].join('\n');
+    expect(recoverBraceSpan(rustSource, 'rust', 'function', 0, 7)).toEqual({
+      startLine: 0,
+      endLine: 5,
+      endCharacter: 1,
+    });
+
+    const tsSource = [
+      'export function render(x: number) {',
+      '  const msg = `brace } and ${JSON.stringify({ x })}`;',
+      '  return msg;',
+      '}',
+    ].join('\n');
+    expect(recoverBraceSpan(tsSource, 'typescript', 'function', 0, 16)).toEqual({
       startLine: 0,
       endLine: 3,
       endCharacter: 1,

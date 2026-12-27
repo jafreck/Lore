@@ -34,12 +34,13 @@ import {
   type TraceStep,
 } from '../types.js';
 import {
+  escapeLikePattern,
   mapEdge,
   mapFile,
   mapImport,
   mapSymbol,
   mapUnit,
-  normalizeQueryPath,
+  normalizePathPrefix,
   resolveFileRow,
   resolveSymbol,
   toCandidate,
@@ -54,7 +55,8 @@ import { expandCallTree, findShortestPath, walkFrontiers, type CallStepEdge } fr
 const EDGE_SELECT = `
   SELECT e.kind, e.source_id, src.qualified_name AS source_name, e.source_file,
          e.target_id, COALESCE(tgt.qualified_name, e.target_name) AS target_name,
-         tgt.file_path AS target_file, e.target_scip_id, e.target_is_external,
+         tgt.file_path AS target_file, e.target_scip_id,
+         CASE WHEN tgt.id IS NULL THEN 1 ELSE 0 END AS target_is_external,
          e.line, e.col, e.roles
   FROM edges e
   LEFT JOIN symbols src ON src.id = e.source_id
@@ -127,11 +129,22 @@ export class LoreIndex {
       symbols: row.symbols,
     }));
 
-    const unitRows = (options.unit
-      ? this.db.prepare('SELECT * FROM units WHERE id = ? ORDER BY id').all(options.unit)
-      : this.db.prepare('SELECT * FROM units ORDER BY id').all()) as DbUnitRow[];
+    const unitClauses: string[] = [];
+    const unitParams: unknown[] = [];
+    if (options.unit) {
+      unitClauses.push('u.id = ?');
+      unitParams.push(options.unit);
+    }
+    if (options.language) {
+      unitClauses.push('EXISTS (SELECT 1 FROM files f WHERE f.unit_id = u.id AND f.language = ?)');
+      unitParams.push(options.language);
+    }
+    const unitWhere = unitClauses.length > 0 ? `WHERE ${unitClauses.join(' AND ')}` : '';
+    const unitRows = this.db.prepare(
+      `SELECT u.* FROM units u ${unitWhere} ORDER BY u.id`,
+    ).all(...unitParams) as DbUnitRow[];
 
-    // Group files by top-level (or 2-level) directory
+    // Group files by top-level directory
     const dirRows = this.db.prepare(`
       SELECT f.path, (SELECT COUNT(*) FROM symbols s WHERE s.file_path = f.path) AS sym_count
       FROM files f ${fileWhere}
@@ -156,7 +169,7 @@ export class LoreIndex {
              COUNT(e.id) AS incoming_count
       FROM symbols s
       JOIN files f ON f.path = s.file_path
-      JOIN edges e ON e.target_id = s.id AND e.target_is_external = 0
+      JOIN edges e ON e.target_id = s.id
       ${fileWhere}
       GROUP BY s.id
       ORDER BY incoming_count DESC, s.qualified_name ASC
@@ -202,19 +215,20 @@ export class LoreIndex {
     const query = options.query.trim();
     const target = options.target ?? 'symbols';
     const limit = clamp(options.limit, 20, 1, 200);
-    const pathPrefix = options.pathPrefix ? normalizeQueryPath(options.pathPrefix, this.rootDir) : undefined;
+    const pathFilter = options.pathPrefix ? normalizePathPrefix(options.pathPrefix, this.rootDir) : undefined;
+    const activePathFilter = pathFilter && pathFilter.prefix ? pathFilter : undefined;
 
     const symbols = target === 'files' ? [] : this.searchSymbols(query, {
       kind: options.kind,
       language: options.language,
-      pathPrefix,
+      pathFilter: activePathFilter,
       exportedOnly: options.exportedOnly,
       limit,
     });
 
     const files = target === 'symbols' ? [] : this.searchFiles(query, {
       language: options.language,
-      pathPrefix,
+      pathFilter: activePathFilter,
       limit,
     });
 
@@ -325,7 +339,7 @@ export class LoreIndex {
     const fetchDir = (nodeId: string, dir: 'incoming' | 'outgoing', remaining: number): EdgeRecord[] => {
       const clauses = [dir === 'incoming' ? 'e.target_id = ?' : 'e.source_id = ?'];
       const params: unknown[] = [nodeId];
-      if (!includeExternal) clauses.push('e.target_is_external = 0');
+      if (!includeExternal) clauses.push('tgt.id IS NOT NULL');
       if (kinds) {
         clauses.push(`e.kind IN (${kinds.map(() => '?').join(', ')})`);
         params.push(...kinds);
@@ -341,8 +355,11 @@ export class LoreIndex {
 
     if (direction === 'both') {
       const half = Math.ceil(limit / 2);
-      const inc = walkFrontiers(sym.id, depth, half, (id, rem) => fetchDir(id, 'incoming', rem), (e) => e.sourceId);
+      let inc = walkFrontiers(sym.id, depth, half, (id, rem) => fetchDir(id, 'incoming', rem), (e) => e.sourceId);
       const out = walkFrontiers(sym.id, depth, limit - inc.edges.length, (id, rem) => fetchDir(id, 'outgoing', rem), (e) => e.targetIsExternal ? null : e.targetId);
+      if (inc.truncated && inc.edges.length + out.edges.length < limit) {
+        inc = walkFrontiers(sym.id, depth, limit - out.edges.length, (id, rem) => fetchDir(id, 'incoming', rem), (e) => e.sourceId);
+      }
       return {
         anchor,
         direction,
@@ -380,7 +397,7 @@ export class LoreIndex {
       SELECT e.target_id, MIN(e.line) AS call_line, e.source_file AS call_file
       FROM edges e
       JOIN symbols tgt ON tgt.id = e.target_id
-      WHERE e.source_id = ? AND e.kind = 'call' AND e.target_is_external = 0
+      WHERE e.source_id = ? AND e.kind = 'call'
       GROUP BY e.target_id
       ORDER BY call_line ASC, e.target_id ASC
     `);
@@ -451,10 +468,27 @@ export class LoreIndex {
     }
 
     const row = resolveFileRow(this.db, filePath, this.rootDir);
-    const lines = (row.source ?? '').split('\n');
-    const totalLines = row.line_count || lines.length;
-    const clampedStart = Math.max(1, (startLine ?? 1) - context);
-    const clampedEnd = Math.min(Math.max(totalLines, 1), (endLine ?? Math.min(totalLines, clampedStart + 99)) + context);
+    const rawSource = row.source ?? '';
+    if (rawSource.length === 0) {
+      return {
+        path: row.path,
+        language: row.language,
+        startLine: 1,
+        endLine: 0,
+        totalLines: 0,
+        content: '',
+        ...(symbolCandidate ? { symbol: symbolCandidate } : {}),
+      };
+    }
+
+    const lines = rawSource.split(/\r?\n/u);
+    if (rawSource.endsWith('\n')) lines.pop();
+    const totalLines = row.line_count > 0 ? row.line_count : lines.length;
+    const requestedStart = Math.max(1, Math.min(totalLines, Math.trunc(startLine ?? 1)));
+    const defaultEnd = Math.min(totalLines, requestedStart + 99);
+    const requestedEnd = Math.max(requestedStart, Math.min(totalLines, Math.trunc(endLine ?? defaultEnd)));
+    const clampedStart = Math.max(1, requestedStart - context);
+    const clampedEnd = Math.min(totalLines, requestedEnd + context);
     const content = lines.slice(clampedStart - 1, clampedEnd).join('\n');
 
     return {
@@ -504,14 +538,22 @@ export class LoreIndex {
 
   private searchSymbols(
     query: string,
-    opts: { kind?: string; language?: string; pathPrefix?: string; exportedOnly?: boolean; limit: number },
+    opts: {
+      kind?: string;
+      language?: string;
+      pathFilter?: { prefix: string; dirOnly: boolean };
+      exportedOnly?: boolean;
+      limit: number;
+    },
   ): Array<SymbolRecord & { score: number }> {
     const filters: string[] = [];
     const filterParams: unknown[] = [];
 
     if (opts.kind) { filters.push('s.kind = ?'); filterParams.push(opts.kind); }
     if (opts.language) { filters.push('f.language = ?'); filterParams.push(opts.language); }
-    if (opts.pathPrefix) { filters.push('s.file_path LIKE ?'); filterParams.push(`${opts.pathPrefix}%`); }
+    if (opts.pathFilter) {
+      addPathPrefixFilter('s.file_path', opts.pathFilter, filters, filterParams);
+    }
     if (opts.exportedOnly) { filters.push('s.is_exported = 1'); }
     const whereExtra = filters.length > 0 ? ` AND ${filters.join(' AND ')}` : '';
 
@@ -546,6 +588,7 @@ export class LoreIndex {
     if (results.length >= opts.limit) return results.slice(0, opts.limit);
 
     // 2. FTS5 BM25: try raw AND -> split AND -> split OR
+    //    symbols_fts columns: (name, qualified_name, tokens, signature, documentation)
     const ftsQueries = [
       buildFtsMatchQuery(query, 'AND'),
       buildSplitFtsMatchQuery(query, 'AND'),
@@ -558,7 +601,7 @@ export class LoreIndex {
         const rows = this.db.prepare(`
           SELECT s.*, bm25(symbols_fts, 10.0, 8.0, 5.0, 2.0, 1.0) AS rank
           FROM symbols_fts
-          JOIN symbols s ON s.id = symbols_fts.symbol_id
+          JOIN symbols s ON s.rowid = symbols_fts.rowid
           JOIN files f ON f.path = s.file_path
           WHERE symbols_fts MATCH ?${whereExtra}
           ORDER BY rank ASC, s.is_exported DESC, s.qualified_name ASC
@@ -583,17 +626,19 @@ export class LoreIndex {
 
   private searchFiles(
     query: string,
-    opts: { language?: string; pathPrefix?: string; limit: number },
+    opts: { language?: string; pathFilter?: { prefix: string; dirOnly: boolean }; limit: number },
   ): FileRecord[] {
     const clauses: string[] = [];
     const params: unknown[] = [];
 
     if (query) {
-      clauses.push('path LIKE ?');
-      params.push(`%${query.replace(/\\/gu, '/')}%`);
+      clauses.push("path LIKE ? ESCAPE '\\'");
+      params.push(`%${escapeLikePattern(query.replace(/\\/gu, '/'))}%`);
     }
     if (opts.language) { clauses.push('language = ?'); params.push(opts.language); }
-    if (opts.pathPrefix) { clauses.push('path LIKE ?'); params.push(`${opts.pathPrefix}%`); }
+    if (opts.pathFilter) {
+      addPathPrefixFilter('path', opts.pathFilter, clauses, params);
+    }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
 
     const rows = this.db.prepare(`
@@ -644,8 +689,11 @@ export class LoreIndex {
 
       if (direction === 'both') {
         const half = Math.ceil(limit / 2);
-        const inc = walkFrontiers(fileRow.path, depth, half, (p, rem) => fetchFileImports(p, 'incoming', rem), (e) => e.sourceFile);
+        let inc = walkFrontiers(fileRow.path, depth, half, (p, rem) => fetchFileImports(p, 'incoming', rem), (e) => e.sourceFile);
         const out = walkFrontiers(fileRow.path, depth, limit - inc.edges.length, (p, rem) => fetchFileImports(p, 'outgoing', rem), (e) => e.targetFile);
+        if (inc.truncated && inc.edges.length + out.edges.length < limit) {
+          inc = walkFrontiers(fileRow.path, depth, limit - out.edges.length, (p, rem) => fetchFileImports(p, 'incoming', rem), (e) => e.sourceFile);
+        }
         return { anchor, direction, depthUsed: Math.max(inc.depthUsed, out.depthUsed), edges: [...inc.edges, ...out.edges], truncated: inc.truncated || out.truncated };
       }
       const res = walkFrontiers(
@@ -671,7 +719,7 @@ export class LoreIndex {
       clauses.push('(e.source_file = ? OR tgt.file_path = ?)');
       params.push(fileRow.path, fileRow.path);
     }
-    if (!includeExternal) clauses.push('e.target_is_external = 0');
+    if (!includeExternal) clauses.push('tgt.id IS NOT NULL');
     if (kinds) {
       clauses.push(`e.kind IN (${kinds.map(() => '?').join(', ')})`);
       params.push(...kinds);
@@ -685,6 +733,22 @@ export class LoreIndex {
     const truncated = rows.length > limit;
     const edges = rows.slice(0, limit).map((r) => mapEdge(r, 1));
     return { anchor, direction, depthUsed: edges.length > 0 ? 1 : 0, edges, truncated };
+  }
+}
+
+function addPathPrefixFilter(
+  column: string,
+  filter: { prefix: string; dirOnly: boolean },
+  clauses: string[],
+  params: unknown[],
+): void {
+  const escaped = escapeLikePattern(filter.prefix);
+  if (filter.dirOnly) {
+    clauses.push(`${column} LIKE ? ESCAPE '\\'`);
+    params.push(`${escaped}/%`);
+  } else {
+    clauses.push(`(${column} = ? OR ${column} LIKE ? ESCAPE '\\')`);
+    params.push(filter.prefix, `${escaped}/%`);
   }
 }
 

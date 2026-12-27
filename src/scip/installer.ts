@@ -9,15 +9,12 @@
  * applicable.
  */
 
-import { execFile } from 'node:child_process';
 import { chmodSync, createWriteStream, existsSync, mkdirSync, unlinkSync } from 'node:fs';
 import { arch, platform } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pipeline } from 'node:stream/promises';
-import { promisify } from 'node:util';
 import { getLoreBinDir, getLoreNpmDir, resolveExecutable } from './registry.js';
-
-const execFileAsync = promisify(execFile);
+import { execFileCrossPlatform } from './runner.js';
 
 export interface ScipInstallSpec {
   readonly command: string;
@@ -167,7 +164,7 @@ export function createDefaultInstallerIO(): InstallerIO {
       return data.tag_name ?? null;
     },
     execFile: async (cmd, args, opts) => {
-      await execFileAsync(cmd, args, { timeout: opts?.timeout ?? 180_000 });
+      await execFileCrossPlatform(cmd, args, { timeoutMs: opts?.timeout ?? 180_000 });
     },
     resolveExecutable: (command) => resolveExecutable(command),
     getPlatformArch: () => ({ os: platform(), cpu: arch() }),
@@ -256,21 +253,25 @@ async function installOne(spec: ScipInstallSpec, io: InstallerIO): Promise<ScipI
         if (!asset) return fail(`No prebuilt binary for ${os}-${cpu}. ${spec.manualInstructions ?? ''}`.trim());
         const url = `https://github.com/${spec.repo}/releases/download/${tag}/${asset}`;
         const binDir = io.getLoreBinDir();
-        const destPath = join(binDir, spec.command);
+        const binName = os === 'win32' ? `${spec.command}.exe` : spec.command;
+        const destPath = join(binDir, binName);
         io.mkdirSync(binDir, { recursive: true });
 
         if (spec.method === 'github-tarball') {
           const tarPath = join(binDir, `${spec.command}.tar.gz`);
-          await io.downloadFile(url, tarPath);
-          await io.execFile('tar', ['xzf', tarPath, '-C', binDir]);
-          try { io.unlinkSync(tarPath); } catch { /* ignore */ }
-          if (!io.existsSync(destPath)) return fail(`Archive did not extract ${spec.command}`);
-          io.chmodSync(destPath, 0o755);
+          try {
+            await io.downloadFile(url, tarPath);
+            await io.execFile('tar', ['xzf', tarPath, '-C', binDir]);
+          } finally {
+            try { io.unlinkSync(tarPath); } catch { /* ignore */ }
+          }
+          if (!io.existsSync(destPath)) return fail(`Archive did not extract ${binName}`);
+          if (os !== 'win32') io.chmodSync(destPath, 0o755);
           return { command: spec.command, languages: spec.languages, installed: true, path: destPath };
         }
 
         await io.downloadFile(url, destPath);
-        io.chmodSync(destPath, 0o755);
+        if (os !== 'win32') io.chmodSync(destPath, 0o755);
         return { command: spec.command, languages: spec.languages, installed: true, path: destPath };
       }
 

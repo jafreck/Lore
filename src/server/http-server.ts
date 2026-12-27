@@ -11,6 +11,7 @@ import type { AddressInfo } from 'node:net';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { isInitializeRequest } from '@modelcontextprotocol/sdk/types.js';
 import type { LoreIndex } from '../query/lore-index.js';
+import { LORE_VERSION } from '../version.js';
 import { createLoreMcpServer } from './mcp-server.js';
 
 const DEFAULT_MAX_REQUEST_BYTES = 4 * 1024 * 1024;
@@ -52,7 +53,7 @@ export class LoreHttpServer {
     this.portOpt = options.port ?? 0;
     this.maxRequestBytes = options.maxRequestBytes ?? DEFAULT_MAX_REQUEST_BYTES;
     this.maxSessions = options.maxSessions ?? DEFAULT_MAX_SESSIONS;
-    this.version = options.version ?? '1.0.0';
+    this.version = options.version ?? LORE_VERSION;
   }
 
   get port(): number | null {
@@ -111,7 +112,8 @@ export class LoreHttpServer {
 
   private async handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
     const allowedHosts = new Set([`127.0.0.1:${this.boundPort}`, `localhost:${this.boundPort}`]);
-    if (!req.headers.host || !allowedHosts.has(req.headers.host)) {
+    const hostHeader = req.headers.host?.toLowerCase();
+    if (!hostHeader || !allowedHosts.has(hostHeader)) {
       writeJsonError(res, 403, 'Forbidden Host header');
       return;
     }
@@ -128,7 +130,12 @@ export class LoreHttpServer {
     if (req.method === 'POST') {
       const raw = await readBody(req, this.maxRequestBytes);
       let body: unknown;
-      try { body = JSON.parse(raw); } catch { /* pass undefined */ }
+      try {
+        body = JSON.parse(raw);
+      } catch {
+        writeJsonError(res, 400, 'Bad Request: invalid JSON body');
+        return;
+      }
 
       if (existing) {
         await existing.transport.handleRequest(req, res, body);

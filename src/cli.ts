@@ -11,6 +11,7 @@
 
 import * as fs from 'node:fs';
 import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { parseArgs } from 'node:util';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { indexCodebase, LORE_VERSION } from './indexer/pipeline.js';
@@ -182,10 +183,23 @@ async function handleMcp(args: string[]): Promise<number> {
   const mcpServer = createLoreMcpServer(lore, LORE_VERSION);
   const transport = new StdioServerTransport();
   await mcpServer.connect(transport);
-  await waitForSignal(async () => {
-    await mcpServer.close();
-    lore.close();
-  });
+  await waitForSignal(
+    async () => {
+      await mcpServer.close();
+      lore.close();
+    },
+    (trigger) => {
+      const prevOnClose = transport.onclose;
+      transport.onclose = () => {
+        prevOnClose?.();
+        trigger();
+      };
+      process.stdin.once('end', trigger);
+      return () => {
+        process.stdin.off('end', trigger);
+      };
+    },
+  );
   return 0;
 }
 
@@ -277,26 +291,39 @@ function parsePort(raw: string): number {
   return n;
 }
 
-function waitForSignal(onShutdown: () => Promise<void>): Promise<void> {
+function waitForSignal(
+  onShutdown: () => Promise<void>,
+  registerExtra?: (trigger: () => void) => () => void,
+): Promise<void> {
   return new Promise((resolveWait) => {
     let done = false;
+    let cleanupExtra: (() => void) | undefined;
     const shutdown = (): void => {
       if (done) return;
       done = true;
+      process.off('SIGINT', shutdown);
+      process.off('SIGTERM', shutdown);
+      cleanupExtra?.();
       void onShutdown().finally(() => resolveWait());
     };
     process.once('SIGINT', shutdown);
     process.once('SIGTERM', shutdown);
+    cleanupExtra = registerExtra?.(shutdown);
   });
 }
 
+function isDirectCliInvocation(): boolean {
+  const invoked = process.argv[1];
+  if (!invoked) return false;
+  try {
+    return fs.realpathSync(invoked) === fs.realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return invoked.endsWith('/cli.js') || invoked.endsWith('\\cli.js') || invoked.endsWith('/lore') || invoked.endsWith('\\lore');
+  }
+}
+
 // Run when executed directly as a CLI binary
-const isMain = process.argv[1] && (
-  process.argv[1].endsWith('/cli.js')
-  || process.argv[1].endsWith('\\cli.js')
-  || process.argv[1].endsWith('/lore')
-);
-if (isMain) {
+if (isDirectCliInvocation()) {
   runCli(process.argv.slice(2))
     .then((code) => {
       if (code !== 0) process.exit(code);
