@@ -367,31 +367,25 @@ describe('scip/installer', () => {
     expect(byCmd.get('rust-analyzer')?.installed).toBe(false);
     expect(byCmd.get('rust-analyzer')?.error).toContain('Manual install required');
 
-    // Linux x64 & Windows x64 asset naming coverage
+    // Linux x64, Linux arm64, and unsupported Windows x64 asset naming coverage
     const linuxRes = await installScipIndexers({
       languages: ['c', 'ruby', 'go'],
       io: makeMockIO({ getPlatformArch: () => ({ os: 'linux', cpu: 'x64' }) }),
     });
     expect(linuxRes.every((r) => r.installed)).toBe(true);
 
-    const winFiles = new Set<string>();
-    const winRes = await installScipIndexers({
+    const linuxArmRes = await installScipIndexers({
       languages: ['go'],
-      io: makeMockIO({
-        getPlatformArch: () => ({ os: 'win32', cpu: 'x64' }),
-        existsSync: (p) => winFiles.has(p),
-        downloadFile: async (_u, dest) => { winFiles.add(dest); },
-        unlinkSync: (p) => { winFiles.delete(p); },
-        execFile: async (cmd, args) => {
-          if (cmd === 'tar') {
-            const destIdx = args.indexOf('-C');
-            if (destIdx >= 0) winFiles.add(join(args[destIdx + 1]!, 'scip-go.exe'));
-          }
-        },
-      }),
+      io: makeMockIO({ getPlatformArch: () => ({ os: 'linux', cpu: 'arm64' }) }),
     });
-    expect(winRes[0]!.installed).toBe(true);
-    expect(winRes[0]!.path).toContain('scip-go.exe');
+    expect(linuxArmRes[0]!.installed).toBe(true);
+
+    const winUnsupportedGo = await installScipIndexers({
+      languages: ['go'],
+      io: makeMockIO({ getPlatformArch: () => ({ os: 'win32', cpu: 'x64' }) }),
+    });
+    expect(winUnsupportedGo[0]!.installed).toBe(false);
+    expect(winUnsupportedGo[0]!.error).toContain('go install');
 
     // Already-available & language filter
     const filtered = await installScipIndexers({
@@ -438,7 +432,7 @@ describe('scip/installer', () => {
     const binDir = join(dir, 'bin');
     const srcTarDir = join(dir, 'tar-src');
     fs.mkdirSync(srcTarDir, { recursive: true });
-    const binName = process.platform === 'win32' ? 'scip-go.exe' : 'scip-go';
+    const binName = 'scip-go';
     fs.writeFileSync(join(srcTarDir, binName), '#!/bin/sh\necho scip-go\n', { mode: 0o755 });
     fs.writeFileSync(join(srcTarDir, 'README.md'), 'should not pollute binDir\n');
     const archivePath = join(dir, 'scip-go.tar.gz');
@@ -483,6 +477,7 @@ describe('scip/installer', () => {
         languages: ['go'],
         io: {
           ...defaultIO,
+          getPlatformArch: () => ({ os: 'linux', cpu: 'x64' }),
           resolveExecutable: () => null,
           getLoreBinDir: () => binDir,
           getLatestReleaseTag: async () => 'v0.9.0',

@@ -271,7 +271,7 @@ async function handleInstallScip(args: string[]): Promise<number> {
       console.log(`  [--] ${r.command}: ${r.error ?? 'failed'}`);
     }
   }
-  return failures > 0 && results.every((r) => !r.installed) ? 1 : 0;
+  return failures > 0 && (positionals.length > 0 || results.every((r) => !r.installed)) ? 1 : 0;
 }
 
 function parseOptionalPositiveInt(raw: string | undefined, flag: string): number | undefined {

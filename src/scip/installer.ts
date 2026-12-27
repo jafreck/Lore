@@ -83,13 +83,11 @@ export const SCIP_INSTALL_SPECS: readonly ScipInstallSpec[] = Object.freeze([
     languages: ['go'],
     method: 'github-tarball',
     repo: 'sourcegraph/scip-go',
-    assetName: (tag, os, cpu) => {
-      const version = tag.replace(/^v/u, '');
-      const osMap: Record<string, string> = { darwin: 'darwin', linux: 'linux', win32: 'windows' };
-      const cpuMap: Record<string, string> = { arm64: 'arm64', x64: 'amd64' };
-      const osName = osMap[os];
-      const cpuName = cpuMap[cpu];
-      return osName && cpuName ? `scip-go_${version}_${osName}_${cpuName}.tar.gz` : null;
+    assetName: (_tag, os, cpu) => {
+      if (os === 'darwin' && cpu === 'arm64') return 'scip-go-darwin-arm64.tar.gz';
+      if (os === 'linux' && cpu === 'x64') return 'scip-go-linux-amd64.tar.gz';
+      if (os === 'linux' && cpu === 'arm64') return 'scip-go-linux-arm64.tar.gz';
+      return null;
     },
     manualInstructions: 'go install github.com/sourcegraph/scip-go/cmd/scip-go@latest',
   },
