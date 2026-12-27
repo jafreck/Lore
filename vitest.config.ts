@@ -11,9 +11,9 @@ export default defineConfig({
     coverage: {
       provider: "v8",
       reporter: ["text", "json", "json-summary"],
+      include: ["src/**/*.ts"],
       exclude: [
-        "tests/benchmark/util/**",
-        "tests/helpers/**",
+        "src/scip/scip_pb.ts",
       ],
       thresholds: {
         lines: 90,

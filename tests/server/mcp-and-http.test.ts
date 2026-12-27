@@ -1,0 +1,332 @@
+import * as fs from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { afterEach, describe, expect, it } from 'vitest';
+import { indexCodebase, openLore } from '../../src/index.js';
+import { LoreHttpServer, createLoreMcpServer, startLoreHttpServer } from '../../src/mcp.js';
+import { SymbolRole, buildScipBuffer } from '../helpers/scip-fixture.js';
+
+const tempDirs: string[] = [];
+function makeTmpDir(): string {
+  const dir = fs.mkdtempSync(join(tmpdir(), 'lore-mcp-test-'));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+async function buildSampleDb(): Promise<{ dbPath: string; root: string }> {
+  const root = fs.realpathSync(makeTmpDir());
+  fs.mkdirSync(join(root, 'src'), { recursive: true });
+  fs.writeFileSync(join(root, 'tsconfig.json'), '{}');
+  fs.writeFileSync(join(root, 'src/a.ts'), 'export function run() {\n  return helper();\n}\nexport function helper() {\n  return 42;\n}\n');
+  fs.writeFileSync(join(root, 'src/b.ts'), 'export function helper() {\n  return 0;\n}\n');
+
+  const P = 'scip-typescript npm demo 1.0.0';
+  const scipPath = join(root, 'index.scip');
+  fs.writeFileSync(scipPath, buildScipBuffer([
+    {
+      relativePath: 'src/a.ts',
+      language: 'typescript',
+      symbols: [
+        { symbol: `${P} src/\`a.ts\`/run().`, displayName: 'run', kind: 17, documentation: ['```ts\nfunction run(): number\n```'] },
+        { symbol: `${P} src/\`a.ts\`/helper().`, displayName: 'helper', kind: 17, documentation: ['```ts\nfunction helper(): number\n```'] },
+      ],
+      occurrences: [
+        { range: [0, 16, 19], enclosingRange: [0, 0, 2, 1], symbol: `${P} src/\`a.ts\`/run().`, symbolRoles: SymbolRole.Definition },
+        { range: [1, 9, 15], symbol: `${P} src/\`a.ts\`/helper().`, symbolRoles: 0 },
+        { range: [3, 16, 22], enclosingRange: [3, 0, 5, 1], symbol: `${P} src/\`a.ts\`/helper().`, symbolRoles: SymbolRole.Definition },
+      ],
+    },
+    {
+      relativePath: 'src/b.ts',
+      language: 'typescript',
+      symbols: [
+        { symbol: `${P} src/\`b.ts\`/helper().`, displayName: 'helper', kind: 17 },
+      ],
+      occurrences: [
+        { range: [0, 16, 22], enclosingRange: [0, 0, 2, 1], symbol: `${P} src/\`b.ts\`/helper().`, symbolRoles: SymbolRole.Definition },
+      ],
+    },
+  ], { projectRoot: pathToFileURL(root).toString() }));
+
+  const dbPath = join(root, '.lore', 'lore.db');
+  await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipPath], runIndexers: false });
+  return { dbPath, root };
+}
+
+function parseTextJson(res: unknown): Record<string, unknown> {
+  const items = (res as { content: Array<{ type: string; text: string }> }).content;
+  return JSON.parse(items[0]!.text) as Record<string, unknown>;
+}
+
+describe('MCP server (stdio / in-memory)', () => {
+  it('registers all 6 orthogonal tools and executes every workflow cleanly', async () => {
+    const { dbPath } = await buildSampleDb();
+    const lore = openLore(dbPath);
+    const server = createLoreMcpServer(lore);
+    const client = new Client({ name: 'test-client', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      const listed = await client.listTools();
+      const names = listed.tools.map((t) => t.name).sort();
+      expect(names).toEqual([
+        'lore_inspect',
+        'lore_overview',
+        'lore_relations',
+        'lore_search',
+        'lore_source',
+        'lore_trace',
+      ]);
+
+      // 1. lore_overview
+      const ov = parseTextJson(await client.callTool({ name: 'lore_overview', arguments: {} }));
+      expect(ov.files).toBe(2);
+      expect(ov.symbols).toBe(3);
+
+      // 2. lore_search
+      const search = parseTextJson(await client.callTool({
+        name: 'lore_search',
+        arguments: { query: 'run', target: 'both' },
+      }));
+      const syms = search.symbols as Array<{ id: string; name: string }>;
+      expect(syms[0]?.name).toBe('run');
+
+      // 3. lore_inspect (symbol, file, ambiguous, not-found)
+      const inspected = parseTextJson(await client.callTool({
+        name: 'lore_inspect',
+        arguments: { name: 'run', include_source: true },
+      }));
+      expect((inspected.symbol as { name: string }).name).toBe('run');
+      expect((inspected.source as { content: string }).content).toContain('return helper()');
+
+      const fileInspected = parseTextJson(await client.callTool({
+        name: 'lore_inspect',
+        arguments: { path: 'src/a.ts' },
+      }));
+      expect((fileInspected.file as { path: string }).path).toBe('src/a.ts');
+
+      const ambiguous = parseTextJson(await client.callTool({
+        name: 'lore_inspect',
+        arguments: { name: 'helper' },
+      }));
+      expect(ambiguous.ambiguous).toBe(true);
+      expect((ambiguous.candidates as unknown[]).length).toBe(2);
+
+      const notFound = await client.callTool({
+        name: 'lore_inspect',
+        arguments: { name: 'nope' },
+      });
+      expect(notFound.isError).toBe(true);
+
+      const missingInspectArgs = await client.callTool({
+        name: 'lore_inspect',
+        arguments: {},
+      });
+      expect(missingInspectArgs.isError).toBe(true);
+
+      const missingTraceFrom = await client.callTool({
+        name: 'lore_trace',
+        arguments: {},
+      });
+      expect(missingTraceFrom.isError).toBe(true);
+
+      const fileRels = parseTextJson(await client.callTool({
+        name: 'lore_relations',
+        arguments: { path: 'src/a.ts', direction: 'outgoing', kinds: ['call'] },
+      }));
+      expect((fileRels.edges as unknown[]).length).toBeGreaterThanOrEqual(1);
+
+      const byIdInspect = parseTextJson(await client.callTool({
+        name: 'lore_inspect',
+        arguments: { symbol_id: syms[0]!.id },
+      }));
+      expect((byIdInspect.symbol as { name: string }).name).toBe('run');
+
+      // 4. lore_relations
+      const rels = parseTextJson(await client.callTool({
+        name: 'lore_relations',
+        arguments: { name: 'helper', path: 'src/a.ts', direction: 'incoming', kinds: ['call'] },
+      }));
+      expect((rels.edges as Array<{ sourceName: string }>)[0]?.sourceName).toBe('run');
+
+      // 5. lore_trace
+      const trace = parseTextJson(await client.callTool({
+        name: 'lore_trace',
+        arguments: { from_name: 'run', to_name: 'helper', to_path: 'src/a.ts', include_source: true },
+      }));
+      expect(trace.found).toBe(true);
+      expect((trace.steps as unknown[]).length).toBe(2);
+
+      // 6. lore_source
+      const src = parseTextJson(await client.callTool({
+        name: 'lore_source',
+        arguments: { symbol_id: syms[0]!.id },
+      }));
+      expect(src.path).toBe('src/a.ts');
+      expect(src.startLine).toBe(1);
+    } finally {
+      await client.close();
+      await server.close();
+      lore.close();
+    }
+  });
+});
+
+describe('LoreHttpServer (minimal loopback Streamable HTTP)', () => {
+  it('serves MCP sessions over 127.0.0.1 and enforces Host, path, method, and session checks', async () => {
+    const { dbPath } = await buildSampleDb();
+    const lore = openLore(dbPath);
+    const unstarted = new LoreHttpServer(lore);
+    expect(() => unstarted.url).toThrow();
+
+    const httpServer = await startLoreHttpServer(lore, { port: 0 });
+    try {
+      expect(httpServer.port).toBeGreaterThan(0);
+      expect(httpServer.url).toBe(`http://127.0.0.1:${httpServer.port}/mcp`);
+
+      // Wrong path -> 404
+      const notFound = await fetch(`http://127.0.0.1:${httpServer.port}/other`);
+      expect(notFound.status).toBe(404);
+
+      // Idempotent start()
+      await httpServer.start();
+
+      // Missing session on GET -> 400; DELETE -> 404; PUT -> 405
+      expect((await fetch(httpServer.url, { method: 'GET' })).status).toBe(400);
+      expect((await fetch(httpServer.url, { method: 'DELETE' })).status).toBe(404);
+      expect((await fetch(httpServer.url, { method: 'PUT' })).status).toBe(405);
+
+      // Non-initialize POST without session -> 400
+      const badPost = await fetch(httpServer.url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} }),
+      });
+      expect(badPost.status).toBe(400);
+
+      // Bad Host header -> 403 (via raw node:http so Host isn't overwritten by fetch)
+      const forbiddenStatus = await new Promise<number>((resolveStatus, rejectStatus) => {
+        import('node:http').then(({ default: httpMod }) => {
+          const req = httpMod.request({
+            host: '127.0.0.1',
+            port: httpServer.port!,
+            path: '/mcp',
+            method: 'POST',
+            headers: { Host: 'evil.example:9999' },
+          }, (res) => {
+            res.resume();
+            resolveStatus(res.statusCode ?? 0);
+          });
+          req.on('error', rejectStatus);
+          req.end('{}');
+        }).catch(rejectStatus);
+      });
+      expect(forbiddenStatus).toBe(403);
+
+      // Initialize MCP session
+      const initRes = await fetch(httpServer.url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2025-03-26',
+            capabilities: {},
+            clientInfo: { name: 'http-test', version: '1.0.0' },
+          },
+        }),
+      });
+      expect(initRes.status).toBe(200);
+      const sessionId = initRes.headers.get('mcp-session-id');
+      expect(sessionId).toBeTruthy();
+      expect(httpServer.sessionCount).toBe(1);
+
+      // Send initialized notification + call lore_overview
+      await fetch(httpServer.url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+          'mcp-session-id': sessionId!,
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+      });
+
+      const callRes = await fetch(httpServer.url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+          'mcp-session-id': sessionId!,
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: { name: 'lore_overview', arguments: {} },
+        }),
+      });
+      expect(callRes.status).toBe(200);
+      const bodyText = await callRes.text();
+      const dataLine = bodyText.split('\n').find((l) => l.startsWith('data: '))!;
+      const rpc = JSON.parse(dataLine.slice('data: '.length)) as { result: { content: Array<{ text: string }> } };
+      const ovData = JSON.parse(rpc.result.content[0]!.text) as { files: number; symbols: number };
+      expect(ovData.files).toBe(2);
+      expect(ovData.symbols).toBe(3);
+
+      // Delete session
+      const delRes = await fetch(httpServer.url, {
+        method: 'DELETE',
+        headers: { 'mcp-session-id': sessionId! },
+      });
+      expect([200, 204]).toContain(delRes.status);
+      expect(httpServer.sessionCount).toBe(0);
+    } finally {
+      await httpServer.stop();
+    }
+
+    // Payload too large (413) & maxSessions (503)
+    const tightServer = await startLoreHttpServer(lore, { port: 0, maxRequestBytes: 32, maxSessions: 0 });
+    try {
+      const tooBig = await fetch(tightServer.url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: 'x'.repeat(128),
+      });
+      expect(tooBig.status).toBe(413);
+
+      const capServer = await startLoreHttpServer(lore, { port: 0, maxSessions: 0 });
+      try {
+        const capped = await fetch(capServer.url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'initialize',
+            params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'cap', version: '1.0' } },
+          }),
+        });
+        expect(capped.status).toBe(503);
+      } finally {
+        await capServer.stop();
+      }
+    } finally {
+      await tightServer.stop();
+      lore.close();
+    }
+  });
+});

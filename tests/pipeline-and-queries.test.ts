@@ -1,0 +1,487 @@
+import * as fs from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { afterEach, describe, expect, it } from 'vitest';
+import {
+  AmbiguousSymbolError,
+  FileNotFoundError,
+  SymbolNotFoundError,
+  indexCodebase,
+  openLore,
+} from '../src/index.js';
+import { SymbolRole, buildScipBuffer } from './helpers/scip-fixture.js';
+
+const tempDirs: string[] = [];
+function makeTmpDir(): string {
+  const dir = fs.mkdtempSync(join(tmpdir(), 'lore-e2e-'));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+/**
+ * Create a realistic multi-file TypeScript + C + Bash fixture repo and a
+ * matching precomputed SCIP buffer covering classes, interfaces, virtual
+ * dispatch, calls, references (read/write), type refs, imports, external deps,
+ * ambiguous names, and C forward declarations.
+ */
+function createFixtureWorkspace() {
+  const root = fs.realpathSync(makeTmpDir());
+  const write = (rel: string, content: string): void => {
+    const full = join(root, rel);
+    fs.mkdirSync(join(full, '..'), { recursive: true });
+    fs.writeFileSync(full, content);
+  };
+
+  write('tsconfig.json', '{}');
+  write('src/auth.ts', [
+    'export interface AuthProvider {',
+    '  verify(token: string): boolean;',
+    '}',
+    '',
+    'export const MAX_RETRIES = 3;',
+    '',
+    'export class JwtAuth implements AuthProvider {',
+    '  verify(token: string): boolean {',
+    '    return validateFormat(token) && MAX_RETRIES > 0;',
+    '  }',
+    '}',
+    '',
+    'function validateFormat(token: string): boolean {',
+    '  return token.length > 0;',
+    '}',
+    '',
+  ].join('\n'));
+
+  write('src/handler.ts', [
+    'import { JwtAuth, MAX_RETRIES } from "./auth";',
+    '',
+    'export function handleRequest(auth: JwtAuth, token: string): boolean {',
+    '  if (MAX_RETRIES === 0) return false;',
+    '  return auth.verify(token);',
+    '}',
+    '',
+    'export function verify(): boolean {',
+    '  return true;',
+    '}',
+    '',
+  ].join('\n'));
+
+  write('src/entry.ts', [
+    'import { handleRequest } from "./handler";',
+    'import { JwtAuth } from "./auth";',
+    '',
+    'export function main(token: string): boolean {',
+    '  const auth = new JwtAuth();',
+    '  return handleRequest(auth, token);',
+    '}',
+    '',
+  ].join('\n'));
+
+  write('native/math.h', 'int sum_values(int a, int b);\n');
+  write('native/math.c', 'int sum_values(int a, int b) {\n  return a + b;\n}\n');
+  write('scripts/check.sh', '#!/bin/sh\necho ok\n');
+
+  const P = 'scip-typescript npm demo 1.0.0';
+  const SYM = {
+    AuthProvider: `${P} src/\`auth.ts\`/AuthProvider#`,
+    AuthProviderVerify: `${P} src/\`auth.ts\`/AuthProvider#verify().`,
+    MAX_RETRIES: `${P} src/\`auth.ts\`/MAX_RETRIES.`,
+    JwtAuth: `${P} src/\`auth.ts\`/JwtAuth#`,
+    JwtAuthVerify: `${P} src/\`auth.ts\`/JwtAuth#verify().`,
+    validateFormat: `${P} src/\`auth.ts\`/validateFormat().`,
+    handleRequest: `${P} src/\`handler.ts\`/handleRequest().`,
+    handlerVerify: `${P} src/\`handler.ts\`/verify().`,
+    main: `${P} src/\`entry.ts\`/main().`,
+    extConsoleLog: 'scip-typescript npm typescript 5.0 lib/Console#log().',
+    cSum: 'scip-clang . . . $ sum_values(deadbeef1234).',
+  };
+
+  const scipBuf = buildScipBuffer([
+    {
+      relativePath: 'src/auth.ts',
+      language: 'typescript',
+      symbols: [
+        { symbol: SYM.AuthProvider, displayName: 'AuthProvider', kind: 21, documentation: ['```ts\ninterface AuthProvider\n```', 'Auth contract'] },
+        { symbol: SYM.AuthProviderVerify, displayName: 'verify', kind: 26, documentation: ['```ts\nverify(token: string): boolean\n```'] },
+        { symbol: SYM.MAX_RETRIES, displayName: 'MAX_RETRIES', kind: 8, documentation: ['```ts\nconst MAX_RETRIES: 3\n```'] },
+        {
+          symbol: SYM.JwtAuth,
+          displayName: 'JwtAuth',
+          kind: 7,
+          documentation: ['```ts\nclass JwtAuth\n```', 'JWT implementation'],
+          relationships: [{ symbol: SYM.AuthProvider, isImplementation: true }],
+        },
+        { symbol: SYM.JwtAuthVerify, displayName: 'verify', kind: 26, documentation: ['```ts\nverify(token: string): boolean\n```', 'Verifies JWT'] },
+        { symbol: SYM.validateFormat, displayName: 'validateFormat', kind: 17, documentation: ['```ts\nfunction validateFormat(token: string): boolean\n```'] },
+      ],
+      occurrences: [
+        { range: [0, 17, 29], enclosingRange: [0, 0, 2, 1], symbol: SYM.AuthProvider, symbolRoles: SymbolRole.Definition },
+        { range: [1, 2, 8], enclosingRange: [1, 2, 1, 33], symbol: SYM.AuthProviderVerify, symbolRoles: SymbolRole.Definition },
+        { range: [4, 13, 24], enclosingRange: [4, 0, 4, 29], symbol: SYM.MAX_RETRIES, symbolRoles: SymbolRole.Definition },
+        { range: [6, 13, 20], enclosingRange: [6, 0, 10, 1], symbol: SYM.JwtAuth, symbolRoles: SymbolRole.Definition },
+        { range: [7, 2, 8], enclosingRange: [7, 2, 9, 3], symbol: SYM.JwtAuthVerify, symbolRoles: SymbolRole.Definition },
+        { range: [8, 11, 25], symbol: SYM.validateFormat, symbolRoles: 0 },
+        { range: [8, 36, 47], symbol: SYM.MAX_RETRIES, symbolRoles: SymbolRole.ReadAccess },
+        { range: [12, 9, 23], enclosingRange: [12, 0, 14, 1], symbol: SYM.validateFormat, symbolRoles: SymbolRole.Definition },
+      ],
+    },
+    {
+      relativePath: 'src/handler.ts',
+      language: 'typescript',
+      symbols: [
+        { symbol: SYM.handleRequest, displayName: 'handleRequest', kind: 17, documentation: ['```ts\nfunction handleRequest(auth: JwtAuth, token: string): boolean\n```'] },
+        { symbol: SYM.handlerVerify, displayName: 'verify', kind: 17, documentation: ['```ts\nfunction verify(): boolean\n```'] },
+      ],
+      occurrences: [
+        { range: [0, 9, 16], symbol: SYM.JwtAuth, symbolRoles: SymbolRole.Import },
+        { range: [0, 18, 29], symbol: SYM.MAX_RETRIES, symbolRoles: SymbolRole.Import },
+        { range: [2, 16, 29], enclosingRange: [2, 0, 5, 1], symbol: SYM.handleRequest, symbolRoles: SymbolRole.Definition },
+        { range: [2, 36, 43], symbol: SYM.JwtAuth, symbolRoles: 0 },
+        { range: [3, 6, 17], symbol: SYM.MAX_RETRIES, symbolRoles: SymbolRole.ReadAccess },
+        { range: [4, 14, 20], symbol: SYM.JwtAuthVerify, symbolRoles: 0 },
+        { range: [4, 20, 23], symbol: SYM.extConsoleLog, symbolRoles: 0 },
+        { range: [7, 16, 22], enclosingRange: [7, 0, 9, 1], symbol: SYM.handlerVerify, symbolRoles: SymbolRole.Definition },
+      ],
+    },
+    {
+      relativePath: 'src/entry.ts',
+      language: 'typescript',
+      symbols: [
+        { symbol: SYM.main, displayName: 'main', kind: 17, documentation: ['```ts\nfunction main(token: string): boolean\n```'] },
+      ],
+      occurrences: [
+        { range: [0, 9, 22], symbol: SYM.handleRequest, symbolRoles: SymbolRole.Import },
+        { range: [1, 9, 16], symbol: SYM.JwtAuth, symbolRoles: SymbolRole.Import },
+        { range: [3, 16, 20], enclosingRange: [3, 0, 6, 1], symbol: SYM.main, symbolRoles: SymbolRole.Definition },
+        { range: [4, 19, 26], symbol: SYM.JwtAuth, symbolRoles: 0 },
+        { range: [5, 9, 22], symbol: SYM.handleRequest, symbolRoles: 0 },
+      ],
+    },
+    {
+      relativePath: 'native/math.h',
+      language: 'c',
+      symbols: [{ symbol: SYM.cSum, displayName: 'sum_values', kind: 17 }],
+      occurrences: [
+        { range: [0, 4, 14], symbol: SYM.cSum, symbolRoles: SymbolRole.Definition | SymbolRole.ForwardDefinition },
+      ],
+    },
+    {
+      relativePath: 'native/math.c',
+      language: 'c',
+      symbols: [{ symbol: SYM.cSum, displayName: 'sum_values', kind: 17 }],
+      occurrences: [
+        // Omit enclosingRange intentionally to verify brace-block span recovery
+        { range: [0, 4, 14], symbol: SYM.cSum, symbolRoles: SymbolRole.Definition },
+      ],
+    },
+  ], { projectRoot: pathToFileURL(root).toString() });
+
+  const scipPath = join(root, 'precomputed.scip');
+  fs.writeFileSync(scipPath, scipBuf);
+  const dbPath = join(root, '.lore', 'lore.db');
+  return { root, scipPath, dbPath };
+}
+
+describe('batch pipeline and LoreIndex queries', () => {
+  it('indexes a polyglot repo atomically and answers all symbol, file, relation, trace, and source queries', async () => {
+    const { root, scipPath, dbPath } = createFixtureWorkspace();
+
+    const summary = await indexCodebase({
+      rootDir: root,
+      dbPath,
+      scipFiles: [scipPath],
+      runIndexers: false,
+    });
+
+    expect(summary.files).toBe(6); // 3 ts + 2 c + 1 sh
+    expect(summary.scipIndexedFiles).toBe(5);
+    expect(summary.symbols).toBe(10);
+    expect(summary.edges).toBeGreaterThan(10);
+    expect(summary.imports).toBeGreaterThanOrEqual(2);
+
+    const lore = openLore(dbPath);
+    try {
+      // 1. status()
+      const status = lore.status();
+      expect(status.schemaVersion).toBe(1);
+      expect(status.files).toBe(6);
+      expect(status.scipIndexedFiles).toBe(5);
+      expect(status.coveragePercent).toBeCloseTo(83.3, 1);
+
+      // 2. overview()
+      const ov = lore.overview();
+      expect(ov.languages.map((l) => l.language)).toContain('typescript');
+      expect(ov.languages.map((l) => l.language)).toContain('bash');
+      expect(ov.directories.some((d) => d.directory === 'src')).toBe(true);
+      expect(ov.hubs.length).toBeGreaterThan(0);
+
+      const tsOnlyOv = lore.overview({ language: 'typescript' });
+      expect(tsOnlyOv.files).toBe(3);
+
+      const unitOv = lore.overview({ unit: 'js-ts:.' });
+      expect(unitOv.files).toBe(3);
+      expect(unitOv.units).toHaveLength(1);
+
+      // 3. search() — exact, FTS5 camelCase/snake_case splitting, filters, file search
+      const exactHit = lore.search({ query: 'JwtAuth.verify' });
+      expect(exactHit.symbols[0]?.qualifiedName).toBe('JwtAuth.verify');
+      expect(exactHit.symbols[0]?.score).toBe(100);
+
+      const splitHit = lore.search({ query: 'validate format' });
+      expect(splitHit.symbols.some((s) => s.name === 'validateFormat')).toBe(true);
+
+      const exportedOnly = lore.search({ query: '', exportedOnly: true, language: 'typescript' });
+      expect(exportedOnly.symbols.some((s) => s.name === 'validateFormat')).toBe(false);
+      expect(exportedOnly.symbols.some((s) => s.name === 'handleRequest')).toBe(true);
+
+      const bothHit = lore.search({ query: 'auth', target: 'both', pathPrefix: 'src/' });
+      expect(bothHit.files.map((f) => f.path)).toContain('src/auth.ts');
+      expect(bothHit.symbols.length).toBeGreaterThan(0);
+
+      // 4. inspectSymbol() — qualified name, parent/children, virtual dispatch, source
+      const jwtDetail = lore.inspectSymbol({ name: 'JwtAuth' }, { includeSource: true });
+      expect(jwtDetail.symbol.kind).toBe('class');
+      expect(jwtDetail.symbol.startLine).toBe(7); // 1-based!
+      expect(jwtDetail.children.map((c) => c.name)).toEqual(['verify']);
+      expect(jwtDetail.counts.supertypes).toBe(1);
+      expect(jwtDetail.preview.supertypes[0]?.targetName).toBe('AuthProvider');
+      expect(jwtDetail.source?.content).toContain('class JwtAuth implements AuthProvider');
+
+      // Virtual dispatch: AuthProvider.verify is overridden by JwtAuth.verify
+      const ifaceMethod = lore.inspectSymbol({ name: 'AuthProvider.verify' });
+      expect(ifaceMethod.counts.implementations).toBe(1);
+      expect(ifaceMethod.preview.implementations[0]?.sourceName).toBe('JwtAuth.verify');
+
+      // C forward declaration prefers concrete .c definition + recovered brace span
+      const cSum = lore.inspectSymbol({ name: 'sum_values' });
+      expect(cSum.symbol.filePath).toBe('native/math.c');
+      expect(cSum.symbol.startLine).toBe(1);
+      expect(cSum.symbol.endLine).toBe(3);
+      expect(cSum.counts.references).toBe(1); // header forward declaration recorded as reference
+
+      // Ambiguous symbol throws structured candidates
+      let caught: unknown;
+      try {
+        lore.inspectSymbol({ name: 'verify' });
+      } catch (err) {
+        caught = err;
+      }
+      expect(caught).toBeInstanceOf(AmbiguousSymbolError);
+      expect((caught as AmbiguousSymbolError).candidates.length).toBe(3);
+
+      // Disambiguated by path + kind
+      const handlerVerify = lore.inspectSymbol({ name: 'verify', path: 'src/handler.ts', kind: 'function' });
+      expect(handlerVerify.symbol.filePath).toBe('src/handler.ts');
+
+      // Missing symbol throws SymbolNotFoundError
+      expect(() => lore.inspectSymbol({ name: 'doesNotExist' })).toThrow(SymbolNotFoundError);
+      expect(() => lore.inspectSymbol({ id: '00000000000000000000' })).toThrow(SymbolNotFoundError);
+
+      // 5. inspectFile() — repo-relative AND absolute path normalization
+      const authFile = lore.inspectFile(join(root, 'src/auth.ts'));
+      expect(authFile.file.path).toBe('src/auth.ts');
+      expect(authFile.importers.map((i) => i.sourceFile)).toContain('src/handler.ts');
+      expect(authFile.symbols.length).toBe(6);
+      expect(() => lore.inspectFile('src/missing.ts')).toThrow(FileNotFoundError);
+
+      // 6. relations() — multi-hop incoming callers, references, outgoing with external, file imports
+      const transitiveCallers = lore.relations({
+        symbol: { name: 'validateFormat' },
+        direction: 'incoming',
+        kinds: ['call'],
+        depth: 3,
+      });
+      const callerNames = transitiveCallers.edges.map((e) => `${e.sourceName}@hop${e.hop}`);
+      expect(callerNames).toContain('JwtAuth.verify@hop1');
+      expect(callerNames).toContain('handleRequest@hop2');
+      expect(callerNames).toContain('main@hop3');
+
+      const constRefs = lore.relations({
+        symbol: { name: 'MAX_RETRIES' },
+        direction: 'incoming',
+        kinds: ['reference'],
+      });
+      expect(constRefs.edges.map((e) => e.sourceName).sort()).toEqual(['JwtAuth.verify', 'handleRequest']);
+
+      const withExternal = lore.relations({
+        symbol: { name: 'handleRequest' },
+        direction: 'outgoing',
+        kinds: ['call'],
+        includeExternal: true,
+      });
+      expect(withExternal.edges.some((e) => e.targetIsExternal && e.targetName === 'log')).toBe(true);
+
+      const bothDirs = lore.relations({
+        symbol: { name: 'handleRequest' },
+        direction: 'both',
+        kinds: ['call'],
+      });
+      expect(bothDirs.edges.some((e) => e.sourceName === 'main')).toBe(true);
+      expect(bothDirs.edges.some((e) => e.targetName === 'JwtAuth.verify')).toBe(true);
+
+      const fileImports = lore.relations({ file: 'src/auth.ts', direction: 'incoming', depth: 2 });
+      expect(fileImports.anchor).toEqual({ type: 'file', path: 'src/auth.ts' });
+      expect(fileImports.edges.some((e) => e.sourceFile === 'src/handler.ts')).toBe(true);
+
+      const fileSymbolEdges = lore.relations({
+        file: 'src/handler.ts',
+        direction: 'outgoing',
+        kinds: ['call'],
+      });
+      expect(fileSymbolEdges.edges.some((e) => e.targetName === 'JwtAuth.verify')).toBe(true);
+
+      const fileIncomingSyms = lore.relations({
+        file: 'src/auth.ts',
+        direction: 'incoming',
+        kinds: ['call', 'reference'],
+      });
+      expect(fileIncomingSyms.edges.length).toBeGreaterThan(0);
+
+      const fileBothImports = lore.relations({
+        file: 'src/handler.ts',
+        direction: 'both',
+        kinds: ['import'],
+      });
+      expect(fileBothImports.edges.length).toBeGreaterThanOrEqual(2);
+
+      const fileBothSyms = lore.relations({
+        file: 'src/handler.ts',
+        direction: 'both',
+        kinds: ['call'],
+      });
+      expect(fileBothSyms.edges.length).toBeGreaterThan(0);
+
+      // Missing anchor in relations() and source()
+      expect(() => lore.relations({})).toThrow(SymbolNotFoundError);
+      expect(() => lore.source({})).toThrow(FileNotFoundError);
+
+      // Self-path trace & truncated call tree
+      const selfPath = lore.trace({ from: { name: 'main' }, to: { name: 'main' } });
+      expect(selfPath.found).toBe(true);
+      expect(selfPath.steps).toHaveLength(1);
+
+      const truncTree = lore.trace({ from: { name: 'main' }, maxNodes: 2 });
+      expect(truncTree.truncated).toBe(true);
+      expect(truncTree.steps).toHaveLength(2);
+
+      // Truncated frontier walk
+      const truncRels = lore.relations({
+        symbol: { name: 'validateFormat' },
+        direction: 'incoming',
+        kinds: ['call'],
+        depth: 3,
+        limit: 1,
+      });
+      expect(truncRels.truncated).toBe(true);
+      expect(truncRels.edges).toHaveLength(1);
+
+      // 7. trace() — shortest path & call tree with inline source
+      const shortest = lore.trace({
+        from: { name: 'main' },
+        to: { name: 'validateFormat' },
+        includeSource: true,
+      });
+      expect(shortest.mode).toBe('shortest_path');
+      expect(shortest.found).toBe(true);
+      expect(shortest.steps.map((s) => s.symbol.qualifiedName)).toEqual([
+        'main',
+        'handleRequest',
+        'JwtAuth.verify',
+        'validateFormat',
+      ]);
+      expect(shortest.steps[0]?.source).toContain('function main');
+
+      const unreachable = lore.trace({
+        from: { name: 'validateFormat' },
+        to: { name: 'main' },
+      });
+      expect(unreachable.found).toBe(false);
+      expect(unreachable.steps).toEqual([]);
+
+      const tree = lore.trace({ from: { name: 'main' }, maxDepth: 4, maxNodes: 10 });
+      expect(tree.mode).toBe('call_tree');
+      expect(tree.steps.map((s) => s.symbol.qualifiedName)).toEqual([
+        'main',
+        'handleRequest',
+        'JwtAuth.verify',
+        'validateFormat',
+      ]);
+
+      // 8. source() — by symbolId & by path with context
+      const bySym = lore.source({ symbolId: jwtDetail.symbol.id, contextLines: 1 });
+      expect(bySym.startLine).toBe(6);
+      expect(bySym.path).toBe('src/auth.ts');
+
+      const byRange = lore.source({ path: 'scripts/check.sh', startLine: 1, endLine: 2 });
+      expect(byRange.content).toContain('echo ok');
+    } finally {
+      lore.close();
+      lore.close(); // idempotent close
+    }
+  });
+
+  it('ingests embedded SCIP document text, class extends, type definitions, and external imports', async () => {
+    const root = fs.realpathSync(makeTmpDir());
+    const P = 'scip-typescript npm extdemo 1.0.0';
+    const scipPath = join(root, 'embedded.scip');
+    fs.writeFileSync(scipPath, buildScipBuffer([{
+      relativePath: 'src/virtual.ts',
+      language: 'typescript',
+      text: 'class Base { run() {} }\nclass Sub extends Base { run() {} }\nconst x: Base = new Sub();\n',
+      symbols: [
+        { symbol: `${P} src/\`virtual.ts\`/Base#`, displayName: 'Base', kind: 7 },
+        { symbol: `${P} src/\`virtual.ts\`/Base#run().`, displayName: 'run', kind: 26 },
+        {
+          symbol: `${P} src/\`virtual.ts\`/Sub#`,
+          displayName: 'Sub',
+          kind: 7,
+          relationships: [{ symbol: `${P} src/\`virtual.ts\`/Base#`, isImplementation: true }],
+        },
+        {
+          symbol: `${P} src/\`virtual.ts\`/Sub#run().`,
+          displayName: 'run',
+          kind: 26,
+          relationships: [{ symbol: `${P} src/\`virtual.ts\`/Base#run().`, isImplementation: true }],
+        },
+        {
+          symbol: `${P} src/\`virtual.ts\`/x.`,
+          displayName: 'x',
+          kind: 8,
+          relationships: [{ symbol: `${P} src/\`virtual.ts\`/Base#`, isTypeDefinition: true }],
+        },
+      ],
+      occurrences: [
+        { range: [0, 6, 10], enclosingRange: [0, 0, 23], symbol: `${P} src/\`virtual.ts\`/Base#`, symbolRoles: SymbolRole.Definition },
+        { range: [0, 13, 16], symbol: `${P} src/\`virtual.ts\`/Base#run().`, symbolRoles: SymbolRole.Definition },
+        { range: [1, 6, 9], enclosingRange: [1, 0, 1, 35], symbol: `${P} src/\`virtual.ts\`/Sub#`, symbolRoles: SymbolRole.Definition },
+        { range: [1, 25, 28], symbol: `${P} src/\`virtual.ts\`/Sub#run().`, symbolRoles: SymbolRole.Definition },
+        { range: [2, 6, 7], symbol: `${P} src/\`virtual.ts\`/x.`, symbolRoles: SymbolRole.Definition },
+        { range: [0, 0, 1], symbol: 'scip-typescript npm lodash 4.0 index/map().', symbolRoles: SymbolRole.Import },
+      ],
+    }], { projectRoot: pathToFileURL(root).toString() }));
+
+    const dbPath = join(root, 'lore.db');
+    const summary = await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipPath], runIndexers: false });
+    expect(summary.files).toBe(1);
+    expect(summary.symbols).toBe(5);
+
+    const lore = openLore(dbPath);
+    try {
+      const sub = lore.inspectSymbol({ name: 'Sub' });
+      expect(sub.preview.supertypes[0]?.kind).toBe('extends');
+      const baseRun = lore.inspectSymbol({ name: 'Base.run' });
+      expect(baseRun.counts.implementations).toBeGreaterThanOrEqual(1);
+      const vfile = lore.inspectFile('src/virtual.ts');
+      expect(vfile.imports.some((i) => i.externalPackage === 'lodash')).toBe(true);
+    } finally {
+      lore.close();
+    }
+  });
+});

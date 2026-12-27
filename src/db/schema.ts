@@ -1,587 +1,232 @@
 /**
- * @module indexer/db
+ * @module db/schema
  *
- * Opens (or creates) a SQLite knowledge-base database and ensures all
- * required tables exist.  Vector embedding tables (vec0 virtual tables)
- * are created separately via `createVec0Tables()` once the embedding
- * dimensions are known.
+ * SQLite schema (6 core tables + 1 FTS5 virtual table), read-only/writable
+ * connection helpers, and atomic batch-swap support.
  */
 
+import * as fs from 'node:fs';
+import { dirname, join } from 'node:path';
 import Database from 'better-sqlite3';
-import {
-  assertLoreSchemaCompatible,
-  CURRENT_LORE_SCHEMA_VERSION,
-  inspectLoreSchema,
-  LORE_META_SCHEMA_VERSION,
-  LoreSchemaCompatibilityError,
-  readLoreSchemaVersionMarkers,
-} from './schema-info.js';
+import { LoreSchemaError } from '../types.js';
 
-// Re-export the Database type so callers don't need to import better-sqlite3.
 export type { Database };
 
-// ─── Shared view / trigger DDL specs ─────────────────────────────────────────
-
-const FILE_SCOPED_EFFECTIVE_TABLES = [
-  'symbols',
-  'symbol_refs',
-  'type_refs',
-  'symbol_relationships',
-  'annotations',
-  'file_imports',
-] as const;
-
-/** Drop order for `effective_*` views (reverse dependency order). */
-export const EFFECTIVE_VIEW_NAMES = [
-  'effective_symbol_metrics',
-  ...[...FILE_SCOPED_EFFECTIVE_TABLES].reverse().map((table) => `effective_${table}`),
-  'effective_files',
-  'effective_project_units',
-] as const;
-
-/** Generate the dependent `effective_*` views for either main or TEMP staging scope. */
-export function buildDependentEffectiveViewsSql(temp: boolean): string {
-  const viewKind = temp ? 'TEMP VIEW' : 'VIEW';
-  const tablePrefix = temp ? 'main.' : '';
-  const fileViews = FILE_SCOPED_EFFECTIVE_TABLES.map(
-    (table) =>
-      `CREATE ${viewKind} effective_${table} AS\nSELECT t.* FROM ${tablePrefix}${table} t\nJOIN effective_files f ON f.id = t.file_id;`,
-  );
-  fileViews.push(
-    `CREATE ${viewKind} effective_symbol_metrics AS\nSELECT sm.* FROM ${tablePrefix}symbol_metrics sm\nJOIN effective_symbols s ON s.id = sm.symbol_id;`,
-  );
-  return fileViews.join('\n\n');
-}
-
-const SYMBOL_TARGET_EDGE_SPECS = [
-  {
-    trigger: 'reset_symbol_ref_resolution_on_target_delete',
-    table: 'symbol_refs',
-    effectiveView: 'effective_symbol_refs',
-    targetCol: 'callee_id',
-  },
-  {
-    trigger: 'reset_type_ref_resolution_on_target_delete',
-    table: 'type_refs',
-    effectiveView: 'effective_type_refs',
-    targetCol: 'type_id',
-  },
-  {
-    trigger: 'reset_symbol_relationship_resolution_on_target_delete',
-    table: 'symbol_relationships',
-    effectiveView: 'effective_symbol_relationships',
-    targetCol: 'target_symbol_id',
-  },
-] as const;
-
-const RESET_TARGET_DELETE_TRIGGERS_SQL = SYMBOL_TARGET_EDGE_SPECS.map(
-  ({ trigger, table, targetCol }) => `
-    CREATE TRIGGER IF NOT EXISTS ${trigger}
-    AFTER UPDATE OF ${targetCol} ON ${table}
-    WHEN OLD.${targetCol} IS NOT NULL AND NEW.${targetCol} IS NULL
-    BEGIN
-      UPDATE ${table} SET resolution_method = 'unresolved' WHERE id = NEW.id;
-    END;`,
-).join('\n');
-
-const RECONCILE_SYMBOL_TARGETS_SQL = SYMBOL_TARGET_EDGE_SPECS.map(
-  ({ table, effectiveView, targetCol }) => `
-      UPDATE ${table}
-         SET ${targetCol} = NULL,
-             resolution_method = 'unresolved'
-       WHERE id IN (
-         SELECT edge.id
-           FROM ${effectiveView} edge
-           JOIN symbols target ON target.id = edge.${targetCol}
-           JOIN files target_file ON target_file.id = target.file_id
-           LEFT JOIN effective_symbols effective_target ON effective_target.id = target.id
-          WHERE target_file.path = NEW.path
-            AND target_file.branch = NEW.branch
-            AND effective_target.id IS NULL
-       );`,
-).join('\n');
-
-// ─── DDL ─────────────────────────────────────────────────────────────────────
+export const LORE_SCHEMA_VERSION = 1;
+export const LORE_SCHEMA_FORMAT = 'lore-scip-v1';
 
 const DDL = `
--- Project units discovered within a repository (branch/generation scoped).
-CREATE TABLE IF NOT EXISTS project_units (
-  id            INTEGER PRIMARY KEY AUTOINCREMENT,
-  unit_key      TEXT    NOT NULL,
-  branch        TEXT    NOT NULL DEFAULT '',
-  root_path     TEXT    NOT NULL,
-  ecosystem     TEXT    NOT NULL,
-  manifest_path TEXT,
-  tier          TEXT    NOT NULL DEFAULT 'required',
-  generation    INTEGER NOT NULL DEFAULT 0,
-  UNIQUE(unit_key, branch, generation)
-);
-CREATE INDEX IF NOT EXISTS idx_project_units_branch_gen ON project_units(branch, generation);
-CREATE INDEX IF NOT EXISTS idx_project_units_ecosystem ON project_units(ecosystem);
-
--- Indexed source files.
-CREATE TABLE IF NOT EXISTS files (
-  id          INTEGER PRIMARY KEY AUTOINCREMENT,
-  path        TEXT    NOT NULL,
-  branch      TEXT    NOT NULL DEFAULT '',
-  language    TEXT    NOT NULL,
-  size_bytes  INTEGER NOT NULL DEFAULT 0,
-  last_hash   TEXT,
-  source      TEXT    NOT NULL DEFAULT '',
-  indexed_at  INTEGER NOT NULL DEFAULT (unixepoch()),
-  layer       TEXT    NOT NULL DEFAULT 'baseline',
-  generation  INTEGER NOT NULL DEFAULT 0,
-  unit_id     INTEGER REFERENCES project_units(id) ON DELETE SET NULL,
-  UNIQUE(path, branch, layer, generation)
-);
-
--- Named symbols extracted from source files.
-CREATE TABLE IF NOT EXISTS symbols (
-  id          INTEGER PRIMARY KEY AUTOINCREMENT,
-  file_id     INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
-  name        TEXT    NOT NULL,
-  kind        TEXT    NOT NULL,
-  start_line  INTEGER NOT NULL,
-  start_character INTEGER,
-  end_line    INTEGER NOT NULL,
-  end_character INTEGER,
-  selection_line INTEGER,
-  selection_character INTEGER,
-  signature   TEXT,
-  doc_comment TEXT,
-  resolved_type_signature TEXT,
-  resolved_return_type TEXT,
-  definition_uri TEXT,
-  definition_path TEXT,
-  is_exported INTEGER NOT NULL DEFAULT 0,
-  parent_symbol_id INTEGER REFERENCES symbols(id) ON DELETE SET NULL,
-  layer       TEXT    NOT NULL DEFAULT 'baseline',
-  generation  INTEGER NOT NULL DEFAULT 0
-);
-
--- File-linked annotations extracted from comments (e.g. TODO/FIXME/NOTE).
-CREATE TABLE IF NOT EXISTS annotations (
-  id          INTEGER PRIMARY KEY AUTOINCREMENT,
-  file_id     INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
-  kind        TEXT    NOT NULL,
-  line        INTEGER NOT NULL,
-  text        TEXT    NOT NULL,
-  symbol_id   INTEGER REFERENCES symbols(id) ON DELETE SET NULL,
-  author      TEXT,
-  created_at  INTEGER,
-  layer       TEXT    NOT NULL DEFAULT 'baseline',
-  generation  INTEGER NOT NULL DEFAULT 0
-);
-
--- Import / use declarations found in source files.
-CREATE TABLE IF NOT EXISTS file_imports (
-  id          INTEGER PRIMARY KEY AUTOINCREMENT,
-  file_id     INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
-  raw_import  TEXT    NOT NULL,
-  resolved_id INTEGER REFERENCES files(id) ON DELETE SET NULL,
-  resolution_method TEXT NOT NULL DEFAULT 'unresolved',
-  layer       TEXT    NOT NULL DEFAULT 'baseline',
-  generation  INTEGER NOT NULL DEFAULT 0
-);
-
--- Call-site references from one symbol to another.
-CREATE TABLE IF NOT EXISTS symbol_refs (
-  id          INTEGER PRIMARY KEY AUTOINCREMENT,
-  caller_id   INTEGER NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,
-  file_id     INTEGER REFERENCES files(id) ON DELETE CASCADE,
-  callee_id   INTEGER REFERENCES symbols(id) ON DELETE SET NULL,
-  callee_name TEXT    NOT NULL,
-  call_line   INTEGER NOT NULL,
-  call_character INTEGER,
-  call_kind   TEXT    NOT NULL DEFAULT 'direct',
-  resolved_type_signature TEXT,
-  resolved_return_type TEXT,
-  definition_uri TEXT,
-  definition_path TEXT,
-  definition_line INTEGER,
-  definition_character INTEGER,
-  resolution_method TEXT NOT NULL DEFAULT 'unresolved',
-  layer       TEXT    NOT NULL DEFAULT 'baseline',
-  generation  INTEGER NOT NULL DEFAULT 0
-);
-
--- Semantic relationships between symbols (extends, implements, etc.).
-CREATE TABLE IF NOT EXISTS symbol_relationships (
-  id                 INTEGER PRIMARY KEY AUTOINCREMENT,
-  file_id            INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
-  source_symbol_id   INTEGER REFERENCES symbols(id) ON DELETE CASCADE,
-  target_symbol_id   INTEGER REFERENCES symbols(id) ON DELETE SET NULL,
-  target_symbol_name TEXT    NOT NULL,
-  relationship_type  TEXT    NOT NULL,
-  line               INTEGER,
-  character          INTEGER,
-  definition_uri     TEXT,
-  definition_path    TEXT,
-  definition_line    INTEGER,
-  definition_character INTEGER,
-  resolution_method  TEXT NOT NULL DEFAULT 'unresolved',
-  layer       TEXT    NOT NULL DEFAULT 'baseline',
-  generation  INTEGER NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS idx_symbol_rels_source ON symbol_relationships(source_symbol_id);
-CREATE INDEX IF NOT EXISTS idx_symbol_rels_target ON symbol_relationships(target_symbol_id);
-CREATE INDEX IF NOT EXISTS idx_symbol_rels_type ON symbol_relationships(relationship_type);
-CREATE INDEX IF NOT EXISTS idx_symbol_rels_file_id ON symbol_relationships(file_id);
-CREATE INDEX IF NOT EXISTS idx_symbol_rels_resolution_method ON symbol_relationships(resolution_method);
-
--- Type-usage references from symbols to type definitions.
-CREATE TABLE IF NOT EXISTS type_refs (
-  id                      INTEGER PRIMARY KEY AUTOINCREMENT,
-  file_id                 INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
-  symbol_id               INTEGER REFERENCES symbols(id) ON DELETE CASCADE,
-  type_id                 INTEGER REFERENCES symbols(id) ON DELETE SET NULL,
-  type_name               TEXT    NOT NULL,
-  type_name_bare          TEXT    NOT NULL,
-  ref_kind                TEXT    NOT NULL DEFAULT 'other',
-  ref_line                INTEGER NOT NULL,
-  ref_character           INTEGER,
-  resolved_type_signature TEXT,
-  definition_uri          TEXT,
-  definition_path         TEXT,
-  definition_line         INTEGER,
-  definition_character    INTEGER,
-  resolution_method       TEXT NOT NULL DEFAULT 'unresolved',
-  layer       TEXT    NOT NULL DEFAULT 'baseline',
-  generation  INTEGER NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS idx_type_refs_type_name ON type_refs(type_name);
-CREATE INDEX IF NOT EXISTS idx_type_refs_type_name_bare ON type_refs(type_name_bare);
-CREATE INDEX IF NOT EXISTS idx_type_refs_symbol_id ON type_refs(symbol_id);
-CREATE INDEX IF NOT EXISTS idx_type_refs_file_id ON type_refs(file_id);
-CREATE INDEX IF NOT EXISTS idx_type_refs_type_id ON type_refs(type_id);
-
--- External (third-party / stdlib) dependencies inferred from imports.
-CREATE TABLE IF NOT EXISTS external_deps (
-  id          INTEGER PRIMARY KEY AUTOINCREMENT,
-  file_id     INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
-  package     TEXT    NOT NULL,
-  version     TEXT,
-  layer       TEXT    NOT NULL DEFAULT 'baseline',
-  generation  INTEGER NOT NULL DEFAULT 0,
-  UNIQUE(file_id, package)
-);
-
--- Per-symbol complexity metrics.
-CREATE TABLE IF NOT EXISTS symbol_metrics (
-  symbol_id   INTEGER PRIMARY KEY REFERENCES symbols(id) ON DELETE CASCADE,
-  line_count  INTEGER NOT NULL,
-  param_count INTEGER NOT NULL,
-  cyclomatic  INTEGER NOT NULL,
-  max_nesting INTEGER NOT NULL,
-  layer       TEXT    NOT NULL DEFAULT 'baseline',
-  generation  INTEGER NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS idx_symbol_metrics_cyclomatic ON symbol_metrics(cyclomatic);
-
--- Key-value store for knowledge-base metadata (schema version, embedding model, etc.).
-CREATE TABLE IF NOT EXISTS lore_meta (
+CREATE TABLE meta (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
 
--- One row per full build, overlay update, or baseline reconciliation.
-CREATE TABLE IF NOT EXISTS index_runs (
-  id                TEXT PRIMARY KEY,
-  mode              TEXT NOT NULL,
-  root_dir          TEXT NOT NULL,
-  branch            TEXT NOT NULL DEFAULT '',
-  layer             TEXT NOT NULL,
-  generation        INTEGER NOT NULL DEFAULT 0,
-  head_sha          TEXT,
-  started_at        INTEGER NOT NULL DEFAULT (unixepoch()),
-  completed_at      INTEGER,
-  status            TEXT NOT NULL DEFAULT 'running',
-  fallback_degraded INTEGER NOT NULL DEFAULT 0,
-  error             TEXT,
-  config_json       TEXT
+CREATE TABLE units (
+  id            TEXT PRIMARY KEY,
+  root_path     TEXT NOT NULL,
+  ecosystem     TEXT NOT NULL,
+  manifest_path TEXT,
+  indexer       TEXT,
+  status        TEXT NOT NULL,
+  error         TEXT
 );
 
--- Attempt/success/failure provenance for structural providers used in a run.
-CREATE TABLE IF NOT EXISTS indexer_runs (
-  id             INTEGER PRIMARY KEY AUTOINCREMENT,
-  run_id         TEXT NOT NULL REFERENCES index_runs(id) ON DELETE CASCADE,
-  provider       TEXT NOT NULL,
-  indexer        TEXT NOT NULL,
-  languages_json TEXT NOT NULL DEFAULT '[]',
-  status         TEXT NOT NULL,
-  attempted      INTEGER NOT NULL DEFAULT 0,
-  fallback       INTEGER NOT NULL DEFAULT 0,
-  files          INTEGER,
-  symbols        INTEGER,
-  call_refs      INTEGER,
-  type_refs      INTEGER,
-  imports        INTEGER,
-  started_at     INTEGER,
-  completed_at   INTEGER,
-  message        TEXT,
-  details_json   TEXT,
-  unit_key       TEXT,
-  unit_root      TEXT
+CREATE TABLE files (
+  path          TEXT PRIMARY KEY,
+  language      TEXT NOT NULL,
+  unit_id       TEXT REFERENCES units(id) ON DELETE SET NULL,
+  hash          TEXT NOT NULL,
+  size_bytes    INTEGER NOT NULL,
+  line_count    INTEGER NOT NULL,
+  source        TEXT NOT NULL,
+  scip_indexed  INTEGER NOT NULL DEFAULT 0
 );
-CREATE INDEX IF NOT EXISTS idx_index_runs_started_at ON index_runs(started_at DESC);
-CREATE INDEX IF NOT EXISTS idx_index_runs_branch ON index_runs(branch, started_at DESC);
-CREATE INDEX IF NOT EXISTS idx_indexer_runs_run_id ON indexer_runs(run_id);
-CREATE INDEX IF NOT EXISTS idx_indexer_runs_status ON indexer_runs(status);
-CREATE INDEX IF NOT EXISTS idx_indexer_runs_unit_key ON indexer_runs(unit_key);
+CREATE INDEX idx_files_unit ON files(unit_id);
+CREATE INDEX idx_files_language ON files(language);
 
--- Full-text search index over symbol names, signatures, and kinds (BM25 via FTS5).
-CREATE VIRTUAL TABLE IF NOT EXISTS symbols_fts USING fts5(
-  name, signature, kind
+CREATE TABLE symbols (
+  id             TEXT PRIMARY KEY,
+  scip_id        TEXT NOT NULL UNIQUE,
+  file_path      TEXT NOT NULL REFERENCES files(path) ON DELETE CASCADE,
+  name           TEXT NOT NULL,
+  qualified_name TEXT NOT NULL,
+  kind           TEXT NOT NULL,
+  parent_id      TEXT,
+  start_line     INTEGER NOT NULL,
+  start_col      INTEGER NOT NULL,
+  end_line       INTEGER NOT NULL,
+  end_col        INTEGER NOT NULL,
+  selection_line INTEGER NOT NULL,
+  selection_col  INTEGER NOT NULL,
+  signature      TEXT,
+  documentation  TEXT,
+  is_exported    INTEGER NOT NULL DEFAULT 0
 );
+CREATE INDEX idx_symbols_file ON symbols(file_path);
+CREATE INDEX idx_symbols_name ON symbols(name);
+CREATE INDEX idx_symbols_qualified_name ON symbols(qualified_name);
+CREATE INDEX idx_symbols_parent ON symbols(parent_id);
+CREATE INDEX idx_symbols_kind ON symbols(kind);
 
--- Git commit metadata.
-CREATE TABLE IF NOT EXISTS commits (
-  sha         TEXT    PRIMARY KEY,
-  author      TEXT    NOT NULL,
-  author_email TEXT   NOT NULL,
-  timestamp   INTEGER NOT NULL,
-  message     TEXT    NOT NULL,
-  parents     TEXT    NOT NULL DEFAULT '[]'
+CREATE TABLE edges (
+  id                 INTEGER PRIMARY KEY,
+  kind               TEXT NOT NULL,
+  source_id          TEXT,
+  source_file        TEXT NOT NULL REFERENCES files(path) ON DELETE CASCADE,
+  target_id          TEXT NOT NULL,
+  target_name        TEXT NOT NULL,
+  target_scip_id     TEXT,
+  target_is_external INTEGER NOT NULL DEFAULT 0,
+  line               INTEGER,
+  col                INTEGER,
+  roles              INTEGER NOT NULL DEFAULT 0
 );
+CREATE INDEX idx_edges_source ON edges(source_id, kind);
+CREATE INDEX idx_edges_target ON edges(target_id, kind);
+CREATE INDEX idx_edges_source_file ON edges(source_file);
 
--- Files touched by each commit (with diff stats).
-CREATE TABLE IF NOT EXISTS commit_files (
-  commit_sha  TEXT    NOT NULL REFERENCES commits(sha) ON DELETE CASCADE,
-  file_path   TEXT    NOT NULL,
-  change_type TEXT    NOT NULL,
-  insertions  INTEGER,
-  deletions   INTEGER,
-  PRIMARY KEY (commit_sha, file_path)
+CREATE TABLE file_imports (
+  id               INTEGER PRIMARY KEY,
+  source_file      TEXT NOT NULL REFERENCES files(path) ON DELETE CASCADE,
+  target_file      TEXT,
+  raw_specifier    TEXT NOT NULL,
+  external_package TEXT,
+  line             INTEGER
 );
+CREATE INDEX idx_file_imports_source ON file_imports(source_file);
+CREATE INDEX idx_file_imports_target ON file_imports(target_file);
 
-CREATE TABLE IF NOT EXISTS commit_refs (
-  commit_sha  TEXT    NOT NULL REFERENCES commits(sha) ON DELETE CASCADE,
-  ref_name    TEXT    NOT NULL,
-  ref_type    TEXT    NOT NULL,
-  PRIMARY KEY (commit_sha, ref_name)
+CREATE VIRTUAL TABLE symbols_fts USING fts5(
+  symbol_id UNINDEXED,
+  name,
+  qualified_name,
+  tokens,
+  signature,
+  documentation
 );
-
-CREATE INDEX IF NOT EXISTS idx_commit_files_file_path ON commit_files(file_path);
-CREATE INDEX IF NOT EXISTS idx_commit_refs_ref_name ON commit_refs(ref_name);
-
-CREATE INDEX IF NOT EXISTS idx_annotations_kind ON annotations(kind);
-CREATE INDEX IF NOT EXISTS idx_annotations_file_id ON annotations(file_id);
-CREATE INDEX IF NOT EXISTS idx_symbols_file_id ON symbols(file_id);
-CREATE INDEX IF NOT EXISTS idx_symbols_name ON symbols(name);
-CREATE INDEX IF NOT EXISTS idx_symbols_definition_path ON symbols(definition_path);
-CREATE INDEX IF NOT EXISTS idx_symbols_exported ON symbols(is_exported) WHERE is_exported = 1;
-CREATE INDEX IF NOT EXISTS idx_symbols_parent ON symbols(parent_symbol_id);
-CREATE INDEX IF NOT EXISTS idx_symbol_refs_definition_path ON symbol_refs(definition_path);
-CREATE INDEX IF NOT EXISTS idx_symbol_refs_file_id ON symbol_refs(file_id);
-CREATE INDEX IF NOT EXISTS idx_symbol_refs_resolution_method ON symbol_refs(resolution_method);
-CREATE INDEX IF NOT EXISTS idx_symbol_refs_callee_id ON symbol_refs(callee_id);
-CREATE INDEX IF NOT EXISTS idx_symbol_refs_caller_callee ON symbol_refs(caller_id, callee_id, call_line);
-CREATE INDEX IF NOT EXISTS idx_type_refs_resolution_method ON type_refs(resolution_method);
-CREATE INDEX IF NOT EXISTS idx_files_layer ON files(layer);
-CREATE INDEX IF NOT EXISTS idx_files_layer_path ON files(layer, path);
-CREATE INDEX IF NOT EXISTS idx_files_branch_generation ON files(branch, layer, generation);
-CREATE INDEX IF NOT EXISTS idx_files_unit_id ON files(unit_id);
-CREATE INDEX IF NOT EXISTS idx_files_branch_language ON files(branch, language);
-CREATE INDEX IF NOT EXISTS idx_file_imports_resolution_method ON file_imports(resolution_method);
-CREATE INDEX IF NOT EXISTS idx_symbols_layer ON symbols(layer);
-CREATE INDEX IF NOT EXISTS idx_symbol_refs_layer ON symbol_refs(layer);
-CREATE INDEX IF NOT EXISTS idx_type_refs_layer ON type_refs(layer);
-CREATE INDEX IF NOT EXISTS idx_symbol_relationships_layer ON symbol_relationships(layer);
-
--- The baseline generation currently visible to readers, scoped by branch.
--- New baseline generations are populated while hidden; a short promotion
--- transaction changes this pointer after the complete candidate succeeds.
-CREATE TABLE IF NOT EXISTS baseline_generations (
-  branch     TEXT PRIMARY KEY,
-  generation INTEGER NOT NULL
-);
-
--- Branch-local observed revisions and the pending baseline reservation.
-CREATE TABLE IF NOT EXISTS branch_revisions (
-  branch             TEXT PRIMARY KEY NOT NULL,
-  baseline_head_sha  TEXT,
-  overlay_head_sha   TEXT,
-  pending_generation INTEGER
-);
-
--- Tracks files with active overlay data.
-CREATE TABLE IF NOT EXISTS dirty_files (
-  path        TEXT NOT NULL,
-  branch      TEXT NOT NULL DEFAULT '',
-  dirty_since INTEGER NOT NULL DEFAULT (unixepoch()),
-  overlay_gen INTEGER NOT NULL DEFAULT 0,
-  PRIMARY KEY (path, branch)
-);
-CREATE INDEX IF NOT EXISTS idx_dirty_files_path ON dirty_files(path);
-CREATE INDEX IF NOT EXISTS idx_dirty_files_branch ON dirty_files(branch);
-
--- Reverse dependency graph: "file X is depended on by file Y".
-CREATE TABLE IF NOT EXISTS reverse_deps (
-  file_id      INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
-  dependent_id INTEGER NOT NULL REFERENCES files(id) ON DELETE CASCADE,
-  dep_kind     TEXT    NOT NULL DEFAULT 'import',
-  PRIMARY KEY (file_id, dependent_id, dep_kind)
-);
-CREATE INDEX IF NOT EXISTS idx_reverse_deps_file ON reverse_deps(file_id);
-CREATE INDEX IF NOT EXISTS idx_reverse_deps_dependent ON reverse_deps(dependent_id);
 `;
 
-const VIEWS_AND_TRIGGERS_DDL = `
-CREATE VIEW effective_project_units AS
-SELECT u.* FROM project_units u
-WHERE u.generation = (
-  SELECT bg.generation FROM baseline_generations bg
-  WHERE bg.branch = u.branch
-);
-
-CREATE VIEW effective_files AS
-SELECT f.* FROM files f
-WHERE (f.layer = 'overlay'
-       AND EXISTS (
-         SELECT 1 FROM dirty_files df
-         WHERE df.path = f.path AND df.branch = f.branch
-       ))
-   OR (f.layer = 'baseline'
-       AND NOT EXISTS (
-         SELECT 1 FROM dirty_files df
-         WHERE df.path = f.path AND df.branch = f.branch
-       )
-       AND f.generation = (
-         SELECT bg.generation
-           FROM baseline_generations bg
-          WHERE bg.branch = f.branch
-       ));
-
-${buildDependentEffectiveViewsSql(false)}
-
-CREATE TRIGGER IF NOT EXISTS reset_file_import_resolution_on_target_delete
-AFTER UPDATE OF resolved_id ON file_imports
-WHEN OLD.resolved_id IS NOT NULL AND NEW.resolved_id IS NULL
-BEGIN
-  UPDATE file_imports SET resolution_method = 'overlay_stale' WHERE id = NEW.id;
-END;
-
-CREATE TRIGGER IF NOT EXISTS remap_file_import_target_before_file_delete
-BEFORE DELETE ON files
-WHEN EXISTS (
-  SELECT 1 FROM files replacement
-   WHERE replacement.path = OLD.path
-     AND replacement.branch = OLD.branch
-     AND replacement.id != OLD.id
-)
-BEGIN
-  UPDATE file_imports
-     SET resolved_id = (
-       SELECT replacement.id
-         FROM files replacement
-         LEFT JOIN baseline_generations promoted
-           ON promoted.branch = replacement.branch
-        WHERE replacement.path = OLD.path
-          AND replacement.branch = OLD.branch
-          AND replacement.id != OLD.id
-        ORDER BY CASE
-                   WHEN replacement.layer = 'overlay' THEN 0
-                   WHEN replacement.layer = 'baseline'
-                    AND replacement.generation = promoted.generation THEN 1
-                   ELSE 2
-                 END,
-                 replacement.generation DESC,
-                 replacement.id DESC
-        LIMIT 1
-     )
-   WHERE resolved_id = OLD.id;
-END;
-
-${RESET_TARGET_DELETE_TRIGGERS_SQL}
-
-CREATE TRIGGER IF NOT EXISTS reconcile_targets_after_dirty_file_insert
-AFTER INSERT ON dirty_files
-BEGIN
-  ${RECONCILE_SYMBOL_TARGETS_SQL}
-
-  UPDATE file_imports
-     SET resolved_id = (
-           SELECT replacement.id
-             FROM files hidden_target
-             LEFT JOIN effective_files replacement
-               ON replacement.path = hidden_target.path
-              AND replacement.branch = hidden_target.branch
-            WHERE hidden_target.id = file_imports.resolved_id
-         ),
-         resolution_method = CASE
-           WHEN EXISTS (
-             SELECT 1
-               FROM files hidden_target
-               JOIN effective_files replacement
-                 ON replacement.path = hidden_target.path
-                AND replacement.branch = hidden_target.branch
-              WHERE hidden_target.id = file_imports.resolved_id
-           ) THEN resolution_method
-           ELSE 'unresolved'
-         END
-   WHERE id IN (
-     SELECT edge.id
-       FROM effective_file_imports edge
-       JOIN files target_file ON target_file.id = edge.resolved_id
-       LEFT JOIN effective_files effective_target ON effective_target.id = edge.resolved_id
-      WHERE target_file.path = NEW.path
-        AND target_file.branch = NEW.branch
-        AND effective_target.id IS NULL
-   );
-END;
-`;
-
-// ─── Public API ───────────────────────────────────────────────────────────────
+const REQUIRED_TABLES = [
+  'meta',
+  'units',
+  'files',
+  'symbols',
+  'edges',
+  'file_imports',
+  'symbols_fts',
+] as const;
 
 /**
- * Opens (or creates) the SQLite database at `path` and initialises the schema.
- *
- * Existing databases must match the current Lore schema version; non-empty
- * non-Lore or incompatible databases are rejected before any mutating pragma.
+ * Create a brand-new SQLite database at `dbPath` with the Lore schema.
+ * Callers typically pass a temporary staging path and atomically swap it into
+ * place via `finalizeAtomicDb()`.
  */
-export function openDb(path: string): Database.Database {
-  const db = new Database(path);
+export function createFreshDb(dbPath: string): Database.Database {
+  if (dbPath !== ':memory:') {
+    fs.mkdirSync(dirname(dbPath), { recursive: true });
+    removeDbFiles(dbPath);
+  }
+  const db = new Database(dbPath);
   try {
-    // Validate compatibility before WAL mode or any other mutating pragma.
-    const markers = readLoreSchemaVersionMarkers(db);
-    if (markers.effective !== null) {
-      assertLoreSchemaCompatible(db);
-    } else {
-      const objectCount = (db.prepare(
-        "SELECT COUNT(*) AS count FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'",
-      ).get() as { count: number }).count;
-      if (objectCount > 0) {
-        throw new LoreSchemaCompatibilityError(inspectLoreSchema(db));
-      }
-    }
-
-    // WAL mode: readers don't block writers, writers don't block readers.
     db.pragma('journal_mode = WAL');
-    db.pragma('foreign_keys = ON');
-
-    // Performance pragmas: NORMAL sync is safe under WAL (only risk is
-    // losing the last transaction on OS crash, not corruption). Larger
-    // cache reduces I/O during enrichment and resolution stages.
     db.pragma('synchronous = NORMAL');
-    db.pragma('cache_size = -64000');   // 64 MB
-    db.pragma('busy_timeout = 60000');
+    db.pragma('foreign_keys = ON');
+    db.pragma('cache_size = -64000');
+    db.exec(DDL);
+    db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run('schema_version', String(LORE_SCHEMA_VERSION));
+    db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run('schema_format', LORE_SCHEMA_FORMAT);
+    db.pragma(`user_version = ${LORE_SCHEMA_VERSION}`);
+    return db;
+  } catch (error) {
+    db.close();
+    if (dbPath !== ':memory:') removeDbFiles(dbPath);
+    throw error;
+  }
+}
 
-    if (markers.effective === null) {
-      db.transaction(() => {
-        db.exec(DDL);
-        db.exec(VIEWS_AND_TRIGGERS_DDL);
-        db.prepare('INSERT OR REPLACE INTO lore_meta (key, value) VALUES (?, ?)').run(
-          LORE_META_SCHEMA_VERSION,
-          String(CURRENT_LORE_SCHEMA_VERSION),
-        );
-        db.pragma(`user_version = ${CURRENT_LORE_SCHEMA_VERSION}`);
-      }).immediate();
-      assertLoreSchemaCompatible(db);
-    }
+/**
+ * Checkpoint WAL, analyze query planner stats, close `db`, and atomically
+ * replace `targetPath` with `tempPath`.
+ */
+export function finalizeAtomicDb(db: Database.Database, tempPath: string, targetPath: string): void {
+  db.exec('ANALYZE');
+  db.pragma('wal_checkpoint(TRUNCATE)');
+  // Switch back to DELETE journal before rename so the swapped file is self-contained
+  // with no dangling -wal / -shm sidecars.
+  db.pragma('journal_mode = DELETE');
+  db.close();
 
+  fs.mkdirSync(dirname(targetPath), { recursive: true });
+  // Remove any stale WAL/SHM sidecars of an older DB at targetPath before replacing.
+  for (const suffix of ['-wal', '-shm']) {
+    try { fs.unlinkSync(`${targetPath}${suffix}`); } catch { /* ignore */ }
+  }
+  fs.renameSync(tempPath, targetPath);
+}
+
+/** Allocate a unique staging path alongside `targetPath` for atomic swap. */
+export function makeStagingDbPath(targetPath: string): string {
+  const dir = dirname(targetPath);
+  const stamp = `${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+  return join(dir, `.lore-staging-${stamp}.db`);
+}
+
+/** Best-effort removal of a SQLite file and its WAL/SHM sidecars. */
+export function removeDbFiles(dbPath: string): void {
+  for (const suffix of ['', '-wal', '-shm', '-journal']) {
+    try { fs.unlinkSync(`${dbPath}${suffix}`); } catch { /* ignore */ }
+  }
+}
+
+/**
+ * Open an existing Lore database in strict read-only mode and validate schema
+ * compatibility synchronously.
+ */
+export function openReadOnlyDb(dbPath: string): Database.Database {
+  if (!fs.existsSync(dbPath)) {
+    throw new LoreSchemaError(`Lore database does not exist: ${dbPath}`);
+  }
+  const db = new Database(dbPath, { readonly: true, fileMustExist: true });
+  try {
+    assertSchemaCompatible(db, dbPath);
     return db;
   } catch (error) {
     db.close();
     throw error;
   }
+}
+
+export function assertSchemaCompatible(db: Database.Database, label = 'database'): void {
+  const tables = new Set(
+    (db.prepare("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')").all() as Array<{ name: string }>)
+      .map((row) => row.name),
+  );
+  for (const required of REQUIRED_TABLES) {
+    if (!tables.has(required)) {
+      throw new LoreSchemaError(
+        `Incompatible Lore database (${label}): missing required table "${required}". Rebuild with \`lore index\`.`,
+      );
+    }
+  }
+  const userVersion = db.pragma('user_version', { simple: true }) as number;
+  const metaVersion = getMeta(db, 'schema_version');
+  const metaFormat = getMeta(db, 'schema_format');
+  if (
+    userVersion !== LORE_SCHEMA_VERSION
+    || metaVersion !== String(LORE_SCHEMA_VERSION)
+    || metaFormat !== LORE_SCHEMA_FORMAT
+  ) {
+    throw new LoreSchemaError(
+      `Incompatible Lore schema (${label}): expected ${LORE_SCHEMA_FORMAT} v${LORE_SCHEMA_VERSION}, found format=${metaFormat ?? 'none'} user_version=${userVersion} meta_version=${metaVersion ?? 'none'}. Rebuild with \`lore index\`.`,
+    );
+  }
+}
+
+export function setMeta(db: Database.Database, key: string, value: string): void {
+  db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)').run(key, value);
+}
+
+export function getMeta(db: Database.Database, key: string): string | null {
+  const row = db.prepare('SELECT value FROM meta WHERE key = ?').get(key) as { value: string } | undefined;
+  return row?.value ?? null;
 }

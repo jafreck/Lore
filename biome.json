@@ -71,8 +71,7 @@
   "overrides": [
     {
       "includes": [
-        "src/cli.ts",
-        "src/cli/**/*.ts"
+        "src/cli.ts"
       ],
       "linter": {
         "rules": {
@@ -96,13 +95,12 @@
                   {
                     "group": [
                       "**/indexer/**",
-                      "**/lsp/**",
                       "**/scip/**",
                       "**/discovery/**",
-                      "**/cli/**",
+                      "**/cli.js",
                       "**/db/schema.js"
                     ],
-                    "message": "src/server/** is a read-only serving layer and must not import writers, indexers, LSP, SCIP, discovery, CLI, or writable db/schema."
+                    "message": "src/server/** is a read-only serving layer and must not import writers, indexers, SCIP, discovery, CLI, or writable db/schema."
                   }
                 ]
               }
@@ -125,15 +123,11 @@
                   {
                     "group": [
                       "**/server/**",
-                      "**/cli/**",
+                      "**/cli.js",
                       "**/indexer/**",
-                      "**/lsp/**",
                       "**/scip/**",
                       "**/discovery/**",
-                      "**/validation/**",
-                      "**/git/**",
-                      "**/resolution/**",
-                      "../../queries/**"
+                      "**/query/**"
                     ],
                     "message": "src/db/** is a foundational storage layer and must not depend on higher-level subsystems."
                   }
@@ -146,11 +140,7 @@
     },
     {
       "includes": [
-        "src/config/**/*.ts",
-        "src/embeddings/**/*.ts",
-        "src/git/**/*.ts",
-        "src/resolution/**/*.ts",
-        "src/queries/**/*.ts"
+        "src/query/**/*.ts"
       ],
       "linter": {
         "rules": {
@@ -162,14 +152,12 @@
                   {
                     "group": [
                       "**/server/**",
-                      "**/cli/**",
+                      "**/cli.js",
                       "**/indexer/**",
-                      "**/lsp/**",
                       "**/scip/**",
-                      "**/discovery/**",
-                      "**/validation/**"
+                      "**/discovery/**"
                     ],
-                    "message": "Core domain layers (config, embeddings, git, resolution, queries) must not depend on server, CLI, indexer, LSP, SCIP, discovery, or validation."
+                    "message": "src/query/** is a read-only domain layer and must not depend on server, CLI, indexer, SCIP, or discovery."
                   }
                 ]
               }
@@ -180,9 +168,6 @@
     },
     {
       "includes": [
-        "src/lsp/**/*.ts",
-        "src/scip/**/*.ts",
-        "src/validation/**/*.ts",
         "src/discovery/**/*.ts"
       ],
       "linter": {
@@ -195,9 +180,13 @@
                   {
                     "group": [
                       "**/server/**",
-                      "**/cli/**"
+                      "**/cli.js",
+                      "**/indexer/**",
+                      "**/scip/**",
+                      "**/query/**",
+                      "**/db/**"
                     ],
-                    "message": "Indexing and validation layers must not depend on src/server/** or src/cli/**."
+                    "message": "src/discovery/** must not depend on server, CLI, indexer, SCIP, query, or db."
                   }
                 ]
               }
@@ -208,6 +197,7 @@
     },
     {
       "includes": [
+        "src/scip/**/*.ts",
         "src/indexer/**/*.ts"
       ],
       "linter": {
@@ -220,9 +210,10 @@
                   {
                     "group": [
                       "**/server/**",
-                      "**/cli/**"
+                      "**/cli.js",
+                      "**/query/**"
                     ],
-                    "message": "src/indexer/** must not depend on src/server/** or src/cli/**."
+                    "message": "Indexing layers must not depend on src/server/**, src/cli.ts, or src/query/**."
                   }
                 ]
               }
