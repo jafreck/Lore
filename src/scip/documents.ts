@@ -11,10 +11,10 @@ import { basename, isAbsolute, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isPathInside, toPosixRelative } from '../discovery/walker.js';
 import type {
-  Document as ScipDocument,
-  Index as ScipIndex,
   Occurrence,
   Relationship,
+  Document as ScipDocument,
+  Index as ScipIndex,
   SymbolInformation,
 } from './scip_pb.js';
 
@@ -34,10 +34,7 @@ export interface MergedScipDocument {
  * path inside `canonicalRoot`, dropping out-of-root documents and merging
  * duplicates deterministically.
  */
-export function mergeScipDocuments(
-  inputs: readonly ParsedScipInput[],
-  canonicalRoot: string,
-): ScipDocument[] {
+export function mergeScipDocuments(inputs: readonly ParsedScipInput[], canonicalRoot: string): ScipDocument[] {
   return mergeScipDocumentsWithUnits(inputs, canonicalRoot).map((item) => item.doc);
 }
 
@@ -77,12 +74,11 @@ export function mergeScipDocumentsWithUnits(
   });
 }
 
-function rebaseDocument(
-  doc: ScipDocument,
-  projectRoot: string,
-  canonicalRoot: string,
-): ScipDocument | null {
-  const portable = doc.relativePath.replace(/\\/gu, '/').replace(/^(?:\.\/)+/u, '').replace(/\/+/gu, '/');
+function rebaseDocument(doc: ScipDocument, projectRoot: string, canonicalRoot: string): ScipDocument | null {
+  const portable = doc.relativePath
+    .replace(/\\/gu, '/')
+    .replace(/^(?:\.\/)+/u, '')
+    .replace(/\/+/gu, '/');
   const parts = portable.split('/');
   if (!portable || isAbsolute(portable) || parts.some((p) => !p || p === '.' || p === '..')) {
     return null;
@@ -97,11 +93,7 @@ function rebaseDocument(
   return relPath === doc.relativePath ? doc : { ...doc, relativePath: relPath };
 }
 
-function resolveProjectRoot(
-  metadataRoot: string,
-  canonicalRoot: string,
-  fallbackProjectRoot: string,
-): string {
+function resolveProjectRoot(metadataRoot: string, canonicalRoot: string, fallbackProjectRoot: string): string {
   const fallback = safeRealpath(fallbackProjectRoot);
   const safeFallback = isPathInside(canonicalRoot, fallback) ? fallback : canonicalRoot;
   if (!metadataRoot) return safeFallback;
@@ -128,7 +120,11 @@ function resolveProjectRoot(
 function decodeProjectRoot(raw: string): string | null {
   if (!raw.trim()) return null;
   if (raw.startsWith('file://')) {
-    try { return fileURLToPath(raw); } catch { return null; }
+    try {
+      return fileURLToPath(raw);
+    } catch {
+      return null;
+    }
   }
   return raw;
 }
@@ -157,7 +153,7 @@ function unionDocuments(docs: readonly ScipDocument[]): ScipDocument {
     for (const occ of doc.occurrences) {
       const key = `${occ.symbol}\0${occ.range.join(',')}\0${occ.symbolRoles}`;
       const existing = occMap.get(key);
-      if (!existing || (occ.enclosingRange.length > existing.enclosingRange.length)) {
+      if (!existing || occ.enclosingRange.length > existing.enclosingRange.length) {
         occMap.set(key, occ);
       }
     }
@@ -177,13 +173,18 @@ export function mergeSymbolInfo(a: SymbolInformation, b: SymbolInformation): Sym
   for (const rel of [...a.relationships, ...b.relationships]) {
     if (!rel.symbol) continue;
     const prev = relMap.get(rel.symbol);
-    relMap.set(rel.symbol, prev ? {
-      ...prev,
-      isReference: prev.isReference || rel.isReference,
-      isImplementation: prev.isImplementation || rel.isImplementation,
-      isTypeDefinition: prev.isTypeDefinition || rel.isTypeDefinition,
-      isDefinition: prev.isDefinition || rel.isDefinition,
-    } : rel);
+    relMap.set(
+      rel.symbol,
+      prev
+        ? {
+            ...prev,
+            isReference: prev.isReference || rel.isReference,
+            isImplementation: prev.isImplementation || rel.isImplementation,
+            isTypeDefinition: prev.isTypeDefinition || rel.isTypeDefinition,
+            isDefinition: prev.isDefinition || rel.isDefinition,
+          }
+        : rel,
+    );
   }
   return {
     ...a,
@@ -196,5 +197,9 @@ export function mergeSymbolInfo(a: SymbolInformation, b: SymbolInformation): Sym
 }
 
 function safeRealpath(p: string): string {
-  try { return fs.realpathSync(p); } catch { return resolve(p); }
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
 }

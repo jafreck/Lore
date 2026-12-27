@@ -69,7 +69,9 @@ export function buildFtsMatchQuery(query: string, operator: 'AND' | 'OR'): strin
 
 /** Build a split-token FTS5 MATCH expression for camelCase/snake_case queries. */
 export function buildSplitFtsMatchQuery(query: string, operator: 'AND' | 'OR'): string | null {
-  const parts = splitIdentifierTokens(query).split(' ').filter((t) => t.length > 0);
+  const parts = splitIdentifierTokens(query)
+    .split(' ')
+    .filter((t) => t.length > 0);
   if (parts.length === 0) return null;
   return parts.map((part) => `"${part.replace(/"/gu, '""')}"*`).join(` ${operator} `);
 }

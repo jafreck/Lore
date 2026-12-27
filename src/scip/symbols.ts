@@ -32,21 +32,53 @@ export function extractScipPackagePrefix(scipSymbol: string): string | null {
 // ─── SCIP SymbolInformation.kind -> Lore kind ────────────────────────────────
 
 const SCIP_KIND_MAP: Readonly<Record<number, string>> = {
-  18: 'method', 26: 'method', 45: 'method', 66: 'method', 67: 'method',
-  68: 'method', 69: 'method', 70: 'method', 71: 'method', 72: 'method',
-  74: 'method', 76: 'method', 80: 'method',
+  18: 'method',
+  26: 'method',
+  45: 'method',
+  66: 'method',
+  67: 'method',
+  68: 'method',
+  69: 'method',
+  70: 'method',
+  71: 'method',
+  72: 'method',
+  74: 'method',
+  76: 'method',
+  80: 'method',
   17: 'function',
   9: 'constructor',
-  7: 'class', 75: 'class',
+  7: 'class',
+  75: 'class',
   49: 'struct',
-  21: 'interface', 42: 'interface', 53: 'interface',
-  11: 'enum', 12: 'enum_member',
-  54: 'type_alias', 55: 'type_alias', 56: 'type_alias', 57: 'type_alias',
+  21: 'interface',
+  42: 'interface',
+  53: 'interface',
+  11: 'enum',
+  12: 'enum_member',
+  54: 'type_alias',
+  55: 'type_alias',
+  56: 'type_alias',
+  57: 'type_alias',
   8: 'constant',
-  15: 'property', 41: 'property', 79: 'property', 81: 'property',
-  60: 'variable', 61: 'variable', 77: 'variable', 82: 'variable',
-  29: 'module', 30: 'module', 35: 'module', 36: 'module', 64: 'module',
-  27: 'parameter', 37: 'parameter', 38: 'parameter', 44: 'parameter', 52: 'parameter', 58: 'parameter',
+  15: 'property',
+  41: 'property',
+  79: 'property',
+  81: 'property',
+  60: 'variable',
+  61: 'variable',
+  77: 'variable',
+  82: 'variable',
+  29: 'module',
+  30: 'module',
+  35: 'module',
+  36: 'module',
+  64: 'module',
+  27: 'parameter',
+  37: 'parameter',
+  38: 'parameter',
+  44: 'parameter',
+  52: 'parameter',
+  58: 'parameter',
   25: 'macro',
 };
 
@@ -92,7 +124,10 @@ export function extractParentScipSymbol(scipSymbol: string): string | null {
   for (let i = 0; i < scipSymbol.length; i++) {
     if (scipSymbol[i] === ' ' && (i === 0 || scipSymbol[i - 1] !== ' ')) {
       spaces++;
-      if (spaces === 4) { packageEnd = i + 1; break; }
+      if (spaces === 4) {
+        packageEnd = i + 1;
+        break;
+      }
     }
   }
   if (packageEnd === 0) return null;
@@ -146,7 +181,10 @@ export function descriptorDepth(scipSymbol: string): number {
   for (let i = 0; i < scipSymbol.length; i++) {
     if (scipSymbol[i] === ' ' && (i === 0 || scipSymbol[i - 1] !== ' ')) {
       spaces++;
-      if (spaces === 4) { start = i + 1; break; }
+      if (spaces === 4) {
+        start = i + 1;
+        break;
+      }
     }
   }
   let depth = 0;
@@ -169,7 +207,10 @@ export function extractSymbolName(scipSymbol: string): string {
   for (let i = 0; i < scipSymbol.length; i++) {
     if (scipSymbol[i] === ' ' && (i === 0 || scipSymbol[i - 1] !== ' ')) {
       spaces++;
-      if (spaces === 4) { body = scipSymbol.slice(i + 1); break; }
+      if (spaces === 4) {
+        body = scipSymbol.slice(i + 1);
+        break;
+      }
     }
   }
 
@@ -190,7 +231,10 @@ export function extractSymbolName(scipSymbol: string): string {
 }
 
 export function extractSignatureFromDoc(doc: string): string | null {
-  const cleaned = doc.replace(/```[a-z0-9_+-]*\n/giu, '').replace(/```/gu, '').trim();
+  const cleaned = doc
+    .replace(/```[a-z0-9_+-]*\n/giu, '')
+    .replace(/```/gu, '')
+    .trim();
   return cleaned || null;
 }
 
@@ -244,7 +288,11 @@ export function collectExplicitExports(language: string, source: string): Readon
     const namedRe = /^\s*export\s+(?:type\s+)?\{([^}]+)\}(?!\s*from\b)/gmu;
     for (let m = namedRe.exec(source); m; m = namedRe.exec(source)) {
       for (const part of (m[1] ?? '').split(',')) {
-        const local = part.replace(/^type\s+/u, '').trim().split(/\s+as\s+/u)[0]?.trim();
+        const local = part
+          .replace(/^type\s+/u, '')
+          .trim()
+          .split(/\s+as\s+/u)[0]
+          ?.trim();
         if (local && /^[A-Za-z_$][\w$]*$/u.test(local)) exported.add(local);
       }
     }
@@ -291,9 +339,13 @@ export function inferIsExported(params: {
     case 'javascript':
       if (hasParent) return false;
       if (explicitExports.has(name)) return true;
-      return /^\s*export\b/u.test(line)
-        || /\bexport\s+(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function|class|interface|type|enum|const|let|var|namespace)\b/u.test(combined)
-        || (filePath.endsWith('.d.ts') && /^\s*declare\b/u.test(line));
+      return (
+        /^\s*export\b/u.test(line) ||
+        /\bexport\s+(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?(?:async\s+)?(?:function|class|interface|type|enum|const|let|var|namespace)\b/u.test(
+          combined,
+        ) ||
+        (filePath.endsWith('.d.ts') && /^\s*declare\b/u.test(line))
+      );
     case 'go':
       return (!hasParent || kind === 'method') && /^[A-Z]/u.test(name);
     case 'rust':

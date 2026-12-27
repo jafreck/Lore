@@ -17,22 +17,14 @@ import { z } from 'zod';
 import type { LoreIndex } from '../query/lore-index.js';
 import {
   AmbiguousSymbolError,
+  type EdgeKind,
   FileNotFoundError,
   SymbolNotFoundError,
-  type EdgeKind,
   type SymbolRef,
 } from '../types.js';
 import { LORE_VERSION } from '../version.js';
 
-const EDGE_KIND_ENUM = z.enum([
-  'call',
-  'reference',
-  'type_ref',
-  'implements',
-  'extends',
-  'overrides',
-  'import',
-]);
+const EDGE_KIND_ENUM = z.enum(['call', 'reference', 'type_ref', 'implements', 'extends', 'overrides', 'import']);
 
 const MCP_INSTRUCTIONS =
   'Lore provides deterministic, SCIP-derived code intelligence over a persisted SQLite index. ' +
@@ -57,14 +49,16 @@ function runTool(fn: () => unknown): ToolContent {
   } catch (error) {
     if (error instanceof AmbiguousSymbolError) {
       return {
-        content: [{
-          type: 'text',
-          text: JSON.stringify({
-            ambiguous: true,
-            message: error.message,
-            candidates: error.candidates,
-          }),
-        }],
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              ambiguous: true,
+              message: error.message,
+              candidates: error.candidates,
+            }),
+          },
+        ],
       };
     }
     if (error instanceof SymbolNotFoundError || error instanceof FileNotFoundError) {
@@ -109,14 +103,23 @@ export function createLoreMcpServer(lore: LoreIndex, version = LORE_VERSION): Mc
       language: z.string().optional().describe('Filter overview to one language (e.g. "typescript", "rust").'),
       unit: z.string().optional().describe('Filter overview to one project unit ID.'),
       max_hubs: z.number().int().min(1).max(100).optional().describe('Maximum hub symbols to return (default 15).'),
-      max_directories: z.number().int().min(1).max(200).optional().describe('Maximum directories to return (default 20).'),
+      max_directories: z
+        .number()
+        .int()
+        .min(1)
+        .max(200)
+        .optional()
+        .describe('Maximum directories to return (default 20).'),
     },
-    async (args) => runTool(() => lore.overview({
-      language: args.language,
-      unit: args.unit,
-      maxHubs: args.max_hubs,
-      maxDirectories: args.max_directories,
-    })),
+    async (args) =>
+      runTool(() =>
+        lore.overview({
+          language: args.language,
+          unit: args.unit,
+          maxHubs: args.max_hubs,
+          maxDirectories: args.max_directories,
+        }),
+      ),
   );
 
   // 2. lore_search
@@ -132,15 +135,18 @@ export function createLoreMcpServer(lore: LoreIndex, version = LORE_VERSION): Mc
       exported_only: z.boolean().optional().describe('Return only exported/public symbols.'),
       limit: z.number().int().min(1).max(200).optional().describe('Maximum results per category (default 20).'),
     },
-    async (args) => runTool(() => lore.search({
-      query: args.query,
-      target: args.target,
-      kind: args.kind,
-      language: args.language,
-      pathPrefix: args.path_prefix,
-      exportedOnly: args.exported_only,
-      limit: args.limit,
-    })),
+    async (args) =>
+      runTool(() =>
+        lore.search({
+          query: args.query,
+          target: args.target,
+          kind: args.kind,
+          language: args.language,
+          pathPrefix: args.path_prefix,
+          exportedOnly: args.exported_only,
+          limit: args.limit,
+        }),
+      ),
   );
 
   // 3. lore_inspect
@@ -150,24 +156,30 @@ export function createLoreMcpServer(lore: LoreIndex, version = LORE_VERSION): Mc
     {
       symbol_id: z.string().optional().describe('Deterministic symbol ID.'),
       name: z.string().optional().describe('Symbol name or qualified name (e.g. "AuthService.verify").'),
-      path: z.string().optional().describe('Repo-relative file path (disambiguates `name`, or inspects the file when neither `symbol_id` nor `name` is set).'),
+      path: z
+        .string()
+        .optional()
+        .describe(
+          'Repo-relative file path (disambiguates `name`, or inspects the file when neither `symbol_id` nor `name` is set).',
+        ),
       kind: z.string().optional().describe('Optional symbol kind to disambiguate `name`.'),
       include_source: z.boolean().optional().describe('Include the symbol definition source code (default false).'),
       max_preview: z.number().int().min(0).max(100).optional().describe('Max preview edges per category (default 10).'),
     },
-    async (args) => runTool(() => {
-      const ref = buildSymbolRef(args.symbol_id, args.name, args.path, args.kind);
-      if (ref) {
-        return lore.inspectSymbol(ref, {
-          includeSource: args.include_source,
-          maxPreview: args.max_preview,
-        });
-      }
-      if (args.path) {
-        return lore.inspectFile(args.path);
-      }
-      throw new SymbolNotFoundError('Provide `symbol_id`, `name`, or `path` to lore_inspect.');
-    }),
+    async (args) =>
+      runTool(() => {
+        const ref = buildSymbolRef(args.symbol_id, args.name, args.path, args.kind);
+        if (ref) {
+          return lore.inspectSymbol(ref, {
+            includeSource: args.include_source,
+            maxPreview: args.max_preview,
+          });
+        }
+        if (args.path) {
+          return lore.inspectFile(args.path);
+        }
+        throw new SymbolNotFoundError('Provide `symbol_id`, `name`, or `path` to lore_inspect.');
+      }),
   );
 
   // 4. lore_relations
@@ -177,26 +189,35 @@ export function createLoreMcpServer(lore: LoreIndex, version = LORE_VERSION): Mc
     {
       symbol_id: z.string().optional().describe('Anchor symbol ID.'),
       name: z.string().optional().describe('Anchor symbol name or qualified name.'),
-      path: z.string().optional().describe('File path (disambiguates `name`, or anchors a file-level import/edge query when no symbol is specified).'),
+      path: z
+        .string()
+        .optional()
+        .describe(
+          'File path (disambiguates `name`, or anchors a file-level import/edge query when no symbol is specified).',
+        ),
       kind: z.string().optional().describe('Optional symbol kind to disambiguate `name`.'),
-      direction: z.enum(['incoming', 'outgoing', 'both']).optional().describe('Traversal direction (default "incoming").'),
+      direction: z
+        .enum(['incoming', 'outgoing', 'both'])
+        .optional()
+        .describe('Traversal direction (default "incoming").'),
       kinds: z.array(EDGE_KIND_ENUM).optional().describe('Edge kinds to include (default: all).'),
       depth: z.number().int().min(1).max(5).optional().describe('Traversal depth in hops (1-5, default 1).'),
       include_external: z.boolean().optional().describe('Include external/library targets (default false).'),
       limit: z.number().int().min(1).max(1000).optional().describe('Maximum edges to return (default 200).'),
     },
-    async (args) => runTool(() => {
-      const symbol = buildSymbolRef(args.symbol_id, args.name, args.path, args.kind);
-      return lore.relations({
-        symbol,
-        file: symbol ? undefined : args.path,
-        direction: args.direction,
-        kinds: args.kinds as EdgeKind[] | undefined,
-        depth: args.depth,
-        includeExternal: args.include_external,
-        limit: args.limit,
-      });
-    }),
+    async (args) =>
+      runTool(() => {
+        const symbol = buildSymbolRef(args.symbol_id, args.name, args.path, args.kind);
+        return lore.relations({
+          symbol,
+          file: symbol ? undefined : args.path,
+          direction: args.direction,
+          kinds: args.kinds as EdgeKind[] | undefined,
+          depth: args.depth,
+          includeExternal: args.include_external,
+          limit: args.limit,
+        });
+      }),
   );
 
   // 5. lore_trace
@@ -213,21 +234,28 @@ export function createLoreMcpServer(lore: LoreIndex, version = LORE_VERSION): Mc
       max_depth: z.number().int().min(1).max(10).optional().describe('Maximum call depth (default 5).'),
       max_nodes: z.number().int().min(1).max(200).optional().describe('Maximum nodes in call-tree mode (default 50).'),
       include_source: z.boolean().optional().describe('Include source snippets for each step (default false).'),
-      max_source_lines: z.number().int().min(1).max(200).optional().describe('Max source lines per step when `include_source` is true (default 40).'),
+      max_source_lines: z
+        .number()
+        .int()
+        .min(1)
+        .max(200)
+        .optional()
+        .describe('Max source lines per step when `include_source` is true (default 40).'),
     },
-    async (args) => runTool(() => {
-      const from = buildSymbolRef(args.from_id, args.from_name, args.from_path);
-      if (!from) throw new SymbolNotFoundError('Provide `from_id` or `from_name` to lore_trace.');
-      const to = buildSymbolRef(args.to_id, args.to_name, args.to_path);
-      return lore.trace({
-        from,
-        to,
-        maxDepth: args.max_depth,
-        maxNodes: args.max_nodes,
-        includeSource: args.include_source,
-        maxSourceLines: args.max_source_lines,
-      });
-    }),
+    async (args) =>
+      runTool(() => {
+        const from = buildSymbolRef(args.from_id, args.from_name, args.from_path);
+        if (!from) throw new SymbolNotFoundError('Provide `from_id` or `from_name` to lore_trace.');
+        const to = buildSymbolRef(args.to_id, args.to_name, args.to_path);
+        return lore.trace({
+          from,
+          to,
+          maxDepth: args.max_depth,
+          maxNodes: args.max_nodes,
+          includeSource: args.include_source,
+          maxSourceLines: args.max_source_lines,
+        });
+      }),
   );
 
   // 6. lore_source
@@ -239,15 +267,24 @@ export function createLoreMcpServer(lore: LoreIndex, version = LORE_VERSION): Mc
       path: z.string().optional().describe('Repo-relative (or absolute) file path.'),
       start_line: z.number().int().min(1).optional().describe('1-based start line.'),
       end_line: z.number().int().min(1).optional().describe('1-based inclusive end line.'),
-      context_lines: z.number().int().min(0).max(50).optional().describe('Extra lines of context above and below (default 0).'),
+      context_lines: z
+        .number()
+        .int()
+        .min(0)
+        .max(50)
+        .optional()
+        .describe('Extra lines of context above and below (default 0).'),
     },
-    async (args) => runTool(() => lore.source({
-      symbolId: args.symbol_id,
-      path: args.path,
-      startLine: args.start_line,
-      endLine: args.end_line,
-      contextLines: args.context_lines,
-    })),
+    async (args) =>
+      runTool(() =>
+        lore.source({
+          symbolId: args.symbol_id,
+          path: args.path,
+          startLine: args.start_line,
+          endLine: args.end_line,
+          contextLines: args.context_lines,
+        }),
+      ),
   );
 
   return server;

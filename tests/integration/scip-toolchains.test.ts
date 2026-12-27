@@ -12,7 +12,10 @@ const requestedRaw = (process.env.LORE_SCIP_LANGUAGES ?? 'typescript').trim().to
 const requestedLangs = new Set<string>(
   requestedRaw === 'all'
     ? ALL_LANGS
-    : requestedRaw.split(',').map((s) => s.trim()).filter(Boolean),
+    : requestedRaw
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean),
 );
 
 function shouldRun(lang: ToolchainLang): boolean {
@@ -49,73 +52,72 @@ afterEach(() => {
 });
 
 describe('real SCIP toolchain integration', () => {
-  it.runIf(shouldRun('typescript'))('indexes TypeScript + inferred-tsconfig JS monorepo via real scip-typescript', async () => {
-    assertExecutableAvailable('scip-typescript');
-    const root = makeTmpDir('ts');
-    writeFiles(root, {
-      'packages/core/package.json': JSON.stringify({ name: '@demo/core', version: '1.0.0' }),
-      'packages/core/tsconfig.json': JSON.stringify({
-        compilerOptions: { target: 'ES2022', module: 'ESNext', strict: true },
-        include: ['src'],
-      }),
-      'packages/core/src/auth.ts': [
-        'export interface AuthProvider {',
-        '  verify(token: string): boolean;',
-        '}',
-        'export class JwtAuth implements AuthProvider {',
-        '  verify(token: string): boolean {',
-        '    return validateToken(token);',
-        '  }',
-        '}',
-        'export function validateToken(token: string): boolean {',
-        '  return token.length > 0;',
-        '}',
-        '',
-      ].join('\n'),
-      'packages/core/src/entry.ts': [
-        'import { JwtAuth } from "./auth";',
-        'export function runAuth(token: string): boolean {',
-        '  const auth = new JwtAuth();',
-        '  return auth.verify(token);',
-        '}',
-        '',
-      ].join('\n'),
-      // Plain JS package without tsconfig.json — verifies `--infer-tsconfig` auto-injection
-      'packages/js-util/package.json': JSON.stringify({ name: '@demo/js-util', version: '1.0.0' }),
-      'packages/js-util/index.js': [
-        'export function formatGreeting(name) {',
-        '  return helper(name);',
-        '}',
-        'function helper(name) {',
-        '  return `hello ${name}`;',
-        '}',
-        '',
-      ].join('\n'),
-    });
+  it.runIf(shouldRun('typescript'))(
+    'indexes TypeScript + inferred-tsconfig JS monorepo via real scip-typescript',
+    async () => {
+      assertExecutableAvailable('scip-typescript');
+      const root = makeTmpDir('ts');
+      writeFiles(root, {
+        'packages/core/package.json': JSON.stringify({ name: '@demo/core', version: '1.0.0' }),
+        'packages/core/tsconfig.json': JSON.stringify({
+          compilerOptions: { target: 'ES2022', module: 'ESNext', strict: true },
+          include: ['src'],
+        }),
+        'packages/core/src/auth.ts': [
+          'export interface AuthProvider {',
+          '  verify(token: string): boolean;',
+          '}',
+          'export class JwtAuth implements AuthProvider {',
+          '  verify(token: string): boolean {',
+          '    return validateToken(token);',
+          '  }',
+          '}',
+          'export function validateToken(token: string): boolean {',
+          '  return token.length > 0;',
+          '}',
+          '',
+        ].join('\n'),
+        'packages/core/src/entry.ts': [
+          'import { JwtAuth } from "./auth";',
+          'export function runAuth(token: string): boolean {',
+          '  const auth = new JwtAuth();',
+          '  return auth.verify(token);',
+          '}',
+          '',
+        ].join('\n'),
+        // Plain JS package without tsconfig.json — verifies `--infer-tsconfig` auto-injection
+        'packages/js-util/package.json': JSON.stringify({ name: '@demo/js-util', version: '1.0.0' }),
+        'packages/js-util/index.js': [
+          'export function formatGreeting(name) {',
+          '  return helper(name);',
+          '}',
+          'function helper(name) {',
+          '  return `hello ${name}`;',
+          '}',
+          '',
+        ].join('\n'),
+      });
 
-    const summary = await indexCodebase({ rootDir: root, runIndexers: true, timeoutMs: 120_000 });
-    expect(summary.files).toBe(3);
-    expect(summary.scipIndexedFiles).toBe(3);
-    expect(summary.units.every((u) => u.status === 'indexed' && u.indexer === 'scip-typescript')).toBe(true);
+      const summary = await indexCodebase({ rootDir: root, runIndexers: true, timeoutMs: 120_000 });
+      expect(summary.files).toBe(3);
+      expect(summary.scipIndexedFiles).toBe(3);
+      expect(summary.units.every((u) => u.status === 'indexed' && u.indexer === 'scip-typescript')).toBe(true);
 
-    const lore = openLore(summary.dbPath);
-    try {
-      expect(lore.overview().coveragePercent).toBe(100);
-      const trace = lore.trace({ from: { name: 'runAuth' }, to: { name: 'validateToken' } });
-      expect(trace.found).toBe(true);
-      expect(trace.steps.map((s) => s.symbol.qualifiedName)).toEqual([
-        'runAuth',
-        'JwtAuth.verify',
-        'validateToken',
-      ]);
+      const lore = openLore(summary.dbPath);
+      try {
+        expect(lore.overview().coveragePercent).toBe(100);
+        const trace = lore.trace({ from: { name: 'runAuth' }, to: { name: 'validateToken' } });
+        expect(trace.found).toBe(true);
+        expect(trace.steps.map((s) => s.symbol.qualifiedName)).toEqual(['runAuth', 'JwtAuth.verify', 'validateToken']);
 
-      const jsTrace = lore.trace({ from: { name: 'formatGreeting' }, to: { name: 'helper' } });
-      expect(jsTrace.found).toBe(true);
-      expect(jsTrace.steps.map((s) => s.symbol.name)).toEqual(['formatGreeting', 'helper']);
-    } finally {
-      lore.close();
-    }
-  });
+        const jsTrace = lore.trace({ from: { name: 'formatGreeting' }, to: { name: 'helper' } });
+        expect(jsTrace.found).toBe(true);
+        expect(jsTrace.steps.map((s) => s.symbol.name)).toEqual(['formatGreeting', 'helper']);
+      } finally {
+        lore.close();
+      }
+    },
+  );
 
   it.runIf(shouldRun('go'))('indexes a multi-file Go module via real scip-go', async () => {
     assertExecutableAvailable('scip-go');
@@ -268,24 +270,20 @@ describe('real SCIP toolchain integration', () => {
     const root = makeTmpDir('c');
     writeFiles(root, {
       'src/math.h': '/* Adds two ints */\nint add_vals(int a, int b);\n',
-      'src/math.c': [
-        '#include "math.h"',
-        'int add_vals(int a, int b) {',
-        '  return a + b;',
-        '}',
-        '',
-      ].join('\n'),
-      'src/main.c': [
-        '#include "math.h"',
-        'int compute(int x) {',
-        '  return add_vals(x, 1);',
-        '}',
-        '',
-      ].join('\n'),
+      'src/math.c': ['#include "math.h"', 'int add_vals(int a, int b) {', '  return a + b;', '}', ''].join('\n'),
+      'src/main.c': ['#include "math.h"', 'int compute(int x) {', '  return add_vals(x, 1);', '}', ''].join('\n'),
     });
     const compdb = [
-      { directory: root, file: join(root, 'src/math.c'), arguments: [clang, '-c', 'src/math.c', '-Isrc', '-o', 'math.o'] },
-      { directory: root, file: join(root, 'src/main.c'), arguments: [clang, '-c', 'src/main.c', '-Isrc', '-o', 'main.o'] },
+      {
+        directory: root,
+        file: join(root, 'src/math.c'),
+        arguments: [clang, '-c', 'src/math.c', '-Isrc', '-o', 'math.o'],
+      },
+      {
+        directory: root,
+        file: join(root, 'src/main.c'),
+        arguments: [clang, '-c', 'src/main.c', '-Isrc', '-o', 'main.o'],
+      },
     ];
     fs.writeFileSync(join(root, 'compile_commands.json'), JSON.stringify(compdb, null, 2));
 
@@ -418,7 +416,7 @@ describe('real SCIP toolchain integration', () => {
     assertExecutableAvailable('scip-ruby');
     const root = makeTmpDir('ruby');
     writeFiles(root, {
-      'Gemfile': 'source "https://rubygems.org"\n',
+      Gemfile: 'source "https://rubygems.org"\n',
       'auth.rb': [
         'class Auth',
         '  def self.verify(token)',
@@ -471,10 +469,14 @@ describe('real SCIP toolchain integration', () => {
     assertExecutableAvailable('composer');
     const root = makeTmpDir('php');
     writeFiles(root, {
-      'composer.json': JSON.stringify({
-        name: 'demo/lorephp',
-        autoload: { 'psr-4': { 'Demo\\': 'src/' } },
-      }, null, 2),
+      'composer.json': JSON.stringify(
+        {
+          name: 'demo/lorephp',
+          autoload: { 'psr-4': { 'Demo\\': 'src/' } },
+        },
+        null,
+        2,
+      ),
       'src/Auth.php': [
         '<?php',
         'namespace Demo;',

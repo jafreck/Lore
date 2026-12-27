@@ -4,9 +4,9 @@
  * MCP server entry point (stdio and minimal loopback Streamable HTTP).
  */
 
-export { createLoreMcpServer } from './server/mcp-server.js';
 export {
   LoreHttpServer,
-  startLoreHttpServer,
   type LoreHttpServerOptions,
+  startLoreHttpServer,
 } from './server/http-server.js';
+export { createLoreMcpServer } from './server/mcp-server.js';

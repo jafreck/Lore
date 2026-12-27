@@ -9,16 +9,31 @@
     "includes": [
       "src/**/*.ts",
       "!src/scip/scip_pb.ts",
+      "tests/**/*.ts",
+      "!tests/fixtures/**",
       "!!**/dist",
       "!!**/coverage",
       "!!**/node_modules"
     ]
   },
   "formatter": {
-    "enabled": false
+    "enabled": true,
+    "indentStyle": "space",
+    "indentWidth": 2,
+    "lineWidth": 120
+  },
+  "javascript": {
+    "formatter": {
+      "quoteStyle": "single"
+    }
   },
   "assist": {
-    "enabled": false
+    "enabled": true,
+    "actions": {
+      "source": {
+        "organizeImports": "on"
+      }
+    }
   },
   "linter": {
     "enabled": true,
@@ -69,6 +84,18 @@
     {
       "includes": [
         "src/cli.ts"
+      ],
+      "linter": {
+        "rules": {
+          "suspicious": {
+            "noConsole": "off"
+          }
+        }
+      }
+    },
+    {
+      "includes": [
+        "tests/**/*.ts"
       ],
       "linter": {
         "rules": {

@@ -6,13 +6,13 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { mergeScipDocuments } from '../../src/scip/documents.js';
 import { normalizeDocumentPositions, SourcePositionConverter } from '../../src/scip/positions.js';
 import {
-  DEFAULT_SCIP_INDEXERS,
   buildIndexerRegistry,
   collectHoistedBinDirs,
+  DEFAULT_SCIP_INDEXERS,
   findIndexerForLanguages,
   resolveExecutable,
 } from '../../src/scip/registry.js';
-import { SymbolSpanIndex, recoverBraceSpan } from '../../src/scip/spans.js';
+import { recoverBraceSpan, SymbolSpanIndex } from '../../src/scip/spans.js';
 import {
   classifyOccurrenceEdgeKind,
   collectExplicitExports,
@@ -28,7 +28,7 @@ import {
   inferIsExported,
   inferSymbolKind,
 } from '../../src/scip/symbols.js';
-import { PositionEncoding, SymbolRole, buildScipIndex } from '../helpers/scip-fixture.js';
+import { buildScipIndex, PositionEncoding, SymbolRole } from '../helpers/scip-fixture.js';
 
 const tempDirs: string[] = [];
 function makeTmpDir(): string {
@@ -95,11 +95,13 @@ describe('scip/positions', () => {
     expect(conv.rangeToUtf16([0, 5], PositionEncoding.UTF8CodeUnitOffsetFromLineStart)).toEqual([0, 5]);
     expect(conv.lineText(-1)).toBeNull();
 
-    const idx = buildScipIndex([{
-      relativePath: 'a.c',
-      positionEncoding: PositionEncoding.UnspecifiedPositionEncoding,
-      occurrences: [{ range: [0, 17, 18], symbol: 'scip-clang . . . foo.' }],
-    }]);
+    const idx = buildScipIndex([
+      {
+        relativePath: 'a.c',
+        positionEncoding: PositionEncoding.UnspecifiedPositionEncoding,
+        occurrences: [{ range: [0, 17, 18], symbol: 'scip-clang . . . foo.' }],
+      },
+    ]);
     const normalized = normalizeDocumentPositions(idx.documents[0]!, src, 'c');
     expect(normalized.positionEncoding).toBe(PositionEncoding.UTF16CodeUnitOffsetFromLineStart);
     expect(normalized.occurrences[0]!.range).toEqual([0, 14, 15]);
@@ -116,27 +118,57 @@ describe('scip/documents', () => {
     fs.mkdirSync(join(root, 'pkg-a', 'src'), { recursive: true });
     fs.writeFileSync(join(root, 'pkg-a', 'src', 'shared.h'), 'int f();\n');
 
-    const idx1 = buildScipIndex([{
-      relativePath: './src/shared.h',
-      language: 'c',
-      symbols: [{ symbol: 'scip-clang . . . f.', displayName: 'f', relationships: [{ symbol: 'scip-clang . . . base#', isReference: true }] }],
-      occurrences: [{ range: [0, 4, 5], symbol: 'scip-clang . . . f.', symbolRoles: SymbolRole.Definition }],
-    }], { projectRoot: pathToFileURL(join(root, 'pkg-a')).toString() });
-
-    const idx2 = buildScipIndex([{
-      relativePath: 'pkg-a/src/shared.h',
-      language: 'c',
-      symbols: [{ symbol: 'scip-clang . . . f.', documentation: ['int f()', 'Docs'], relationships: [{ symbol: 'scip-clang . . . base#', isImplementation: true }] }],
-      occurrences: [
-        { range: [0, 4, 5], enclosingRange: [0, 0, 0, 8], symbol: 'scip-clang . . . f.', symbolRoles: SymbolRole.Definition },
-        { range: [0, 0, 3], symbol: 'scip-clang . . . int#', symbolRoles: 0 },
+    const idx1 = buildScipIndex(
+      [
+        {
+          relativePath: './src/shared.h',
+          language: 'c',
+          symbols: [
+            {
+              symbol: 'scip-clang . . . f.',
+              displayName: 'f',
+              relationships: [{ symbol: 'scip-clang . . . base#', isReference: true }],
+            },
+          ],
+          occurrences: [{ range: [0, 4, 5], symbol: 'scip-clang . . . f.', symbolRoles: SymbolRole.Definition }],
+        },
       ],
-    }], { projectRoot: `/old/ci/workspace/${root.split('/').pop()}` });
+      { projectRoot: pathToFileURL(join(root, 'pkg-a')).toString() },
+    );
 
-    const merged = mergeScipDocuments([
-      { index: idx1, fallbackProjectRoot: join(root, 'pkg-a') },
-      { index: idx2, fallbackProjectRoot: root },
-    ], root);
+    const idx2 = buildScipIndex(
+      [
+        {
+          relativePath: 'pkg-a/src/shared.h',
+          language: 'c',
+          symbols: [
+            {
+              symbol: 'scip-clang . . . f.',
+              documentation: ['int f()', 'Docs'],
+              relationships: [{ symbol: 'scip-clang . . . base#', isImplementation: true }],
+            },
+          ],
+          occurrences: [
+            {
+              range: [0, 4, 5],
+              enclosingRange: [0, 0, 0, 8],
+              symbol: 'scip-clang . . . f.',
+              symbolRoles: SymbolRole.Definition,
+            },
+            { range: [0, 0, 3], symbol: 'scip-clang . . . int#', symbolRoles: 0 },
+          ],
+        },
+      ],
+      { projectRoot: `/old/ci/workspace/${root.split('/').pop()}` },
+    );
+
+    const merged = mergeScipDocuments(
+      [
+        { index: idx1, fallbackProjectRoot: join(root, 'pkg-a') },
+        { index: idx2, fallbackProjectRoot: root },
+      ],
+      root,
+    );
 
     expect(merged).toHaveLength(1);
     expect(merged[0]!.relativePath).toBe('pkg-a/src/shared.h');
@@ -155,7 +187,9 @@ describe('scip/symbols', () => {
     expect(id1).toHaveLength(20);
 
     expect(extractScipPackage('scip-typescript npm react 18.0 index/useState().')).toBe('react');
-    expect(extractScipPackagePrefix('scip-typescript npm react 18.0 index/useState().')).toBe('scip-typescript npm react 18.0');
+    expect(extractScipPackagePrefix('scip-typescript npm react 18.0 index/useState().')).toBe(
+      'scip-typescript npm react 18.0',
+    );
     expect(extractScipPackagePrefix('local 1')).toBeNull();
 
     expect(inferSymbolKind('s m p v Foo#bar().', '', 0)).toBe('method');
@@ -191,18 +225,150 @@ describe('scip/symbols', () => {
     expect(tsExports.has('d')).toBe(true);
 
     const pyExports = collectExplicitExports('python', '__all__ = ["public_fn"]\n');
-    expect(inferIsExported({ language: 'python', name: 'public_fn', kind: 'function', hasParent: false, sourceLine: 'def public_fn():', signature: null, filePath: 'a.py', explicitExports: pyExports })).toBe(true);
-    expect(inferIsExported({ language: 'python', name: 'other', kind: 'function', hasParent: false, sourceLine: 'def other():', signature: null, filePath: 'a.py', explicitExports: pyExports })).toBe(false);
-    expect(inferIsExported({ language: 'go', name: 'Exported', kind: 'function', hasParent: false, sourceLine: 'func Exported() {}', signature: null, filePath: 'a.go', explicitExports: new Set() })).toBe(true);
-    expect(inferIsExported({ language: 'rust', name: 'pub_fn', kind: 'function', hasParent: false, sourceLine: 'pub fn pub_fn() {}', signature: null, filePath: 'a.rs', explicitExports: new Set() })).toBe(true);
-    expect(inferIsExported({ language: 'java', name: 'run', kind: 'method', hasParent: true, sourceLine: 'public void run() {}', signature: null, filePath: 'A.java', explicitExports: new Set() })).toBe(true);
-    expect(inferIsExported({ language: 'java', name: 'priv', kind: 'method', hasParent: true, sourceLine: 'private void priv() {}', signature: null, filePath: 'A.java', explicitExports: new Set() })).toBe(false);
-    expect(inferIsExported({ language: 'kotlin', name: 'pubKt', kind: 'function', hasParent: false, sourceLine: 'fun pubKt() {}', signature: null, filePath: 'A.kt', explicitExports: new Set() })).toBe(true);
-    expect(inferIsExported({ language: 'zig', name: 'pubZig', kind: 'function', hasParent: false, sourceLine: 'pub fn pubZig() void {}', signature: null, filePath: 'a.zig', explicitExports: new Set() })).toBe(true);
-    expect(inferIsExported({ language: 'ruby', name: 'pub_rb', kind: 'function', hasParent: false, sourceLine: 'def pub_rb; end', signature: null, filePath: 'a.rb', explicitExports: new Set() })).toBe(true);
-    expect(inferIsExported({ language: 'c', name: 'api', kind: 'function', hasParent: false, sourceLine: 'int api();', signature: null, filePath: 'a.h', explicitExports: new Set() })).toBe(true);
-    expect(inferIsExported({ language: 'c', name: 'helper', kind: 'function', hasParent: false, sourceLine: 'static int helper() {}', signature: null, filePath: 'a.c', explicitExports: new Set() })).toBe(false);
-    expect(inferIsExported({ language: 'typescript', name: 'x', kind: 'parameter', hasParent: true, sourceLine: '', signature: null, filePath: 'a.ts', explicitExports: new Set() })).toBe(false);
+    expect(
+      inferIsExported({
+        language: 'python',
+        name: 'public_fn',
+        kind: 'function',
+        hasParent: false,
+        sourceLine: 'def public_fn():',
+        signature: null,
+        filePath: 'a.py',
+        explicitExports: pyExports,
+      }),
+    ).toBe(true);
+    expect(
+      inferIsExported({
+        language: 'python',
+        name: 'other',
+        kind: 'function',
+        hasParent: false,
+        sourceLine: 'def other():',
+        signature: null,
+        filePath: 'a.py',
+        explicitExports: pyExports,
+      }),
+    ).toBe(false);
+    expect(
+      inferIsExported({
+        language: 'go',
+        name: 'Exported',
+        kind: 'function',
+        hasParent: false,
+        sourceLine: 'func Exported() {}',
+        signature: null,
+        filePath: 'a.go',
+        explicitExports: new Set(),
+      }),
+    ).toBe(true);
+    expect(
+      inferIsExported({
+        language: 'rust',
+        name: 'pub_fn',
+        kind: 'function',
+        hasParent: false,
+        sourceLine: 'pub fn pub_fn() {}',
+        signature: null,
+        filePath: 'a.rs',
+        explicitExports: new Set(),
+      }),
+    ).toBe(true);
+    expect(
+      inferIsExported({
+        language: 'java',
+        name: 'run',
+        kind: 'method',
+        hasParent: true,
+        sourceLine: 'public void run() {}',
+        signature: null,
+        filePath: 'A.java',
+        explicitExports: new Set(),
+      }),
+    ).toBe(true);
+    expect(
+      inferIsExported({
+        language: 'java',
+        name: 'priv',
+        kind: 'method',
+        hasParent: true,
+        sourceLine: 'private void priv() {}',
+        signature: null,
+        filePath: 'A.java',
+        explicitExports: new Set(),
+      }),
+    ).toBe(false);
+    expect(
+      inferIsExported({
+        language: 'kotlin',
+        name: 'pubKt',
+        kind: 'function',
+        hasParent: false,
+        sourceLine: 'fun pubKt() {}',
+        signature: null,
+        filePath: 'A.kt',
+        explicitExports: new Set(),
+      }),
+    ).toBe(true);
+    expect(
+      inferIsExported({
+        language: 'zig',
+        name: 'pubZig',
+        kind: 'function',
+        hasParent: false,
+        sourceLine: 'pub fn pubZig() void {}',
+        signature: null,
+        filePath: 'a.zig',
+        explicitExports: new Set(),
+      }),
+    ).toBe(true);
+    expect(
+      inferIsExported({
+        language: 'ruby',
+        name: 'pub_rb',
+        kind: 'function',
+        hasParent: false,
+        sourceLine: 'def pub_rb; end',
+        signature: null,
+        filePath: 'a.rb',
+        explicitExports: new Set(),
+      }),
+    ).toBe(true);
+    expect(
+      inferIsExported({
+        language: 'c',
+        name: 'api',
+        kind: 'function',
+        hasParent: false,
+        sourceLine: 'int api();',
+        signature: null,
+        filePath: 'a.h',
+        explicitExports: new Set(),
+      }),
+    ).toBe(true);
+    expect(
+      inferIsExported({
+        language: 'c',
+        name: 'helper',
+        kind: 'function',
+        hasParent: false,
+        sourceLine: 'static int helper() {}',
+        signature: null,
+        filePath: 'a.c',
+        explicitExports: new Set(),
+      }),
+    ).toBe(false);
+    expect(
+      inferIsExported({
+        language: 'typescript',
+        name: 'x',
+        kind: 'parameter',
+        hasParent: true,
+        sourceLine: '',
+        signature: null,
+        filePath: 'a.ts',
+        explicitExports: new Set(),
+      }),
+    ).toBe(false);
 
     expect(extractParentScipSymbol('local 0')).toBeNull();
     expect(extractParentScipSymbol('short')).toBeNull();

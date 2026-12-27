@@ -64,7 +64,10 @@ interface IgnoreRule {
  * Walk `rootDir` and return all recognized source files with content snapshots
  * and SHA-256 hashes, sorted deterministically by repo-relative POSIX path.
  */
-export function walkWorkspace(rootDir: string, options: WalkOptions = {}): {
+export function walkWorkspace(
+  rootDir: string,
+  options: WalkOptions = {},
+): {
   canonicalRoot: string;
   files: DiscoveredFile[];
 } {
@@ -288,7 +291,10 @@ function findCharClassEnd(pattern: string, openIdx: number): number {
   if (i < pattern.length && (pattern[i] === '!' || pattern[i] === '^')) i++;
   if (i < pattern.length && pattern[i] === ']') i++;
   while (i < pattern.length) {
-    if (pattern[i] === '\\') { i += 2; continue; }
+    if (pattern[i] === '\\') {
+      i += 2;
+      continue;
+    }
     if (pattern[i] === ']') return i;
     i++;
   }

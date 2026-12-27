@@ -123,12 +123,7 @@ describe('golden real-SCIP ingestion', () => {
         to: { name: 'validate_format' },
       });
       expect(trace.found).toBe(true);
-      expect(trace.steps.map((s) => s.symbol.name)).toEqual([
-        'run',
-        'handle_request',
-        'verify',
-        'validate_format',
-      ]);
+      expect(trace.steps.map((s) => s.symbol.name)).toEqual(['run', 'handle_request', 'verify', 'validate_format']);
 
       const callers = lore.relations({
         symbol: { name: 'validate_format' },

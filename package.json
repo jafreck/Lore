@@ -24,8 +24,9 @@
   "scripts": {
     "build": "tsc",
     "clean": "rm -rf dist",
-    "lint": "biome lint src && tsc --noEmit",
-    "lint:biome": "biome lint src",
+    "lint": "npm run lint:biome && tsc --noEmit",
+    "lint:biome": "biome check src tests",
+    "format": "biome check --write src tests",
     "typecheck": "npm run lint && npm run typecheck:tests",
     "typecheck:tests": "tsc -p tsconfig.tests.json",
     "prepare": "npm run build",
@@ -33,7 +34,7 @@
     "test": "npm run build && vitest run",
     "test:scip-smoke": "vitest run --config vitest.integration.config.ts tests/integration/scip-toolchains.test.ts",
     "test:package-smoke": "vitest run --config vitest.integration.config.ts tests/integration/package-smoke.test.ts",
-    "coverage": "vitest run --coverage"
+    "coverage": "npm run build && vitest run --coverage"
   },
   "repository": {
     "type": "git",

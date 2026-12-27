@@ -149,15 +149,11 @@ export function resolveExecutable(
     return isExecutable(full) ? full : null;
   }
 
-  const extraDirs = [
-    ...(options.extraDirs ?? []),
-    ...getTrustedBinDirs(),
-  ];
+  const extraDirs = [...(options.extraDirs ?? []), ...getTrustedBinDirs()];
   const pathDirs = (env.PATH ?? '').split(delimiter).filter(Boolean);
   const dirs = deduplicateDirs([...extraDirs, ...pathDirs]);
-  const suffixes = process.platform === 'win32'
-    ? (env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean)
-    : [''];
+  const suffixes =
+    process.platform === 'win32' ? (env.PATHEXT ?? '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean) : [''];
 
   for (const dir of dirs) {
     for (const ext of suffixes) {
@@ -242,5 +238,9 @@ function isDirectory(dirPath: string): boolean {
 }
 
 function safeRealpath(p: string): string {
-  try { return realpathSync(p); } catch { return resolve(p); }
+  try {
+    return realpathSync(p);
+  } catch {
+    return resolve(p);
+  }
 }

@@ -6,14 +6,14 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { DiscoveredUnit } from '../../src/discovery/units.js';
 import {
-  SCIP_INSTALL_SPECS,
   createDefaultInstallerIO,
+  type InstallerIO,
   installScipIndexers,
   listScipInstallStatus,
-  type InstallerIO,
+  SCIP_INSTALL_SPECS,
 } from '../../src/scip/installer.js';
 import { collectScipIndexes, execFileCrossPlatform } from '../../src/scip/runner.js';
-import { SymbolRole, buildScipBuffer } from '../helpers/scip-fixture.js';
+import { buildScipBuffer, SymbolRole } from '../helpers/scip-fixture.js';
 
 const tempDirs: string[] = [];
 function makeTmpDir(): string {
@@ -66,19 +66,29 @@ describe('scip/runner', () => {
   it('executes a real subprocess custom SCIP indexer via defaultExecIndexer', async () => {
     const dir = fs.realpathSync(makeTmpDir());
     const scriptPath = join(dir, 'fake-indexer.mjs');
-    const scipPayload = Buffer.from(buildScipBuffer([{
-      relativePath: 'app.zig',
-      language: 'zig',
-      symbols: [{ symbol: 'scip-zig . pkg 1 app/main().', displayName: 'main', kind: 17 }],
-      occurrences: [{ range: [0, 0, 4], symbol: 'scip-zig . pkg 1 app/main().', symbolRoles: SymbolRole.Definition }],
-    }])).toString('base64');
+    const scipPayload = Buffer.from(
+      buildScipBuffer([
+        {
+          relativePath: 'app.zig',
+          language: 'zig',
+          symbols: [{ symbol: 'scip-zig . pkg 1 app/main().', displayName: 'main', kind: 17 }],
+          occurrences: [
+            { range: [0, 0, 4], symbol: 'scip-zig . pkg 1 app/main().', symbolRoles: SymbolRole.Definition },
+          ],
+        },
+      ]),
+    ).toString('base64');
 
-    fs.writeFileSync(scriptPath, [
-      `#!${process.execPath}`,
-      'import * as fs from "node:fs";',
-      'const outIdx = process.argv.indexOf("--output");',
-      `fs.writeFileSync(process.argv[outIdx + 1], Buffer.from("${scipPayload}", "base64"));`,
-    ].join('\n'), { mode: 0o755 });
+    fs.writeFileSync(
+      scriptPath,
+      [
+        `#!${process.execPath}`,
+        'import * as fs from "node:fs";',
+        'const outIdx = process.argv.indexOf("--output");',
+        `fs.writeFileSync(process.argv[outIdx + 1], Buffer.from("${scipPayload}", "base64"));`,
+      ].join('\n'),
+      { mode: 0o755 },
+    );
 
     const unit: DiscoveredUnit = {
       id: 'zig:.',
@@ -94,14 +104,16 @@ describe('scip/runner', () => {
     const res = await collectScipIndexes({
       canonicalRoot: dir,
       units: [unit],
-      indexers: [{
-        id: 'fake-zig',
-        languages: ['zig'],
-        ecosystem: 'zig',
-        manifests: ['build.zig'],
-        command: process.execPath,
-        args: [scriptPath, '--output', '{output}'],
-      }],
+      indexers: [
+        {
+          id: 'fake-zig',
+          languages: ['zig'],
+          ecosystem: 'zig',
+          manifests: ['build.zig'],
+          command: process.execPath,
+          args: [scriptPath, '--output', '{output}'],
+        },
+      ],
     });
     expect(res.unitRecords[0]!.status).toBe('indexed');
     expect(res.indexes).toHaveLength(1);
@@ -110,16 +122,18 @@ describe('scip/runner', () => {
     const cwdDir = fs.realpathSync(makeTmpDir());
     const cwdRes = await collectScipIndexes({
       canonicalRoot: cwdDir,
-      units: [{
-        id: 'php:.',
-        rootPath: '.',
-        absRootPath: cwdDir,
-        ecosystem: 'php',
-        languages: ['php'],
-        manifestPath: 'composer.json',
-        manifestHash: null,
-        files: ['src/App.php'],
-      }],
+      units: [
+        {
+          id: 'php:.',
+          rootPath: '.',
+          absRootPath: cwdDir,
+          ecosystem: 'php',
+          languages: ['php'],
+          manifestPath: 'composer.json',
+          manifestHash: null,
+          files: ['src/App.php'],
+        },
+      ],
       resolveCommand: () => '/bin/scip-php',
       exec: async (_cmd, _args, opts) => {
         fs.writeFileSync(join(opts.cwd, 'index.scip'), buildScipBuffer([]));
@@ -131,25 +145,31 @@ describe('scip/runner', () => {
 
     // Pre-existing `index.scip` is backed up & restored (never clobbered or mis-ingested as fresh output)
     const preexistingBytes = Buffer.from('PREEXISTING_SENTINEL');
-    const freshBytes = Buffer.from(buildScipBuffer([{
-      relativePath: 'src/App.php',
-      language: 'php',
-      occurrences: [{ range: [0, 0, 3], symbol: 'scip-php composer p 1 App#', symbolRoles: SymbolRole.Definition }],
-    }]));
+    const freshBytes = Buffer.from(
+      buildScipBuffer([
+        {
+          relativePath: 'src/App.php',
+          language: 'php',
+          occurrences: [{ range: [0, 0, 3], symbol: 'scip-php composer p 1 App#', symbolRoles: SymbolRole.Definition }],
+        },
+      ]),
+    );
     fs.writeFileSync(join(cwdDir, 'index.scip'), preexistingBytes);
 
     const cwdWithPreexisting = await collectScipIndexes({
       canonicalRoot: cwdDir,
-      units: [{
-        id: 'php:.',
-        rootPath: '.',
-        absRootPath: cwdDir,
-        ecosystem: 'php',
-        languages: ['php'],
-        manifestPath: 'composer.json',
-        manifestHash: null,
-        files: ['src/App.php'],
-      }],
+      units: [
+        {
+          id: 'php:.',
+          rootPath: '.',
+          absRootPath: cwdDir,
+          ecosystem: 'php',
+          languages: ['php'],
+          manifestPath: 'composer.json',
+          manifestHash: null,
+          files: ['src/App.php'],
+        },
+      ],
       resolveCommand: () => '/bin/scip-php',
       exec: async (_cmd, _args, opts) => {
         expect(fs.existsSync(join(opts.cwd, 'index.scip'))).toBe(false);
@@ -162,18 +182,22 @@ describe('scip/runner', () => {
 
     const cwdSilentNoOutput = await collectScipIndexes({
       canonicalRoot: cwdDir,
-      units: [{
-        id: 'php:.',
-        rootPath: '.',
-        absRootPath: cwdDir,
-        ecosystem: 'php',
-        languages: ['php'],
-        manifestPath: 'composer.json',
-        manifestHash: null,
-        files: ['src/App.php'],
-      }],
+      units: [
+        {
+          id: 'php:.',
+          rootPath: '.',
+          absRootPath: cwdDir,
+          ecosystem: 'php',
+          languages: ['php'],
+          manifestPath: 'composer.json',
+          manifestHash: null,
+          files: ['src/App.php'],
+        },
+      ],
       resolveCommand: () => '/bin/scip-php',
-      exec: async () => { /* exits cleanly without writing index.scip */ },
+      exec: async () => {
+        /* exits cleanly without writing index.scip */
+      },
     });
     expect(cwdSilentNoOutput.unitRecords[0]!.status).toBe('failed');
     expect(cwdSilentNoOutput.unitRecords[0]!.error).toContain('without writing');
@@ -200,14 +224,16 @@ describe('scip/runner', () => {
       canonicalRoot: dir,
       units: [unit],
       timeoutMs: 200,
-      indexers: [{
-        id: 'hanging-zig',
-        languages: ['zig'],
-        ecosystem: 'zig',
-        manifests: ['build.zig'],
-        command: process.execPath,
-        args: [hangScript, '{output}'],
-      }],
+      indexers: [
+        {
+          id: 'hanging-zig',
+          languages: ['zig'],
+          ecosystem: 'zig',
+          manifests: ['build.zig'],
+          command: process.execPath,
+          args: [hangScript, '{output}'],
+        },
+      ],
     });
     expect(timedOut.unitRecords[0]!.status).toBe('failed');
     expect(timedOut.unitRecords[0]!.error).toBeTruthy();
@@ -248,21 +274,24 @@ describe('scip/runner', () => {
     expect(concRes.unitRecords.every((u) => u.status === 'indexed')).toBe(true);
   });
 
-  it.runIf(process.platform === 'win32')('wraps Windows .cmd shims via cmd.exe with spaces and metacharacters', async () => {
-    const dir = fs.realpathSync(makeTmpDir());
-    const spacedDir = join(dir, 'dir with spaces');
-    fs.mkdirSync(spacedDir, { recursive: true });
-    const shimPath = join(spacedDir, 'fake-indexer.cmd');
-    const outFile = join(spacedDir, 'out & result.txt');
-    fs.writeFileSync(
-      shimPath,
-      '@echo off\r\nsetlocal EnableDelayedExpansion\r\nset "ARG1=%~1"\r\necho !ARG1! > "%~2"\r\n',
-    );
+  it.runIf(process.platform === 'win32')(
+    'wraps Windows .cmd shims via cmd.exe with spaces and metacharacters',
+    async () => {
+      const dir = fs.realpathSync(makeTmpDir());
+      const spacedDir = join(dir, 'dir with spaces');
+      fs.mkdirSync(spacedDir, { recursive: true });
+      const shimPath = join(spacedDir, 'fake-indexer.cmd');
+      const outFile = join(spacedDir, 'out & result.txt');
+      fs.writeFileSync(
+        shimPath,
+        '@echo off\r\nsetlocal EnableDelayedExpansion\r\nset "ARG1=%~1"\r\necho !ARG1! > "%~2"\r\n',
+      );
 
-    await execFileCrossPlatform(shimPath, ['hello & world', outFile], { cwd: spacedDir, timeoutMs: 10_000 });
-    expect(fs.existsSync(outFile)).toBe(true);
-    expect(fs.readFileSync(outFile, 'utf8')).toContain('hello & world');
-  });
+      await execFileCrossPlatform(shimPath, ['hello & world', outFile], { cwd: spacedDir, timeoutMs: 10_000 });
+      expect(fs.existsSync(outFile)).toBe(true);
+      expect(fs.readFileSync(outFile, 'utf8')).toContain('hello & world');
+    },
+  );
 
   it('executes unit indexers, handles missing commands/compdb/output, and records failures cleanly', async () => {
     const dir = makeTmpDir();
@@ -274,15 +303,96 @@ describe('scip/runner', () => {
     fs.mkdirSync(join(dir, 'py-svc'), { recursive: true });
 
     const units: DiscoveredUnit[] = [
-      { id: 'js-ts:.', rootPath: '.', absRootPath: dir, ecosystem: 'js-ts', languages: ['typescript'], manifestPath: 'tsconfig.json', manifestHash: null, files: ['a.ts'] },
-      { id: 'js-ts:js-only', rootPath: 'js-only', absRootPath: join(dir, 'js-only'), ecosystem: 'js-ts', languages: ['javascript'], manifestPath: 'js-only/package.json', manifestHash: null, files: ['js-only/a.js'] },
-      { id: 'go:go', rootPath: 'go', absRootPath: dir, ecosystem: 'go', languages: ['go'], manifestPath: 'go/go.mod', manifestHash: null, files: ['go/main.go'] },
-      { id: 'python:py', rootPath: 'py', absRootPath: dir, ecosystem: 'python', languages: ['python'], manifestPath: null, manifestHash: null, files: ['py/a.py'] },
-      { id: 'python:py-svc', rootPath: 'py-svc', absRootPath: join(dir, 'py-svc'), ecosystem: 'python', languages: ['python'], manifestPath: 'py-svc/pyproject.toml', manifestHash: null, files: ['py-svc/a.py'] },
-      { id: 'rust:rs', rootPath: 'rs', absRootPath: dir, ecosystem: 'rust', languages: ['rust'], manifestPath: 'rs/Cargo.toml', manifestHash: null, files: ['rs/lib.rs'] },
-      { id: 'c-family:c-no-db', rootPath: 'c-no-db', absRootPath: join(dir, 'c-no-db'), ecosystem: 'c-family', languages: ['c'], manifestPath: null, manifestHash: null, files: ['c-no-db/a.c'] },
-      { id: 'c-family:c-with-db', rootPath: 'c-with-db', absRootPath: join(dir, 'c-with-db'), ecosystem: 'c-family', languages: ['c'], manifestPath: 'c-with-db/compile_commands.json', manifestHash: null, files: ['c-with-db/a.c'] },
-      { id: 'bash:sh', rootPath: 'sh', absRootPath: dir, ecosystem: 'bash', languages: ['bash'], manifestPath: null, manifestHash: null, files: ['sh/run.sh'] },
+      {
+        id: 'js-ts:.',
+        rootPath: '.',
+        absRootPath: dir,
+        ecosystem: 'js-ts',
+        languages: ['typescript'],
+        manifestPath: 'tsconfig.json',
+        manifestHash: null,
+        files: ['a.ts'],
+      },
+      {
+        id: 'js-ts:js-only',
+        rootPath: 'js-only',
+        absRootPath: join(dir, 'js-only'),
+        ecosystem: 'js-ts',
+        languages: ['javascript'],
+        manifestPath: 'js-only/package.json',
+        manifestHash: null,
+        files: ['js-only/a.js'],
+      },
+      {
+        id: 'go:go',
+        rootPath: 'go',
+        absRootPath: dir,
+        ecosystem: 'go',
+        languages: ['go'],
+        manifestPath: 'go/go.mod',
+        manifestHash: null,
+        files: ['go/main.go'],
+      },
+      {
+        id: 'python:py',
+        rootPath: 'py',
+        absRootPath: dir,
+        ecosystem: 'python',
+        languages: ['python'],
+        manifestPath: null,
+        manifestHash: null,
+        files: ['py/a.py'],
+      },
+      {
+        id: 'python:py-svc',
+        rootPath: 'py-svc',
+        absRootPath: join(dir, 'py-svc'),
+        ecosystem: 'python',
+        languages: ['python'],
+        manifestPath: 'py-svc/pyproject.toml',
+        manifestHash: null,
+        files: ['py-svc/a.py'],
+      },
+      {
+        id: 'rust:rs',
+        rootPath: 'rs',
+        absRootPath: dir,
+        ecosystem: 'rust',
+        languages: ['rust'],
+        manifestPath: 'rs/Cargo.toml',
+        manifestHash: null,
+        files: ['rs/lib.rs'],
+      },
+      {
+        id: 'c-family:c-no-db',
+        rootPath: 'c-no-db',
+        absRootPath: join(dir, 'c-no-db'),
+        ecosystem: 'c-family',
+        languages: ['c'],
+        manifestPath: null,
+        manifestHash: null,
+        files: ['c-no-db/a.c'],
+      },
+      {
+        id: 'c-family:c-with-db',
+        rootPath: 'c-with-db',
+        absRootPath: join(dir, 'c-with-db'),
+        ecosystem: 'c-family',
+        languages: ['c'],
+        manifestPath: 'c-with-db/compile_commands.json',
+        manifestHash: null,
+        files: ['c-with-db/a.c'],
+      },
+      {
+        id: 'bash:sh',
+        rootPath: 'sh',
+        absRootPath: dir,
+        ecosystem: 'bash',
+        languages: ['bash'],
+        manifestPath: null,
+        manifestHash: null,
+        files: ['sh/run.sh'],
+      },
     ];
 
     fs.writeFileSync(join(dir, 'tsconfig.json'), '{}');
@@ -298,10 +408,17 @@ describe('scip/runner', () => {
         if (cmd.endsWith('scip-go')) return; // exits without writing output file
         const outArg = args.find((a) => a.includes('index.scip'))!;
         const outPath = outArg.includes('=') ? outArg.split('=')[1]! : outArg;
-        fs.writeFileSync(outPath, buildScipBuffer([{
-          relativePath: 'a.ts',
-          occurrences: [{ range: [0, 0, 3], symbol: 'scip-typescript npm p 1 a/f().', symbolRoles: SymbolRole.Definition }],
-        }]));
+        fs.writeFileSync(
+          outPath,
+          buildScipBuffer([
+            {
+              relativePath: 'a.ts',
+              occurrences: [
+                { range: [0, 0, 3], symbol: 'scip-typescript npm p 1 a/f().', symbolRoles: SymbolRole.Definition },
+              ],
+            },
+          ]),
+        );
       },
     });
 
@@ -332,8 +449,12 @@ describe('scip/installer', () => {
       existsSync: (p) => files.has(p),
       mkdirSync: () => {},
       chmodSync: () => {},
-      unlinkSync: (p) => { files.delete(p); },
-      downloadFile: async (_url, dest) => { files.add(dest); },
+      unlinkSync: (p) => {
+        files.delete(p);
+      },
+      downloadFile: async (_url, dest) => {
+        files.add(dest);
+      },
       getLatestReleaseTag: async () => 'v0.3.0',
       execFile: async (cmd, args) => {
         if (cmd === 'tar') {
@@ -419,7 +540,11 @@ describe('scip/installer', () => {
 
     const dlError = await installScipIndexers({
       languages: ['c'],
-      io: makeMockIO({ downloadFile: async () => { throw new Error('network down'); } }),
+      io: makeMockIO({
+        downloadFile: async () => {
+          throw new Error('network down');
+        },
+      }),
     });
     expect(dlError[0]!.error).toContain('network down');
 

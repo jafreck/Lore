@@ -29,11 +29,11 @@ afterEach(() => {
 async function runNpm(args: string[], cwd: string): Promise<string> {
   if (process.platform === 'win32') {
     const quoted = args.map((a) => (/[\s&()<>^|"%!]/u.test(a) ? `"${a.replaceAll('"', '""')}"` : a)).join(' ');
-    const { stdout } = await execFileAsync(
-      process.env.ComSpec || 'cmd.exe',
-      ['/d', '/s', '/c', `"npm ${quoted}"`],
-      { cwd, maxBuffer: 16 * 1024 * 1024, windowsVerbatimArguments: true },
-    );
+    const { stdout } = await execFileAsync(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', `"npm ${quoted}"`], {
+      cwd,
+      maxBuffer: 16 * 1024 * 1024,
+      windowsVerbatimArguments: true,
+    });
     return stdout;
   }
   const { stdout } = await execFileAsync('npm', args, { cwd, maxBuffer: 16 * 1024 * 1024 });
@@ -104,13 +104,16 @@ describe('packaged npm tarball smoke test', () => {
     const binName = process.platform === 'win32' ? 'lore.cmd' : 'lore';
     const loreBin = join(consumerDir, 'node_modules', '.bin', binName);
     expect(fs.existsSync(loreBin)).toBe(true);
-    const statusJsonRaw = process.platform === 'win32'
-      ? (await execFileAsync(
-          process.env.ComSpec || 'cmd.exe',
-          ['/d', '/s', '/c', `""${loreBin}" status --db "${dbPath}" --json"`],
-          { cwd: consumerDir, windowsVerbatimArguments: true },
-        )).stdout
-      : (await execFileAsync(loreBin, ['status', '--db', dbPath, '--json'], { cwd: consumerDir })).stdout;
+    const statusJsonRaw =
+      process.platform === 'win32'
+        ? (
+            await execFileAsync(
+              process.env.ComSpec || 'cmd.exe',
+              ['/d', '/s', '/c', `""${loreBin}" status --db "${dbPath}" --json"`],
+              { cwd: consumerDir, windowsVerbatimArguments: true },
+            )
+          ).stdout
+        : (await execFileAsync(loreBin, ['status', '--db', dbPath, '--json'], { cwd: consumerDir })).stdout;
     const statusJson = JSON.parse(statusJsonRaw) as { files: number; coveragePercent: number; loreVersion: string };
     expect(statusJson.files).toBe(2);
     expect(statusJson.coveragePercent).toBe(100);

@@ -6,8 +6,8 @@
  *    `Occurrence.enclosingRange` (notably `scip-clang` and `scip-go`).
  */
 
-import { PositionEncoding } from './scip_pb.js';
 import { SourcePositionConverter } from './positions.js';
+import { PositionEncoding } from './scip_pb.js';
 
 export interface SymbolSpan {
   id: string;
@@ -46,7 +46,7 @@ export class SymbolSpanIndex {
 
     const active = new Set<string>();
     const heap: SymbolSpan[] = [];
-    for (let i = 0; i < boundaries.length;) {
+    for (let i = 0; i < boundaries.length; ) {
       const line = boundaries[i]!.line;
       let end = i + 1;
       while (end < boundaries.length && boundaries[end]!.line === line) end++;
@@ -87,9 +87,9 @@ export class SymbolSpanIndex {
 function isNarrower(a: SymbolSpan, b: SymbolSpan): boolean {
   const aw = a.endLine - a.startLine;
   const bw = b.endLine - b.startLine;
-  return aw < bw
-    || (aw === bw && a.startLine > b.startLine)
-    || (aw === bw && a.startLine === b.startLine && a.id < b.id);
+  return (
+    aw < bw || (aw === bw && a.startLine > b.startLine) || (aw === bw && a.startLine === b.startLine && a.id < b.id)
+  );
 }
 
 function heapPush(heap: SymbolSpan[], span: SymbolSpan): void {
@@ -130,7 +130,16 @@ const MAX_SCAN_CHARS = 512 * 1024;
 const MAX_SCAN_LINES = 10_000;
 
 const BRACE_LANGUAGES = new Set(['c', 'cpp', 'go', 'java', 'csharp', 'rust', 'javascript', 'typescript', 'php']);
-const BRACE_KINDS = new Set(['function', 'method', 'constructor', 'class', 'interface', 'struct', 'enum', 'type_alias']);
+const BRACE_KINDS = new Set([
+  'function',
+  'method',
+  'constructor',
+  'class',
+  'interface',
+  'struct',
+  'enum',
+  'type_alias',
+]);
 const PYTHON_BLOCK_KINDS = new Set(['function', 'method', 'class']);
 const RUBY_BLOCK_KINDS = new Set(['function', 'method', 'class']);
 
@@ -166,8 +175,8 @@ export function recoverBraceSpan(
     return { startLine: defLine, endLine, endCharacter: positions.lineText(endLine)?.length ?? 0 };
   }
 
-  const isJsTsFunctionVar = (language === 'javascript' || language === 'typescript')
-    && (kind === 'variable' || kind === 'constant');
+  const isJsTsFunctionVar =
+    (language === 'javascript' || language === 'typescript') && (kind === 'variable' || kind === 'constant');
   if (!BRACE_KINDS.has(kind) && !isJsTsFunctionVar) return null;
   const startOffset = positions.toSourceOffset(defLine, defChar, PositionEncoding.UTF16CodeUnitOffsetFromLineStart);
   if (startOffset === null) return null;
@@ -187,9 +196,12 @@ export function recoverBraceSpan(
   let parenDepth = 0;
   let bracketDepth = 0;
   let bodyStart: number | null = null;
-  for (let i = startOffset; i < scanEnd;) {
+  for (let i = startOffset; i < scanEnd; ) {
     const skipped = skipNonCode(source, i, scanEnd, language);
-    if (skipped !== i) { i = skipped; continue; }
+    if (skipped !== i) {
+      i = skipped;
+      continue;
+    }
     const ch = source[i]!;
     const top = parenDepth === 0 && bracketDepth === 0;
     if (ch === '(') parenDepth++;
@@ -200,7 +212,8 @@ export function recoverBraceSpan(
       }
     } else if (ch === '[') bracketDepth++;
     else if (ch === ']' && bracketDepth > 0) bracketDepth--;
-    else if (top && (ch === ';' || ch === '}')) return null; // prototype / declaration
+    else if (top && (ch === ';' || ch === '}'))
+      return null; // prototype / declaration
     else if (top && !sawInitializerAssign) {
       if (ch === '{') {
         // Inline object type inside TS variable type annotation (e.g. `const fn: () => { ok: boolean } = ...`)
@@ -210,12 +223,12 @@ export function recoverBraceSpan(
         continue;
       }
       if (
-        ch === '='
-        && source[i + 1] !== '>'
-        && source[i + 1] !== '='
-        && source[i - 1] !== '!'
-        && source[i - 1] !== '<'
-        && source[i - 1] !== '>'
+        ch === '=' &&
+        source[i + 1] !== '>' &&
+        source[i + 1] !== '=' &&
+        source[i - 1] !== '!' &&
+        source[i - 1] !== '<' &&
+        source[i - 1] !== '>'
       ) {
         sawInitializerAssign = true;
       }
@@ -226,11 +239,11 @@ export function recoverBraceSpan(
       i += 2;
       continue;
     } else if (
-      top
-      && !sawFunctionToken
-      && source.startsWith('function', i)
-      && !/[\w$]/u.test(source[i - 1] ?? '')
-      && !/[\w$]/u.test(source[i + 8] ?? '')
+      top &&
+      !sawFunctionToken &&
+      source.startsWith('function', i) &&
+      !/[\w$]/u.test(source[i - 1] ?? '') &&
+      !/[\w$]/u.test(source[i + 8] ?? '')
     ) {
       sawFunctionToken = true;
       i += 8;
@@ -276,9 +289,12 @@ function recoverPythonSpan(source: string, defLine: number): RecoveredSpan | nul
   for (let l = defLine; l <= maxLine; l++) {
     const text = positions.lineText(l);
     if (text === null) break;
-    for (let i = 0; i < text.length;) {
+    for (let i = 0; i < text.length; ) {
       if (inTripleQuote) {
-        if (text[i] === '\\') { i += 2; continue; }
+        if (text[i] === '\\') {
+          i += 2;
+          continue;
+        }
         if (text.startsWith(inTripleQuote, i)) {
           inTripleQuote = null;
           i += 3;
@@ -329,9 +345,12 @@ function recoverPythonSpan(source: string, defLine: number): RecoveredSpan | nul
 
 function advancePythonTripleQuote(line: string, active: '"""' | "'''" | null): '"""' | "'''" | null {
   let state = active;
-  for (let i = 0; i < line.length;) {
+  for (let i = 0; i < line.length; ) {
     if (state) {
-      if (line[i] === '\\') { i += 2; continue; }
+      if (line[i] === '\\') {
+        i += 2;
+        continue;
+      }
       if (line.startsWith(state, i)) {
         state = null;
         i += 3;
@@ -394,7 +413,7 @@ function recoverRubySpan(source: string, defLine: number): RecoveredSpan | null 
 
 function stripRubyCommentsAndStrings(line: string): string {
   let out = '';
-  for (let i = 0; i < line.length;) {
+  for (let i = 0; i < line.length; ) {
     const ch = line[i]!;
     if (ch === '#') break;
     if (ch === '"' || ch === "'") {
@@ -445,9 +464,12 @@ function leadingIndent(line: string): number {
 
 function findMatchingBrace(source: string, openIdx: number, limit: number, language: string): number | null {
   let depth = 0;
-  for (let i = openIdx; i < limit;) {
+  for (let i = openIdx; i < limit; ) {
     const skipped = skipNonCode(source, i, limit, language);
-    if (skipped !== i) { i = skipped; continue; }
+    if (skipped !== i) {
+      i = skipped;
+      continue;
+    }
     const ch = source[i]!;
     if (ch === '{') depth++;
     else if (ch === '}') {

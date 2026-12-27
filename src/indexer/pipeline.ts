@@ -10,17 +10,11 @@
 
 import { execFileSync } from 'node:child_process';
 import { join, resolve } from 'node:path';
-import {
-  createFreshDb,
-  finalizeAtomicDb,
-  makeStagingDbPath,
-  removeDbFiles,
-  setMeta,
-} from '../db/schema.js';
+import { createFreshDb, finalizeAtomicDb, makeStagingDbPath, removeDbFiles, setMeta } from '../db/schema.js';
 import { discoverUnits } from '../discovery/units.js';
 import { walkWorkspace } from '../discovery/walker.js';
 import { ingestScipIndexes } from '../scip/ingest.js';
-import { collectScipIndexes, type CollectScipOptions } from '../scip/runner.js';
+import { type CollectScipOptions, collectScipIndexes } from '../scip/runner.js';
 import type { IndexOptions, IndexResult, UnitRecord } from '../types.js';
 import { LORE_VERSION } from '../version.js';
 
@@ -81,7 +75,16 @@ export async function indexCodebase(options: InternalIndexOptions): Promise<Inde
         insertUnit.run(u.id, u.rootPath, u.ecosystem, u.manifestPath, u.manifestHash, u.indexer, u.status, u.error);
       }
       for (const f of files) {
-        insertFile.run(f.path, f.language, fileToUnitId.get(f.path) ?? null, f.hash, f.mtimeMs, f.sizeBytes, f.lineCount, f.source);
+        insertFile.run(
+          f.path,
+          f.language,
+          fileToUnitId.get(f.path) ?? null,
+          f.hash,
+          f.mtimeMs,
+          f.sizeBytes,
+          f.lineCount,
+          f.source,
+        );
       }
     })();
 
@@ -90,26 +93,28 @@ export async function indexCodebase(options: InternalIndexOptions): Promise<Inde
     // Step 4: Reconcile precomputed unit statuses, write metadata, and atomically swap DB
     // (symbols_fts is maintained automatically via SQLite triggers on `symbols`).
     const scipCountByUnit = new Map<string, number>();
-    const unitScipRows = db.prepare(
-      'SELECT unit_id, COUNT(*) AS c FROM files WHERE scip_indexed = 1 AND unit_id IS NOT NULL GROUP BY unit_id',
-    ).all() as Array<{ unit_id: string; c: number }>;
+    const unitScipRows = db
+      .prepare(
+        'SELECT unit_id, COUNT(*) AS c FROM files WHERE scip_indexed = 1 AND unit_id IS NOT NULL GROUP BY unit_id',
+      )
+      .all() as Array<{ unit_id: string; c: number }>;
     for (const row of unitScipRows) scipCountByUnit.set(row.unit_id, row.c);
 
     const updateUnitStatus = db.prepare('UPDATE units SET status = ?, indexer = ? WHERE id = ?');
     const finalUnits: UnitRecord[] = collected.unitRecords.map((u) => {
       if (u.indexer === 'precomputed' && u.status === 'unindexed') {
         const covered = (scipCountByUnit.get(u.id) ?? 0) > 0;
-        return covered
-          ? { ...u, status: 'indexed' }
-          : { ...u, indexer: null, status: 'unindexed' };
+        return covered ? { ...u, status: 'indexed' } : { ...u, indexer: null, status: 'unindexed' };
       }
       return u;
     });
 
     db.transaction(() => {
       for (const u of finalUnits) {
-        if (u.indexer !== collected.unitRecords.find((orig) => orig.id === u.id)?.indexer
-            || u.status !== collected.unitRecords.find((orig) => orig.id === u.id)?.status) {
+        if (
+          u.indexer !== collected.unitRecords.find((orig) => orig.id === u.id)?.indexer ||
+          u.status !== collected.unitRecords.find((orig) => orig.id === u.id)?.status
+        ) {
           updateUnitStatus.run(u.status, u.indexer, u.id);
         }
       }
@@ -135,7 +140,11 @@ export async function indexCodebase(options: InternalIndexOptions): Promise<Inde
       units: finalUnits,
     };
   } catch (error) {
-    try { db.close(); } catch { /* ignore */ }
+    try {
+      db.close();
+    } catch {
+      /* ignore */
+    }
     removeDbFiles(stagingPath);
     throw error;
   }

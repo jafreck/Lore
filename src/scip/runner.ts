@@ -11,14 +11,9 @@ import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { basename, delimiter, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
-import { findCompilationDatabase, type DiscoveredUnit } from '../discovery/units.js';
+import { type DiscoveredUnit, findCompilationDatabase } from '../discovery/units.js';
 import type { ScipIndexerSpec, UnitRecord } from '../types.js';
-import {
-  buildIndexerRegistry,
-  findIndexerForLanguages,
-  getTrustedBinDirs,
-  resolveExecutable,
-} from './registry.js';
+import { buildIndexerRegistry, findIndexerForLanguages, getTrustedBinDirs, resolveExecutable } from './registry.js';
 
 const execFileAsync = promisify(execFile);
 const DEFAULT_CONCURRENCY = 4;
@@ -42,7 +37,11 @@ export interface CollectScipOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
   /** Optional seam for tests. */
-  exec?: (command: string, args: string[], opts: { cwd: string; timeoutMs: number; signal?: AbortSignal }) => Promise<void>;
+  exec?: (
+    command: string,
+    args: string[],
+    opts: { cwd: string; timeoutMs: number; signal?: AbortSignal },
+  ) => Promise<void>;
   /** Optional seam for tests. */
   resolveCommand?: (command: string, cwd: string) => string | null;
 }
@@ -160,12 +159,9 @@ export async function collectScipIndexes(options: CollectScipOptions): Promise<C
 
     const tempDir = fs.mkdtempSync(join(tmpdir(), 'lore-scip-'));
     const usesOutputPlaceholder = spec.args.some((arg) => arg.includes('{output}'));
-    const outputPath = usesOutputPlaceholder
-      ? join(tempDir, 'index.scip')
-      : join(unit.absRootPath, 'index.scip');
-    const backupPath = !usesOutputPlaceholder && fs.existsSync(outputPath)
-      ? join(tempDir, 'preexisting-index.scip')
-      : null;
+    const outputPath = usesOutputPlaceholder ? join(tempDir, 'index.scip') : join(unit.absRootPath, 'index.scip');
+    const backupPath =
+      !usesOutputPlaceholder && fs.existsSync(outputPath) ? join(tempDir, 'preexisting-index.scip') : null;
     const projectName = deriveProjectName(options.canonicalRoot, unit.rootPath);
     try {
       if (backupPath) {
@@ -178,7 +174,11 @@ export async function collectScipIndexes(options: CollectScipOptions): Promise<C
           .replaceAll('{compdb}', compdbPath ?? '')
           .replaceAll('{projectName}', projectName),
       );
-      if (spec.id === 'scip-typescript' && needsInferredTsconfig(unit.absRootPath) && !args.includes('--infer-tsconfig')) {
+      if (
+        spec.id === 'scip-typescript' &&
+        needsInferredTsconfig(unit.absRootPath) &&
+        !args.includes('--infer-tsconfig')
+      ) {
         args.push('--infer-tsconfig');
       }
       await exec(executable, args, { cwd: unit.absRootPath, timeoutMs, signal: options.signal });
@@ -220,12 +220,24 @@ export async function collectScipIndexes(options: CollectScipOptions): Promise<C
       });
     } finally {
       if (!usesOutputPlaceholder) {
-        try { fs.unlinkSync(outputPath); } catch { /* best-effort */ }
+        try {
+          fs.unlinkSync(outputPath);
+        } catch {
+          /* best-effort */
+        }
         if (backupPath && fs.existsSync(backupPath)) {
-          try { fs.copyFileSync(backupPath, outputPath); } catch { /* best-effort */ }
+          try {
+            fs.copyFileSync(backupPath, outputPath);
+          } catch {
+            /* best-effort */
+          }
         }
       }
-      try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch { /* best-effort */ }
+      try {
+        fs.rmSync(tempDir, { recursive: true, force: true });
+      } catch {
+        /* best-effort */
+      }
     }
   });
 
@@ -260,10 +272,8 @@ export async function execFileCrossPlatform(
     const escaped = arg.replaceAll('"', '""');
     return arg.length === 0 || /[\s&()<>^|"%!]/u.test(escaped) ? `"${escaped}"` : escaped;
   };
-  const execCmd = isWinBatch ? (process.env.ComSpec || process.env.COMSPEC || 'cmd.exe') : command;
-  const execArgs = isWinBatch
-    ? ['/d', '/s', '/c', `"${[command, ...args].map(quoteCmd).join(' ')}"`]
-    : [...args];
+  const execCmd = isWinBatch ? process.env.ComSpec || process.env.COMSPEC || 'cmd.exe' : command;
+  const execArgs = isWinBatch ? ['/d', '/s', '/c', `"${[command, ...args].map(quoteCmd).join(' ')}"`] : [...args];
 
   await execFileAsync(execCmd, execArgs, {
     ...(opts.cwd ? { cwd: opts.cwd } : {}),
@@ -298,8 +308,7 @@ function deriveProjectName(canonicalRoot: string, unitRootPath: string): string 
 }
 
 function needsInferredTsconfig(unitAbsRoot: string): boolean {
-  return !fs.existsSync(join(unitAbsRoot, 'tsconfig.json'))
-    && !fs.existsSync(join(unitAbsRoot, 'jsconfig.json'));
+  return !fs.existsSync(join(unitAbsRoot, 'tsconfig.json')) && !fs.existsSync(join(unitAbsRoot, 'jsconfig.json'));
 }
 
 async function runWithConcurrency<T>(

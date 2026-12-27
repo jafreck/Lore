@@ -9,20 +9,16 @@
 import { PositionEncoding, type Document as ScipDocument } from './scip_pb.js';
 
 /** Normalize every occurrence range in `doc` to UTF-16 columns (0-based, matching JS strings). */
-export function normalizeDocumentPositions(
-  doc: ScipDocument,
-  source: string,
-  language: string,
-): ScipDocument {
+export function normalizeDocumentPositions(doc: ScipDocument, source: string, language: string): ScipDocument {
   // scip-clang emits UTF-8 byte offsets while leaving positionEncoding unspecified.
-  const encoding = doc.positionEncoding === PositionEncoding.UnspecifiedPositionEncoding
-    && (language === 'c' || language === 'cpp')
-    ? PositionEncoding.UTF8CodeUnitOffsetFromLineStart
-    : doc.positionEncoding;
+  const encoding =
+    doc.positionEncoding === PositionEncoding.UnspecifiedPositionEncoding && (language === 'c' || language === 'cpp')
+      ? PositionEncoding.UTF8CodeUnitOffsetFromLineStart
+      : doc.positionEncoding;
 
   if (
-    encoding === PositionEncoding.UnspecifiedPositionEncoding
-    || encoding === PositionEncoding.UTF16CodeUnitOffsetFromLineStart
+    encoding === PositionEncoding.UnspecifiedPositionEncoding ||
+    encoding === PositionEncoding.UTF16CodeUnitOffsetFromLineStart
   ) {
     return doc;
   }

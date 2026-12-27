@@ -1,4 +1,5 @@
 import * as fs from 'node:fs';
+import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -6,8 +7,8 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { afterEach, describe, expect, it } from 'vitest';
 import { indexCodebase, openLore } from '../../src/index.js';
-import { LoreHttpServer, createLoreMcpServer, startLoreHttpServer } from '../../src/mcp.js';
-import { SymbolRole, buildScipBuffer } from '../helpers/scip-fixture.js';
+import { createLoreMcpServer, LoreHttpServer, startLoreHttpServer } from '../../src/mcp.js';
+import { buildScipBuffer, SymbolRole } from '../helpers/scip-fixture.js';
 
 const tempDirs: string[] = [];
 function makeTmpDir(): string {
@@ -26,36 +27,68 @@ async function buildSampleDb(): Promise<{ dbPath: string; root: string }> {
   const root = fs.realpathSync(makeTmpDir());
   fs.mkdirSync(join(root, 'src'), { recursive: true });
   fs.writeFileSync(join(root, 'tsconfig.json'), '{}');
-  fs.writeFileSync(join(root, 'src/a.ts'), 'export function run() {\n  return helper();\n}\nexport function helper() {\n  return 42;\n}\n');
+  fs.writeFileSync(
+    join(root, 'src/a.ts'),
+    'export function run() {\n  return helper();\n}\nexport function helper() {\n  return 42;\n}\n',
+  );
   fs.writeFileSync(join(root, 'src/b.ts'), 'export function helper() {\n  return 0;\n}\n');
 
   const P = 'scip-typescript npm demo 1.0.0';
   const scipPath = join(root, 'index.scip');
-  fs.writeFileSync(scipPath, buildScipBuffer([
-    {
-      relativePath: 'src/a.ts',
-      language: 'typescript',
-      symbols: [
-        { symbol: `${P} src/\`a.ts\`/run().`, displayName: 'run', kind: 17, documentation: ['```ts\nfunction run(): number\n```'] },
-        { symbol: `${P} src/\`a.ts\`/helper().`, displayName: 'helper', kind: 17, documentation: ['```ts\nfunction helper(): number\n```'] },
+  fs.writeFileSync(
+    scipPath,
+    buildScipBuffer(
+      [
+        {
+          relativePath: 'src/a.ts',
+          language: 'typescript',
+          symbols: [
+            {
+              symbol: `${P} src/\`a.ts\`/run().`,
+              displayName: 'run',
+              kind: 17,
+              documentation: ['```ts\nfunction run(): number\n```'],
+            },
+            {
+              symbol: `${P} src/\`a.ts\`/helper().`,
+              displayName: 'helper',
+              kind: 17,
+              documentation: ['```ts\nfunction helper(): number\n```'],
+            },
+          ],
+          occurrences: [
+            {
+              range: [0, 16, 19],
+              enclosingRange: [0, 0, 2, 1],
+              symbol: `${P} src/\`a.ts\`/run().`,
+              symbolRoles: SymbolRole.Definition,
+            },
+            { range: [1, 9, 15], symbol: `${P} src/\`a.ts\`/helper().`, symbolRoles: 0 },
+            {
+              range: [3, 16, 22],
+              enclosingRange: [3, 0, 5, 1],
+              symbol: `${P} src/\`a.ts\`/helper().`,
+              symbolRoles: SymbolRole.Definition,
+            },
+          ],
+        },
+        {
+          relativePath: 'src/b.ts',
+          language: 'typescript',
+          symbols: [{ symbol: `${P} src/\`b.ts\`/helper().`, displayName: 'helper', kind: 17 }],
+          occurrences: [
+            {
+              range: [0, 16, 22],
+              enclosingRange: [0, 0, 2, 1],
+              symbol: `${P} src/\`b.ts\`/helper().`,
+              symbolRoles: SymbolRole.Definition,
+            },
+          ],
+        },
       ],
-      occurrences: [
-        { range: [0, 16, 19], enclosingRange: [0, 0, 2, 1], symbol: `${P} src/\`a.ts\`/run().`, symbolRoles: SymbolRole.Definition },
-        { range: [1, 9, 15], symbol: `${P} src/\`a.ts\`/helper().`, symbolRoles: 0 },
-        { range: [3, 16, 22], enclosingRange: [3, 0, 5, 1], symbol: `${P} src/\`a.ts\`/helper().`, symbolRoles: SymbolRole.Definition },
-      ],
-    },
-    {
-      relativePath: 'src/b.ts',
-      language: 'typescript',
-      symbols: [
-        { symbol: `${P} src/\`b.ts\`/helper().`, displayName: 'helper', kind: 17 },
-      ],
-      occurrences: [
-        { range: [0, 16, 22], enclosingRange: [0, 0, 2, 1], symbol: `${P} src/\`b.ts\`/helper().`, symbolRoles: SymbolRole.Definition },
-      ],
-    },
-  ], { projectRoot: pathToFileURL(root).toString() }));
+      { projectRoot: pathToFileURL(root).toString() },
+    ),
+  );
 
   const dbPath = join(root, '.lore', 'lore.db');
   await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipPath], runIndexers: false });
@@ -95,31 +128,39 @@ describe('MCP server (stdio / in-memory)', () => {
       expect(ov.symbols).toBe(3);
 
       // 2. lore_search
-      const search = parseTextJson(await client.callTool({
-        name: 'lore_search',
-        arguments: { query: 'run', target: 'both' },
-      }));
+      const search = parseTextJson(
+        await client.callTool({
+          name: 'lore_search',
+          arguments: { query: 'run', target: 'both' },
+        }),
+      );
       const syms = search.symbols as Array<{ id: string; name: string }>;
       expect(syms[0]?.name).toBe('run');
 
       // 3. lore_inspect (symbol, file, ambiguous, not-found)
-      const inspected = parseTextJson(await client.callTool({
-        name: 'lore_inspect',
-        arguments: { name: 'run', include_source: true },
-      }));
+      const inspected = parseTextJson(
+        await client.callTool({
+          name: 'lore_inspect',
+          arguments: { name: 'run', include_source: true },
+        }),
+      );
       expect((inspected.symbol as { name: string }).name).toBe('run');
       expect((inspected.source as { content: string }).content).toContain('return helper()');
 
-      const fileInspected = parseTextJson(await client.callTool({
-        name: 'lore_inspect',
-        arguments: { path: 'src/a.ts' },
-      }));
+      const fileInspected = parseTextJson(
+        await client.callTool({
+          name: 'lore_inspect',
+          arguments: { path: 'src/a.ts' },
+        }),
+      );
       expect((fileInspected.file as { path: string }).path).toBe('src/a.ts');
 
-      const ambiguous = parseTextJson(await client.callTool({
-        name: 'lore_inspect',
-        arguments: { name: 'helper' },
-      }));
+      const ambiguous = parseTextJson(
+        await client.callTool({
+          name: 'lore_inspect',
+          arguments: { name: 'helper' },
+        }),
+      );
       expect(ambiguous.ambiguous).toBe(true);
       expect((ambiguous.candidates as unknown[]).length).toBe(2);
 
@@ -141,38 +182,48 @@ describe('MCP server (stdio / in-memory)', () => {
       });
       expect(missingTraceFrom.isError).toBe(true);
 
-      const fileRels = parseTextJson(await client.callTool({
-        name: 'lore_relations',
-        arguments: { path: 'src/a.ts', direction: 'outgoing', kinds: ['call'] },
-      }));
+      const fileRels = parseTextJson(
+        await client.callTool({
+          name: 'lore_relations',
+          arguments: { path: 'src/a.ts', direction: 'outgoing', kinds: ['call'] },
+        }),
+      );
       expect((fileRels.edges as unknown[]).length).toBeGreaterThanOrEqual(1);
 
-      const byIdInspect = parseTextJson(await client.callTool({
-        name: 'lore_inspect',
-        arguments: { symbol_id: syms[0]!.id },
-      }));
+      const byIdInspect = parseTextJson(
+        await client.callTool({
+          name: 'lore_inspect',
+          arguments: { symbol_id: syms[0]!.id },
+        }),
+      );
       expect((byIdInspect.symbol as { name: string }).name).toBe('run');
 
       // 4. lore_relations
-      const rels = parseTextJson(await client.callTool({
-        name: 'lore_relations',
-        arguments: { name: 'helper', path: 'src/a.ts', direction: 'incoming', kinds: ['call'] },
-      }));
+      const rels = parseTextJson(
+        await client.callTool({
+          name: 'lore_relations',
+          arguments: { name: 'helper', path: 'src/a.ts', direction: 'incoming', kinds: ['call'] },
+        }),
+      );
       expect((rels.edges as Array<{ sourceName: string }>)[0]?.sourceName).toBe('run');
 
       // 5. lore_trace
-      const trace = parseTextJson(await client.callTool({
-        name: 'lore_trace',
-        arguments: { from_name: 'run', to_name: 'helper', to_path: 'src/a.ts', include_source: true },
-      }));
+      const trace = parseTextJson(
+        await client.callTool({
+          name: 'lore_trace',
+          arguments: { from_name: 'run', to_name: 'helper', to_path: 'src/a.ts', include_source: true },
+        }),
+      );
       expect(trace.found).toBe(true);
       expect((trace.steps as unknown[]).length).toBe(2);
 
       // 6. lore_source
-      const src = parseTextJson(await client.callTool({
-        name: 'lore_source',
-        arguments: { symbol_id: syms[0]!.id },
-      }));
+      const src = parseTextJson(
+        await client.callTool({
+          name: 'lore_source',
+          arguments: { symbol_id: syms[0]!.id },
+        }),
+      );
       expect(src.path).toBe('src/a.ts');
       expect(src.startLine).toBe(1);
     } finally {
@@ -225,20 +276,21 @@ describe('LoreHttpServer (minimal loopback Streamable HTTP)', () => {
 
       // Bad Host header -> 403 (via raw node:http so Host isn't overwritten by fetch)
       const forbiddenStatus = await new Promise<number>((resolveStatus, rejectStatus) => {
-        import('node:http').then(({ default: httpMod }) => {
-          const req = httpMod.request({
+        const req = http.request(
+          {
             host: '127.0.0.1',
             port: httpServer.port!,
             path: '/mcp',
             method: 'POST',
             headers: { Host: 'evil.example:9999' },
-          }, (res) => {
+          },
+          (res) => {
             res.resume();
             resolveStatus(res.statusCode ?? 0);
-          });
-          req.on('error', rejectStatus);
-          req.end('{}');
-        }).catch(rejectStatus);
+          },
+        );
+        req.on('error', rejectStatus);
+        req.end('{}');
       });
       expect(forbiddenStatus).toBe(403);
 

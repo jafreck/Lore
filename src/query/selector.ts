@@ -10,13 +10,13 @@ import { isAbsolute, posix, relative, sep } from 'node:path';
 import type { Database } from '../db/schema.js';
 import {
   AmbiguousSymbolError,
-  FileNotFoundError,
-  SymbolNotFoundError,
   type EdgeKind,
   type EdgeRecord,
   type FileImportRecord,
+  FileNotFoundError,
   type FileRecord,
   type SymbolCandidate,
+  SymbolNotFoundError,
   type SymbolRecord,
   type SymbolRef,
   type UnitRecord,
@@ -108,7 +108,9 @@ export function mapSymbol(row: DbSymbolRow): SymbolRecord {
   };
 }
 
-export function toCandidate(sym: Pick<SymbolRecord, 'id' | 'name' | 'qualifiedName' | 'kind' | 'filePath' | 'selectionLine'>): SymbolCandidate {
+export function toCandidate(
+  sym: Pick<SymbolRecord, 'id' | 'name' | 'qualifiedName' | 'kind' | 'filePath' | 'selectionLine'>,
+): SymbolCandidate {
   return {
     id: sym.id,
     name: sym.name,
@@ -181,7 +183,11 @@ export function normalizeQueryPath(inputPath: string, rootDir: string | null): s
   if (!trimmed) return '';
   if (isAbsolute(trimmed) && rootDir) {
     let candidate = trimmed;
-    try { candidate = fs.realpathSync(trimmed); } catch { /* use lexical */ }
+    try {
+      candidate = fs.realpathSync(trimmed);
+    } catch {
+      /* use lexical */
+    }
     const rel = relative(rootDir, candidate);
     if (rel && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)) {
       return rel.split(sep).join('/');
@@ -196,7 +202,10 @@ export function normalizeQueryPath(inputPath: string, rootDir: string | null): s
  * caller explicitly requested a directory boundary (trailing slash) and
  * escaping SQL `LIKE` wildcards (`%`, `_`, `\`).
  */
-export function normalizePathPrefix(inputPath: string, rootDir: string | null): {
+export function normalizePathPrefix(
+  inputPath: string,
+  rootDir: string | null,
+): {
   prefix: string;
   dirOnly: boolean;
 } {
@@ -214,9 +223,11 @@ export function escapeLikePattern(value: string): string {
 /** Resolve an indexed file by repo-relative or absolute path. */
 export function resolveFileRow(db: Database.Database, inputPath: string, rootDir: string | null): DbFileRow {
   const norm = normalizeQueryPath(inputPath, rootDir);
-  const row = db.prepare(
-    'SELECT path, language, unit_id, hash, size_bytes, line_count, source, scip_indexed FROM files WHERE path = ?',
-  ).get(norm) as DbFileRow | undefined;
+  const row = db
+    .prepare(
+      'SELECT path, language, unit_id, hash, size_bytes, line_count, source, scip_indexed FROM files WHERE path = ?',
+    )
+    .get(norm) as DbFileRow | undefined;
   if (!row) {
     throw new FileNotFoundError(`File not found in index: "${inputPath}"`);
   }
@@ -258,17 +269,19 @@ export function resolveSymbol(db: Database.Database, ref: SymbolRef, rootDir: st
   const hasQualifier = name.includes('.') || name.includes('::');
   const qualifiedLookup = name.includes('::') ? name.replaceAll('::', '.') : name;
   let rows = hasQualifier
-    ? (db.prepare(
-        `SELECT * FROM symbols WHERE (qualified_name = ? OR qualified_name = ?)${extraWhere} ORDER BY file_path, selection_line`,
-      ).all(name, qualifiedLookup, ...params) as DbSymbolRow[])
-    : (db.prepare(
-        `SELECT * FROM symbols WHERE name = ?${extraWhere} ORDER BY file_path, selection_line`,
-      ).all(name, ...params) as DbSymbolRow[]);
+    ? (db
+        .prepare(
+          `SELECT * FROM symbols WHERE (qualified_name = ? OR qualified_name = ?)${extraWhere} ORDER BY file_path, selection_line`,
+        )
+        .all(name, qualifiedLookup, ...params) as DbSymbolRow[])
+    : (db
+        .prepare(`SELECT * FROM symbols WHERE name = ?${extraWhere} ORDER BY file_path, selection_line`)
+        .all(name, ...params) as DbSymbolRow[]);
 
   if (rows.length === 0 && hasQualifier) {
-    rows = db.prepare(
-      `SELECT * FROM symbols WHERE name = ?${extraWhere} ORDER BY file_path, selection_line`,
-    ).all(name, ...params) as DbSymbolRow[];
+    rows = db
+      .prepare(`SELECT * FROM symbols WHERE name = ?${extraWhere} ORDER BY file_path, selection_line`)
+      .all(name, ...params) as DbSymbolRow[];
   }
 
   if (rows.length === 0) {

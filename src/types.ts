@@ -22,14 +22,7 @@ export type SymbolKind =
   | 'macro'
   | 'parameter';
 
-export type EdgeKind =
-  | 'call'
-  | 'reference'
-  | 'type_ref'
-  | 'implements'
-  | 'extends'
-  | 'overrides'
-  | 'import';
+export type EdgeKind = 'call' | 'reference' | 'type_ref' | 'implements' | 'extends' | 'overrides' | 'import';
 
 export type UnitStatus = 'indexed' | 'skipped' | 'failed' | 'unindexed';
 
@@ -98,9 +91,7 @@ export interface FileImportRecord {
 }
 
 /** Uniform selector for referencing a symbol by deterministic ID or name. */
-export type SymbolRef =
-  | { id: string }
-  | { name: string; path?: string; kind?: string };
+export type SymbolRef = { id: string } | { name: string; path?: string; kind?: string };
 
 export interface SymbolCandidate {
   id: string;
@@ -247,9 +238,7 @@ export interface RelationsOptions {
 }
 
 export interface RelationsResult {
-  anchor:
-    | { type: 'symbol'; symbol: SymbolCandidate }
-    | { type: 'file'; path: string };
+  anchor: { type: 'symbol'; symbol: SymbolCandidate } | { type: 'file'; path: string };
   direction: 'incoming' | 'outgoing' | 'both';
   depthUsed: number;
   edges: EdgeRecord[];
@@ -318,7 +307,10 @@ export interface StatusResult {
 // ─── Typed errors ────────────────────────────────────────────────────────────
 
 export class LoreError extends Error {
-  constructor(message: string, readonly code: string) {
+  constructor(
+    message: string,
+    readonly code: string,
+  ) {
     super(message);
     this.name = 'LoreError';
   }
