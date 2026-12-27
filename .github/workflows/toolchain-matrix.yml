@@ -1,0 +1,122 @@
+name: SCIP Toolchain Matrix
+
+on:
+  workflow_call:
+  workflow_dispatch:
+    inputs:
+      language:
+        description: 'Run a single toolchain (or "all")'
+        required: false
+        default: 'all'
+        type: choice
+        options:
+          - all
+          - typescript
+          - go
+          - python
+          - rust
+          - c-cpp
+          - java
+          - dotnet
+  schedule:
+    # Weekly Monday 09:00 UTC to catch upstream indexer CLI or release-asset drift
+    - cron: '0 9 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  toolchain:
+    name: scip-${{ matrix.language }}
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name != 'workflow_dispatch' ||
+      inputs.language == 'all' ||
+      inputs.language == matrix.language
+    strategy:
+      fail-fast: false
+      matrix:
+        language:
+          - typescript
+          - go
+          - python
+          - rust
+          - c-cpp
+          - java
+          - dotnet
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7.2.0
+        with:
+          node-version: '22'
+          cache: 'npm'
+
+      - name: Install dependencies
+        run: npm ci --strict-peer-deps --legacy-peer-deps=false
+
+      - name: Build
+        run: npm run build
+
+      - name: Set up Go
+        if: matrix.language == 'go'
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.22'
+
+      - name: Set up Python
+        if: matrix.language == 'python'
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Set up Java & Coursier
+        if: matrix.language == 'java'
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install Coursier CLI
+        if: matrix.language == 'java'
+        run: |
+          mkdir -p "$HOME/.local/bin"
+          curl -fL "https://github.com/coursier/launchers/raw/master/cs-x86_64-pc-linux.gz" | gzip -d > "$HOME/.local/bin/cs"
+          chmod +x "$HOME/.local/bin/cs"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+          echo "$HOME/.local/share/coursier/bin" >> "$GITHUB_PATH"
+
+      - name: Set up .NET
+        if: matrix.language == 'dotnet'
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Add .NET global tools to PATH
+        if: matrix.language == 'dotnet'
+        run: echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
+
+      - name: Ensure clang is installed
+        if: matrix.language == 'c-cpp'
+        run: |
+          command -v clang >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y clang)
+
+      - name: Install SCIP indexer
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          case "${{ matrix.language }}" in
+            typescript) node dist/cli.js install-scip typescript ;;
+            go)         node dist/cli.js install-scip go ;;
+            python)     node dist/cli.js install-scip python ;;
+            rust)       rustup component add rust-analyzer ;;
+            c-cpp)      node dist/cli.js install-scip c ;;
+            java)       node dist/cli.js install-scip java ;;
+            dotnet)     node dist/cli.js install-scip csharp ;;
+          esac
+
+      - name: Run real SCIP toolchain integration test (${{ matrix.language }})
+        env:
+          LORE_SCIP_LANGUAGES: ${{ matrix.language }}
+        run: npm run test:scip-smoke

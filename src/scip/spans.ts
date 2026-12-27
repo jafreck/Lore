@@ -131,10 +131,12 @@ const MAX_SCAN_LINES = 10_000;
 
 const BRACE_LANGUAGES = new Set(['c', 'cpp', 'go', 'java', 'csharp', 'rust', 'javascript', 'typescript']);
 const BRACE_KINDS = new Set(['function', 'method', 'constructor', 'class', 'interface', 'struct', 'enum', 'type_alias']);
+const PYTHON_BLOCK_KINDS = new Set(['function', 'method', 'class']);
 
 /**
- * Recover the closing-brace line/column when a SCIP indexer omits `enclosingRange`.
- * Coordinates are 0-based (matching normalized SCIP occurrences).
+ * Recover the closing-brace (or Python indentation-block) line/column when a
+ * SCIP indexer omits `enclosingRange`. Coordinates are 0-based (matching
+ * normalized SCIP occurrences).
  */
 export function recoverBraceSpan(
   source: string,
@@ -143,6 +145,9 @@ export function recoverBraceSpan(
   defLine: number,
   defChar: number,
 ): RecoveredSpan | null {
+  if (language === 'python') {
+    return PYTHON_BLOCK_KINDS.has(kind) ? recoverPythonSpan(source, defLine) : null;
+  }
   if (!BRACE_LANGUAGES.has(language)) return null;
   const positions = new SourcePositionConverter(source);
 
@@ -157,12 +162,18 @@ export function recoverBraceSpan(
     return { startLine: defLine, endLine, endCharacter: positions.lineText(endLine)?.length ?? 0 };
   }
 
-  if (!BRACE_KINDS.has(kind)) return null;
+  const isJsTsFunctionVar = (language === 'javascript' || language === 'typescript')
+    && (kind === 'variable' || kind === 'constant');
+  if (!BRACE_KINDS.has(kind) && !isJsTsFunctionVar) return null;
   const startOffset = positions.toSourceOffset(defLine, defChar, PositionEncoding.UTF16CodeUnitOffsetFromLineStart);
   if (startOffset === null) return null;
 
   const lineLimit = positions.lineStart(defLine + MAX_SCAN_LINES) ?? source.length;
   const scanEnd = Math.min(source.length, startOffset + MAX_SCAN_CHARS, lineLimit);
+
+  // For JS/TS variable/constant declarations, only recover a brace body when it
+  // belongs to a function/arrow initializer (`=> {` or `function ... {`), not an object literal.
+  let sawFunctionToken = !isJsTsFunctionVar;
 
   // Locate opening `{` of the body while skipping comments, strings, parens, and brackets.
   let parenDepth = 0;
@@ -178,7 +189,19 @@ export function recoverBraceSpan(
     else if (ch === '[') bracketDepth++;
     else if (ch === ']' && bracketDepth > 0) bracketDepth--;
     else if (top && (ch === ';' || ch === '}')) return null; // prototype / declaration
-    else if (top && ch === '{') { bodyStart = i; break; }
+    else if (top && !sawFunctionToken && ch === '=' && source[i + 1] === '>') {
+      sawFunctionToken = true;
+      i += 2;
+      continue;
+    } else if (top && !sawFunctionToken && source.startsWith('function', i) && !/[\w$]/u.test(source[i + 8] ?? '')) {
+      sawFunctionToken = true;
+      i += 8;
+      continue;
+    } else if (top && ch === '{') {
+      if (!sawFunctionToken) return null;
+      bodyStart = i;
+      break;
+    }
     i++;
   }
   if (bodyStart === null) return null;
@@ -189,6 +212,56 @@ export function recoverBraceSpan(
   const endLineStart = positions.lineStart(endLine);
   if (endLineStart === null) return null;
   return { startLine: defLine, endLine, endCharacter: bodyEnd - endLineStart + 1 };
+}
+
+function recoverPythonSpan(source: string, defLine: number): RecoveredSpan | null {
+  const positions = new SourcePositionConverter(source);
+  const header = positions.lineText(defLine);
+  if (header === null) return null;
+  const baseIndent = leadingIndent(header);
+  const maxLine = defLine + MAX_SCAN_LINES;
+
+  // Advance past multi-line parameter signatures until we see the block-introducing `:`
+  let headerEndLine = defLine;
+  let parenDepth = 0;
+  let foundColon = false;
+  for (let l = defLine; l <= maxLine; l++) {
+    const text = positions.lineText(l);
+    if (text === null) break;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i]!;
+      if (ch === '#') break;
+      if (ch === '(' || ch === '[' || ch === '{') parenDepth++;
+      else if ((ch === ')' || ch === ']' || ch === '}') && parenDepth > 0) parenDepth--;
+      else if (ch === ':' && parenDepth === 0) foundColon = true;
+    }
+    headerEndLine = l;
+    if (foundColon) break;
+  }
+  if (!foundColon) return null;
+
+  let endLine = headerEndLine;
+  for (let l = headerEndLine + 1; l <= maxLine; l++) {
+    const text = positions.lineText(l);
+    if (text === null) break;
+    const trimmed = text.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (leadingIndent(text) <= baseIndent) break;
+    endLine = l;
+  }
+  if (endLine <= defLine) return null;
+  return { startLine: defLine, endLine, endCharacter: positions.lineText(endLine)?.length ?? 0 };
+}
+
+function leadingIndent(line: string): number {
+  let width = 0;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (ch === ' ') width += 1;
+    else if (ch === '\t') width += 4;
+    else break;
+  }
+  return width;
 }
 
 function findMatchingBrace(source: string, openIdx: number, limit: number, language: string): number | null {

@@ -123,7 +123,17 @@ function findDescriptorNameStart(s: string, suffixPos: number): number {
   let i = suffixPos - 1;
   if (i >= 0 && s[i] === '`') {
     i--;
-    while (i >= 0 && s[i] !== '`') i--;
+    while (i >= 0) {
+      if (s[i] === '`') {
+        if (i > 0 && s[i - 1] === '`') {
+          // Escaped backtick pair (``) inside a backtick-quoted SCIP identifier
+          i -= 2;
+          continue;
+        }
+        return i;
+      }
+      i--;
+    }
     return i;
   }
   while (i >= 0 && /[_+\-$a-zA-Z0-9]/u.test(s[i]!)) i--;

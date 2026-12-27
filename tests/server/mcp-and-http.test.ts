@@ -295,15 +295,57 @@ describe('LoreHttpServer (minimal loopback Streamable HTTP)', () => {
       expect(ovData.files).toBe(2);
       expect(ovData.symbols).toBe(3);
 
-      // Delete session
+      // Delete session & verify idempotent 404 on repeat DELETE
       const delRes = await fetch(httpServer.url, {
         method: 'DELETE',
         headers: { 'mcp-session-id': sessionId! },
       });
       expect([200, 204]).toContain(delRes.status);
       expect(httpServer.sessionCount).toBe(0);
+
+      const repeatDel = await fetch(httpServer.url, {
+        method: 'DELETE',
+        headers: { 'mcp-session-id': sessionId! },
+      });
+      expect(repeatDel.status).toBe(404);
+
+      // Concurrent multi-session isolation + localhost Host header + graceful stop() cleanup
+      const initPayload = JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          capabilities: {},
+          clientInfo: { name: 'multi-client', version: '1.0.0' },
+        },
+      });
+      const localhostUrl = `http://localhost:${httpServer.port}/mcp`;
+      const [s1Res, s2Res] = await Promise.all([
+        fetch(httpServer.url, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+          body: initPayload,
+        }),
+        fetch(localhostUrl, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+          body: initPayload,
+        }),
+      ]);
+      expect(s1Res.status).toBe(200);
+      expect(s2Res.status).toBe(200);
+      const sid1 = s1Res.headers.get('mcp-session-id')!;
+      const sid2 = s2Res.headers.get('mcp-session-id')!;
+      expect(sid1).not.toBe(sid2);
+      expect(httpServer.sessionCount).toBe(2);
+
+      // Closing session 1 leaves session 2 active
+      await fetch(httpServer.url, { method: 'DELETE', headers: { 'mcp-session-id': sid1 } });
+      expect(httpServer.sessionCount).toBe(1);
     } finally {
       await httpServer.stop();
+      expect(httpServer.sessionCount).toBe(0);
     }
 
     // Payload too large (413) & maxSessions (503)

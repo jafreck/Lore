@@ -1,15 +1,18 @@
 import * as fs from 'node:fs';
+import http from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { DiscoveredUnit } from '../../src/discovery/units.js';
 import {
   SCIP_INSTALL_SPECS,
+  createDefaultInstallerIO,
   installScipIndexers,
   listScipInstallStatus,
   type InstallerIO,
 } from '../../src/scip/installer.js';
-import { collectScipIndexes } from '../../src/scip/runner.js';
+import { collectScipIndexes, execFileCrossPlatform } from '../../src/scip/runner.js';
 import { SymbolRole, buildScipBuffer } from '../helpers/scip-fixture.js';
 
 const tempDirs: string[] = [];
@@ -102,6 +105,87 @@ describe('scip/runner', () => {
     });
     expect(res.unitRecords[0]!.status).toBe('indexed');
     expect(res.indexes).toHaveLength(1);
+  });
+
+  it('enforces per-indexer timeoutMs on hung subprocesses and preserves unit ordering under bounded concurrency', async () => {
+    const dir = fs.realpathSync(makeTmpDir());
+    const hangScript = join(dir, 'hang.mjs');
+    fs.writeFileSync(hangScript, 'setTimeout(() => {}, 30_000);\n');
+
+    const unit: DiscoveredUnit = {
+      id: 'zig:.',
+      rootPath: '.',
+      absRootPath: dir,
+      ecosystem: 'zig',
+      languages: ['zig'],
+      manifestPath: 'build.zig',
+      manifestHash: null,
+      files: ['app.zig'],
+    };
+
+    const timedOut = await collectScipIndexes({
+      canonicalRoot: dir,
+      units: [unit],
+      timeoutMs: 200,
+      indexers: [{
+        id: 'hanging-zig',
+        languages: ['zig'],
+        ecosystem: 'zig',
+        manifests: ['build.zig'],
+        command: process.execPath,
+        args: [hangScript, '{output}'],
+      }],
+    });
+    expect(timedOut.unitRecords[0]!.status).toBe('failed');
+    expect(timedOut.unitRecords[0]!.error).toBeTruthy();
+
+    // Concurrency bounding & deterministic ordering across out-of-order completion
+    const multiUnits: DiscoveredUnit[] = [0, 1, 2, 3, 4].map((i) => ({
+      id: `js-ts:pkg-${i}`,
+      rootPath: `pkg-${i}`,
+      absRootPath: dir,
+      ecosystem: 'js-ts',
+      languages: ['typescript'],
+      manifestPath: `pkg-${i}/tsconfig.json`,
+      manifestHash: null,
+      files: [`pkg-${i}/index.ts`],
+    }));
+    fs.writeFileSync(join(dir, 'tsconfig.json'), '{}');
+
+    let active = 0;
+    let maxActive = 0;
+    let idxCounter = 0;
+    const concRes = await collectScipIndexes({
+      canonicalRoot: dir,
+      units: multiUnits,
+      concurrency: 2,
+      resolveCommand: () => '/bin/scip-typescript',
+      exec: async (_cmd, args) => {
+        active++;
+        maxActive = Math.max(maxActive, active);
+        const myOrder = idxCounter++;
+        await new Promise((r) => setTimeout(r, (5 - myOrder) * 15));
+        active--;
+        const outPath = args[args.indexOf('--output') + 1]!;
+        fs.writeFileSync(outPath, buildScipBuffer([]));
+      },
+    });
+    expect(maxActive).toBeLessThanOrEqual(2);
+    expect(concRes.unitRecords.map((u) => u.id)).toEqual(multiUnits.map((u) => u.id));
+    expect(concRes.unitRecords.every((u) => u.status === 'indexed')).toBe(true);
+  });
+
+  it.runIf(process.platform === 'win32')('wraps Windows .cmd shims via cmd.exe with spaces and metacharacters', async () => {
+    const dir = fs.realpathSync(makeTmpDir());
+    const spacedDir = join(dir, 'dir with spaces');
+    fs.mkdirSync(spacedDir, { recursive: true });
+    const shimPath = join(spacedDir, 'fake-indexer.cmd');
+    const outFile = join(spacedDir, 'out & result.txt');
+    fs.writeFileSync(shimPath, '@echo off\r\necho %~1 > "%~2"\r\n');
+
+    await execFileCrossPlatform(shimPath, ['hello & world', outFile], { cwd: spacedDir, timeoutMs: 10_000 });
+    expect(fs.existsSync(outFile)).toBe(true);
+    expect(fs.readFileSync(outFile, 'utf8')).toContain('hello & world');
   });
 
   it('executes unit indexers, handles missing commands/compdb/output, and records failures cleanly', async () => {
@@ -274,5 +358,68 @@ describe('scip/installer', () => {
       io: makeMockIO({ getPlatformArch: () => ({ os: 'win32', cpu: 'ia32' }) }),
     });
     expect(unsupported.every((r) => !r.installed && r.error?.includes('No prebuilt binary'))).toBe(true);
+  });
+
+  it('exercises real createDefaultInstallerIO download, redirect, error cleanup, and isolated tarball extraction', async () => {
+    const dir = fs.realpathSync(makeTmpDir());
+    const binDir = join(dir, 'bin');
+    const srcTarDir = join(dir, 'tar-src');
+    fs.mkdirSync(srcTarDir, { recursive: true });
+    const binName = process.platform === 'win32' ? 'scip-go.exe' : 'scip-go';
+    fs.writeFileSync(join(srcTarDir, binName), '#!/bin/sh\necho scip-go\n', { mode: 0o755 });
+    fs.writeFileSync(join(srcTarDir, 'README.md'), 'should not pollute binDir\n');
+    const archivePath = join(dir, 'scip-go.tar.gz');
+    await execFileCrossPlatform('tar', ['czf', archivePath, '-C', srcTarDir, binName, 'README.md']);
+    const archiveBytes = fs.readFileSync(archivePath);
+
+    const server = http.createServer((req, res) => {
+      if (req.url === '/redirect') {
+        res.writeHead(302, { Location: '/archive.tar.gz' }).end();
+        return;
+      }
+      if (req.url === '/archive.tar.gz') {
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream' }).end(archiveBytes);
+        return;
+      }
+      if (req.url === '/missing') {
+        res.writeHead(404).end('not found');
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ tag_name: 'v0.9.0' }));
+    });
+
+    await new Promise<void>((resolveListen) => server.listen(0, '127.0.0.1', () => resolveListen()));
+    const port = (server.address() as AddressInfo).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const defaultIO = createDefaultInstallerIO();
+
+    try {
+      // Real download following 302 redirect writes atomically with no temp residue
+      const dlDest = join(dir, 'downloads', 'file.tar.gz');
+      await defaultIO.downloadFile(`${baseUrl}/redirect`, dlDest);
+      expect(fs.readFileSync(dlDest).equals(archiveBytes)).toBe(true);
+      expect(fs.readdirSync(join(dir, 'downloads'))).toEqual(['file.tar.gz']);
+
+      // Non-200 HTTP response rejects and leaves no partial file behind
+      const badDest = join(dir, 'downloads', 'bad.bin');
+      await expect(defaultIO.downloadFile(`${baseUrl}/missing`, badDest)).rejects.toThrow('HTTP 404');
+      expect(fs.existsSync(badDest)).toBe(false);
+
+      // Isolated tarball install moves ONLY scip-go binary into binDir (no README.md pollution)
+      const [goRes] = await installScipIndexers({
+        languages: ['go'],
+        io: {
+          ...defaultIO,
+          resolveExecutable: () => null,
+          getLoreBinDir: () => binDir,
+          getLatestReleaseTag: async () => 'v0.9.0',
+          downloadFile: (_url, dest) => defaultIO.downloadFile(`${baseUrl}/redirect`, dest),
+        },
+      });
+      expect(goRes?.installed).toBe(true);
+      expect(fs.readdirSync(binDir)).toEqual([binName]);
+    } finally {
+      await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+    }
   });
 });

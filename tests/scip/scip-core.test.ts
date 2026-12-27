@@ -166,6 +166,8 @@ describe('scip/symbols', () => {
 
     expect(extractParentScipSymbol('s m p v src/`a.ts`/Foo#bar().')).toBe('s m p v src/`a.ts`/Foo#');
     expect(extractParentScipSymbol('s m p v src/`a.ts`/Foo#')).toBe('s m p v src/`a.ts`/');
+    expect(extractParentScipSymbol('s m p v src/`odd``name`/Foo#')).toBe('s m p v src/`odd``name`/');
+    expect(extractParentScipSymbol('s m p v Foo#`back``tick`().')).toBe('s m p v Foo#');
     expect(descriptorDepth('s m p v src/`a.ts`/Foo#bar().')).toBe(4);
     expect(extractSymbolName('s m p v src/`a.ts`/Foo#bar(+1).')).toBe('bar');
     expect(extractSymbolName('s m p v $ parse(39d222e79bbfb7c0).')).toBe('parse');
@@ -284,11 +286,42 @@ describe('scip/spans', () => {
       '  const msg = `brace } and ${JSON.stringify({ x })}`;',
       '  return msg;',
       '}',
+      'export const arrowFn = (x: number) => {',
+      '  return x + 1;',
+      '};',
+      'export const plainObj = {',
+      '  a: 1,',
+      '};',
     ].join('\n');
     expect(recoverBraceSpan(tsSource, 'typescript', 'function', 0, 16)).toEqual({
       startLine: 0,
       endLine: 3,
       endCharacter: 1,
     });
+    expect(recoverBraceSpan(tsSource, 'typescript', 'constant', 4, 13)).toEqual({
+      startLine: 4,
+      endLine: 6,
+      endCharacter: 1,
+    });
+    expect(recoverBraceSpan(tsSource, 'typescript', 'constant', 7, 13)).toBeNull();
+
+    const pySource = [
+      'def compute(',
+      '    x: int,',
+      '    y: int,',
+      ') -> int:',
+      '    # comment inside body',
+      '    total = x + y',
+      '    return total',
+      '',
+      'def next_fn():',
+      '    return 0',
+    ].join('\n');
+    expect(recoverBraceSpan(pySource, 'python', 'function', 0, 4)).toEqual({
+      startLine: 0,
+      endLine: 6,
+      endCharacter: 16,
+    });
+    expect(recoverBraceSpan(pySource, 'python', 'variable', 0, 4)).toBeNull();
   });
 });

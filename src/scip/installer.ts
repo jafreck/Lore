@@ -9,10 +9,21 @@
  * applicable.
  */
 
-import { chmodSync, createWriteStream, existsSync, mkdirSync, unlinkSync } from 'node:fs';
+import {
+  chmodSync,
+  createWriteStream,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  renameSync,
+  rmSync,
+  unlinkSync,
+} from 'node:fs';
 import { arch, platform } from 'node:os';
 import { dirname, join } from 'node:path';
+import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 import { getLoreBinDir, getLoreNpmDir, resolveExecutable } from './registry.js';
 import { execFileCrossPlatform } from './runner.js';
 
@@ -40,6 +51,9 @@ export interface InstallerIO {
   mkdirSync(p: string, opts?: { recursive: boolean }): void;
   chmodSync(p: string, mode: number): void;
   unlinkSync(p: string): void;
+  renameSync?(src: string, dest: string): void;
+  mkdtempSync?(prefix: string): string;
+  rmSync?(p: string, opts?: { recursive?: boolean; force?: boolean }): void;
   downloadFile(url: string, destPath: string): Promise<void>;
   getLatestReleaseTag(repo: string): Promise<string | null>;
   execFile(cmd: string, args: string[], opts?: { timeout?: number }): Promise<void>;
@@ -142,6 +156,9 @@ export function createDefaultInstallerIO(): InstallerIO {
     mkdirSync: (p, opts) => mkdirSync(p, opts),
     chmodSync,
     unlinkSync,
+    renameSync,
+    mkdtempSync,
+    rmSync,
     downloadFile: async (url, destPath) => {
       const response = await fetch(url, {
         headers: { 'User-Agent': 'lore-scip-installer' },
@@ -152,11 +169,27 @@ export function createDefaultInstallerIO(): InstallerIO {
         throw new Error(`Failed to download ${url}: HTTP ${response.status}`);
       }
       mkdirSync(dirname(destPath), { recursive: true });
-      await pipeline(response.body as unknown as NodeJS.ReadableStream, createWriteStream(destPath));
+      const tmpDest = `${destPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+      try {
+        await pipeline(
+          Readable.fromWeb(response.body as WebReadableStream),
+          createWriteStream(tmpDest),
+        );
+        renameSync(tmpDest, destPath);
+      } catch (error) {
+        try { unlinkSync(tmpDest); } catch { /* ignore */ }
+        throw error;
+      }
     },
     getLatestReleaseTag: async (repo) => {
+      const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN;
+      const headers: Record<string, string> = {
+        Accept: 'application/vnd.github.v3+json',
+        'User-Agent': 'lore-scip-installer',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      };
       const response = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
-        headers: { Accept: 'application/vnd.github.v3+json', 'User-Agent': 'lore-scip-installer' },
+        headers,
         signal: AbortSignal.timeout(30_000),
       });
       if (!response.ok) return null;
@@ -258,14 +291,24 @@ async function installOne(spec: ScipInstallSpec, io: InstallerIO): Promise<ScipI
         io.mkdirSync(binDir, { recursive: true });
 
         if (spec.method === 'github-tarball') {
-          const tarPath = join(binDir, `${spec.command}.tar.gz`);
+          const useIsolatedExtract = Boolean(io.mkdtempSync && io.renameSync && io.rmSync);
+          const extractDir = useIsolatedExtract ? io.mkdtempSync!(join(binDir, '.lore-scip-extract-')) : binDir;
+          const tarPath = join(extractDir, `${spec.command}.tar.gz`);
+          const extractedBin = join(extractDir, binName);
           try {
             await io.downloadFile(url, tarPath);
-            await io.execFile('tar', ['xzf', tarPath, '-C', binDir]);
+            await io.execFile('tar', ['xzf', tarPath, '-C', extractDir]);
+            if (!io.existsSync(extractedBin)) return fail(`Archive did not extract ${binName}`);
+            if (useIsolatedExtract) {
+              io.renameSync!(extractedBin, destPath);
+            }
           } finally {
-            try { io.unlinkSync(tarPath); } catch { /* ignore */ }
+            if (useIsolatedExtract) {
+              try { io.rmSync!(extractDir, { recursive: true, force: true }); } catch { /* ignore */ }
+            } else {
+              try { io.unlinkSync(tarPath); } catch { /* ignore */ }
+            }
           }
-          if (!io.existsSync(destPath)) return fail(`Archive did not extract ${binName}`);
           if (os !== 'win32') io.chmodSync(destPath, 0o755);
           return { command: spec.command, languages: spec.languages, installed: true, path: destPath };
         }

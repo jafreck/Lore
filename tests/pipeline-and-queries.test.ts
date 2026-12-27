@@ -595,4 +595,166 @@ describe('batch pipeline and LoreIndex queries', () => {
       lore.close();
     }
   });
+
+  it('preserves existing DB and cleans up staging files when re-indexing fails or is aborted', async () => {
+    const { root, scipPath, dbPath } = createFixtureWorkspace();
+    const initial = await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipPath], runIndexers: false });
+    expect(initial.symbols).toBe(10);
+
+    // Corrupt SCIP buffer fails ingestion -> prior DB stays readable & no staging files remain
+    const badScip = join(root, 'corrupt.scip');
+    fs.writeFileSync(badScip, Buffer.from([0xff, 0xff, 0xff, 0xff, 0x00, 0x7f]));
+    await expect(indexCodebase({
+      rootDir: root,
+      dbPath,
+      scipFiles: [badScip],
+      runIndexers: false,
+    })).rejects.toThrow();
+
+    const loreDirEntries = fs.readdirSync(join(root, '.lore'));
+    expect(loreDirEntries.filter((f) => f.includes('.lore-staging-'))).toEqual([]);
+
+    const lore = openLore(dbPath);
+    try {
+      expect(lore.status().symbols).toBe(10);
+    } finally {
+      lore.close();
+    }
+
+    // Pre-aborted signal rejects immediately
+    const preAborted = new AbortController();
+    preAborted.abort(new Error('cancelled-before-start'));
+    await expect(indexCodebase({
+      rootDir: root,
+      dbPath,
+      scipFiles: [scipPath],
+      runIndexers: false,
+      signal: preAborted.signal,
+    })).rejects.toThrow('cancelled-before-start');
+
+    // Mid-run abort during SCIP collection cleans up cleanly
+    const midAbort = new AbortController();
+    await expect(indexCodebase({
+      rootDir: root,
+      dbPath,
+      runIndexers: true,
+      signal: midAbort.signal,
+      _runnerSeams: {
+        resolveCommand: () => '/bin/fake',
+        exec: async () => {
+          midAbort.abort(new Error('mid-run-abort'));
+          throw new Error('aborted');
+        },
+      },
+    })).rejects.toThrow();
+
+    // Atomic re-index overwrite updates existing DB cleanly
+    fs.writeFileSync(join(root, 'src/extra.ts'), 'export const extra = 1;\n');
+    const updated = await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipPath], runIndexers: false });
+    expect(updated.files).toBe(7);
+  });
+
+  it('handles empty repositories and 0%-SCIP repositories cleanly without NaN or errors', async () => {
+    const emptyRoot = fs.realpathSync(makeTmpDir());
+    const emptyDb = join(emptyRoot, '.lore', 'lore.db');
+    const emptySummary = await indexCodebase({ rootDir: emptyRoot, dbPath: emptyDb, runIndexers: false });
+    expect(emptySummary.files).toBe(0);
+    expect(emptySummary.symbols).toBe(0);
+
+    const loreEmpty = openLore(emptyDb);
+    try {
+      expect(loreEmpty.status().coveragePercent).toBe(0);
+      expect(loreEmpty.overview().coveragePercent).toBe(0);
+      expect(loreEmpty.search({ query: 'anything', target: 'both' })).toEqual({ symbols: [], files: [] });
+    } finally {
+      loreEmpty.close();
+    }
+  });
+
+  it('handles call cycles, diamond shortest paths, bidirectional budget reclamation, :: lookups, and adversarial FTS5 queries', async () => {
+    const root = fs.realpathSync(makeTmpDir());
+    fs.mkdirSync(join(root, 'src'), { recursive: true });
+    fs.writeFileSync(join(root, 'tsconfig.json'), '{}');
+    fs.writeFileSync(join(root, 'src/graph.ts'), [
+      'export function a() { b(); x(); }',
+      'export function b() { c(); a(); }',
+      'export function c() { d(); }',
+      'export function x() { d(); }',
+      'export function d() { d(); }',
+      'export function iso() {}',
+      'export class Svc { ping() { return 1; } }',
+      '',
+    ].join('\n'));
+
+    const P = 'scip-typescript npm graph 1.0.0';
+    const fn = (n: string) => `${P} src/\`graph.ts\`/${n}().`;
+    const svc = `${P} src/\`graph.ts\`/Svc#`;
+    const ping = `${P} src/\`graph.ts\`/Svc#ping().`;
+
+    const scipPath = join(root, 'graph.scip');
+    fs.writeFileSync(scipPath, buildScipBuffer([{
+      relativePath: 'src/graph.ts',
+      language: 'typescript',
+      symbols: [
+        ...['a', 'b', 'c', 'x', 'd', 'iso'].map((n) => ({ symbol: fn(n), displayName: n, kind: 17 })),
+        { symbol: svc, displayName: 'Svc', kind: 7 },
+        { symbol: ping, displayName: 'ping', kind: 26 },
+      ],
+      occurrences: [
+        // Definitions
+        { range: [0, 16, 17], enclosingRange: [0, 0, 0, 33], symbol: fn('a'), symbolRoles: SymbolRole.Definition },
+        { range: [1, 16, 17], enclosingRange: [1, 0, 1, 33], symbol: fn('b'), symbolRoles: SymbolRole.Definition },
+        { range: [2, 16, 17], enclosingRange: [2, 0, 2, 28], symbol: fn('c'), symbolRoles: SymbolRole.Definition },
+        { range: [3, 16, 17], enclosingRange: [3, 0, 3, 28], symbol: fn('x'), symbolRoles: SymbolRole.Definition },
+        { range: [4, 16, 17], enclosingRange: [4, 0, 4, 28], symbol: fn('d'), symbolRoles: SymbolRole.Definition },
+        { range: [5, 16, 19], enclosingRange: [5, 0, 5, 24], symbol: fn('iso'), symbolRoles: SymbolRole.Definition },
+        { range: [6, 13, 16], enclosingRange: [6, 0, 6, 41], symbol: svc, symbolRoles: SymbolRole.Definition },
+        { range: [6, 19, 23], enclosingRange: [6, 19, 6, 39], symbol: ping, symbolRoles: SymbolRole.Definition },
+        // Calls: a -> b, a -> x; b -> c, b -> a (cycle!); c -> d; x -> d; d -> d (self-recursion)
+        { range: [0, 22, 23], symbol: fn('b'), symbolRoles: 0 },
+        { range: [0, 27, 28], symbol: fn('x'), symbolRoles: 0 },
+        { range: [1, 22, 23], symbol: fn('c'), symbolRoles: 0 },
+        { range: [1, 27, 28], symbol: fn('a'), symbolRoles: 0 },
+        { range: [2, 22, 23], symbol: fn('d'), symbolRoles: 0 },
+        { range: [3, 22, 23], symbol: fn('d'), symbolRoles: 0 },
+        { range: [4, 22, 23], symbol: fn('d'), symbolRoles: 0 },
+      ],
+    }], { projectRoot: pathToFileURL(root).toString() }));
+
+    const dbPath = join(root, '.lore', 'lore.db');
+    await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipPath], runIndexers: false });
+
+    const lore = openLore(dbPath);
+    try {
+      // Diamond shortest path must pick 2-hop a -> x -> d instead of 3-hop a -> b -> c -> d
+      const shortest = lore.trace({ from: { name: 'a' }, to: { name: 'd' } });
+      expect(shortest.found).toBe(true);
+      expect(shortest.steps.map((s) => s.symbol.name)).toEqual(['a', 'x', 'd']);
+
+      // Cycle guard: tracing from cyclic graph to unreachable node terminates cleanly
+      const unreachable = lore.trace({ from: { name: 'a' }, to: { name: 'iso' }, maxDepth: 10 });
+      expect(unreachable.found).toBe(false);
+
+      // Call tree terminates cleanly in presence of cycles & visits each node once
+      const tree = lore.trace({ from: { name: 'a' }, maxDepth: 10, maxNodes: 20 });
+      expect(tree.truncated).toBe(false);
+      expect(new Set(tree.steps.map((s) => s.symbol.name))).toEqual(new Set(['a', 'b', 'c', 'x', 'd']));
+
+      // Bidirectional relations budget reclamation: d has 2 incoming (c, x) and 0 non-self outgoing
+      const bothD = lore.relations({ symbol: { name: 'd' }, direction: 'both', kinds: ['call'], limit: 2 });
+      expect(bothD.edges).toHaveLength(2);
+      expect(bothD.truncated).toBe(false);
+
+      // `::` qualified lookup resolves dot-joined `Svc.ping`
+      const viaColons = lore.inspectSymbol({ name: 'Svc::ping' });
+      expect(viaColons.symbol.qualifiedName).toBe('Svc.ping');
+
+      // Adversarial FTS5 queries never throw
+      for (const q of ['"Svc"', 'a OR b', 'NOT iso', 'NEAR(a, b)', 'foo-bar:baz*', '((( )))', '']) {
+        expect(() => lore.search({ query: q })).not.toThrow();
+      }
+    } finally {
+      lore.close();
+    }
+  });
 });
