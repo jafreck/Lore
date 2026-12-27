@@ -65,7 +65,8 @@ const EDGE_SELECT = `
   LEFT JOIN symbols tgt ON tgt.id = e.target_id
 `;
 
-interface DbFileIdentity {
+/** @internal */
+export interface DbFileIdentity {
   readonly dev: number;
   readonly ino: number;
   readonly mtimeMs: number;
@@ -96,21 +97,22 @@ function sameDbFileIdentity(a: DbFileIdentity | null, b: DbFileIdentity): boolea
   );
 }
 
-let pendingDbIdentity: DbFileIdentity | null | undefined;
-
-/** Open an existing Lore database in strict read-only mode. */
+/**
+ * Open an existing Lore database in strict read-only mode.
+ *
+ * On POSIX systems, queries automatically detect and reopen the database when
+ * an atomic rename replaces the file on disk while the handle is open (Windows
+ * prevents renaming over open file handles).
+ */
 export function openLore(dbPath: string): LoreIndex {
   const resolvedPath = resolve(dbPath);
   const identity = readDbFileIdentity(resolvedPath);
   const db = openReadOnlyDb(resolvedPath);
-  pendingDbIdentity = identity;
   try {
-    return new LoreIndex(db, resolvedPath);
+    return new LoreIndex(db, resolvedPath, identity);
   } catch (error) {
     db.close();
     throw error;
-  } finally {
-    pendingDbIdentity = undefined;
   }
 }
 
@@ -121,11 +123,11 @@ export class LoreIndex {
   private dbIdentity: DbFileIdentity | null;
   private closed = false;
 
-  constructor(db: Database.Database, dbPath?: string) {
+  constructor(db: Database.Database, dbPath?: string, /** @internal */ initialIdentity?: DbFileIdentity | null) {
     this.db = db;
     this.dbPath = dbPath !== undefined ? resolve(dbPath) : null;
-    this.dbIdentity = pendingDbIdentity !== undefined
-      ? pendingDbIdentity
+    this.dbIdentity = initialIdentity !== undefined
+      ? initialIdentity
       : (this.dbPath !== null ? readDbFileIdentity(this.dbPath) : null);
     this.rootDir = getMeta(db, 'root_dir');
   }
@@ -548,7 +550,12 @@ export class LoreIndex {
 
   // ─── Internal query helpers ────────────────────────────────────────────────
 
-  /** Reopen the SQLite file transparently if an atomic swap replaced it on disk. */
+  /**
+   * Reopen the SQLite file transparently if an atomic swap replaced it on disk.
+   *
+   * Live atomic rename over an open reader handle is supported on POSIX;
+   * Windows prevents renaming over files with open handles.
+   */
   private ensureFreshDb(): void {
     if (this.closed || this.dbPath === null) return;
     const current = readDbFileIdentity(this.dbPath);

@@ -5,7 +5,8 @@ import { pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { afterEach, describe, expect, it } from 'vitest';
-import { indexCodebase, openLore } from '../../src/index.js';
+import { LoreIndex, indexCodebase, openLore } from '../../src/index.js';
+import { createFreshDb, setMeta } from '../../src/db/schema.js';
 import { LoreHttpServer, createLoreMcpServer, startLoreHttpServer } from '../../src/mcp.js';
 import { SymbolRole, buildScipBuffer } from '../helpers/scip-fixture.js';
 
@@ -182,7 +183,7 @@ describe('MCP server (stdio / in-memory)', () => {
     }
   });
 
-  it('observes atomically re-indexed DB updates on a long-lived MCP server handle', async () => {
+  it.skipIf(process.platform === 'win32')('observes atomically re-indexed DB updates on a long-lived MCP server handle (POSIX)', async () => {
     const { dbPath, root } = await buildSampleDb();
     const lore = openLore(dbPath);
     const server = createLoreMcpServer(lore);
@@ -217,6 +218,54 @@ describe('MCP server (stdio / in-memory)', () => {
       expect(after.symbols).toBe(1);
       const search = parseTextJson(await client.callTool({ name: 'lore_search', arguments: { query: 'addedAfterStart' } }));
       expect((search.symbols as Array<{ name: string }>)[0]?.name).toBe('addedAfterStart');
+    } finally {
+      await client.close();
+      await server.close();
+      lore.close();
+    }
+  });
+
+  it('observes a newly indexed DB via ensureFreshDb on a long-lived MCP server handle cross-platform', async () => {
+    const root = fs.realpathSync(makeTmpDir());
+    fs.mkdirSync(join(root, 'src'), { recursive: true });
+    fs.writeFileSync(join(root, 'tsconfig.json'), '{}');
+    fs.writeFileSync(join(root, 'src/c.ts'), 'export function createdAfterStart() {\n  return 7;\n}\n');
+    const P = 'scip-typescript npm demo 1.0.0';
+    const scipPath = join(root, 'created.scip');
+    fs.writeFileSync(scipPath, buildScipBuffer([
+      {
+        relativePath: 'src/c.ts',
+        language: 'typescript',
+        symbols: [{ symbol: `${P} src/\`c.ts\`/createdAfterStart().`, displayName: 'createdAfterStart', kind: 17 }],
+        occurrences: [
+          { range: [0, 16, 33], enclosingRange: [0, 0, 2, 1], symbol: `${P} src/\`c.ts\`/createdAfterStart().`, symbolRoles: SymbolRole.Definition },
+        ],
+      },
+    ], { projectRoot: pathToFileURL(root).toString() }));
+
+    const dbPath = join(root, '.lore', 'lore.db');
+    const memDb = createFreshDb(':memory:');
+    setMeta(memDb, 'root_dir', root);
+    setMeta(memDb, 'indexed_at', '2026-01-01T00:00:00.000Z');
+    const lore = new LoreIndex(memDb, dbPath);
+    const server = createLoreMcpServer(lore);
+    const client = new Client({ name: 'cross-platform-reopen-client', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      const before = parseTextJson(await client.callTool({ name: 'lore_overview', arguments: {} }));
+      expect(before.files).toBe(0);
+      expect(before.symbols).toBe(0);
+
+      await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipPath], runIndexers: false });
+
+      const after = parseTextJson(await client.callTool({ name: 'lore_overview', arguments: {} }));
+      expect(after.files).toBe(1);
+      expect(after.symbols).toBe(1);
+      const search = parseTextJson(await client.callTool({ name: 'lore_search', arguments: { query: 'createdAfterStart' } }));
+      expect((search.symbols as Array<{ name: string }>)[0]?.name).toBe('createdAfterStart');
     } finally {
       await client.close();
       await server.close();
