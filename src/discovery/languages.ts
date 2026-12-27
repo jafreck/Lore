@@ -90,7 +90,3 @@ export function resolveLanguage(scipLanguage: string | undefined, filePath: stri
 export function getEcosystem(language: string): string {
   return BY_ID.get(language)?.ecosystem ?? language;
 }
-
-export function getLanguageDescriptor(language: string): LanguageDescriptor | undefined {
-  return BY_ID.get(language);
-}
