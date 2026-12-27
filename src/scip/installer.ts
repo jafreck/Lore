@@ -35,6 +35,7 @@ export interface ScipInstallSpec {
   readonly languages: readonly string[];
   readonly method: 'npm' | 'github-binary' | 'github-tarball' | 'dotnet-tool' | 'coursier' | 'manual';
   readonly packageName?: string;
+  readonly mainClass?: string;
   readonly repo?: string;
   readonly assetName?: (tag: string, os: string, cpu: string) => string | null;
   readonly checksumAssetName?: (assetName: string) => string;
@@ -134,7 +135,9 @@ export const SCIP_INSTALL_SPECS: readonly ScipInstallSpec[] = Object.freeze([
     command: 'scip-java',
     languages: ['java', 'kotlin', 'scala'],
     method: 'coursier',
-    manualInstructions: 'cs install scip-java (https://get-coursier.io)',
+    packageName: 'org.scip-code:scip-java:latest.release',
+    mainClass: 'org.scip_code.scip_java.ScipJava',
+    manualInstructions: 'cs bootstrap -f -o scip-java org.scip-code:scip-java:latest.release --main org.scip_code.scip_java.ScipJava (https://get-coursier.io)',
   },
   {
     command: 'rust-analyzer',
@@ -389,8 +392,17 @@ async function installOne(spec: ScipInstallSpec, io: InstallerIO): Promise<ScipI
       case 'coursier': {
         const cs = io.resolveExecutable('cs') ?? io.resolveExecutable('coursier');
         if (!cs) return fail(`Coursier not found on PATH (${spec.manualInstructions})`);
-        await io.execFile(cs, ['install', spec.command]);
-        const installedPath = io.resolveExecutable(spec.command) ?? spec.command;
+        const binDir = io.getLoreBinDir();
+        io.mkdirSync(binDir, { recursive: true });
+        const { os } = io.getPlatformArch();
+        const destPath = join(binDir, spec.command);
+        const args = ['bootstrap', '-f', '-o', destPath];
+        if (os === 'win32') args.push('--bat=true');
+        args.push(spec.packageName ?? spec.command);
+        if (spec.mainClass) args.push('--main', spec.mainClass);
+        await io.execFile(cs, args);
+        const fallbackPath = os === 'win32' ? `${destPath}.bat` : destPath;
+        const installedPath = io.resolveExecutable(spec.command) ?? fallbackPath;
         return { command: spec.command, languages: spec.languages, installed: true, path: installedPath };
       }
 
