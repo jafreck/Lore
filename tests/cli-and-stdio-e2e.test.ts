@@ -39,16 +39,10 @@ function parseToolJson(res: unknown): Record<string, unknown> {
 }
 
 describe('compiled CLI binary & real stdio MCP server', () => {
-  it('executes dist/cli.js as a child process for help, version, index, status, and error exit codes', async () => {
+  it('executes dist/cli.js as a child process for help, index, status, and error exit codes', async () => {
     const { stdout: helpOut } = await execFileAsync(process.execPath, [DIST_CLI, '--help']);
     expect(helpOut).toContain('lore index');
     expect(helpOut).toContain('lore mcp');
-    expect(helpOut).toContain('--version');
-
-    const { stdout: verOut } = await execFileAsync(process.execPath, [DIST_CLI, '--version']);
-    const { stdout: shortVerOut } = await execFileAsync(process.execPath, [DIST_CLI, '-v']);
-    expect(verOut.trim()).toMatch(/^\d+\.\d+\.\d+/u);
-    expect(shortVerOut.trim()).toBe(verOut.trim());
 
     // Unknown command exits non-zero
     let failedCode: number | string | undefined;
@@ -58,6 +52,47 @@ describe('compiled CLI binary & real stdio MCP server', () => {
       failedCode = (err as { code?: number | string }).code;
     }
     expect(failedCode).toBe(1);
+
+    // Index golden TS fixture via compiled CLI
+    const dbPath = join(makeTmpDir(), 'cli-e2e.db');
+    const { stdout: indexOut } = await execFileAsync(process.execPath, [
+      DIST_CLI,
+      'index',
+      GOLDEN_TS_DIR,
+      '--db',
+      dbPath,
+      '--scip',
+      GOLDEN_TS_SCIP,
+      '--no-run-indexers',
+      '--json',
+    ]);
+    const indexed = JSON.parse(indexOut) as { files: number; scipIndexedFiles: number; symbols: number };
+    expect(indexed.files).toBe(2);
+    expect(indexed.scipIndexedFiles).toBe(2);
+    expect(indexed.symbols).toBeGreaterThanOrEqual(7);
+
+    // Inspect status via compiled CLI
+    const { stdout: statusOut } = await execFileAsync(process.execPath, [
+      DIST_CLI,
+      'status',
+      '--db',
+      dbPath,
+      '--json',
+    ]);
+    const status = JSON.parse(statusOut) as { files: number; coveragePercent: number; loreVersion: string };
+    expect(status.files).toBe(2);
+    expect(status.coveragePercent).toBe(100);
+    expect(status.loreVersion).not.toBe('0.0.0');
+  });
+
+  it('supports --version/-v, rejects --port without --http, and separates human vs --json stderr progress', async () => {
+    const { stdout: helpOut } = await execFileAsync(process.execPath, [DIST_CLI, '--help']);
+    expect(helpOut).toContain('--version');
+
+    const { stdout: verOut } = await execFileAsync(process.execPath, [DIST_CLI, '--version']);
+    const { stdout: shortVerOut } = await execFileAsync(process.execPath, [DIST_CLI, '-v']);
+    expect(verOut.trim()).toMatch(/^\d+\.\d+\.\d+/u);
+    expect(shortVerOut.trim()).toBe(verOut.trim());
 
     // --port without --http exits non-zero with clear error
     let portErr: { code?: number | string; stderr?: string } | undefined;
@@ -69,8 +104,8 @@ describe('compiled CLI binary & real stdio MCP server', () => {
     expect(portErr?.code).toBe(1);
     expect(portErr?.stderr).toContain('--port requires --http');
 
-    // Index golden TS fixture via compiled CLI (--json keeps stderr clean)
-    const dbPath = join(makeTmpDir(), 'cli-e2e.db');
+    // --json index keeps stderr completely empty
+    const dbPath = join(makeTmpDir(), 'cli-polish-e2e.db');
     const { stdout: indexOut, stderr: indexErr } = await execFileAsync(process.execPath, [
       DIST_CLI,
       'index',
@@ -102,19 +137,6 @@ describe('compiled CLI binary & real stdio MCP server', () => {
     expect(humanOut).toContain('Indexed ');
     expect(humanOut).not.toContain('Discovered');
     expect(humanErr).toContain('lore: Discovered 2 files');
-
-    // Inspect status via compiled CLI
-    const { stdout: statusOut } = await execFileAsync(process.execPath, [
-      DIST_CLI,
-      'status',
-      '--db',
-      dbPath,
-      '--json',
-    ]);
-    const status = JSON.parse(statusOut) as { files: number; coveragePercent: number; loreVersion: string };
-    expect(status.files).toBe(2);
-    expect(status.coveragePercent).toBe(100);
-    expect(status.loreVersion).not.toBe('0.0.0');
   });
 
   it('serves all 6 MCP tools cleanly over real stdin/stdout JSON-RPC with auto-indexing and clean EOF exit', async () => {
