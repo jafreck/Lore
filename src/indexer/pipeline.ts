@@ -41,7 +41,7 @@ export async function indexCodebase(options: InternalIndexOptions): Promise<Inde
   options.signal?.throwIfAborted();
 
   // Step 1: Discover workspace files & project units
-  const { canonicalRoot, files } = walkWorkspace(options.rootDir, {
+  const { canonicalRoot, files, isExcluded } = walkWorkspace(options.rootDir, {
     exclude: options.exclude,
     respectGitignore: options.respectGitignore,
     maxFileBytes: options.maxFileBytes,
@@ -97,7 +97,10 @@ export async function indexCodebase(options: InternalIndexOptions): Promise<Inde
       }
     })();
 
-    const ingestStats = ingestScipIndexes(db, canonicalRoot, collected.indexes, filesByPath);
+    const ingestStats = ingestScipIndexes(db, canonicalRoot, collected.indexes, filesByPath, {
+      isExcluded,
+      maxFileBytes: options.maxFileBytes,
+    });
 
     // Step 4: Reconcile precomputed unit statuses, write metadata, and atomically swap DB
     // (symbols_fts is maintained automatically via SQLite triggers on `symbols`).

@@ -15,7 +15,7 @@ import { fromBinary } from '@bufbuild/protobuf';
 import type { Database } from '../db/schema.js';
 import { splitIdentifierTokens } from '../db/tokenize.js';
 import { resolveLanguage } from '../discovery/languages.js';
-import type { DiscoveredFile } from '../discovery/walker.js';
+import { DEFAULT_MAX_FILE_BYTES, looksBinary, type DiscoveredFile } from '../discovery/walker.js';
 import type { EdgeKind, SymbolKind } from '../types.js';
 import { mergeScipDocumentsWithUnits, mergeSymbolInfo, type ParsedScipInput } from './documents.js';
 import { SourcePositionConverter, normalizeDocumentPositions } from './positions.js';
@@ -89,6 +89,13 @@ function definitionPriority(filePath: string): number {
   return 1;
 }
 
+export interface IngestScipOptions {
+  /** Return true when a repo-relative POSIX path is excluded by `.gitignore`, `--exclude`, or ignored dirs. */
+  isExcluded?: (relPath: string) => boolean;
+  /** Maximum byte length allowed for embedded SCIP document text. */
+  maxFileBytes?: number;
+}
+
 /**
  * Decode all collected SCIP buffers and write symbols, edges, and imports
  * directly into `db` (which already contains `units` and `files`).
@@ -98,10 +105,13 @@ export function ingestScipIndexes(
   canonicalRoot: string,
   collected: readonly CollectedScipIndex[],
   filesByPath: ReadonlyMap<string, DiscoveredFile>,
+  options: IngestScipOptions = {},
 ): IngestStats {
   if (collected.length === 0) {
     return { scipIndexedFiles: 0, symbols: 0, edges: 0, imports: 0 };
   }
+  const maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
+  const isExcluded = options.isExcluded;
 
   // 1. Decode protobufs, resolve SCIP typed ranges (fields 8-11), & merge documents
   const parsed: ParsedScipInput[] = collected.map((item) => {
@@ -133,15 +143,19 @@ export function ingestScipIndexes(
   db.transaction(() => {
     for (const { doc: rawDoc, unitId } of mergedDocs) {
       const existingFile = filesByPath.get(rawDoc.relativePath);
-      if (!existingFile && !rawDoc.text) {
-        // Respect walker exclusions (.gitignore / --exclude): never insert empty ghost files.
-        continue;
+      if (!existingFile) {
+        // Respect walker exclusions (.gitignore / --exclude / ignored dirs): never insert empty ghost files
+        // or excluded/oversized/binary embedded documents.
+        if (!rawDoc.text || isExcluded?.(rawDoc.relativePath)) {
+          continue;
+        }
       }
       const language = existingFile?.language ?? resolveLanguage(rawDoc.language, rawDoc.relativePath);
       if (!language) continue;
       const source = existingFile?.source ?? rawDoc.text ?? '';
       if (!existingFile) {
         const buf = Buffer.from(source, 'utf8');
+        if (buf.byteLength > maxFileBytes || looksBinary(buf)) continue;
         const hash = crypto.createHash('sha256').update(buf).digest('hex');
         const lineCount = source.length === 0 ? 0 : source.split('\n').length - (source.endsWith('\n') ? 1 : 0);
         insertExtraFile.run(rawDoc.relativePath, language, unitId, hash, buf.byteLength, lineCount, source);
