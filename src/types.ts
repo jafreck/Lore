@@ -148,6 +148,8 @@ export interface IndexOptions {
   concurrency?: number;
   /** Per-indexer execution timeout in milliseconds. Default: 120_000. */
   timeoutMs?: number;
+  /** If true, throw `LoreIndexingError` instead of succeeding when any discovered unit fails, is skipped, or remains unindexed. Default: `false`. */
+  strict?: boolean;
   /** Optional abort signal for cancelling batch indexing. */
   signal?: AbortSignal;
   /** Optional callback receiving concise indexing milestone messages. */
@@ -363,5 +365,15 @@ export class LoreSchemaError extends LoreError {
   constructor(message: string) {
     super(message, 'SCHEMA_INCOMPATIBLE');
     this.name = 'LoreSchemaError';
+  }
+}
+
+export class LoreIndexingError extends LoreError {
+  constructor(
+    message: string,
+    readonly failedUnits: readonly UnitRecord[],
+  ) {
+    super(message, 'INDEXING_FAILED');
+    this.name = 'LoreIndexingError';
   }
 }
