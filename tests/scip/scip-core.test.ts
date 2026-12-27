@@ -64,8 +64,8 @@ describe('scip/registry', () => {
     const dir = makeTmpDir();
     const binDir = join(dir, 'node_modules', '.bin');
     fs.mkdirSync(binDir, { recursive: true });
-    const fakeBin = join(binDir, 'fake-scip');
-    fs.writeFileSync(fakeBin, '#!/bin/sh\necho ok\n', { mode: 0o755 });
+    const fakeBin = join(binDir, process.platform === 'win32' ? 'fake-scip.cmd' : 'fake-scip');
+    fs.writeFileSync(fakeBin, process.platform === 'win32' ? '@echo ok\r\n' : '#!/bin/sh\necho ok\n', { mode: 0o755 });
 
     expect(collectHoistedBinDirs([join(dir, 'sub')])).toContain(binDir);
     // Security invariant: passing a target repo `cwd` must NOT auto-execute its node_modules/.bin

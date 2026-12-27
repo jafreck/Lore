@@ -44,12 +44,12 @@ describe('packaged npm tarball smoke test', () => {
   it('packs a clean tarball and verifies @jafreck/lore, @jafreck/lore/mcp, and the lore bin in an external consumer', async () => {
     const packDir = makeTmpDir('lore-pack-');
     const packJsonRaw = await runNpm(['pack', '--json', '--pack-destination', packDir], REPO_ROOT);
-    const packInfo = JSON.parse(packJsonRaw) as Array<{
-      filename: string;
-      files: Array<{ path: string }>;
-    }>;
-    const tarballName = packInfo[0]!.filename;
-    const packedFiles = new Set(packInfo[0]!.files.map((f) => f.path));
+    const packParsed = JSON.parse(packJsonRaw) as
+      | Array<{ filename: string; files: Array<{ path: string }> }>
+      | Record<string, { filename: string; files: Array<{ path: string }> }>;
+    const packEntry = Array.isArray(packParsed) ? packParsed[0]! : Object.values(packParsed)[0]!;
+    const tarballName = packEntry.filename;
+    const packedFiles = new Set(packEntry.files.map((f) => f.path));
 
     // Verify public build artifacts are included and dev/test files do not leak
     expect(packedFiles.has('dist/index.js')).toBe(true);

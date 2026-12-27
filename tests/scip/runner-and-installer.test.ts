@@ -99,8 +99,8 @@ describe('scip/runner', () => {
         languages: ['zig'],
         ecosystem: 'zig',
         manifests: ['build.zig'],
-        command: scriptPath,
-        args: ['--output', '{output}'],
+        command: process.execPath,
+        args: [scriptPath, '--output', '{output}'],
       }],
     });
     expect(res.unitRecords[0]!.status).toBe('indexed');
@@ -254,7 +254,10 @@ describe('scip/runner', () => {
     fs.mkdirSync(spacedDir, { recursive: true });
     const shimPath = join(spacedDir, 'fake-indexer.cmd');
     const outFile = join(spacedDir, 'out & result.txt');
-    fs.writeFileSync(shimPath, '@echo off\r\necho %~1 > "%~2"\r\n');
+    fs.writeFileSync(
+      shimPath,
+      '@echo off\r\nsetlocal EnableDelayedExpansion\r\nset "ARG1=%~1"\r\necho !ARG1! > "%~2"\r\n',
+    );
 
     await execFileCrossPlatform(shimPath, ['hello & world', outFile], { cwd: spacedDir, timeoutMs: 10_000 });
     expect(fs.existsSync(outFile)).toBe(true);
