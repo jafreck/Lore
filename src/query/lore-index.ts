@@ -144,16 +144,16 @@ export class LoreIndex {
       `SELECT u.* FROM units u ${unitWhere} ORDER BY u.id`,
     ).all(...unitParams) as DbUnitRow[];
 
-    // Group files by top-level directory
+    // Group files by directory at explicit or auto-selected nesting depth
     const dirRows = this.db.prepare(`
       SELECT f.path, (SELECT COUNT(*) FROM symbols s WHERE s.file_path = f.path) AS sym_count
       FROM files f ${fileWhere}
     `).all(...fileParams) as Array<{ path: string; sym_count: number }>;
 
+    const depth = resolveDirectoryDepth(dirRows, options.directoryDepth);
     const dirMap = new Map<string, { files: number; symbols: number }>();
     for (const row of dirRows) {
-      const slash = row.path.indexOf('/');
-      const dir = slash < 0 ? '.' : row.path.slice(0, slash);
+      const dir = bucketDirectory(row.path, depth);
       const entry = dirMap.get(dir) ?? { files: 0, symbols: 0 };
       entry.files++;
       entry.symbols += row.sym_count;
@@ -221,6 +221,7 @@ export class LoreIndex {
     const symbols = target === 'files' ? [] : this.searchSymbols(query, {
       kind: options.kind,
       language: options.language,
+      unit: options.unit,
       pathFilter: activePathFilter,
       exportedOnly: options.exportedOnly,
       limit,
@@ -228,6 +229,7 @@ export class LoreIndex {
 
     const files = target === 'symbols' ? [] : this.searchFiles(query, {
       language: options.language,
+      unit: options.unit,
       pathFilter: activePathFilter,
       limit,
     });
@@ -447,7 +449,7 @@ export class LoreIndex {
     };
   }
 
-  /** Read exact persisted source lines (1-based inclusive) by `symbolId` or `path`. */
+  /** Read exact persisted source lines (1-based inclusive) by `symbol`, `symbolId`, or `path`. */
   source(options: SourceOptions): SourceResult {
     const context = clamp(options.contextLines, 0, 0, 50);
     let filePath = options.path;
@@ -455,8 +457,9 @@ export class LoreIndex {
     let endLine = options.endLine;
     let symbolCandidate: SymbolCandidate | undefined;
 
-    if (options.symbolId) {
-      const sym = resolveSymbol(this.db, { id: options.symbolId }, this.rootDir);
+    const symRef = options.symbol ?? (options.symbolId ? { id: options.symbolId } : undefined);
+    if (symRef) {
+      const sym = resolveSymbol(this.db, symRef, this.rootDir);
       filePath = sym.filePath;
       startLine = startLine ?? sym.startLine;
       endLine = endLine ?? sym.endLine;
@@ -464,7 +467,7 @@ export class LoreIndex {
     }
 
     if (!filePath) {
-      throw new FileNotFoundError('Either `symbolId` or `path` must be provided to source()');
+      throw new FileNotFoundError('Either `symbol`, `symbolId`, or `path` must be provided to source()');
     }
 
     const row = resolveFileRow(this.db, filePath, this.rootDir);
@@ -541,6 +544,7 @@ export class LoreIndex {
     opts: {
       kind?: string;
       language?: string;
+      unit?: string;
       pathFilter?: { prefix: string; dirOnly: boolean };
       exportedOnly?: boolean;
       limit: number;
@@ -551,6 +555,7 @@ export class LoreIndex {
 
     if (opts.kind) { filters.push('s.kind = ?'); filterParams.push(opts.kind); }
     if (opts.language) { filters.push('f.language = ?'); filterParams.push(opts.language); }
+    if (opts.unit) { filters.push('f.unit_id = ?'); filterParams.push(opts.unit); }
     if (opts.pathFilter) {
       addPathPrefixFilter('s.file_path', opts.pathFilter, filters, filterParams);
     }
@@ -627,7 +632,7 @@ export class LoreIndex {
 
   private searchFiles(
     query: string,
-    opts: { language?: string; pathFilter?: { prefix: string; dirOnly: boolean }; limit: number },
+    opts: { language?: string; unit?: string; pathFilter?: { prefix: string; dirOnly: boolean }; limit: number },
   ): FileRecord[] {
     const clauses: string[] = [];
     const params: unknown[] = [];
@@ -637,6 +642,7 @@ export class LoreIndex {
       params.push(`%${escapeLikePattern(query.replace(/\\/gu, '/'))}%`);
     }
     if (opts.language) { clauses.push('language = ?'); params.push(opts.language); }
+    if (opts.unit) { clauses.push('unit_id = ?'); params.push(opts.unit); }
     if (opts.pathFilter) {
       addPathPrefixFilter('path', opts.pathFilter, clauses, params);
     }
@@ -707,34 +713,75 @@ export class LoreIndex {
       return { anchor, direction, depthUsed: res.depthUsed, edges: res.edges, truncated: res.truncated };
     }
 
-    // Symbol edges originating in or targeting symbols defined in this file (1-hop)
-    const clauses: string[] = [];
-    const params: unknown[] = [];
-    if (direction === 'outgoing') {
-      clauses.push('e.source_file = ?');
-      params.push(fileRow.path);
-    } else if (direction === 'incoming') {
-      clauses.push('tgt.file_path = ?');
-      params.push(fileRow.path);
-    } else {
-      clauses.push('(e.source_file = ? OR tgt.file_path = ?)');
-      params.push(fileRow.path, fileRow.path);
+    // Symbol edges anchored at this file, expanded across connected files up to `depth` hops
+    const fetchFileEdges = (filePath: string, dir: 'incoming' | 'outgoing', remaining: number): EdgeRecord[] => {
+      const clauses = [dir === 'incoming' ? 'tgt.file_path = ?' : 'e.source_file = ?'];
+      const params: unknown[] = [filePath];
+      if (!includeExternal) clauses.push('tgt.id IS NOT NULL');
+      if (kinds) {
+        clauses.push(`e.kind IN (${kinds.map(() => '?').join(', ')})`);
+        params.push(...kinds);
+      }
+      const rows = this.db.prepare(`
+        ${EDGE_SELECT}
+        WHERE ${clauses.join(' AND ')}
+        ORDER BY e.source_file ASC, e.line ASC
+        LIMIT ?
+      `).all(...params, remaining) as DbEdgeJoinRow[];
+      return rows.map((r) => mapEdge(r));
+    };
+
+    if (direction === 'both') {
+      const half = Math.ceil(limit / 2);
+      let inc = walkFrontiers(fileRow.path, depth, half, (p, rem) => fetchFileEdges(p, 'incoming', rem), (e) => e.sourceFile);
+      const out = walkFrontiers(fileRow.path, depth, limit - inc.edges.length, (p, rem) => fetchFileEdges(p, 'outgoing', rem), (e) => (e.targetIsExternal ? null : e.targetFile));
+      if (inc.truncated && inc.edges.length + out.edges.length < limit) {
+        inc = walkFrontiers(fileRow.path, depth, limit - out.edges.length, (p, rem) => fetchFileEdges(p, 'incoming', rem), (e) => e.sourceFile);
+      }
+      return {
+        anchor,
+        direction,
+        depthUsed: Math.max(inc.depthUsed, out.depthUsed),
+        edges: [...inc.edges, ...out.edges],
+        truncated: inc.truncated || out.truncated,
+      };
     }
-    if (!includeExternal) clauses.push('tgt.id IS NOT NULL');
-    if (kinds) {
-      clauses.push(`e.kind IN (${kinds.map(() => '?').join(', ')})`);
-      params.push(...kinds);
-    }
-    const rows = this.db.prepare(`
-      ${EDGE_SELECT}
-      WHERE ${clauses.join(' AND ')}
-      ORDER BY e.source_file ASC, e.line ASC
-      LIMIT ?
-    `).all(...params, limit + 1) as DbEdgeJoinRow[];
-    const truncated = rows.length > limit;
-    const edges = rows.slice(0, limit).map((r) => mapEdge(r, 1));
-    return { anchor, direction, depthUsed: edges.length > 0 ? 1 : 0, edges, truncated };
+
+    const res = walkFrontiers(
+      fileRow.path,
+      depth,
+      limit,
+      (p, rem) => fetchFileEdges(p, direction, rem),
+      (e) => (direction === 'incoming' ? e.sourceFile : (e.targetIsExternal ? null : e.targetFile)),
+    );
+    return { anchor, direction, depthUsed: res.depthUsed, edges: res.edges, truncated: res.truncated };
   }
+}
+
+function resolveDirectoryDepth(
+  rows: ReadonlyArray<{ path: string }>,
+  explicitDepth: number | undefined,
+): number {
+  if (explicitDepth !== undefined) {
+    return clamp(explicitDepth, 1, 1, 5);
+  }
+  const topDirs = new Set<string>();
+  let hasNestedUnderDir = false;
+  for (const row of rows) {
+    const parts = row.path.split('/');
+    if (parts.length > 1) {
+      const top = parts[0];
+      if (top) topDirs.add(top);
+      if (parts.length > 2) hasNestedUnderDir = true;
+    }
+  }
+  return topDirs.size === 1 && hasNestedUnderDir ? 2 : 1;
+}
+
+function bucketDirectory(filePath: string, depth: number): string {
+  const parts = filePath.split('/');
+  if (parts.length <= 1) return '.';
+  return parts.slice(0, -1).slice(0, depth).join('/');
 }
 
 function addPathPrefixFilter(

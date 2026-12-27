@@ -163,6 +163,7 @@ export interface OverviewOptions {
   unit?: string;
   maxHubs?: number;
   maxDirectories?: number;
+  directoryDepth?: number;
 }
 
 export interface OverviewResult {
@@ -192,6 +193,7 @@ export interface SearchOptions {
   target?: 'symbols' | 'files' | 'both';
   kind?: string;
   language?: string;
+  unit?: string;
   pathPrefix?: string;
   exportedOnly?: boolean;
   limit?: number;
@@ -283,6 +285,7 @@ export interface TraceResult {
 }
 
 export interface SourceOptions {
+  symbol?: SymbolRef;
   symbolId?: string;
   path?: string;
   startLine?: number;
