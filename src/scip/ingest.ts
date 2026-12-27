@@ -18,7 +18,12 @@ import { splitIdentifierTokens } from '../db/tokenize.js';
 import { resolveLanguage } from '../discovery/languages.js';
 import type { DiscoveredFile } from '../discovery/walker.js';
 import type { EdgeKind } from '../types.js';
-import { mergeScipDocumentsWithUnits, mergeSymbolInfo, type ParsedScipInput } from './documents.js';
+import {
+  mergeScipDocumentsWithUnits,
+  mergeSymbolInfo,
+  type MergedScipDocument,
+  type ParsedScipInput,
+} from './documents.js';
 import { normalizeDocumentPositions } from './positions.js';
 import type { CollectedScipIndex } from './runner.js';
 import {
@@ -82,6 +87,38 @@ interface IngestedSymbol {
   isExported: boolean;
 }
 
+interface PreparedDocument {
+  doc: ScipDocument;
+  language: string;
+  source: string;
+}
+
+interface ForwardDeclaration {
+  scipId: string;
+  filePath: string;
+  line: number;
+  col: number;
+  roles: number;
+}
+
+interface ImplementsTypePair {
+  concreteScip: string;
+  ifaceScip: string;
+}
+
+interface ExternalTargetInfo {
+  name: string;
+  kind?: string;
+}
+
+type AddFileImport = (
+  sourceFile: string,
+  targetFile: string | null,
+  rawSpecifier: string,
+  externalPackage: string | null,
+  line: number | null,
+) => void;
+
 const C_HEADER_RE = /\.(?:h|hh|hpp|hxx|h\+\+|inl)$/iu;
 const C_SOURCE_RE = /\.(?:c|cc|cpp|cxx|c\+\+|m|mm)$/iu;
 
@@ -105,8 +142,35 @@ export function ingestScipIndexes(
     return { scipIndexedFiles: 0, symbols: 0, edges: 0, imports: 0 };
   }
 
-  // 1. Decode protobufs, hydrate SCIP typed ranges (fields 8-11), & merge documents
-  const parsed: ParsedScipInput[] = collected.map((item) => {
+  const parsed = decodeScipInputs(collected);
+  const mergedDocs = mergeScipDocumentsWithUnits(parsed, canonicalRoot);
+  if (mergedDocs.length === 0) {
+    return { scipIndexedFiles: 0, symbols: 0, edges: 0, imports: 0 };
+  }
+
+  const { docs, scipIndexedCount } = prepareDocuments(db, mergedDocs, filesByPath);
+  const { symbolInfoMap, canonicalDefs, forwardDecls } = collectSymbolMetadataAndDefs(parsed, docs);
+  const { symbolsByScip, spansByFile } = buildCanonicalSymbols(canonicalDefs, symbolInfoMap, docs);
+  const { edges, imports } = writeSymbolsAndGraph(
+    db,
+    docs,
+    symbolInfoMap,
+    symbolsByScip,
+    spansByFile,
+    forwardDecls,
+  );
+
+  return {
+    scipIndexedFiles: scipIndexedCount,
+    symbols: symbolsByScip.size,
+    edges,
+    imports,
+  };
+}
+
+/** Decode protobuf buffers and hydrate SCIP typed range fields (fields 8-11). */
+function decodeScipInputs(collected: readonly CollectedScipIndex[]): ParsedScipInput[] {
+  return collected.map((item) => {
     const index = fromBinary(IndexSchema, item.buffer, { readUnknownFields: true });
     hydrateTypedRanges(index);
     return {
@@ -115,21 +179,25 @@ export function ingestScipIndexes(
       unitId: item.unitId,
     };
   });
-  const mergedDocs = mergeScipDocumentsWithUnits(parsed, canonicalRoot);
-  if (mergedDocs.length === 0) {
-    return { scipIndexedFiles: 0, symbols: 0, edges: 0, imports: 0 };
-  }
+}
 
-  // 2. Prepare documents: match against discovered files (only adding non-walked files when
-  //    SCIP embeds document text so --exclude / .gitignore exclusions are honored) and
-  //    normalize UTF-8/UTF-32 positions to UTF-16.
+/**
+ * Match merged documents against discovered files (only adding non-walked files when
+ * SCIP embeds document text so --exclude / .gitignore exclusions are honored) and
+ * normalize UTF-8/UTF-32 positions to UTF-16.
+ */
+function prepareDocuments(
+  db: Database.Database,
+  mergedDocs: readonly MergedScipDocument[],
+  filesByPath: ReadonlyMap<string, DiscoveredFile>,
+): { docs: PreparedDocument[]; scipIndexedCount: number } {
   const insertExtraFile = db.prepare(`
     INSERT OR IGNORE INTO files (path, language, unit_id, hash, mtime_ms, size_bytes, line_count, source, scip_indexed)
     VALUES (?, ?, ?, ?, 0, ?, ?, ?, 1)
   `);
   const markScipIndexed = db.prepare('UPDATE files SET scip_indexed = 1 WHERE path = ?');
 
-  const docs: Array<{ doc: ScipDocument; language: string; source: string }> = [];
+  const docs: PreparedDocument[] = [];
   const scipIndexedPaths = new Set<string>();
 
   db.transaction(() => {
@@ -159,10 +227,21 @@ export function ingestScipIndexes(
     }
   })();
 
-  // 3. Collect merged SymbolInformation (including index.externalSymbols) and canonical definitions
+  return { docs, scipIndexedCount: scipIndexedPaths.size };
+}
+
+/** Collect merged SymbolInformation (including index.externalSymbols), canonical defs, and forward decls. */
+function collectSymbolMetadataAndDefs(
+  parsed: readonly ParsedScipInput[],
+  docs: readonly PreparedDocument[],
+): {
+  symbolInfoMap: Map<string, SymbolInformation>;
+  canonicalDefs: Map<string, CanonicalDefinition>;
+  forwardDecls: ForwardDeclaration[];
+} {
   const symbolInfoMap = new Map<string, SymbolInformation>();
   const canonicalDefs = new Map<string, CanonicalDefinition>();
-  const forwardDecls: Array<{ scipId: string; filePath: string; line: number; col: number; roles: number }> = [];
+  const forwardDecls: ForwardDeclaration[] = [];
 
   const recordSymbolInfo = (sym: SymbolInformation): void => {
     if (!sym.symbol || sym.symbol.startsWith('local ')) return;
@@ -209,7 +288,18 @@ export function ingestScipIndexes(
     }
   }
 
-  // 4. Build canonical symbols sorted shallowest-first so parents precede children
+  return { symbolInfoMap, canonicalDefs, forwardDecls };
+}
+
+/** Build canonical symbols sorted shallowest-first so parents precede children. */
+function buildCanonicalSymbols(
+  canonicalDefs: ReadonlyMap<string, CanonicalDefinition>,
+  symbolInfoMap: ReadonlyMap<string, SymbolInformation>,
+  docs: readonly PreparedDocument[],
+): {
+  symbolsByScip: Map<string, IngestedSymbol>;
+  spansByFile: Map<string, SymbolSpan[]>;
+} {
   const sourceByPath = new Map(docs.map((d) => [d.doc.relativePath, d]));
   const explicitExportsByPath = new Map<string, ReadonlySet<string>>();
   const getExplicitExports = (filePath: string, language: string, source: string): ReadonlySet<string> => {
@@ -302,7 +392,18 @@ export function ingestScipIndexes(
     fileSpans.push({ id, startLine: sym.startLine, endLine: sym.endLine });
   }
 
-  // 5. Write symbols, edges, and file_imports in a single fast transaction
+  return { symbolsByScip, spansByFile };
+}
+
+/** Write symbols, edges, and file_imports in a single fast SQLite transaction. */
+function writeSymbolsAndGraph(
+  db: Database.Database,
+  docs: readonly PreparedDocument[],
+  symbolInfoMap: ReadonlyMap<string, SymbolInformation>,
+  symbolsByScip: ReadonlyMap<string, IngestedSymbol>,
+  spansByFile: ReadonlyMap<string, SymbolSpan[]>,
+  forwardDecls: readonly ForwardDeclaration[],
+): { edges: number; imports: number } {
   const insertSymbol = db.prepare(`
     INSERT OR REPLACE INTO symbols (
       id, scip_id, file_path, name, qualified_name, tokens, kind, parent_id,
@@ -337,13 +438,7 @@ export function ingestScipIndexes(
     }
 
     const seenImports = new Set<string>();
-    const addFileImport = (
-      sourceFile: string,
-      targetFile: string | null,
-      rawSpecifier: string,
-      externalPackage: string | null,
-      line: number | null,
-    ): void => {
+    const addFileImport: AddFileImport = (sourceFile, targetFile, rawSpecifier, externalPackage, line) => {
       if (targetFile === sourceFile) return;
       const key = `${sourceFile}\0${targetFile ?? ''}\0${externalPackage ?? rawSpecifier}`;
       if (seenImports.has(key)) return;
@@ -352,194 +447,242 @@ export function ingestScipIndexes(
       importCount++;
     };
 
-    const resolveExternalTargetInfo = (scipSymbol: string): { name: string; kind?: string } => {
-      const extInfo = symbolInfoMap.get(scipSymbol);
-      const name = extInfo?.displayName || extractSymbolName(scipSymbol);
-      const kind = extInfo?.kind ? inferSymbolKind(scipSymbol, (extInfo.documentation[0] ?? '').toLowerCase(), extInfo.kind) : undefined;
-      return { name, kind };
-    };
-
-    // 5a. SymbolInformation relationships (implements / extends / overrides / type_ref)
-    const implementsTypePairs: Array<{ concreteScip: string; ifaceScip: string }> = [];
     const seenOverrides = new Set<string>();
-    for (const sym of symbolsByScip.values()) {
-      const info = symbolInfoMap.get(sym.scipId);
-      if (!info) continue;
-      for (const rel of info.relationships) {
-        if (!rel.symbol || rel.symbol.startsWith('local ') || rel.symbol === sym.scipId) continue;
-        const target = symbolsByScip.get(rel.symbol);
-        const extMeta = target ? null : resolveExternalTargetInfo(rel.symbol);
-        const targetId = target?.id ?? computeSymbolId(rel.symbol);
-        const targetName = target?.name ?? extMeta!.name;
-        const isExt = target ? 0 : 1;
+    const relResult = writeSymbolRelationships(insertEdge, symbolsByScip, symbolInfoMap, seenOverrides, addFileImport);
+    edgeCount += relResult.edgeCount;
+    edgeCount += writeVirtualDispatchEdges(insertEdge, symbolsByScip, relResult.implementsTypePairs, seenOverrides);
+    edgeCount += writeForwardDeclarationEdges(insertEdge, forwardDecls, symbolsByScip);
+    edgeCount += writeOccurrenceEdges(insertEdge, docs, spansByFile, symbolsByScip, symbolInfoMap, addFileImport);
+  })();
 
-        let kind: EdgeKind | null = null;
-        if (rel.isImplementation) {
-          if (sym.kind === 'method') {
-            kind = 'overrides';
-          } else if ((target?.kind ?? extMeta?.kind) === 'class') {
-            kind = 'extends';
-          } else {
-            kind = 'implements';
-          }
-          if (sym.kind !== 'method') {
-            implementsTypePairs.push({ concreteScip: sym.scipId, ifaceScip: rel.symbol });
-          }
-        } else if (rel.isTypeDefinition) {
-          kind = 'type_ref';
+  return { edges: edgeCount, imports: importCount };
+}
+
+function resolveExternalTargetInfo(
+  scipSymbol: string,
+  symbolInfoMap: ReadonlyMap<string, SymbolInformation>,
+): ExternalTargetInfo {
+  const extInfo = symbolInfoMap.get(scipSymbol);
+  const name = extInfo?.displayName || extractSymbolName(scipSymbol);
+  const kind = extInfo?.kind
+    ? inferSymbolKind(scipSymbol, (extInfo.documentation[0] ?? '').toLowerCase(), extInfo.kind)
+    : undefined;
+  return { name, kind };
+}
+
+/** Write SymbolInformation relationships (implements / extends / overrides / type_ref). */
+function writeSymbolRelationships(
+  insertEdge: Database.Statement,
+  symbolsByScip: ReadonlyMap<string, IngestedSymbol>,
+  symbolInfoMap: ReadonlyMap<string, SymbolInformation>,
+  seenOverrides: Set<string>,
+  addFileImport: AddFileImport,
+): { edgeCount: number; implementsTypePairs: ImplementsTypePair[] } {
+  const implementsTypePairs: ImplementsTypePair[] = [];
+  let edgeCount = 0;
+
+  for (const sym of symbolsByScip.values()) {
+    const info = symbolInfoMap.get(sym.scipId);
+    if (!info) continue;
+    for (const rel of info.relationships) {
+      if (!rel.symbol || rel.symbol.startsWith('local ') || rel.symbol === sym.scipId) continue;
+      const target = symbolsByScip.get(rel.symbol);
+      const extMeta = target ? null : resolveExternalTargetInfo(rel.symbol, symbolInfoMap);
+      const targetId = target?.id ?? computeSymbolId(rel.symbol);
+      const targetName = target?.name ?? extMeta!.name;
+      const isExt = target ? 0 : 1;
+
+      let kind: EdgeKind | null = null;
+      if (rel.isImplementation) {
+        if (sym.kind === 'method') {
+          kind = 'overrides';
+        } else if ((target?.kind ?? extMeta?.kind) === 'class') {
+          kind = 'extends';
+        } else {
+          kind = 'implements';
         }
-        if (!kind) continue;
-
-        if (kind === 'overrides') {
-          const overrideKey = `${sym.id}\0${targetId}`;
-          if (seenOverrides.has(overrideKey)) continue;
-          seenOverrides.add(overrideKey);
+        if (sym.kind !== 'method') {
+          implementsTypePairs.push({ concreteScip: sym.scipId, ifaceScip: rel.symbol });
         }
-
-        insertEdge.run(
-          kind,
-          sym.id,
-          sym.filePath,
-          targetId,
-          targetName,
-          target ? null : rel.symbol,
-          isExt,
-          sym.selectionLine,
-          sym.selectionCol,
-          0,
-        );
-        edgeCount++;
-        if (target && target.filePath !== sym.filePath) {
-          addFileImport(sym.filePath, target.filePath, target.filePath, null, sym.selectionLine);
-        }
+      } else if (rel.isTypeDefinition) {
+        kind = 'type_ref';
       }
-    }
+      if (!kind) continue;
 
-    // 5b. Virtual dispatch: link concrete methods -> interface methods as `overrides`
-    const methodsByType = new Map<string, IngestedSymbol[]>();
-    for (const sym of symbolsByScip.values()) {
-      if (sym.kind !== 'method') continue;
-      const parentType = extractParentTypeSymbol(sym.scipId);
-      if (!parentType) continue;
-      const list = methodsByType.get(parentType) ?? [];
-      list.push(sym);
-      methodsByType.set(parentType, list);
-    }
-    for (const { concreteScip, ifaceScip } of implementsTypePairs) {
-      const ifaceMethods = methodsByType.get(ifaceScip);
-      const concreteMethods = methodsByType.get(concreteScip);
-      if (!ifaceMethods || !concreteMethods) continue;
-      const concreteByDesc = new Map<string, IngestedSymbol>();
-      for (const m of concreteMethods) {
-        const desc = extractMethodDescriptor(m.scipId);
-        if (desc) concreteByDesc.set(desc, m);
+      if (kind === 'overrides') {
+        const overrideKey = `${sym.id}\0${targetId}`;
+        if (seenOverrides.has(overrideKey)) continue;
+        seenOverrides.add(overrideKey);
       }
-      for (const ifaceMethod of ifaceMethods) {
-        const desc = extractMethodDescriptor(ifaceMethod.scipId);
-        if (!desc) continue;
-        const concrete = concreteByDesc.get(desc);
-        if (!concrete) continue;
-        const key = `${concrete.id}\0${ifaceMethod.id}`;
-        if (seenOverrides.has(key)) continue;
-        seenOverrides.add(key);
-        insertEdge.run(
-          'overrides',
-          concrete.id,
-          concrete.filePath,
-          ifaceMethod.id,
-          ifaceMethod.name,
-          null,
-          0,
-          concrete.selectionLine,
-          concrete.selectionCol,
-          0,
-        );
-        edgeCount++;
-      }
-    }
 
-    // 5c. Forward declarations (C/C++ headers) recorded as reference edges to canonical definition
-    for (const fwd of forwardDecls) {
-      const target = symbolsByScip.get(fwd.scipId);
-      if (!target) continue;
       insertEdge.run(
-        'reference',
-        null,
-        fwd.filePath,
-        target.id,
-        target.name,
+        kind,
+        sym.id,
+        sym.filePath,
+        targetId,
+        targetName,
+        target ? null : rel.symbol,
+        isExt,
+        sym.selectionLine,
+        sym.selectionCol,
+        0,
+      );
+      edgeCount++;
+      if (target && target.filePath !== sym.filePath) {
+        addFileImport(sym.filePath, target.filePath, target.filePath, null, sym.selectionLine);
+      }
+    }
+  }
+
+  return { edgeCount, implementsTypePairs };
+}
+
+/** Link concrete methods -> interface methods as `overrides` for virtual dispatch. */
+function writeVirtualDispatchEdges(
+  insertEdge: Database.Statement,
+  symbolsByScip: ReadonlyMap<string, IngestedSymbol>,
+  implementsTypePairs: readonly ImplementsTypePair[],
+  seenOverrides: Set<string>,
+): number {
+  const methodsByType = new Map<string, IngestedSymbol[]>();
+  for (const sym of symbolsByScip.values()) {
+    if (sym.kind !== 'method') continue;
+    const parentType = extractParentTypeSymbol(sym.scipId);
+    if (!parentType) continue;
+    const list = methodsByType.get(parentType) ?? [];
+    list.push(sym);
+    methodsByType.set(parentType, list);
+  }
+
+  let edgeCount = 0;
+  for (const { concreteScip, ifaceScip } of implementsTypePairs) {
+    const ifaceMethods = methodsByType.get(ifaceScip);
+    const concreteMethods = methodsByType.get(concreteScip);
+    if (!ifaceMethods || !concreteMethods) continue;
+    const concreteByDesc = new Map<string, IngestedSymbol>();
+    for (const m of concreteMethods) {
+      const desc = extractMethodDescriptor(m.scipId);
+      if (desc) concreteByDesc.set(desc, m);
+    }
+    for (const ifaceMethod of ifaceMethods) {
+      const desc = extractMethodDescriptor(ifaceMethod.scipId);
+      if (!desc) continue;
+      const concrete = concreteByDesc.get(desc);
+      if (!concrete) continue;
+      const key = `${concrete.id}\0${ifaceMethod.id}`;
+      if (seenOverrides.has(key)) continue;
+      seenOverrides.add(key);
+      insertEdge.run(
+        'overrides',
+        concrete.id,
+        concrete.filePath,
+        ifaceMethod.id,
+        ifaceMethod.name,
         null,
         0,
-        fwd.line,
-        fwd.col,
-        fwd.roles,
+        concrete.selectionLine,
+        concrete.selectionCol,
+        0,
       );
       edgeCount++;
     }
+  }
 
-    // 5d. Reference & Import occurrences across every document
-    for (const { doc } of docs) {
-      const spanIndex = new SymbolSpanIndex(spansByFile.get(doc.relativePath) ?? []);
-      const seenOccEdges = new Set<string>();
+  return edgeCount;
+}
 
-      for (const occ of doc.occurrences) {
-        if (!occ.symbol || occ.symbol.startsWith('local ')) continue;
-        if ((occ.symbolRoles & SymbolRole.Definition) !== 0) continue;
+/** Record forward declarations (C/C++ headers) as reference edges to the canonical definition. */
+function writeForwardDeclarationEdges(
+  insertEdge: Database.Statement,
+  forwardDecls: readonly ForwardDeclaration[],
+  symbolsByScip: ReadonlyMap<string, IngestedSymbol>,
+): number {
+  let edgeCount = 0;
+  for (const fwd of forwardDecls) {
+    const target = symbolsByScip.get(fwd.scipId);
+    if (!target) continue;
+    insertEdge.run(
+      'reference',
+      null,
+      fwd.filePath,
+      target.id,
+      target.name,
+      null,
+      0,
+      fwd.line,
+      fwd.col,
+      fwd.roles,
+    );
+    edgeCount++;
+  }
+  return edgeCount;
+}
 
-        const line1 = (occ.range[0] ?? 0) + 1;
-        const col1 = (occ.range[1] ?? 0) + 1;
-        const isImport = (occ.symbolRoles & SymbolRole.Import) !== 0;
+/** Write reference & import occurrences across every document. */
+function writeOccurrenceEdges(
+  insertEdge: Database.Statement,
+  docs: readonly PreparedDocument[],
+  spansByFile: ReadonlyMap<string, SymbolSpan[]>,
+  symbolsByScip: ReadonlyMap<string, IngestedSymbol>,
+  symbolInfoMap: ReadonlyMap<string, SymbolInformation>,
+  addFileImport: AddFileImport,
+): number {
+  let edgeCount = 0;
+  for (const { doc } of docs) {
+    const spanIndex = new SymbolSpanIndex(spansByFile.get(doc.relativePath) ?? []);
+    const seenOccEdges = new Set<string>();
 
-        const target = symbolsByScip.get(occ.symbol);
-        const extMeta = target ? null : resolveExternalTargetInfo(occ.symbol);
-        const targetId = target?.id ?? computeSymbolId(occ.symbol);
-        const targetName = target?.name ?? extMeta!.name;
-        const isExt = target ? 0 : 1;
+    for (const occ of doc.occurrences) {
+      if (!occ.symbol || occ.symbol.startsWith('local ')) continue;
+      if ((occ.symbolRoles & SymbolRole.Definition) !== 0) continue;
 
-        if (isImport) {
-          if (target) {
-            addFileImport(doc.relativePath, target.filePath, target.filePath, null, line1);
-          } else {
-            const pkg = extractScipPackage(occ.symbol);
-            addFileImport(doc.relativePath, null, pkg ?? targetName, pkg, line1);
-          }
-        }
+      const line1 = (occ.range[0] ?? 0) + 1;
+      const col1 = (occ.range[1] ?? 0) + 1;
+      const isImport = (occ.symbolRoles & SymbolRole.Import) !== 0;
 
-        const sourceId = isImport ? null : spanIndex.find(line1);
-        if (sourceId === targetId) continue;
+      const target = symbolsByScip.get(occ.symbol);
+      const extMeta = target ? null : resolveExternalTargetInfo(occ.symbol, symbolInfoMap);
+      const targetId = target?.id ?? computeSymbolId(occ.symbol);
+      const targetName = target?.name ?? extMeta!.name;
+      const isExt = target ? 0 : 1;
 
-        const kind = classifyOccurrenceEdgeKind(occ.symbol, occ.syntaxKind, target?.kind ?? extMeta?.kind, isImport);
-        const dedupeKey = `${kind}\0${sourceId ?? ''}\0${targetId}\0${line1}\0${col1}`;
-        if (seenOccEdges.has(dedupeKey)) continue;
-        seenOccEdges.add(dedupeKey);
-
-        insertEdge.run(
-          kind,
-          sourceId,
-          doc.relativePath,
-          targetId,
-          targetName,
-          target ? null : occ.symbol,
-          isExt,
-          line1,
-          col1,
-          occ.symbolRoles,
-        );
-        edgeCount++;
-
-        if (target && target.filePath !== doc.relativePath) {
+      if (isImport) {
+        if (target) {
           addFileImport(doc.relativePath, target.filePath, target.filePath, null, line1);
+        } else {
+          const pkg = extractScipPackage(occ.symbol);
+          addFileImport(doc.relativePath, null, pkg ?? targetName, pkg, line1);
         }
       }
-    }
-  })();
 
-  return {
-    scipIndexedFiles: scipIndexedPaths.size,
-    symbols: symbolsByScip.size,
-    edges: edgeCount,
-    imports: importCount,
-  };
+      const sourceId = isImport ? null : spanIndex.find(line1);
+      if (sourceId === targetId) continue;
+
+      const kind = classifyOccurrenceEdgeKind(occ.symbol, occ.syntaxKind, target?.kind ?? extMeta?.kind, isImport);
+      const dedupeKey = `${kind}\0${sourceId ?? ''}\0${targetId}\0${line1}\0${col1}`;
+      if (seenOccEdges.has(dedupeKey)) continue;
+      seenOccEdges.add(dedupeKey);
+
+      insertEdge.run(
+        kind,
+        sourceId,
+        doc.relativePath,
+        targetId,
+        targetName,
+        target ? null : occ.symbol,
+        isExt,
+        line1,
+        col1,
+        occ.symbolRoles,
+      );
+      edgeCount++;
+
+      if (target && target.filePath !== doc.relativePath) {
+        addFileImport(doc.relativePath, target.filePath, target.filePath, null, line1);
+      }
+    }
+  }
+  return edgeCount;
 }
 
 function parseDefinitionOccurrence(
