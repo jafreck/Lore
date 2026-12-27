@@ -9,12 +9,15 @@
  * applicable.
  */
 
+import { createHash } from 'node:crypto';
 import {
   chmodSync,
   createWriteStream,
   existsSync,
+  lstatSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
   renameSync,
   rmSync,
   unlinkSync,
@@ -32,8 +35,10 @@ export interface ScipInstallSpec {
   readonly languages: readonly string[];
   readonly method: 'npm' | 'github-binary' | 'github-tarball' | 'dotnet-tool' | 'coursier' | 'manual';
   readonly packageName?: string;
+  readonly mainClass?: string;
   readonly repo?: string;
   readonly assetName?: (tag: string, os: string, cpu: string) => string | null;
+  readonly checksumAssetName?: (assetName: string) => string;
   readonly manualInstructions?: string;
 }
 
@@ -48,6 +53,8 @@ export interface ScipInstallResult {
 
 export interface InstallerIO {
   existsSync(p: string): boolean;
+  lstatSync?(p: string): { isFile(): boolean; isSymbolicLink(): boolean };
+  readFileSync(p: string): Buffer;
   mkdirSync(p: string, opts?: { recursive: boolean }): void;
   chmodSync(p: string, mode: number): void;
   unlinkSync(p: string): void;
@@ -55,6 +62,7 @@ export interface InstallerIO {
   mkdtempSync?(prefix: string): string;
   rmSync?(p: string, opts?: { recursive?: boolean; force?: boolean }): void;
   downloadFile(url: string, destPath: string): Promise<void>;
+  downloadText(url: string): Promise<string>;
   getLatestReleaseTag(repo: string): Promise<string | null>;
   execFile(cmd: string, args: string[], opts?: { timeout?: number }): Promise<void>;
   resolveExecutable(command: string): string | null;
@@ -89,6 +97,7 @@ export const SCIP_INSTALL_SPECS: readonly ScipInstallSpec[] = Object.freeze([
       if (os === 'linux' && cpu === 'arm64') return 'scip-go-linux-arm64.tar.gz';
       return null;
     },
+    checksumAssetName: (asset) => `${asset}.sha256`,
     manualInstructions: 'go install github.com/sourcegraph/scip-go/cmd/scip-go@latest',
   },
   {
@@ -126,7 +135,9 @@ export const SCIP_INSTALL_SPECS: readonly ScipInstallSpec[] = Object.freeze([
     command: 'scip-java',
     languages: ['java', 'kotlin', 'scala'],
     method: 'coursier',
-    manualInstructions: 'cs install scip-java (https://get-coursier.io)',
+    packageName: 'org.scip-code:scip-java:latest.release',
+    mainClass: 'org.scip_code.scip_java.ScipJava',
+    manualInstructions: 'cs bootstrap -f -o scip-java org.scip-code:scip-java:latest.release --main org.scip_code.scip_java.ScipJava (https://get-coursier.io)',
   },
   {
     command: 'rust-analyzer',
@@ -138,7 +149,7 @@ export const SCIP_INSTALL_SPECS: readonly ScipInstallSpec[] = Object.freeze([
     command: 'scip-php',
     languages: ['php'],
     method: 'manual',
-    manualInstructions: 'See https://github.com/nicovank/scip-php',
+    manualInstructions: 'See https://github.com/davidrjenni/scip-php',
   },
   {
     command: 'scip-dart',
@@ -151,6 +162,8 @@ export const SCIP_INSTALL_SPECS: readonly ScipInstallSpec[] = Object.freeze([
 export function createDefaultInstallerIO(): InstallerIO {
   return {
     existsSync,
+    lstatSync: (p) => lstatSync(p),
+    readFileSync: (p) => readFileSync(p),
     mkdirSync: (p, opts) => mkdirSync(p, opts),
     chmodSync,
     unlinkSync,
@@ -178,6 +191,17 @@ export function createDefaultInstallerIO(): InstallerIO {
         try { unlinkSync(tmpDest); } catch { /* ignore */ }
         throw error;
       }
+    },
+    downloadText: async (url) => {
+      const response = await fetch(url, {
+        headers: { 'User-Agent': 'lore-scip-installer' },
+        redirect: 'follow',
+        signal: AbortSignal.timeout(30_000),
+      });
+      if (!response.ok) {
+        throw new Error(`Failed to download ${url}: HTTP ${response.status}`);
+      }
+      return response.text();
     },
     getLatestReleaseTag: async (repo) => {
       const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN;
@@ -252,6 +276,35 @@ export async function installScipIndexers(options: {
   return results;
 }
 
+function parseSha256Checksum(text: string): string | null {
+  const match = /^([0-9a-fA-F]{64})(?:[ \t]+\*?.+)?$/.exec(text.trim());
+  return match?.[1]?.toLowerCase() ?? null;
+}
+
+async function verifyAssetChecksum(
+  spec: ScipInstallSpec,
+  tag: string,
+  asset: string,
+  filePath: string,
+  io: InstallerIO,
+): Promise<string | null> {
+  if (!spec.checksumAssetName) {
+    return null;
+  }
+  const checksumAsset = spec.checksumAssetName(asset);
+  const checksumUrl = `https://github.com/${spec.repo}/releases/download/${tag}/${checksumAsset}`;
+  const checksumText = await io.downloadText(checksumUrl);
+  const expected = parseSha256Checksum(checksumText);
+  if (!expected) {
+    return `Malformed SHA-256 checksum from ${checksumAsset}`;
+  }
+  const actual = createHash('sha256').update(io.readFileSync(filePath)).digest('hex');
+  if (actual !== expected) {
+    return `SHA-256 checksum mismatch for ${asset}: expected ${expected}, got ${actual}`;
+  }
+  return null;
+}
+
 async function installOne(spec: ScipInstallSpec, io: InstallerIO): Promise<ScipInstallResult> {
   const fail = (error: unknown): ScipInstallResult => ({
     command: spec.command,
@@ -295,8 +348,17 @@ async function installOne(spec: ScipInstallSpec, io: InstallerIO): Promise<ScipI
           const extractedBin = join(extractDir, binName);
           try {
             await io.downloadFile(url, tarPath);
+            const checksumError = await verifyAssetChecksum(spec, tag, asset, tarPath, io);
+            if (checksumError) return fail(checksumError);
             await io.execFile('tar', ['xzf', tarPath, '-C', extractDir]);
             if (!io.existsSync(extractedBin)) return fail(`Archive did not extract ${binName}`);
+            if (io.lstatSync) {
+              const st = io.lstatSync(extractedBin);
+              if (st.isSymbolicLink() || !st.isFile()) {
+                try { io.unlinkSync(extractedBin); } catch { /* ignore */ }
+                return fail(`Archive extracted non-regular file or symlink for ${binName}`);
+              }
+            }
             if (useIsolatedExtract) {
               io.renameSync!(extractedBin, destPath);
             }
@@ -330,8 +392,18 @@ async function installOne(spec: ScipInstallSpec, io: InstallerIO): Promise<ScipI
       case 'coursier': {
         const cs = io.resolveExecutable('cs') ?? io.resolveExecutable('coursier');
         if (!cs) return fail(`Coursier not found on PATH (${spec.manualInstructions})`);
-        await io.execFile(cs, ['install', spec.command]);
-        return { command: spec.command, languages: spec.languages, installed: true, path: spec.command };
+        const binDir = io.getLoreBinDir();
+        io.mkdirSync(binDir, { recursive: true });
+        const { os } = io.getPlatformArch();
+        const destPath = join(binDir, spec.command);
+        const args = ['bootstrap', '-f', '-o', destPath];
+        if (os === 'win32') args.push('--bat=true');
+        args.push(spec.packageName ?? spec.command);
+        if (spec.mainClass) args.push('--main', spec.mainClass);
+        await io.execFile(cs, args);
+        const fallbackPath = os === 'win32' ? `${destPath}.bat` : destPath;
+        const installedPath = io.resolveExecutable(spec.command) ?? fallbackPath;
+        return { command: spec.command, languages: spec.languages, installed: true, path: installedPath };
       }
 
       case 'manual':

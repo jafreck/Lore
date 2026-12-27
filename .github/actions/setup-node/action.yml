@@ -53,7 +53,7 @@ runs:
 
     - name: Install dependencies
       shell: bash
-      run: npm ci --strict-peer-deps --legacy-peer-deps=false
+      run: npm ci
 
     - name: Build
       if: inputs.build == 'true'

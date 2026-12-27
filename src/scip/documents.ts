@@ -31,18 +31,8 @@ export interface MergedScipDocument {
 
 /**
  * Resolve every document across `inputs` to a canonical repo-relative POSIX
- * path inside `canonicalRoot`, dropping out-of-root documents and merging
- * duplicates deterministically.
- */
-export function mergeScipDocuments(
-  inputs: readonly ParsedScipInput[],
-  canonicalRoot: string,
-): ScipDocument[] {
-  return mergeScipDocumentsWithUnits(inputs, canonicalRoot).map((item) => item.doc);
-}
-
-/**
- * Same as `mergeScipDocuments`, also returning the originating `unitId` (if any)
+ * path inside `canonicalRoot`, dropping out-of-root documents, merging
+ * duplicates deterministically, and returning the originating `unitId` (if any)
  * for each canonical document.
  */
 export function mergeScipDocumentsWithUnits(

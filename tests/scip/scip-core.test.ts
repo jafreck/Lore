@@ -3,8 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
-import { mergeScipDocuments } from '../../src/scip/documents.js';
-import { normalizeDocumentPositions, SourcePositionConverter } from '../../src/scip/positions.js';
+import { mergeScipDocumentsWithUnits } from '../../src/scip/documents.js';
+import { needsPositionNormalization, normalizeDocumentPositions, SourcePositionConverter } from '../../src/scip/positions.js';
 import {
   DEFAULT_SCIP_INDEXERS,
   buildIndexerRegistry,
@@ -17,12 +17,10 @@ import {
   classifyOccurrenceEdgeKind,
   collectExplicitExports,
   computeSymbolId,
-  descriptorDepth,
   extractMethodDescriptor,
   extractParentScipSymbol,
   extractParentTypeSymbol,
   extractScipPackage,
-  extractScipPackagePrefix,
   extractSignatureFromDoc,
   extractSymbolName,
   inferIsExported,
@@ -48,8 +46,6 @@ describe('scip/registry', () => {
     const custom = {
       id: 'custom-ts',
       languages: ['typescript'],
-      ecosystem: 'js-ts',
-      manifests: ['tsconfig.json'],
       command: 'my-ts-scip',
       args: ['--output', '{output}'],
     };
@@ -103,10 +99,66 @@ describe('scip/positions', () => {
     const normalized = normalizeDocumentPositions(idx.documents[0]!, src, 'c');
     expect(normalized.positionEncoding).toBe(PositionEncoding.UTF16CodeUnitOffsetFromLineStart);
     expect(normalized.occurrences[0]!.range).toEqual([0, 14, 15]);
+    expect(normalizeDocumentPositions(idx.documents[0]!, src, 'c', conv)).toEqual(normalized);
 
     // ASCII fast path
     const asciiDoc = normalizeDocumentPositions(idx.documents[0]!, 'int x = 1;\n', 'c');
     expect(asciiDoc.positionEncoding).toBe(PositionEncoding.UTF16CodeUnitOffsetFromLineStart);
+  });
+
+  it('detects whether a SCIP document needs source-backed position normalization', () => {
+    const idx = buildScipIndex([
+      { relativePath: 'a.ts', positionEncoding: PositionEncoding.UnspecifiedPositionEncoding },
+      { relativePath: 'b.ts', positionEncoding: PositionEncoding.UTF16CodeUnitOffsetFromLineStart },
+      { relativePath: 'c.rs', positionEncoding: PositionEncoding.UTF8CodeUnitOffsetFromLineStart },
+      { relativePath: 'd.py', positionEncoding: PositionEncoding.UTF32CodeUnitOffsetFromLineStart },
+      { relativePath: 'e.c', positionEncoding: PositionEncoding.UnspecifiedPositionEncoding },
+      { relativePath: 'f.cpp', positionEncoding: PositionEncoding.UnspecifiedPositionEncoding },
+    ]);
+    expect(needsPositionNormalization(idx.documents[0]!, 'typescript')).toBe(false);
+    expect(needsPositionNormalization(idx.documents[1]!, 'typescript')).toBe(false);
+    expect(needsPositionNormalization(idx.documents[2]!, 'rust')).toBe(true);
+    expect(needsPositionNormalization(idx.documents[3]!, 'python')).toBe(true);
+    expect(needsPositionNormalization(idx.documents[4]!, 'c')).toBe(true);
+    expect(needsPositionNormalization(idx.documents[5]!, 'cpp')).toBe(true);
+  });
+
+  it('maps offsets to 0-based lines via lineOfOffset', () => {
+    const lf = new SourcePositionConverter('alpha\nbeta\ngamma');
+    expect(lf.lineOfOffset(-5)).toBe(0);
+    expect(lf.lineOfOffset(0)).toBe(0);
+    expect(lf.lineOfOffset(4)).toBe(0);
+    expect(lf.lineOfOffset(5)).toBe(0);
+    expect(lf.lineOfOffset(6)).toBe(1);
+    expect(lf.lineOfOffset(8)).toBe(1);
+    expect(lf.lineOfOffset(10)).toBe(1);
+    expect(lf.lineOfOffset(11)).toBe(2);
+    expect(lf.lineOfOffset(16)).toBe(2);
+    expect(lf.lineOfOffset(999)).toBe(2);
+
+    const trailingNl = new SourcePositionConverter('a\nb\n');
+    expect(trailingNl.lineOfOffset(0)).toBe(0);
+    expect(trailingNl.lineOfOffset(1)).toBe(0);
+    expect(trailingNl.lineOfOffset(2)).toBe(1);
+    expect(trailingNl.lineOfOffset(3)).toBe(1);
+    expect(trailingNl.lineOfOffset(4)).toBe(2);
+    expect(trailingNl.lineOfOffset(100)).toBe(2);
+
+    const crlf = new SourcePositionConverter('ab\r\ncd\r\nef');
+    expect(crlf.lineOfOffset(0)).toBe(0);
+    expect(crlf.lineOfOffset(2)).toBe(0);
+    expect(crlf.lineOfOffset(3)).toBe(0);
+    expect(crlf.lineOfOffset(4)).toBe(1);
+    expect(crlf.lineOfOffset(5)).toBe(1);
+    expect(crlf.lineOfOffset(7)).toBe(1);
+    expect(crlf.lineOfOffset(8)).toBe(2);
+    expect(crlf.lineOfOffset(10)).toBe(2);
+    expect(crlf.lineOfOffset(50)).toBe(2);
+
+    const empty = new SourcePositionConverter('');
+    expect(empty.lineOfOffset(-1)).toBe(0);
+    expect(empty.lineOfOffset(0)).toBe(0);
+    expect(empty.lineOfOffset(42)).toBe(0);
   });
 });
 
@@ -133,17 +185,18 @@ describe('scip/documents', () => {
       ],
     }], { projectRoot: `/old/ci/workspace/${root.split('/').pop()}` });
 
-    const merged = mergeScipDocuments([
-      { index: idx1, fallbackProjectRoot: join(root, 'pkg-a') },
+    const merged = mergeScipDocumentsWithUnits([
+      { index: idx1, fallbackProjectRoot: join(root, 'pkg-a'), unitId: 'c-family:pkg-a' },
       { index: idx2, fallbackProjectRoot: root },
     ], root);
 
     expect(merged).toHaveLength(1);
-    expect(merged[0]!.relativePath).toBe('pkg-a/src/shared.h');
-    expect(merged[0]!.symbols).toHaveLength(1);
-    expect(merged[0]!.symbols[0]!.documentation).toEqual(['int f()', 'Docs']);
-    expect(merged[0]!.symbols[0]!.relationships[0]!.isImplementation).toBe(true);
-    expect(merged[0]!.occurrences).toHaveLength(2);
+    expect(merged[0]!.unitId).toBe('c-family:pkg-a');
+    expect(merged[0]!.doc.relativePath).toBe('pkg-a/src/shared.h');
+    expect(merged[0]!.doc.symbols).toHaveLength(1);
+    expect(merged[0]!.doc.symbols[0]!.documentation).toEqual(['int f()', 'Docs']);
+    expect(merged[0]!.doc.symbols[0]!.relationships[0]!.isImplementation).toBe(true);
+    expect(merged[0]!.doc.occurrences).toHaveLength(2);
   });
 });
 
@@ -155,8 +208,6 @@ describe('scip/symbols', () => {
     expect(id1).toHaveLength(20);
 
     expect(extractScipPackage('scip-typescript npm react 18.0 index/useState().')).toBe('react');
-    expect(extractScipPackagePrefix('scip-typescript npm react 18.0 index/useState().')).toBe('scip-typescript npm react 18.0');
-    expect(extractScipPackagePrefix('local 1')).toBeNull();
 
     expect(inferSymbolKind('s m p v Foo#bar().', '', 0)).toBe('method');
     expect(inferSymbolKind('s m p v fn().', '', 0)).toBe('function');
@@ -169,7 +220,6 @@ describe('scip/symbols', () => {
     expect(extractParentScipSymbol('s m p v src/`a.ts`/Foo#')).toBe('s m p v src/`a.ts`/');
     expect(extractParentScipSymbol('s m p v src/`odd``name`/Foo#')).toBe('s m p v src/`odd``name`/');
     expect(extractParentScipSymbol('s m p v Foo#`back``tick`().')).toBe('s m p v Foo#');
-    expect(descriptorDepth('s m p v src/`a.ts`/Foo#bar().')).toBe(4);
     expect(extractSymbolName('s m p v src/`a.ts`/Foo#bar(+1).')).toBe('bar');
     expect(extractSymbolName('s m p v $ parse(39d222e79bbfb7c0).')).toBe('parse');
     expect(extractSymbolName('s m p v `back``tick`.')).toBe('back`tick');
@@ -393,5 +443,69 @@ describe('scip/spans', () => {
       endLine: 4,
       endCharacter: 3,
     });
+  });
+
+  it('produces identical results with and without a shared SourcePositionConverter', () => {
+    const cSource = [
+      'int add(int a, int b) {',
+      '  return a + b;',
+      '}',
+      '#define SUM(a, b) \\',
+      '  ((a) + (b))',
+    ].join('\n');
+    const cPos = new SourcePositionConverter(cSource);
+    const cFn = recoverBraceSpan(cSource, 'c', 'function', 0, 4);
+    expect(cFn).toEqual({ startLine: 0, endLine: 2, endCharacter: 1 });
+    expect(recoverBraceSpan(cSource, 'c', 'function', 0, 4, cPos)).toEqual(cFn);
+    const cMacro = recoverBraceSpan(cSource, 'c', 'macro', 3, 8);
+    expect(cMacro).toEqual({ startLine: 3, endLine: 4, endCharacter: 13 });
+    expect(recoverBraceSpan(cSource, 'c', 'macro', 3, 8, cPos)).toEqual(cMacro);
+
+    const tsSource = [
+      'export const inc = (x: number) => {',
+      '  return x + 1;',
+      '};',
+      'export function dbl(x: number) {',
+      '  return x * 2;',
+      '}',
+    ].join('\n');
+    const tsPos = new SourcePositionConverter(tsSource);
+    const tsArrow = recoverBraceSpan(tsSource, 'typescript', 'constant', 0, 13);
+    expect(tsArrow).toEqual({ startLine: 0, endLine: 2, endCharacter: 1 });
+    expect(recoverBraceSpan(tsSource, 'typescript', 'constant', 0, 13, tsPos)).toEqual(tsArrow);
+    const tsFn = recoverBraceSpan(tsSource, 'typescript', 'function', 3, 16);
+    expect(tsFn).toEqual({ startLine: 3, endLine: 5, endCharacter: 1 });
+    expect(recoverBraceSpan(tsSource, 'typescript', 'function', 3, 16, tsPos)).toEqual(tsFn);
+
+    const pySource = [
+      'def helper(x):',
+      '    return x + 1',
+      '',
+      'class Box:',
+      '    def get(self):',
+      '        return 1',
+    ].join('\n');
+    const pyPos = new SourcePositionConverter(pySource);
+    const pyFn = recoverBraceSpan(pySource, 'python', 'function', 0, 4);
+    expect(pyFn).toEqual({ startLine: 0, endLine: 1, endCharacter: 16 });
+    expect(recoverBraceSpan(pySource, 'python', 'function', 0, 4, pyPos)).toEqual(pyFn);
+    const pyCls = recoverBraceSpan(pySource, 'python', 'class', 3, 6);
+    expect(pyCls).toEqual({ startLine: 3, endLine: 5, endCharacter: 16 });
+    expect(recoverBraceSpan(pySource, 'python', 'class', 3, 6, pyPos)).toEqual(pyCls);
+
+    const rubySource = [
+      'class Greeter',
+      '  def hi(name)',
+      '    puts name',
+      '  end',
+      'end',
+    ].join('\n');
+    const rbPos = new SourcePositionConverter(rubySource);
+    const rbCls = recoverBraceSpan(rubySource, 'ruby', 'class', 0, 6);
+    expect(rbCls).toEqual({ startLine: 0, endLine: 4, endCharacter: 3 });
+    expect(recoverBraceSpan(rubySource, 'ruby', 'class', 0, 6, rbPos)).toEqual(rbCls);
+    const rbMethod = recoverBraceSpan(rubySource, 'ruby', 'method', 1, 6);
+    expect(rbMethod).toEqual({ startLine: 1, endLine: 3, endCharacter: 5 });
+    expect(recoverBraceSpan(rubySource, 'ruby', 'method', 1, 6, rbPos)).toEqual(rbMethod);
   });
 });
