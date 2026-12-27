@@ -10,6 +10,7 @@ import {
   buildIndexerRegistry,
   collectHoistedBinDirs,
   findIndexerForLanguages,
+  findIndexersForLanguages,
   resolveExecutable,
 } from '../../src/scip/registry.js';
 import { SymbolSpanIndex, recoverBraceSpan } from '../../src/scip/spans.js';
@@ -54,6 +55,26 @@ describe('scip/registry', () => {
     expect(findIndexerForLanguages(['typescript'], reg)?.id).toBe('custom-ts');
     expect(findIndexerForLanguages(['rust'], reg)?.id).toBe('rust-analyzer');
     expect(findIndexerForLanguages(['unknown-lang'], reg)).toBeNull();
+
+    // Replacing a built-in spec by id moves it to the tail so caller order wins
+    const regReplaced = buildIndexerRegistry([
+      { id: 'custom-ts', languages: ['typescript'], command: 'first', args: [] },
+      { id: 'scip-typescript', languages: ['typescript', 'javascript'], command: 'second', args: [] },
+    ]);
+    expect(regReplaced[regReplaced.length - 1]!.id).toBe('scip-typescript');
+    expect(findIndexersForLanguages(['typescript'], regReplaced).map((s) => s.id)).toEqual(['scip-typescript']);
+
+    // Overriding one language in a shared-ecosystem unit keeps sibling languages on their built-in indexer
+    const regMixedJvm = buildIndexerRegistry([
+      { id: 'custom-scala', languages: ['scala'], command: 'my-scala-scip', args: ['--output', '{output}'] },
+    ]);
+    expect(findIndexersForLanguages(['java', 'scala'], regMixedJvm).map((s) => s.id)).toEqual([
+      'scip-java',
+      'custom-scala',
+    ]);
+    expect(findIndexersForLanguages(['java', 'kotlin'], regMixedJvm).map((s) => s.id)).toEqual([
+      'scip-java',
+    ]);
   });
 
   it('resolves executables on PATH and trusted dirs without executing target-repo node_modules/.bin', () => {

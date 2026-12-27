@@ -320,6 +320,104 @@ describe('scip/runner', () => {
     expect(byId.get('bash:sh')?.status).toBe('unindexed');
     expect(res.indexes).toHaveLength(4);
   });
+
+  it('uses declarative inferTsconfig and runs distinct per-language overrides in a shared-ecosystem unit', async () => {
+    const dir = fs.realpathSync(makeTmpDir());
+    const jsUnitDir = join(dir, 'js-pkg');
+    const jvmUnitDir = join(dir, 'jvm-pkg');
+    fs.mkdirSync(jsUnitDir, { recursive: true });
+    fs.mkdirSync(jvmUnitDir, { recursive: true });
+    fs.writeFileSync(join(jsUnitDir, 'package.json'), '{}');
+
+    const captured = new Map<string, string[]>();
+    const res = await collectScipIndexes({
+      canonicalRoot: dir,
+      units: [
+        {
+          id: 'js-ts:js-pkg',
+          rootPath: 'js-pkg',
+          absRootPath: jsUnitDir,
+          ecosystem: 'js-ts',
+          languages: ['typescript'],
+          manifestPath: 'js-pkg/package.json',
+          manifestHash: null,
+          files: ['js-pkg/a.ts'],
+        },
+        {
+          id: 'jvm:jvm-pkg',
+          rootPath: 'jvm-pkg',
+          absRootPath: jvmUnitDir,
+          ecosystem: 'jvm',
+          languages: ['java', 'scala'],
+          manifestPath: 'jvm-pkg/pom.xml',
+          manifestHash: null,
+          files: ['jvm-pkg/A.java', 'jvm-pkg/B.scala'],
+        },
+      ],
+      indexers: [
+        {
+          id: 'ts-wrapper',
+          languages: ['typescript'],
+          command: 'my-ts-wrapper',
+          args: ['index', '--output', '{output}'],
+          inferTsconfig: true,
+        },
+        {
+          id: 'custom-scala',
+          languages: ['scala'],
+          command: 'my-scala-indexer',
+          args: ['--output', '{output}'],
+        },
+      ],
+      resolveCommand: (cmd) => `/bin/${cmd}`,
+      exec: async (cmd, args) => {
+        captured.set(cmd, args);
+        const outIdx = args.indexOf('--output');
+        fs.writeFileSync(args[outIdx + 1]!, buildScipBuffer([]));
+      },
+    });
+
+    // Custom spec with different id still gets --infer-tsconfig via declarative property
+    expect(captured.get('/bin/my-ts-wrapper')).toContain('--infer-tsconfig');
+
+    // Mixed JVM unit runs both scip-java (for java) and custom-scala (for scala)
+    expect(captured.has('/bin/scip-java')).toBe(true);
+    expect(captured.has('/bin/my-scala-indexer')).toBe(true);
+    const jvmRecord = res.unitRecords.find((u) => u.id === 'jvm:jvm-pkg')!;
+    expect(jvmRecord.status).toBe('indexed');
+    expect(jvmRecord.indexer).toBe('scip-java, custom-scala');
+    expect(res.indexes).toHaveLength(3);
+
+    // Partial failure in a multi-indexer unit surfaces status: 'failed' while preserving the succeeded index
+    const partialRes = await collectScipIndexes({
+      canonicalRoot: dir,
+      units: [{
+        id: 'jvm:jvm-pkg',
+        rootPath: 'jvm-pkg',
+        absRootPath: jvmUnitDir,
+        ecosystem: 'jvm',
+        languages: ['java', 'scala'],
+        manifestPath: 'jvm-pkg/pom.xml',
+        manifestHash: null,
+        files: ['jvm-pkg/A.java', 'jvm-pkg/B.scala'],
+      }],
+      indexers: [{
+        id: 'custom-scala',
+        languages: ['scala'],
+        command: 'my-scala-indexer',
+        args: ['--output', '{output}'],
+      }],
+      resolveCommand: (cmd) => `/bin/${cmd}`,
+      exec: async (cmd, args) => {
+        if (cmd.endsWith('my-scala-indexer')) throw new Error('scala failed');
+        const outIdx = args.indexOf('--output');
+        fs.writeFileSync(args[outIdx + 1]!, buildScipBuffer([]));
+      },
+    });
+    expect(partialRes.unitRecords[0]!.status).toBe('failed');
+    expect(partialRes.unitRecords[0]!.error).toContain('scala failed');
+    expect(partialRes.indexes).toHaveLength(1);
+  });
 });
 
 describe('scip/installer', () => {

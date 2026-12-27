@@ -115,6 +115,8 @@ export interface ScipIndexerSpec {
   readonly command: string;
   readonly args: readonly string[];
   readonly requiresCompdb?: boolean;
+  /** If true, append `--infer-tsconfig` when neither `tsconfig.json` nor `jsconfig.json` exists in the unit root. */
+  readonly inferTsconfig?: boolean;
 }
 
 export interface IndexOptions {

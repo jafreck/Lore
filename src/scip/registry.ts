@@ -20,6 +20,7 @@ export const DEFAULT_SCIP_INDEXERS: readonly ScipIndexerSpec[] = Object.freeze([
     languages: ['typescript', 'javascript'],
     command: 'scip-typescript',
     args: ['index', '--output', '{output}'],
+    inferTsconfig: true,
   },
   {
     id: 'scip-python',
@@ -88,15 +89,44 @@ export function getLoreNpmDir(): string {
   return join(homedir(), '.lore', 'npm');
 }
 
-/** Merge custom indexer specs onto the built-in defaults (custom wins by `id` or overlapping language). */
+/** Merge custom indexer specs onto the built-in defaults (custom overrides move to the tail so they win in caller order). */
 export function buildIndexerRegistry(custom: readonly ScipIndexerSpec[] = []): ScipIndexerSpec[] {
   const byId = new Map<string, ScipIndexerSpec>();
   for (const spec of DEFAULT_SCIP_INDEXERS) byId.set(spec.id, spec);
-  for (const spec of custom) byId.set(spec.id, spec);
+  for (const spec of custom) {
+    byId.delete(spec.id);
+    byId.set(spec.id, spec);
+  }
   return [...byId.values()];
 }
 
-/** Find the first SCIP indexer matching any of a unit's languages. */
+/**
+ * Resolve the distinct SCIP indexers covering `languages`, evaluating each
+ * language from the tail of `registry` so per-language custom overrides take
+ * precedence without dropping sibling languages in a shared-ecosystem unit.
+ */
+export function findIndexersForLanguages(
+  languages: readonly string[],
+  registry: readonly ScipIndexerSpec[],
+): ScipIndexerSpec[] {
+  const matched: ScipIndexerSpec[] = [];
+  const seenIds = new Set<string>();
+  for (const lang of languages) {
+    for (let i = registry.length - 1; i >= 0; i--) {
+      const spec = registry[i]!;
+      if (spec.languages.includes(lang)) {
+        if (!seenIds.has(spec.id)) {
+          seenIds.add(spec.id);
+          matched.push(spec);
+        }
+        break;
+      }
+    }
+  }
+  return matched;
+}
+
+/** Find the highest-precedence SCIP indexer matching any of a unit's languages. */
 export function findIndexerForLanguages(
   languages: readonly string[],
   registry: readonly ScipIndexerSpec[],

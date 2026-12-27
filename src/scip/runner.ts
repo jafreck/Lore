@@ -15,7 +15,7 @@ import { findCompilationDatabase, type DiscoveredUnit } from '../discovery/units
 import type { ScipIndexerSpec, UnitRecord } from '../types.js';
 import {
   buildIndexerRegistry,
-  findIndexerForLanguages,
+  findIndexersForLanguages,
   getTrustedBinDirs,
   resolveExecutable,
 } from './registry.js';
@@ -96,12 +96,12 @@ export async function collectScipIndexes(options: CollectScipOptions): Promise<C
     return { indexes, unitRecords };
   }
 
-  const resultsByUnit = new Map<string, { record: UnitRecord; index?: CollectedScipIndex }>();
+  const resultsByUnit = new Map<string, { record: UnitRecord; indexes: CollectedScipIndex[] }>();
 
   await runWithConcurrency(options.units, concurrency, async (unit) => {
     options.signal?.throwIfAborted();
-    const spec = findIndexerForLanguages(unit.languages, registry);
-    if (!spec) {
+    const specs = findIndexersForLanguages(unit.languages, registry);
+    if (specs.length === 0) {
       resultsByUnit.set(unit.id, {
         record: {
           id: unit.id,
@@ -113,120 +113,58 @@ export async function collectScipIndexes(options: CollectScipOptions): Promise<C
           status: 'unindexed',
           error: hasPrecomputed ? null : `No SCIP indexer registered for languages: ${unit.languages.join(', ')}`,
         },
+        indexes: [],
       });
       return;
     }
 
-    const executable = resolveCmd(spec.command, unit.absRootPath);
-    if (!executable) {
-      resultsByUnit.set(unit.id, {
-        record: {
-          id: unit.id,
-          rootPath: unit.rootPath,
-          ecosystem: unit.ecosystem,
-          manifestPath: unit.manifestPath,
-          manifestHash: unit.manifestHash,
-          indexer: hasPrecomputed ? 'precomputed' : spec.id,
-          status: hasPrecomputed ? 'unindexed' : 'skipped',
-          error: hasPrecomputed
-            ? null
-            : `SCIP indexer "${spec.command}" not found on PATH or ~/.lore/bin (run \`lore install-scip ${unit.languages[0]}\`)`,
-        },
-      });
-      return;
-    }
-
-    let compdbPath: string | null = null;
-    if (spec.requiresCompdb) {
-      compdbPath = findCompilationDatabase(unit.absRootPath);
-      if (!compdbPath) {
-        resultsByUnit.set(unit.id, {
-          record: {
-            id: unit.id,
-            rootPath: unit.rootPath,
-            ecosystem: unit.ecosystem,
-            manifestPath: unit.manifestPath,
-            manifestHash: unit.manifestHash,
-            indexer: hasPrecomputed ? 'precomputed' : spec.id,
-            status: hasPrecomputed ? 'unindexed' : 'skipped',
-            error: hasPrecomputed
-              ? null
-              : 'compile_commands.json not found — generate it with your build system (e.g. cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON) or pass --scip <file>',
-          },
-        });
-        return;
-      }
-    }
-
-    const tempDir = fs.mkdtempSync(join(tmpdir(), 'lore-scip-'));
-    const usesOutputPlaceholder = spec.args.some((arg) => arg.includes('{output}'));
-    const outputPath = usesOutputPlaceholder
-      ? join(tempDir, 'index.scip')
-      : join(unit.absRootPath, 'index.scip');
-    const backupPath = !usesOutputPlaceholder && fs.existsSync(outputPath)
-      ? join(tempDir, 'preexisting-index.scip')
-      : null;
-    const projectName = deriveProjectName(options.canonicalRoot, unit.rootPath);
-    try {
-      if (backupPath) {
-        fs.copyFileSync(outputPath, backupPath);
-        fs.unlinkSync(outputPath);
-      }
-      const args = spec.args.map((arg) =>
-        arg
-          .replaceAll('{output}', outputPath)
-          .replaceAll('{compdb}', compdbPath ?? '')
-          .replaceAll('{projectName}', projectName),
+    const outcomes: SpecRunOutcome[] = [];
+    for (const spec of specs) {
+      options.signal?.throwIfAborted();
+      outcomes.push(
+        await executeUnitSpec(unit, spec, {
+          canonicalRoot: options.canonicalRoot,
+          hasPrecomputed,
+          timeoutMs,
+          signal: options.signal,
+          resolveCmd,
+          exec,
+        }),
       );
-      if (spec.id === 'scip-typescript' && needsInferredTsconfig(unit.absRootPath) && !args.includes('--infer-tsconfig')) {
-        args.push('--infer-tsconfig');
-      }
-      await exec(executable, args, { cwd: unit.absRootPath, timeoutMs, signal: options.signal });
-      if (!fs.existsSync(outputPath)) {
-        throw new Error(`Indexer "${spec.id}" exited cleanly without writing ${outputPath}`);
-      }
-      const bytes = fs.readFileSync(outputPath);
-      resultsByUnit.set(unit.id, {
-        record: {
-          id: unit.id,
-          rootPath: unit.rootPath,
-          ecosystem: unit.ecosystem,
-          manifestPath: unit.manifestPath,
-          manifestHash: unit.manifestHash,
-          indexer: spec.id,
-          status: 'indexed',
-          error: null,
-        },
-        index: {
-          buffer: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength),
-          fallbackProjectRoot: unit.absRootPath,
-          source: `${spec.id}@${unit.rootPath}`,
-          unitId: unit.id,
-        },
-      });
-    } catch (error) {
-      if (options.signal?.aborted) throw error;
-      resultsByUnit.set(unit.id, {
-        record: {
-          id: unit.id,
-          rootPath: unit.rootPath,
-          ecosystem: unit.ecosystem,
-          manifestPath: unit.manifestPath,
-          manifestHash: unit.manifestHash,
-          indexer: spec.id,
-          status: 'failed',
-          error: error instanceof Error ? error.message : String(error),
-        },
-      });
-    } finally {
-      if (!usesOutputPlaceholder) {
-        try { fs.unlinkSync(outputPath); } catch { /* best-effort */ }
-        if (backupPath && fs.existsSync(backupPath)) {
-          try { fs.copyFileSync(backupPath, outputPath); } catch { /* best-effort */ }
-        }
-      }
-      try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch { /* best-effort */ }
     }
+
+    const unitIndexes = outcomes
+      .map((o) => o.index)
+      .filter((idx): idx is CollectedScipIndex => idx !== undefined);
+    const failed = outcomes.filter((o) => o.status === 'failed');
+    const skipped = outcomes.filter((o) => o.status === 'skipped');
+    const allIndexed = outcomes.every((o) => o.status === 'indexed');
+    const allPrecomputed = hasPrecomputed && outcomes.every((o) => o.status === 'unindexed');
+    const status = allIndexed
+      ? 'indexed'
+      : failed.length > 0
+        ? 'failed'
+        : skipped.length > 0
+          ? 'skipped'
+          : 'unindexed';
+    const indexer = allPrecomputed
+      ? 'precomputed'
+      : outcomes.map((o) => o.indexer).join(', ');
+    const error = [...failed, ...skipped].map((o) => o.error).filter(Boolean).join('; ') || null;
+
+    resultsByUnit.set(unit.id, {
+      record: {
+        id: unit.id,
+        rootPath: unit.rootPath,
+        ecosystem: unit.ecosystem,
+        manifestPath: unit.manifestPath,
+        manifestHash: unit.manifestHash,
+        indexer,
+        status,
+        error,
+      },
+      indexes: unitIndexes,
+    });
   });
 
   // Preserve deterministic unit order
@@ -234,10 +172,111 @@ export async function collectScipIndexes(options: CollectScipOptions): Promise<C
     const entry = resultsByUnit.get(unit.id);
     if (!entry) continue;
     unitRecords.push(entry.record);
-    if (entry.index) indexes.push(entry.index);
+    indexes.push(...entry.indexes);
   }
 
   return { indexes, unitRecords };
+}
+
+interface SpecRunOutcome {
+  indexer: string;
+  status: UnitRecord['status'];
+  error: string | null;
+  index?: CollectedScipIndex;
+}
+
+async function executeUnitSpec(
+  unit: DiscoveredUnit,
+  spec: ScipIndexerSpec,
+  ctx: {
+    canonicalRoot: string;
+    hasPrecomputed: boolean;
+    timeoutMs: number;
+    signal?: AbortSignal;
+    resolveCmd: (command: string, cwd: string) => string | null;
+    exec: (command: string, args: string[], opts: { cwd: string; timeoutMs: number; signal?: AbortSignal }) => Promise<void>;
+  },
+): Promise<SpecRunOutcome> {
+  const executable = ctx.resolveCmd(spec.command, unit.absRootPath);
+  if (!executable) {
+    return {
+      indexer: ctx.hasPrecomputed ? 'precomputed' : spec.id,
+      status: ctx.hasPrecomputed ? 'unindexed' : 'skipped',
+      error: ctx.hasPrecomputed
+        ? null
+        : `SCIP indexer "${spec.command}" not found on PATH or ~/.lore/bin (run \`lore install-scip ${unit.languages[0]}\`)`,
+    };
+  }
+
+  let compdbPath: string | null = null;
+  if (spec.requiresCompdb) {
+    compdbPath = findCompilationDatabase(unit.absRootPath);
+    if (!compdbPath) {
+      return {
+        indexer: ctx.hasPrecomputed ? 'precomputed' : spec.id,
+        status: ctx.hasPrecomputed ? 'unindexed' : 'skipped',
+        error: ctx.hasPrecomputed
+          ? null
+          : 'compile_commands.json not found — generate it with your build system (e.g. cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON) or pass --scip <file>',
+      };
+    }
+  }
+
+  const tempDir = fs.mkdtempSync(join(tmpdir(), 'lore-scip-'));
+  const usesOutputPlaceholder = spec.args.some((arg) => arg.includes('{output}'));
+  const outputPath = usesOutputPlaceholder
+    ? join(tempDir, 'index.scip')
+    : join(unit.absRootPath, 'index.scip');
+  const backupPath = !usesOutputPlaceholder && fs.existsSync(outputPath)
+    ? join(tempDir, 'preexisting-index.scip')
+    : null;
+  const projectName = deriveProjectName(ctx.canonicalRoot, unit.rootPath);
+  try {
+    if (backupPath) {
+      fs.copyFileSync(outputPath, backupPath);
+      fs.unlinkSync(outputPath);
+    }
+    const args = spec.args.map((arg) =>
+      arg
+        .replaceAll('{output}', outputPath)
+        .replaceAll('{compdb}', compdbPath ?? '')
+        .replaceAll('{projectName}', projectName),
+    );
+    if (spec.inferTsconfig && needsInferredTsconfig(unit.absRootPath) && !args.includes('--infer-tsconfig')) {
+      args.push('--infer-tsconfig');
+    }
+    await ctx.exec(executable, args, { cwd: unit.absRootPath, timeoutMs: ctx.timeoutMs, signal: ctx.signal });
+    if (!fs.existsSync(outputPath)) {
+      throw new Error(`Indexer "${spec.id}" exited cleanly without writing ${outputPath}`);
+    }
+    const bytes = fs.readFileSync(outputPath);
+    return {
+      indexer: spec.id,
+      status: 'indexed',
+      error: null,
+      index: {
+        buffer: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength),
+        fallbackProjectRoot: unit.absRootPath,
+        source: `${spec.id}@${unit.rootPath}`,
+        unitId: unit.id,
+      },
+    };
+  } catch (error) {
+    if (ctx.signal?.aborted) throw error;
+    return {
+      indexer: spec.id,
+      status: 'failed',
+      error: error instanceof Error ? error.message : String(error),
+    };
+  } finally {
+    if (!usesOutputPlaceholder) {
+      try { fs.unlinkSync(outputPath); } catch { /* best-effort */ }
+      if (backupPath && fs.existsSync(backupPath)) {
+        try { fs.copyFileSync(backupPath, outputPath); } catch { /* best-effort */ }
+      }
+    }
+    try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch { /* best-effort */ }
+  }
 }
 
 /**
