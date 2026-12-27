@@ -64,19 +64,27 @@ export async function runCli(argv: string[]): Promise<number> {
     return 0;
   }
 
-  switch (command) {
-    case 'index':
-      return handleIndex(rest);
-    case 'mcp':
-      return handleMcp(rest);
-    case 'status':
-      return handleStatus(rest);
-    case 'install-scip':
-      return handleInstallScip(rest);
-    default:
-      console.error(`Unknown command: "${command}"\n`);
-      printUsage();
-      return 1;
+  try {
+    switch (command) {
+      case 'index':
+        return await handleIndex(rest);
+      case 'mcp':
+        return await handleMcp(rest);
+      case 'status':
+        return handleStatus(rest);
+      case 'install-scip':
+        return await handleInstallScip(rest);
+      default:
+        console.error(`Unknown command: "${command}"\n`);
+        printUsage();
+        return 1;
+    }
+  } catch (err) {
+    if (err instanceof SignalAbortError) {
+      console.error(`lore: ${err.message}`);
+      return err.exitCode;
+    }
+    throw err;
   }
 }
 
@@ -104,16 +112,19 @@ async function handleIndex(args: string[]): Promise<number> {
   const concurrency = parseOptionalPositiveInt(values.concurrency, '--concurrency');
   const timeoutMs = parseOptionalPositiveInt(values.timeout, '--timeout');
 
-  const result = await indexCodebase({
-    rootDir,
-    dbPath,
-    scipFiles: values.scip,
-    exclude: values.exclude,
-    respectGitignore: !values['no-gitignore'],
-    runIndexers: !values['no-run-indexers'],
-    concurrency,
-    timeoutMs,
-  });
+  const result = await withSignalAbort((signal) =>
+    indexCodebase({
+      rootDir,
+      dbPath,
+      scipFiles: values.scip,
+      exclude: values.exclude,
+      respectGitignore: !values['no-gitignore'],
+      runIndexers: !values['no-run-indexers'],
+      concurrency,
+      timeoutMs,
+      signal,
+    }),
+  );
 
   if (values.json) {
     console.log(JSON.stringify(result, null, 2));
@@ -159,13 +170,16 @@ async function handleMcp(args: string[]): Promise<number> {
       console.error(`Lore database not found at ${dbPath}. Pass --root <dir> to auto-index or run \`lore index\` first.`);
       return 1;
     }
-    await indexCodebase({
-      rootDir,
-      dbPath,
-      scipFiles: values.scip,
-      respectGitignore: !values['no-gitignore'],
-      runIndexers: !values['no-run-indexers'],
-    });
+    await withSignalAbort((signal) =>
+      indexCodebase({
+        rootDir,
+        dbPath,
+        scipFiles: values.scip,
+        respectGitignore: !values['no-gitignore'],
+        runIndexers: !values['no-run-indexers'],
+        signal,
+      }),
+    );
   }
 
   const lore = openLore(dbPath);
@@ -293,6 +307,57 @@ function parsePort(raw: string): number {
     throw new Error(`--port must be an integer between 0 and 65535 (received "${raw}")`);
   }
   return n;
+}
+
+const SIGNAL_EXIT_CODES = {
+  SIGINT: 130,
+  SIGTERM: 143,
+} as const;
+
+type CancellationSignal = keyof typeof SIGNAL_EXIT_CODES;
+
+class SignalAbortError extends Error {
+  readonly signal: CancellationSignal;
+  readonly exitCode: number;
+
+  constructor(signal: CancellationSignal) {
+    super(`Cancelled by ${signal}`);
+    this.name = 'SignalAbortError';
+    this.signal = signal;
+    this.exitCode = SIGNAL_EXIT_CODES[signal];
+  }
+}
+
+async function withSignalAbort<T>(fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const controller = new AbortController();
+  let abortedBy: CancellationSignal | undefined;
+
+  const onSigint = (): void => {
+    if (abortedBy) return;
+    abortedBy = 'SIGINT';
+    controller.abort(new SignalAbortError('SIGINT'));
+  };
+  const onSigterm = (): void => {
+    if (abortedBy) return;
+    abortedBy = 'SIGTERM';
+    controller.abort(new SignalAbortError('SIGTERM'));
+  };
+
+  process.once('SIGINT', onSigint);
+  process.once('SIGTERM', onSigterm);
+  try {
+    return await fn(controller.signal);
+  } catch (err) {
+    if (abortedBy) {
+      throw controller.signal.reason instanceof SignalAbortError
+        ? controller.signal.reason
+        : new SignalAbortError(abortedBy);
+    }
+    throw err;
+  } finally {
+    process.off('SIGINT', onSigint);
+    process.off('SIGTERM', onSigterm);
+  }
 }
 
 function waitForSignal(

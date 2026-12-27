@@ -56,8 +56,12 @@ describe('CLI commands', () => {
     await expect(runCli(['mcp', '--root', root, '--db', dbPath, '--http', '--port', '99999', '--no-run-indexers'])).rejects.toThrow('--port');
 
     // lore index --json
+    const sigintBeforeIndex = process.listenerCount('SIGINT');
+    const sigtermBeforeIndex = process.listenerCount('SIGTERM');
     logs.length = 0;
     expect(await runCli(['index', root, '--db', dbPath, '--scip', scipPath, '--no-run-indexers', '--concurrency', '2', '--timeout', '5000', '--json'])).toBe(0);
+    expect(process.listenerCount('SIGINT')).toBe(sigintBeforeIndex);
+    expect(process.listenerCount('SIGTERM')).toBe(sigtermBeforeIndex);
     const idxOut = JSON.parse(logs.join('\n')) as { files: number; symbols: number };
     expect(idxOut.files).toBe(1);
     expect(idxOut.symbols).toBe(1);
@@ -85,6 +89,8 @@ describe('CLI commands', () => {
 
     // lore mcp --http auto-indexes when DB does not exist yet and shuts down cleanly on SIGINT
     const autoDb = join(root, 'auto.db');
+    const sigintBeforeMcp = process.listenerCount('SIGINT');
+    const sigtermBeforeMcp = process.listenerCount('SIGTERM');
     logs.length = 0;
     const mcpPromise = runCli(['mcp', '--root', root, '--db', autoDb, '--scip', scipPath, '--no-run-indexers', '--http', '--port', '0']);
     // Wait until URL is logged then send SIGINT
@@ -95,6 +101,8 @@ describe('CLI commands', () => {
     expect(urlLine).toBeDefined();
     process.emit('SIGINT');
     expect(await mcpPromise).toBe(0);
+    expect(process.listenerCount('SIGINT')).toBe(sigintBeforeMcp);
+    expect(process.listenerCount('SIGTERM')).toBe(sigtermBeforeMcp);
     expect(fs.existsSync(autoDb)).toBe(true);
 
     // lore install-scip --list & manual-only language install
@@ -108,4 +116,79 @@ describe('CLI commands', () => {
     expect([0, 1]).toContain(phpCode);
     expect(logs.join('\n')).toContain('scip-php');
   });
+
+  it('aborts in-flight indexing on SIGINT/SIGTERM, removes signal listeners, and leaves no staging DB', async () => {
+    if (process.platform === 'win32') return;
+
+    const errs: string[] = [];
+    vi.spyOn(console, 'error').mockImplementation((...a) => { errs.push(a.join(' ')); });
+
+    const root = fs.realpathSync(makeTmpDir());
+    fs.writeFileSync(join(root, 'tsconfig.json'), '{}');
+    fs.writeFileSync(join(root, 'index.ts'), 'export const value = 42;\n');
+
+    const outDir = join(root, 'out');
+    fs.mkdirSync(outDir, { recursive: true });
+
+    const fakeHome = fs.realpathSync(makeTmpDir());
+    const binDir = join(fakeHome, '.lore', 'bin');
+    fs.mkdirSync(binDir, { recursive: true });
+    const readyFile = join(fakeHome, 'indexer.pid');
+    const fakeIndexer = join(binDir, 'scip-typescript');
+    const escapedReady = readyFile.replaceAll("'", "'\\''");
+    fs.writeFileSync(fakeIndexer, `#!/bin/sh\necho "$$" > '${escapedReady}'\nexec sleep 30\n`, { mode: 0o755 });
+
+    const killFakeIndexer = (): void => {
+      if (!fs.existsSync(readyFile)) return;
+      const pid = Number(fs.readFileSync(readyFile, 'utf8').trim());
+      if (Number.isInteger(pid) && pid > 0) {
+        try { process.kill(pid, 'SIGKILL'); } catch { /* already exited */ }
+      }
+    };
+
+    const waitForReady = async (): Promise<void> => {
+      for (let i = 0; i < 200 && !fs.existsSync(readyFile); i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(fs.existsSync(readyFile)).toBe(true);
+    };
+
+    const prevHome = process.env.HOME;
+    process.env.HOME = fakeHome;
+    try {
+      const sigintBefore = process.listenerCount('SIGINT');
+      const sigtermBefore = process.listenerCount('SIGTERM');
+
+      // SIGINT during `lore index`
+      const indexDb = join(outDir, 'index-abort.db');
+      const indexPromise = runCli(['index', root, '--db', indexDb]);
+      await waitForReady();
+      process.emit('SIGINT');
+      expect(await indexPromise).toBe(130);
+      expect(errs.join('\n')).toContain('Cancelled by SIGINT');
+      expect(process.listenerCount('SIGINT')).toBe(sigintBefore);
+      expect(process.listenerCount('SIGTERM')).toBe(sigtermBefore);
+      expect(fs.existsSync(indexDb)).toBe(false);
+      expect(fs.readdirSync(outDir).filter((f) => f.startsWith('.lore-staging-'))).toEqual([]);
+
+      // SIGTERM during `lore mcp` auto-indexing
+      killFakeIndexer();
+      fs.rmSync(readyFile, { force: true });
+      errs.length = 0;
+      const mcpDb = join(outDir, 'mcp-abort.db');
+      const mcpPromise = runCli(['mcp', '--root', root, '--db', mcpDb]);
+      await waitForReady();
+      process.emit('SIGTERM');
+      expect(await mcpPromise).toBe(143);
+      expect(errs.join('\n')).toContain('Cancelled by SIGTERM');
+      expect(process.listenerCount('SIGINT')).toBe(sigintBefore);
+      expect(process.listenerCount('SIGTERM')).toBe(sigtermBefore);
+      expect(fs.existsSync(mcpDb)).toBe(false);
+      expect(fs.readdirSync(outDir).filter((f) => f.startsWith('.lore-staging-'))).toEqual([]);
+    } finally {
+      killFakeIndexer();
+      if (prevHome === undefined) delete process.env.HOME;
+      else process.env.HOME = prevHome;
+    }
+  }, 15_000);
 });

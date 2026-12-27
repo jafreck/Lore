@@ -297,4 +297,59 @@ describe('compiled CLI binary & real stdio MCP server', () => {
       }
     }
   }, 15_000);
+
+  it('aborts compiled `lore index` cleanly on SIGINT without leaving staging DBs behind', async () => {
+    if (process.platform === 'win32') return;
+
+    const root = fs.realpathSync(makeTmpDir());
+    fs.writeFileSync(join(root, 'tsconfig.json'), '{}');
+    fs.writeFileSync(join(root, 'index.ts'), 'export const value = 42;\n');
+
+    const outDir = join(root, 'out');
+    fs.mkdirSync(outDir, { recursive: true });
+    const dbPath = join(outDir, 'abort-e2e.db');
+
+    const fakeHome = fs.realpathSync(makeTmpDir());
+    const binDir = join(fakeHome, '.lore', 'bin');
+    fs.mkdirSync(binDir, { recursive: true });
+    const readyFile = join(fakeHome, 'indexer.pid');
+    const fakeIndexer = join(binDir, 'scip-typescript');
+    const escapedReady = readyFile.replaceAll("'", "'\\''");
+    fs.writeFileSync(fakeIndexer, `#!/bin/sh\necho "$$" > '${escapedReady}'\nexec sleep 30\n`, { mode: 0o755 });
+
+    const child = spawn(process.execPath, [DIST_CLI, 'index', root, '--db', dbPath], {
+      env: { ...process.env, HOME: fakeHome },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stderr = '';
+    child.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString('utf8'); });
+
+    try {
+      for (let i = 0; i < 200 && !fs.existsSync(readyFile); i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      expect(fs.existsSync(readyFile)).toBe(true);
+
+      const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolveExit) => {
+        child.once('exit', (code, signal) => resolveExit({ code, signal }));
+      });
+      child.kill('SIGINT');
+      const exit = await exitPromise;
+      expect(exit.code).toBe(130);
+      expect(exit.signal).toBeNull();
+      expect(stderr).toContain('Cancelled by SIGINT');
+      expect(fs.existsSync(dbPath)).toBe(false);
+      expect(fs.readdirSync(outDir).filter((f) => f.startsWith('.lore-staging-'))).toEqual([]);
+    } finally {
+      if (fs.existsSync(readyFile)) {
+        const pid = Number(fs.readFileSync(readyFile, 'utf8').trim());
+        if (Number.isInteger(pid) && pid > 0) {
+          try { process.kill(pid, 'SIGKILL'); } catch { /* already exited */ }
+        }
+      }
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL');
+      }
+    }
+  }, 15_000);
 });
