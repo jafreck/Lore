@@ -835,7 +835,7 @@ describe('batch pipeline and LoreIndex queries', () => {
     }
   });
 
-  it('enforces exclude, .gitignore, ALWAYS_IGNORED_DIRS, maxFileBytes, and binary checks on embedded SCIP docs', async () => {
+  function createEmbeddedExclusionFixture() {
     const root = fs.realpathSync(makeTmpDir());
     const write = (rel: string, content: string): void => {
       const full = join(root, rel);
@@ -859,6 +859,16 @@ describe('batch pipeline and LoreIndex queries', () => {
         symbols: [{ symbol: `${P} src/\`keep.ts\`/keep().`, displayName: 'keep', kind: 17 }],
         occurrences: [
           { range: [0, 16, 20], enclosingRange: [0, 0, 0, 36], symbol: `${P} src/\`keep.ts\`/keep().`, symbolRoles: SymbolRole.Definition },
+        ],
+      },
+      {
+        // Valid non-walked embedded doc (not on disk, not excluded/gitignored/binary, under maxFileBytes)
+        relativePath: 'src/virtual-valid.ts',
+        language: 'typescript',
+        text: 'export function virtualValidFn() { return 5; }\n',
+        symbols: [{ symbol: `${P} src/\`virtual-valid.ts\`/virtualValidFn().`, displayName: 'virtualValidFn', kind: 17 }],
+        occurrences: [
+          { range: [0, 16, 30], enclosingRange: [0, 0, 0, 46], symbol: `${P} src/\`virtual-valid.ts\`/virtualValidFn().`, symbolRoles: SymbolRole.Definition },
         ],
       },
       {
@@ -928,68 +938,92 @@ describe('batch pipeline and LoreIndex queries', () => {
       },
     ], { projectRoot: pathToFileURL(root).toString() }));
 
-    // 1. Default respectGitignore: true + --exclude + maxFileBytes
-    const dbRespect = join(root, '.lore', 'respect.db');
-    const resRespect = await indexCodebase({
+    return { root, scipPath, dbPath: join(root, '.lore', 'lore.db') };
+  }
+
+  it('enforces exclude, .gitignore, ALWAYS_IGNORED_DIRS, maxFileBytes, and binary checks on embedded SCIP docs while ingesting valid non-walked embedded docs', async () => {
+    const { root, scipPath, dbPath } = createEmbeddedExclusionFixture();
+
+    const summary = await indexCodebase({
       rootDir: root,
-      dbPath: dbRespect,
+      dbPath,
       scipFiles: [scipPath],
       exclude: ['**/generated/**'],
       respectGitignore: true,
       maxFileBytes: 120,
       runIndexers: false,
     });
-    expect(resRespect.files).toBe(1);
-    expect(resRespect.symbols).toBe(1);
-    expect(resRespect.edges).toBe(0);
+    expect(summary.files).toBe(2); // src/keep.ts + valid non-walked src/virtual-valid.ts
+    expect(summary.symbols).toBe(2);
+    expect(summary.edges).toBe(0);
 
-    const loreRespect = openLore(dbRespect);
+    const lore = openLore(dbPath);
     try {
-      expect(() => loreRespect.inspectFile('generated/excluded.ts')).toThrow(FileNotFoundError);
-      expect(() => loreRespect.inspectFile('ignored-dir/gitignored.ts')).toThrow(FileNotFoundError);
-      expect(() => loreRespect.inspectFile('src/local-ignored.ts')).toThrow(FileNotFoundError);
-      expect(() => loreRespect.inspectFile('node_modules/pkg/index.ts')).toThrow(FileNotFoundError);
-      expect(() => loreRespect.inspectFile('src/huge.ts')).toThrow(FileNotFoundError);
-      expect(() => loreRespect.inspectFile('src/binary.ts')).toThrow(FileNotFoundError);
-      expect(() => loreRespect.inspectSymbol({ name: 'excludedFn' })).toThrow(SymbolNotFoundError);
-      expect(() => loreRespect.inspectSymbol({ name: 'gitignoredFn' })).toThrow(SymbolNotFoundError);
-      expect(() => loreRespect.inspectSymbol({ name: 'localIgnoredFn' })).toThrow(SymbolNotFoundError);
-      expect(() => loreRespect.inspectSymbol({ name: 'depFn' })).toThrow(SymbolNotFoundError);
-      expect(() => loreRespect.inspectSymbol({ name: 'hugeFn' })).toThrow(SymbolNotFoundError);
-      expect(() => loreRespect.inspectSymbol({ name: 'bin' })).toThrow(SymbolNotFoundError);
-      expect(loreRespect.inspectSymbol({ name: 'keep' }).symbol.filePath).toBe('src/keep.ts');
-    } finally {
-      loreRespect.close();
-    }
+      // Walked file and valid non-walked embedded doc are both ingested
+      expect(lore.inspectFile('src/keep.ts').file.path).toBe('src/keep.ts');
+      expect(lore.inspectSymbol({ name: 'keep' }).symbol.filePath).toBe('src/keep.ts');
+      expect(lore.inspectFile('src/virtual-valid.ts').file.path).toBe('src/virtual-valid.ts');
+      expect(lore.inspectSymbol({ name: 'virtualValidFn' }).symbol.filePath).toBe('src/virtual-valid.ts');
 
-    // 2. respectGitignore: false allows .gitignore-matched embedded docs, while still blocking
-    //    --exclude, ALWAYS_IGNORED_DIRS, maxFileBytes, and binary docs.
-    const dbNoGi = join(root, '.lore', 'no-gi.db');
-    const resNoGi = await indexCodebase({
+      // All 6 excluded, gitignored, ignored-dir, oversized, and binary embedded docs are rejected
+      expect(() => lore.inspectFile('generated/excluded.ts')).toThrow(FileNotFoundError);
+      expect(() => lore.inspectFile('ignored-dir/gitignored.ts')).toThrow(FileNotFoundError);
+      expect(() => lore.inspectFile('src/local-ignored.ts')).toThrow(FileNotFoundError);
+      expect(() => lore.inspectFile('node_modules/pkg/index.ts')).toThrow(FileNotFoundError);
+      expect(() => lore.inspectFile('src/huge.ts')).toThrow(FileNotFoundError);
+      expect(() => lore.inspectFile('src/binary.ts')).toThrow(FileNotFoundError);
+      expect(() => lore.inspectSymbol({ name: 'excludedFn' })).toThrow(SymbolNotFoundError);
+      expect(() => lore.inspectSymbol({ name: 'helper' })).toThrow(SymbolNotFoundError);
+      expect(() => lore.inspectSymbol({ name: 'gitignoredFn' })).toThrow(SymbolNotFoundError);
+      expect(() => lore.inspectSymbol({ name: 'localIgnoredFn' })).toThrow(SymbolNotFoundError);
+      expect(() => lore.inspectSymbol({ name: 'depFn' })).toThrow(SymbolNotFoundError);
+      expect(() => lore.inspectSymbol({ name: 'hugeFn' })).toThrow(SymbolNotFoundError);
+      expect(() => lore.inspectSymbol({ name: 'bin' })).toThrow(SymbolNotFoundError);
+    } finally {
+      lore.close();
+    }
+  });
+
+  it('ingests .gitignore-matched and valid embedded SCIP docs when respectGitignore is false while still rejecting exclude, ALWAYS_IGNORED_DIRS, maxFileBytes, and binary docs', async () => {
+    const { root, scipPath, dbPath } = createEmbeddedExclusionFixture();
+
+    const summary = await indexCodebase({
       rootDir: root,
-      dbPath: dbNoGi,
+      dbPath,
       scipFiles: [scipPath],
       exclude: ['**/generated/**'],
       respectGitignore: false,
       maxFileBytes: 120,
       runIndexers: false,
     });
-    expect(resNoGi.files).toBe(3); // src/keep.ts, ignored-dir/gitignored.ts, src/local-ignored.ts
-    expect(resNoGi.symbols).toBe(3);
-    expect(resNoGi.edges).toBe(0);
+    expect(summary.files).toBe(4); // src/keep.ts, src/virtual-valid.ts, ignored-dir/gitignored.ts, src/local-ignored.ts
+    expect(summary.symbols).toBe(4);
+    expect(summary.edges).toBe(0);
 
-    const loreNoGi = openLore(dbNoGi);
+    const lore = openLore(dbPath);
     try {
-      expect(loreNoGi.inspectFile('ignored-dir/gitignored.ts').file.path).toBe('ignored-dir/gitignored.ts');
-      expect(loreNoGi.inspectFile('src/local-ignored.ts').file.path).toBe('src/local-ignored.ts');
-      expect(loreNoGi.inspectSymbol({ name: 'gitignoredFn' }).symbol.filePath).toBe('ignored-dir/gitignored.ts');
-      expect(loreNoGi.inspectSymbol({ name: 'localIgnoredFn' }).symbol.filePath).toBe('src/local-ignored.ts');
-      expect(() => loreNoGi.inspectFile('generated/excluded.ts')).toThrow(FileNotFoundError);
-      expect(() => loreNoGi.inspectFile('node_modules/pkg/index.ts')).toThrow(FileNotFoundError);
-      expect(() => loreNoGi.inspectFile('src/huge.ts')).toThrow(FileNotFoundError);
-      expect(() => loreNoGi.inspectFile('src/binary.ts')).toThrow(FileNotFoundError);
+      // Walked, valid non-walked, and .gitignore-matched embedded docs are ingested
+      expect(lore.inspectFile('src/keep.ts').file.path).toBe('src/keep.ts');
+      expect(lore.inspectSymbol({ name: 'keep' }).symbol.filePath).toBe('src/keep.ts');
+      expect(lore.inspectFile('src/virtual-valid.ts').file.path).toBe('src/virtual-valid.ts');
+      expect(lore.inspectSymbol({ name: 'virtualValidFn' }).symbol.filePath).toBe('src/virtual-valid.ts');
+      expect(lore.inspectFile('ignored-dir/gitignored.ts').file.path).toBe('ignored-dir/gitignored.ts');
+      expect(lore.inspectSymbol({ name: 'gitignoredFn' }).symbol.filePath).toBe('ignored-dir/gitignored.ts');
+      expect(lore.inspectFile('src/local-ignored.ts').file.path).toBe('src/local-ignored.ts');
+      expect(lore.inspectSymbol({ name: 'localIgnoredFn' }).symbol.filePath).toBe('src/local-ignored.ts');
+
+      // --exclude, ALWAYS_IGNORED_DIRS, maxFileBytes, and binary docs are still rejected
+      expect(() => lore.inspectFile('generated/excluded.ts')).toThrow(FileNotFoundError);
+      expect(() => lore.inspectFile('node_modules/pkg/index.ts')).toThrow(FileNotFoundError);
+      expect(() => lore.inspectFile('src/huge.ts')).toThrow(FileNotFoundError);
+      expect(() => lore.inspectFile('src/binary.ts')).toThrow(FileNotFoundError);
+      expect(() => lore.inspectSymbol({ name: 'excludedFn' })).toThrow(SymbolNotFoundError);
+      expect(() => lore.inspectSymbol({ name: 'helper' })).toThrow(SymbolNotFoundError);
+      expect(() => lore.inspectSymbol({ name: 'depFn' })).toThrow(SymbolNotFoundError);
+      expect(() => lore.inspectSymbol({ name: 'hugeFn' })).toThrow(SymbolNotFoundError);
+      expect(() => lore.inspectSymbol({ name: 'bin' })).toThrow(SymbolNotFoundError);
     } finally {
-      loreNoGi.close();
+      lore.close();
     }
   });
 });
