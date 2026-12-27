@@ -32,7 +32,6 @@ import {
   classifyOccurrenceEdgeKind,
   collectExplicitExports,
   computeSymbolId,
-  descriptorDepth,
   extractMethodDescriptor,
   extractParentScipSymbol,
   extractParentTypeSymbol,
@@ -209,7 +208,8 @@ export function ingestScipIndexes(
     }
   }
 
-  // 4. Build canonical symbols sorted shallowest-first so parents precede children
+  // 4. Build canonical symbols in two passes so enclosingSymbol parents always
+  //    resolve regardless of descriptor depth or lexicographical order.
   const sourceByPath = new Map(docs.map((d) => [d.doc.relativePath, d]));
   const explicitExportsByPath = new Map<string, ReadonlySet<string>>();
   const getExplicitExports = (filePath: string, language: string, source: string): ReadonlySet<string> => {
@@ -222,12 +222,13 @@ export function ingestScipIndexes(
   };
 
   const orderedScipIds = [...canonicalDefs.keys()].sort((a, b) =>
-    descriptorDepth(a) - descriptorDepth(b) || (a < b ? -1 : a > b ? 1 : 0),
+    a < b ? -1 : a > b ? 1 : 0,
   );
 
   const symbolsByScip = new Map<string, IngestedSymbol>();
   const spansByFile = new Map<string, SymbolSpan[]>();
 
+  // Pass 1: construct and register all canonical symbols and their body spans
   for (const scipId of orderedScipIds) {
     const def = canonicalDefs.get(scipId)!;
     const entry = sourceByPath.get(def.filePath);
@@ -257,31 +258,15 @@ export function ingestScipIndexes(
       }
     }
 
-    const parentSym = resolveParentSymbol(scipId, info, symbolsByScip);
-    const qualifiedName = parentSym ? `${parentSym.qualifiedName}.${name}` : name;
-    // Prefer the declaration line (def.line) over enclosingRange start so decorators/attributes
-    // or doc comments on startLine0 do not hide `export` / `pub` / `public`.
-    const sourceLine = getDeclarationContext(entry.source, startLine0, def.line);
-    const isExported = inferIsExported({
-      language: entry.language,
-      name,
-      kind,
-      hasParent: parentSym !== null,
-      sourceLine,
-      signature,
-      filePath: def.filePath,
-      explicitExports: getExplicitExports(def.filePath, entry.language, entry.source),
-    });
-
     const id = computeSymbolId(scipId);
     const sym: IngestedSymbol = {
       id,
       scipId,
       filePath: def.filePath,
       name,
-      qualifiedName,
+      qualifiedName: name,
       kind,
-      parentId: parentSym?.id ?? null,
+      parentId: null,
       startLine: startLine0 + 1,
       startCol: startChar0 + 1,
       endLine: endLine0 + 1,
@@ -290,7 +275,7 @@ export function ingestScipIndexes(
       selectionCol: def.character + 1,
       signature,
       documentation,
-      isExported,
+      isExported: false,
     };
     symbolsByScip.set(scipId, sym);
 
@@ -300,6 +285,43 @@ export function ingestScipIndexes(
       spansByFile.set(def.filePath, fileSpans);
     }
     fileSpans.push({ id, startLine: sym.startLine, endLine: sym.endLine });
+  }
+
+  // Pass 2: resolve parent links, cycle-safe qualified names, and export visibility
+  const parentByScip = new Map<string, IngestedSymbol | null>();
+  for (const sym of symbolsByScip.values()) {
+    const info = symbolInfoMap.get(sym.scipId);
+    const parentSym = resolveParentSymbol(sym.scipId, info, symbolsByScip);
+    parentByScip.set(sym.scipId, parentSym);
+    sym.parentId = parentSym?.id ?? null;
+  }
+
+  for (const sym of symbolsByScip.values()) {
+    const parts: string[] = [sym.name];
+    const visited = new Set<string>([sym.scipId]);
+    let cur = parentByScip.get(sym.scipId) ?? null;
+    while (cur && !visited.has(cur.scipId)) {
+      visited.add(cur.scipId);
+      parts.push(cur.name);
+      cur = parentByScip.get(cur.scipId) ?? null;
+    }
+    parts.reverse();
+    sym.qualifiedName = parts.join('.');
+
+    const entry = sourceByPath.get(sym.filePath)!;
+    // Prefer the declaration line (def.line) over enclosingRange start so decorators/attributes
+    // or doc comments on startLine0 do not hide `export` / `pub` / `public`.
+    const sourceLine = getDeclarationContext(entry.source, sym.startLine - 1, sym.selectionLine - 1);
+    sym.isExported = inferIsExported({
+      language: entry.language,
+      name: sym.name,
+      kind: sym.kind,
+      hasParent: sym.parentId !== null,
+      sourceLine,
+      signature: sym.signature,
+      filePath: sym.filePath,
+      explicitExports: getExplicitExports(sym.filePath, entry.language, entry.source),
+    });
   }
 
   // 5. Write symbols, edges, and file_imports in a single fast transaction
@@ -594,7 +616,7 @@ function resolveParentSymbol(
   info: SymbolInformation | undefined,
   symbolsByScip: ReadonlyMap<string, IngestedSymbol>,
 ): IngestedSymbol | null {
-  if (info?.enclosingSymbol) {
+  if (info?.enclosingSymbol && info.enclosingSymbol !== scipId) {
     const direct = symbolsByScip.get(info.enclosingSymbol);
     if (direct) return direct;
   }
