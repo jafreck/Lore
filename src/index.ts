@@ -45,6 +45,7 @@ export type {
   IndexResult,
   OverviewOptions,
   OverviewResult,
+  ListFilesOptions,
   SearchOptions,
   SearchResult,
   InspectSymbolOptions,

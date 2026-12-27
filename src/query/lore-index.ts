@@ -2,8 +2,8 @@
  * @module query/lore-index
  *
  * Synchronous, read-only query interface over a Lore SQLite database.
- * Exposes 7 crisp operations: overview, search, inspectSymbol, inspectFile,
- * relations, trace, source, plus status() and close().
+ * Exposes crisp operations: overview, listFiles, search, inspectSymbol,
+ * inspectFile, relations, trace, source, plus status() and close().
  */
 
 import * as fs from 'node:fs';
@@ -18,6 +18,7 @@ import {
   type FileInspection,
   type FileRecord,
   type InspectSymbolOptions,
+  type ListFilesOptions,
   type OverviewOptions,
   type OverviewResult,
   type RelationsOptions,
@@ -271,12 +272,25 @@ export class LoreIndex {
     };
   }
 
+  /** List all indexed files matching optional filters in deterministic `path ASC` order. */
+  listFiles(options: ListFilesOptions = {}): FileRecord[] {
+    this.ensureFreshDb();
+    const pathFilter = options.pathPrefix ? normalizePathPrefix(options.pathPrefix, this.rootDir) : undefined;
+    const activePathFilter = pathFilter && pathFilter.prefix ? pathFilter : undefined;
+    return this.queryFiles({
+      language: options.language,
+      unit: options.unit,
+      pathFilter: activePathFilter,
+      limit: Number.POSITIVE_INFINITY,
+    });
+  }
+
   /** Deterministic search across symbols (exact + FTS5 BM25 with identifier splitting) and/or files. */
   search(options: SearchOptions): SearchResult {
     this.ensureFreshDb();
     const query = options.query.trim();
     const target = options.target ?? 'symbols';
-    const limit = clamp(options.limit, 20, 1, 200);
+    const limit = resolveLimit(options.limit, 20);
     const pathFilter = options.pathPrefix ? normalizePathPrefix(options.pathPrefix, this.rootDir) : undefined;
     const activePathFilter = pathFilter && pathFilter.prefix ? pathFilter : undefined;
 
@@ -289,7 +303,8 @@ export class LoreIndex {
       limit,
     });
 
-    const files = target === 'symbols' ? [] : this.searchFiles(query, {
+    const files = target === 'symbols' ? [] : this.queryFiles({
+      query,
       language: options.language,
       unit: options.unit,
       pathFilter: activePathFilter,
@@ -392,7 +407,7 @@ export class LoreIndex {
     this.ensureFreshDb();
     const direction = options.direction ?? 'incoming';
     const depth = clamp(options.depth, 1, 1, 5);
-    const limit = clamp(options.limit, 200, 1, 1000);
+    const limit = resolveLimit(options.limit, 200);
     const includeExternal = options.includeExternal ?? false;
     const kinds = options.kinds && options.kinds.length > 0 ? options.kinds : undefined;
 
@@ -414,19 +429,21 @@ export class LoreIndex {
         clauses.push(`e.kind IN (${kinds.map(() => '?').join(', ')})`);
         params.push(...kinds);
       }
+      const { clause: limitClause, params: limitParams } = limitSql(remaining);
       const rows = this.db.prepare(`
         ${EDGE_SELECT}
         WHERE ${clauses.join(' AND ')}
         ORDER BY e.source_file ASC, e.line ASC, e.col ASC
-        LIMIT ?
-      `).all(...params, remaining) as DbEdgeJoinRow[];
+        ${limitClause}
+      `).all(...params, ...limitParams) as DbEdgeJoinRow[];
       return rows.map((r) => mapEdge(r));
     };
 
     if (direction === 'both') {
-      const half = Math.ceil(limit / 2);
+      const half = Number.isFinite(limit) ? Math.ceil(limit / 2) : Number.POSITIVE_INFINITY;
       let inc = walkFrontiers(sym.id, depth, half, (id, rem) => fetchDir(id, 'incoming', rem), (e) => e.sourceId);
-      const out = walkFrontiers(sym.id, depth, limit - inc.edges.length, (id, rem) => fetchDir(id, 'outgoing', rem), (e) => e.targetIsExternal ? null : e.targetId);
+      const outLimit = Number.isFinite(limit) ? limit - inc.edges.length : Number.POSITIVE_INFINITY;
+      const out = walkFrontiers(sym.id, depth, outLimit, (id, rem) => fetchDir(id, 'outgoing', rem), (e) => e.targetIsExternal ? null : e.targetId);
       if (inc.truncated && inc.edges.length + out.edges.length < limit) {
         inc = walkFrontiers(sym.id, depth, limit - out.edges.length, (id, rem) => fetchDir(id, 'incoming', rem), (e) => e.sourceId);
       }
@@ -685,6 +702,7 @@ export class LoreIndex {
     }
     if (opts.exportedOnly) { filters.push('s.is_exported = 1'); }
     const whereExtra = filters.length > 0 ? ` AND ${filters.join(' AND ')}` : '';
+    const { clause: limitClause, params: limitParams } = limitSql(opts.limit);
 
     if (!query) {
       const whereClause = filters.length > 0 ? `WHERE ${filters.join(' AND ')}` : '';
@@ -693,8 +711,8 @@ export class LoreIndex {
         JOIN files f ON f.path = s.file_path
         ${whereClause}
         ORDER BY s.is_exported DESC, s.qualified_name ASC
-        LIMIT ?
-      `).all(...filterParams, opts.limit) as DbSymbolRow[];
+        ${limitClause}
+      `).all(...filterParams, ...limitParams) as DbSymbolRow[];
       return rows.map((r) => ({ ...mapSymbol(r), score: 1 }));
     }
 
@@ -708,8 +726,8 @@ export class LoreIndex {
       JOIN files f ON f.path = s.file_path
       WHERE (s.qualified_name = ? OR s.qualified_name = ? OR s.name = ?)${whereExtra}
       ORDER BY (s.qualified_name = ? OR s.qualified_name = ?) DESC, s.is_exported DESC, s.file_path ASC
-      LIMIT ?
-    `).all(query, normalizedQuery, query, ...filterParams, query, normalizedQuery, opts.limit) as DbSymbolRow[];
+      ${limitClause}
+    `).all(query, normalizedQuery, query, ...filterParams, query, normalizedQuery, ...limitParams) as DbSymbolRow[];
 
     for (const row of exactRows) {
       seen.add(row.id);
@@ -735,8 +753,8 @@ export class LoreIndex {
           JOIN files f ON f.path = s.file_path
           WHERE symbols_fts MATCH ?${whereExtra}
           ORDER BY rank ASC, s.is_exported DESC, s.qualified_name ASC
-          LIMIT ?
-        `).all(matchExpr, ...filterParams, opts.limit) as Array<DbSymbolRow & { rank: number }>;
+          ${limitClause}
+        `).all(matchExpr, ...filterParams, ...limitParams) as Array<DbSymbolRow & { rank: number }>;
 
         for (const row of rows) {
           if (seen.has(row.id)) continue;
@@ -755,16 +773,19 @@ export class LoreIndex {
     return results.slice(0, opts.limit);
   }
 
-  private searchFiles(
-    query: string,
-    opts: { language?: string; unit?: string; pathFilter?: { prefix: string; dirOnly: boolean }; limit: number },
-  ): FileRecord[] {
+  private queryFiles(opts: {
+    query?: string;
+    language?: string;
+    unit?: string;
+    pathFilter?: { prefix: string; dirOnly: boolean };
+    limit: number;
+  }): FileRecord[] {
     const clauses: string[] = [];
     const params: unknown[] = [];
 
-    if (query) {
+    if (opts.query) {
       clauses.push("path LIKE ? ESCAPE '\\'");
-      params.push(`%${escapeLikePattern(query.replace(/\\/gu, '/'))}%`);
+      params.push(`%${escapeLikePattern(opts.query.replace(/\\/gu, '/'))}%`);
     }
     if (opts.language) { clauses.push('language = ?'); params.push(opts.language); }
     if (opts.unit) { clauses.push('unit_id = ?'); params.push(opts.unit); }
@@ -772,13 +793,14 @@ export class LoreIndex {
       addPathPrefixFilter('path', opts.pathFilter, clauses, params);
     }
     const where = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const { clause: limitClause, params: limitParams } = limitSql(opts.limit);
 
     const rows = this.db.prepare(`
       SELECT path, language, unit_id, hash, size_bytes, line_count, scip_indexed
       FROM files ${where}
       ORDER BY path ASC
-      LIMIT ?
-    `).all(...params, opts.limit) as DbFileRow[];
+      ${limitClause}
+    `).all(...params, ...limitParams) as DbFileRow[];
     return rows.map(mapFile);
   }
 
@@ -796,13 +818,14 @@ export class LoreIndex {
 
     if (wantImportsOnly) {
       const fetchFileImports = (filePath: string, dir: 'incoming' | 'outgoing', remaining: number): EdgeRecord[] => {
+        const { clause: limitClause, params: limitParams } = limitSql(remaining);
         const sql = dir === 'incoming'
           ? `SELECT source_file, target_file, raw_specifier, external_package, line
-             FROM file_imports WHERE target_file = ? ORDER BY source_file ASC LIMIT ?`
+             FROM file_imports WHERE target_file = ? ORDER BY source_file ASC ${limitClause}`
           : `SELECT source_file, target_file, raw_specifier, external_package, line
              FROM file_imports WHERE source_file = ?${includeExternal ? '' : ' AND target_file IS NOT NULL'}
-             ORDER BY target_file ASC, raw_specifier ASC LIMIT ?`;
-        const rows = this.db.prepare(sql).all(filePath, remaining) as DbImportRow[];
+             ORDER BY target_file ASC, raw_specifier ASC ${limitClause}`;
+        const rows = this.db.prepare(sql).all(filePath, ...limitParams) as DbImportRow[];
         return rows.map((r) => ({
           kind: 'import',
           sourceId: r.source_file,
@@ -820,9 +843,10 @@ export class LoreIndex {
       };
 
       if (direction === 'both') {
-        const half = Math.ceil(limit / 2);
+        const half = Number.isFinite(limit) ? Math.ceil(limit / 2) : Number.POSITIVE_INFINITY;
         let inc = walkFrontiers(fileRow.path, depth, half, (p, rem) => fetchFileImports(p, 'incoming', rem), (e) => e.sourceFile);
-        const out = walkFrontiers(fileRow.path, depth, limit - inc.edges.length, (p, rem) => fetchFileImports(p, 'outgoing', rem), (e) => e.targetFile);
+        const outLimit = Number.isFinite(limit) ? limit - inc.edges.length : Number.POSITIVE_INFINITY;
+        const out = walkFrontiers(fileRow.path, depth, outLimit, (p, rem) => fetchFileImports(p, 'outgoing', rem), (e) => e.targetFile);
         if (inc.truncated && inc.edges.length + out.edges.length < limit) {
           inc = walkFrontiers(fileRow.path, depth, limit - out.edges.length, (p, rem) => fetchFileImports(p, 'incoming', rem), (e) => e.sourceFile);
         }
@@ -853,19 +877,21 @@ export class LoreIndex {
         clauses.push(`e.kind IN (${kinds.map(() => '?').join(', ')})`);
         params.push(...kinds);
       }
+      const { clause: limitClause, params: limitParams } = limitSql(remaining);
       const rows = this.db.prepare(`
         ${EDGE_SELECT}
         WHERE ${clauses.join(' AND ')}
         ORDER BY e.source_file ASC, e.line ASC, e.col ASC
-        LIMIT ?
-      `).all(...params, remaining) as DbEdgeJoinRow[];
+        ${limitClause}
+      `).all(...params, ...limitParams) as DbEdgeJoinRow[];
       return rows.map((r) => mapEdge(r));
     };
 
     if (direction === 'both') {
-      const half = Math.ceil(limit / 2);
+      const half = Number.isFinite(limit) ? Math.ceil(limit / 2) : Number.POSITIVE_INFINITY;
       let inc = walkFrontiers(fileRow.path, depth, half, (p, rem) => fetchFileEdges(p, 'incoming', rem), (e) => e.sourceFile);
-      const out = walkFrontiers(fileRow.path, depth, limit - inc.edges.length, (p, rem) => fetchFileEdges(p, 'outgoing', rem), (e) => (e.targetIsExternal ? null : e.targetFile));
+      const outLimit = Number.isFinite(limit) ? limit - inc.edges.length : Number.POSITIVE_INFINITY;
+      const out = walkFrontiers(fileRow.path, depth, outLimit, (p, rem) => fetchFileEdges(p, 'outgoing', rem), (e) => (e.targetIsExternal ? null : e.targetFile));
       if (inc.truncated && inc.edges.length + out.edges.length < limit) {
         inc = walkFrontiers(fileRow.path, depth, limit - out.edges.length, (p, rem) => fetchFileEdges(p, 'incoming', rem), (e) => e.sourceFile);
       }
@@ -958,4 +984,14 @@ function splitFileLines(rawSource: string, lineCount: number): { lines: string[]
 function clamp(value: number | undefined, fallback: number, min: number, max: number): number {
   if (value === undefined || !Number.isFinite(value)) return fallback;
   return Math.max(min, Math.min(max, Math.trunc(value)));
+}
+
+function resolveLimit(value: number | null | undefined, fallback: number): number {
+  if (value === null) return Number.POSITIVE_INFINITY;
+  if (value === undefined || !Number.isFinite(value)) return fallback;
+  return Math.max(1, Math.trunc(value));
+}
+
+function limitSql(limit: number): { clause: string; params: number[] } {
+  return Number.isFinite(limit) ? { clause: 'LIMIT ?', params: [limit] } : { clause: '', params: [] };
 }
