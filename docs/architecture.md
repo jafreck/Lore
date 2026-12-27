@@ -22,9 +22,10 @@ Lore is a deterministic, SCIP-native code-intelligence engine backed by a portab
 `indexCodebase()` executes four linear steps:
 
 ```
-1. Discover   -> walkWorkspace() + discoverUnits()
+1. Discover   -> walkWorkspacePaths() + discoverUnits()
 2. Collect    -> collectScipIndexes() (precomputed .scip files and/or per-unit SCIP indexers)
-3. Ingest     -> ingestScipIndexes() (decode protobuf, rebase/merge docs, normalize positions,
+3. Ingest     -> stream files via readSourceSnapshot() into SQLite + ingestScipIndexes()
+                 (decode protobuf, rebase/merge docs, normalize positions, load source per file,
                  recover brace spans, extract symbols + FTS tokens, build unified edges & file_imports)
 4. Finalize   -> bulk-rebuild symbols_fts & install incremental sync triggers (rebuildAndEnableFts),
                  reconcile unit statuses, write meta, atomic swap
@@ -32,7 +33,7 @@ Lore is a deterministic, SCIP-native code-intelligence engine backed by a portab
 
 ### Workspace discovery & project units
 
-- `walkWorkspace()` recursively walks `rootDir` with zero external dependencies, respecting nested `.gitignore` files by default (`respectGitignore: true`), skipping standard VCS/build directories (`.git`, `node_modules`, `.lore`, `__pycache__`, etc.), rejecting symlinks that escape `canonicalRoot`, skipping binary/oversized files, and computing SHA-256 content hashes.
+- `walkWorkspacePaths()` recursively walks `rootDir` with zero external dependencies, respecting nested `.gitignore` files by default (`respectGitignore: true`), skipping standard VCS/build directories (`.git`, `node_modules`, `.lore`, `__pycache__`, etc.), rejecting symlinks that escape `canonicalRoot`, and filtering oversized files without reading full file bodies into RAM. Step 3 then streams each file one at a time via `readSourceSnapshot()` (skipping binary/oversized files and computing SHA-256 content hashes) directly into SQLite, and `ingestScipIndexes()` loads `files.source` from SQLite on demand per file. (`walkWorkspace()` wraps `walkWorkspacePaths()` + `readSourceSnapshot()` when in-memory snapshots are desired.)
 - `discoverUnits()` groups discovered files into manifest-anchored project units (`${ecosystem}:${rootPath}`), consolidating Rust Cargo workspaces, Gradle/Maven multi-module workspaces, and C/C++ build roots.
 - Recognized files without SCIP coverage are still stored in `files` with `scip_indexed = 0` so full-repo file search, source reads, and coverage reporting work uniformly.
 

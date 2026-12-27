@@ -8,6 +8,27 @@
 
 import { PositionEncoding, type Document as ScipDocument } from './scip_pb.js';
 
+function resolvePositionEncoding(doc: ScipDocument, language: string): PositionEncoding {
+  // scip-clang emits UTF-8 byte offsets while leaving positionEncoding unspecified.
+  return doc.positionEncoding === PositionEncoding.UnspecifiedPositionEncoding
+    && (language === 'c' || language === 'cpp')
+    ? PositionEncoding.UTF8CodeUnitOffsetFromLineStart
+    : doc.positionEncoding;
+}
+
+/**
+ * Return true when `doc` uses a non-UTF-16 position encoding (UTF-8 or UTF-32,
+ * including `scip-clang`'s unspecified encoding for C/C++) and therefore needs
+ * file source text to normalize occurrence columns into UTF-16.
+ */
+export function needsPositionNormalization(doc: ScipDocument, language: string): boolean {
+  const encoding = resolvePositionEncoding(doc, language);
+  return (
+    encoding !== PositionEncoding.UnspecifiedPositionEncoding
+    && encoding !== PositionEncoding.UTF16CodeUnitOffsetFromLineStart
+  );
+}
+
 /** Normalize every occurrence range in `doc` to UTF-16 columns (0-based, matching JS strings). */
 export function normalizeDocumentPositions(
   doc: ScipDocument,
@@ -15,11 +36,7 @@ export function normalizeDocumentPositions(
   language: string,
   converter?: SourcePositionConverter,
 ): ScipDocument {
-  // scip-clang emits UTF-8 byte offsets while leaving positionEncoding unspecified.
-  const encoding = doc.positionEncoding === PositionEncoding.UnspecifiedPositionEncoding
-    && (language === 'c' || language === 'cpp')
-    ? PositionEncoding.UTF8CodeUnitOffsetFromLineStart
-    : doc.positionEncoding;
+  const encoding = resolvePositionEncoding(doc, language);
 
   if (
     encoding === PositionEncoding.UnspecifiedPositionEncoding
