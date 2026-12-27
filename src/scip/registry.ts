@@ -175,6 +175,9 @@ export function getTrustedBinDirs(): string[] {
     join(home, '.dotnet', 'tools'),
     join(home, '.local', 'share', 'coursier', 'bin'),
     ...(process.platform === 'darwin' ? [join(home, 'Library', 'Application Support', 'Coursier', 'bin')] : []),
+    ...(process.platform === 'win32'
+      ? [join(process.env.LOCALAPPDATA ?? join(home, 'AppData', 'Local'), 'Coursier', 'data', 'bin')]
+      : []),
   ];
   return deduplicateDirs([
     getLoreBinDir(),

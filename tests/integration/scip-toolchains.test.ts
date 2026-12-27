@@ -451,8 +451,16 @@ describe('real SCIP toolchain integration', () => {
       expect(lore.overview().coveragePercent).toBe(100);
       const authClass = lore.inspectSymbol({ name: 'Auth' });
       expect(authClass.symbol.filePath).toBe('auth.rb');
-      const entrySyms = lore.inspectFile('entry.rb');
-      expect(entrySyms.symbols.some((s) => s.name === 'Entry')).toBe(true);
+      const verifySym = lore.inspectSymbol({ name: 'verify' });
+      expect(verifySym.symbol.endLine).toBeGreaterThan(verifySym.symbol.startLine);
+
+      const entryFile = lore.inspectFile('entry.rb');
+      expect(entryFile.symbols.some((s) => s.name === 'Entry')).toBe(true);
+      expect(entryFile.imports.some((i) => i.targetFile === 'auth.rb')).toBe(true);
+
+      const trace = lore.trace({ from: { name: 'run' }, to: { name: 'validate' } });
+      expect(trace.found).toBe(true);
+      expect(trace.steps.map((s) => s.symbol.name)).toEqual(['run', 'verify', 'validate']);
     } finally {
       lore.close();
     }
@@ -503,8 +511,18 @@ describe('real SCIP toolchain integration', () => {
     try {
       const authClass = lore.inspectSymbol({ name: 'Auth', path: 'src/Auth.php' });
       expect(authClass.symbol.kind).toBe('class');
+      const verifySym = lore.inspectSymbol({ name: 'verify', path: 'src/Auth.php' });
+      expect(verifySym.symbol.endLine).toBeGreaterThan(verifySym.symbol.startLine);
+
       const entryFile = lore.inspectFile('src/Entry.php');
       expect(entryFile.symbols.some((s) => s.name === 'run')).toBe(true);
+
+      const trace = lore.trace({
+        from: { name: 'run', path: 'src/Entry.php' },
+        to: { name: 'validate', path: 'src/Auth.php' },
+      });
+      expect(trace.found).toBe(true);
+      expect(trace.steps.map((s) => s.symbol.name)).toEqual(['run', 'verify', 'validate']);
     } finally {
       lore.close();
     }

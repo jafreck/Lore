@@ -128,6 +128,56 @@ describe('scip/runner', () => {
     expect(cwdRes.unitRecords[0]!.status).toBe('indexed');
     expect(cwdRes.indexes).toHaveLength(1);
     expect(fs.existsSync(join(cwdDir, 'index.scip'))).toBe(false);
+
+    // Pre-existing `index.scip` is backed up & restored (never clobbered or mis-ingested as fresh output)
+    const preexistingBytes = Buffer.from('PREEXISTING_SENTINEL');
+    const freshBytes = Buffer.from(buildScipBuffer([{
+      relativePath: 'src/App.php',
+      language: 'php',
+      occurrences: [{ range: [0, 0, 3], symbol: 'scip-php composer p 1 App#', symbolRoles: SymbolRole.Definition }],
+    }]));
+    fs.writeFileSync(join(cwdDir, 'index.scip'), preexistingBytes);
+
+    const cwdWithPreexisting = await collectScipIndexes({
+      canonicalRoot: cwdDir,
+      units: [{
+        id: 'php:.',
+        rootPath: '.',
+        absRootPath: cwdDir,
+        ecosystem: 'php',
+        languages: ['php'],
+        manifestPath: 'composer.json',
+        manifestHash: null,
+        files: ['src/App.php'],
+      }],
+      resolveCommand: () => '/bin/scip-php',
+      exec: async (_cmd, _args, opts) => {
+        expect(fs.existsSync(join(opts.cwd, 'index.scip'))).toBe(false);
+        fs.writeFileSync(join(opts.cwd, 'index.scip'), freshBytes);
+      },
+    });
+    expect(cwdWithPreexisting.unitRecords[0]!.status).toBe('indexed');
+    expect(Buffer.from(cwdWithPreexisting.indexes[0]!.buffer).equals(freshBytes)).toBe(true);
+    expect(fs.readFileSync(join(cwdDir, 'index.scip')).equals(preexistingBytes)).toBe(true);
+
+    const cwdSilentNoOutput = await collectScipIndexes({
+      canonicalRoot: cwdDir,
+      units: [{
+        id: 'php:.',
+        rootPath: '.',
+        absRootPath: cwdDir,
+        ecosystem: 'php',
+        languages: ['php'],
+        manifestPath: 'composer.json',
+        manifestHash: null,
+        files: ['src/App.php'],
+      }],
+      resolveCommand: () => '/bin/scip-php',
+      exec: async () => { /* exits cleanly without writing index.scip */ },
+    });
+    expect(cwdSilentNoOutput.unitRecords[0]!.status).toBe('failed');
+    expect(cwdSilentNoOutput.unitRecords[0]!.error).toContain('without writing');
+    expect(fs.readFileSync(join(cwdDir, 'index.scip')).equals(preexistingBytes)).toBe(true);
   });
 
   it('enforces per-indexer timeoutMs on hung subprocesses and preserves unit ordering under bounded concurrency', async () => {

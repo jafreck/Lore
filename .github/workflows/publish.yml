@@ -62,13 +62,9 @@ jobs:
       - name: Run packaged npm tarball smoke test
         run: npm run test:package-smoke
 
-  toolchain-matrix:
-    name: toolchain-matrix
-    uses: ./.github/workflows/toolchain-matrix.yml
-
   publish:
     name: publish
-    needs: [verify, package-smoke, toolchain-matrix]
+    needs: [verify, package-smoke]
     runs-on: ubuntu-latest
     environment: npm
     permissions:

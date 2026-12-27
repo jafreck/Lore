@@ -572,14 +572,15 @@ export class LoreIndex {
     // 1. Exact matches on name / qualified_name first (highest deterministic rank)
     const seen = new Set<string>();
     const results: Array<SymbolRecord & { score: number }> = [];
+    const normalizedQuery = query.includes('::') ? query.replaceAll('::', '.') : query;
 
     const exactRows = this.db.prepare(`
       SELECT s.* FROM symbols s
       JOIN files f ON f.path = s.file_path
-      WHERE (s.qualified_name = ? OR s.name = ?)${whereExtra}
-      ORDER BY (s.qualified_name = ?) DESC, s.is_exported DESC, s.file_path ASC
+      WHERE (s.qualified_name = ? OR s.qualified_name = ? OR s.name = ?)${whereExtra}
+      ORDER BY (s.qualified_name = ? OR s.qualified_name = ?) DESC, s.is_exported DESC, s.file_path ASC
       LIMIT ?
-    `).all(query, query, ...filterParams, query, opts.limit) as DbSymbolRow[];
+    `).all(query, normalizedQuery, query, ...filterParams, query, normalizedQuery, opts.limit) as DbSymbolRow[];
 
     for (const row of exactRows) {
       seen.add(row.id);

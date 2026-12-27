@@ -163,9 +163,15 @@ export async function collectScipIndexes(options: CollectScipOptions): Promise<C
     const outputPath = usesOutputPlaceholder
       ? join(tempDir, 'index.scip')
       : join(unit.absRootPath, 'index.scip');
-    const hadPreexistingCwdIndex = !usesOutputPlaceholder && fs.existsSync(outputPath);
+    const backupPath = !usesOutputPlaceholder && fs.existsSync(outputPath)
+      ? join(tempDir, 'preexisting-index.scip')
+      : null;
     const projectName = deriveProjectName(options.canonicalRoot, unit.rootPath);
     try {
+      if (backupPath) {
+        fs.copyFileSync(outputPath, backupPath);
+        fs.unlinkSync(outputPath);
+      }
       const args = spec.args.map((arg) =>
         arg
           .replaceAll('{output}', outputPath)
@@ -213,8 +219,11 @@ export async function collectScipIndexes(options: CollectScipOptions): Promise<C
         },
       });
     } finally {
-      if (!usesOutputPlaceholder && !hadPreexistingCwdIndex) {
+      if (!usesOutputPlaceholder) {
         try { fs.unlinkSync(outputPath); } catch { /* best-effort */ }
+        if (backupPath && fs.existsSync(backupPath)) {
+          try { fs.copyFileSync(backupPath, outputPath); } catch { /* best-effort */ }
+        }
       }
       try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch { /* best-effort */ }
     }

@@ -27,25 +27,32 @@ permissions:
   contents: read
 
 jobs:
+  plan:
+    name: plan-toolchains
+    runs-on: ubuntu-latest
+    outputs:
+      languages: ${{ steps.select.outputs.languages }}
+    steps:
+      - name: Select toolchain matrix
+        id: select
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_LANG: ${{ github.event.inputs.language }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_LANG" ] && [ "$INPUT_LANG" != "all" ]; then
+            echo "languages=[\"$INPUT_LANG\"]" >> "$GITHUB_OUTPUT"
+          else
+            echo 'languages=["typescript","go","python","rust","c-cpp","java","dotnet","ruby"]' >> "$GITHUB_OUTPUT"
+          fi
+
   toolchain:
     name: scip-${{ matrix.language }}
+    needs: plan
     runs-on: ubuntu-latest
-    if: >-
-      github.event_name != 'workflow_dispatch' ||
-      inputs.language == 'all' ||
-      inputs.language == matrix.language
     strategy:
       fail-fast: false
       matrix:
-        language:
-          - typescript
-          - go
-          - python
-          - rust
-          - c-cpp
-          - java
-          - dotnet
-          - ruby
+        language: ${{ fromJSON(needs.plan.outputs.languages) }}
     steps:
       - uses: actions/checkout@v7.0.1
 

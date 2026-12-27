@@ -49,8 +49,20 @@ jobs:
           verbose: true
 
   scip-smoke:
-    name: scip-smoke (typescript, go)
-    runs-on: ubuntu-latest
+    name: scip-smoke (${{ matrix.os }} - ${{ matrix.languages }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            languages: typescript,go
+            install_args: typescript go
+            setup_go: true
+          - os: windows-latest
+            languages: typescript
+            install_args: typescript
+            setup_go: false
     steps:
       - uses: actions/checkout@v7.0.1
 
@@ -61,6 +73,7 @@ jobs:
           cache: 'npm'
 
       - name: Set up Go
+        if: matrix.setup_go
         uses: actions/setup-go@v5
         with:
           go-version: '1.22'
@@ -74,11 +87,11 @@ jobs:
       - name: Install SCIP indexers via lore install-scip
         env:
           GITHUB_TOKEN: ${{ github.token }}
-        run: node dist/cli.js install-scip typescript go
+        run: node dist/cli.js install-scip ${{ matrix.install_args }}
 
       - name: Run real SCIP smoke tests
         env:
-          LORE_SCIP_LANGUAGES: typescript,go
+          LORE_SCIP_LANGUAGES: ${{ matrix.languages }}
         run: npm run test:scip-smoke
 
   package-smoke:

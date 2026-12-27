@@ -745,9 +745,12 @@ describe('batch pipeline and LoreIndex queries', () => {
       expect(bothD.edges).toHaveLength(2);
       expect(bothD.truncated).toBe(false);
 
-      // `::` qualified lookup resolves dot-joined `Svc.ping`
+      // `::` qualified lookup resolves dot-joined `Svc.ping` in both inspectSymbol() and search()
       const viaColons = lore.inspectSymbol({ name: 'Svc::ping' });
       expect(viaColons.symbol.qualifiedName).toBe('Svc.ping');
+      const searchColons = lore.search({ query: 'Svc::ping' });
+      expect(searchColons.symbols[0]?.qualifiedName).toBe('Svc.ping');
+      expect(searchColons.symbols[0]?.score).toBe(100);
 
       // Adversarial FTS5 queries never throw
       for (const q of ['"Svc"', 'a OR b', 'NOT iso', 'NEAR(a, b)', 'foo-bar:baz*', '((( )))', '']) {
