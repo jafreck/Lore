@@ -38,10 +38,11 @@ export interface InternalIndexOptions extends IndexOptions {
  */
 export async function indexCodebase(options: InternalIndexOptions): Promise<IndexResult> {
   const startedAt = performance.now();
+  const emit = options.onProgress;
   options.signal?.throwIfAborted();
 
   // Step 1: Discover workspace files & project units
-  const { canonicalRoot, files } = walkWorkspace(options.rootDir, {
+  const { canonicalRoot, files, isExcluded } = walkWorkspace(options.rootDir, {
     exclude: options.exclude,
     respectGitignore: options.respectGitignore,
     maxFileBytes: options.maxFileBytes,
@@ -49,8 +50,18 @@ export async function indexCodebase(options: InternalIndexOptions): Promise<Inde
   const dbPath = resolve(options.dbPath ?? join(canonicalRoot, '.lore', 'lore.db'));
   const { units, fileToUnitId } = discoverUnits(canonicalRoot, files);
   const filesByPath = new Map(files.map((f) => [f.path, f]));
+  emit?.(`Discovered ${files.length} file${files.length === 1 ? '' : 's'} across ${units.length} unit${units.length === 1 ? '' : 's'}`);
 
   // Step 2: Collect SCIP indexes (precomputed and/or executed per unit)
+  const precomputedCount = options.scipFiles?.length ?? 0;
+  const willRunIndexers = options.runIndexers ?? true;
+  if (precomputedCount > 0 && willRunIndexers) {
+    emit?.(`Loading ${precomputedCount} precomputed SCIP index${precomputedCount === 1 ? '' : 'es'} and running indexers...`);
+  } else if (precomputedCount > 0) {
+    emit?.(`Loading ${precomputedCount} precomputed SCIP index${precomputedCount === 1 ? '' : 'es'}...`);
+  } else if (willRunIndexers && units.length > 0) {
+    emit?.(`Running SCIP indexers for ${units.length} unit${units.length === 1 ? '' : 's'}...`);
+  }
   const collected = await collectScipIndexes({
     canonicalRoot,
     units,
@@ -63,6 +74,7 @@ export async function indexCodebase(options: InternalIndexOptions): Promise<Inde
     ...options._runnerSeams,
   });
   options.signal?.throwIfAborted();
+  emit?.(`Collected ${collected.indexes.length} SCIP index${collected.indexes.length === 1 ? '' : 'es'}; ingesting into SQLite...`);
 
   // Step 3: Populate staging SQLite database
   const stagingPath = makeStagingDbPath(dbPath);
@@ -86,7 +98,10 @@ export async function indexCodebase(options: InternalIndexOptions): Promise<Inde
       }
     })();
 
-    const ingestStats = ingestScipIndexes(db, canonicalRoot, collected.indexes, filesByPath);
+    const ingestStats = ingestScipIndexes(db, canonicalRoot, collected.indexes, filesByPath, {
+      isExcluded,
+      maxFileBytes: options.maxFileBytes,
+    });
 
     // Step 4: Bulk-rebuild symbols_fts, install incremental sync triggers,
     // reconcile precomputed unit statuses, write metadata, and atomically swap DB.
@@ -123,12 +138,15 @@ export async function indexCodebase(options: InternalIndexOptions): Promise<Inde
     })();
 
     const totalFiles = (db.prepare('SELECT COUNT(*) AS c FROM files').get() as { c: number }).c;
+    emit?.(`Finalizing database (${ingestStats.symbols} symbols, ${ingestStats.edges} edges)...`);
     finalizeAtomicDb(db, stagingPath, dbPath);
+    const durationMs = Math.round(performance.now() - startedAt);
+    emit?.(`Indexed ${totalFiles} file${totalFiles === 1 ? '' : 's'} (${ingestStats.scipIndexedFiles} SCIP-indexed, ${ingestStats.symbols} symbols) in ${durationMs}ms`);
 
     return {
       dbPath,
       rootDir: canonicalRoot,
-      durationMs: Math.round(performance.now() - startedAt),
+      durationMs,
       files: totalFiles,
       scipIndexedFiles: ingestStats.scipIndexedFiles,
       symbols: ingestStats.symbols,

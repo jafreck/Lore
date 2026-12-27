@@ -3,8 +3,8 @@
  * @module cli
  *
  * Lore CLI — 4 crisp commands built with Node 22 `util.parseArgs`:
- *   lore index [root] [--db <path>] [--scip <file>...] [--exclude <glob>...] [--no-gitignore] [--no-run-indexers] [--json]
- *   lore mcp [--db <path>] [--root <dir>] [--http] [--port <n>]
+ *   lore index [root] [--db <path>] [--scip <file>...] [--exclude <glob>...] [--no-gitignore] [--no-run-indexers] [--concurrency <n>] [--timeout <ms>] [--json]
+ *   lore mcp [--db <path>] [--root <dir>] [--http] [--port <n>] [--scip <file>...] [--exclude <glob>...] [--no-gitignore] [--no-run-indexers] [--concurrency <n>] [--timeout <ms>]
  *   lore status [--db <path>] [--json]
  *   lore install-scip [--list] [languages...]
  */
@@ -29,6 +29,10 @@ Usage:
   lore status [--db <path>]         Inspect index metadata, units, and SCIP coverage
   lore install-scip [languages...]  Install SCIP indexers into ~/.lore/bin or ~/.lore/npm
 
+Global options:
+  -v, --version            Print Lore version
+  -h, --help               Show this help message
+
 Options (lore index):
   --root <dir>             Codebase root directory (alternative to positional [root], default ".")
   --db <path>              Output SQLite DB path (default "<root>/.lore/lore.db")
@@ -46,8 +50,11 @@ Options (lore mcp):
   --http                   Serve Streamable HTTP on 127.0.0.1 instead of stdio
   --port <n>               TCP port for --http (default 0 for ephemeral port)
   --scip <file>            Precomputed .scip file when auto-indexing (repeatable)
+  --exclude <glob>         Exclude glob pattern when auto-indexing (repeatable)
   --no-gitignore           Do not respect .gitignore when auto-indexing
   --no-run-indexers        Do not invoke SCIP indexers when auto-indexing
+  --concurrency <n>        Max parallel SCIP indexers when auto-indexing (default 4)
+  --timeout <ms>           Per-indexer timeout in ms when auto-indexing (default 120000)
 
 Options (lore status):
   --db <path>              SQLite DB path (default ".lore/lore.db")
@@ -57,30 +64,44 @@ Options (lore install-scip):
   --list                   List all supported SCIP indexers and availability`);
 }
 
-export async function runCli(argv: string[]): Promise<number> {
+export async function runCli(argv: string[], options?: RunCliOptions): Promise<number> {
   const [command, ...rest] = argv;
   if (!command || command === '-h' || command === '--help') {
     printUsage();
     return 0;
   }
+  if (command === '-v' || command === '--version') {
+    console.log(LORE_VERSION);
+    return 0;
+  }
 
-  switch (command) {
-    case 'index':
-      return handleIndex(rest);
-    case 'mcp':
-      return handleMcp(rest);
-    case 'status':
-      return handleStatus(rest);
-    case 'install-scip':
-      return handleInstallScip(rest);
-    default:
-      console.error(`Unknown command: "${command}"\n`);
-      printUsage();
-      return 1;
+  const signalSource = options?.signalSource;
+
+  try {
+    switch (command) {
+      case 'index':
+        return await handleIndex(rest, signalSource);
+      case 'mcp':
+        return await handleMcp(rest, signalSource);
+      case 'status':
+        return handleStatus(rest);
+      case 'install-scip':
+        return await handleInstallScip(rest);
+      default:
+        console.error(`Unknown command: "${command}"\n`);
+        printUsage();
+        return 1;
+    }
+  } catch (err) {
+    if (err instanceof SignalAbortError) {
+      console.error(`lore: ${err.message}`);
+      return err.exitCode;
+    }
+    throw err;
   }
 }
 
-async function handleIndex(args: string[]): Promise<number> {
+async function handleIndex(args: string[], signalSource?: SignalSource): Promise<number> {
   const { values, positionals } = parseArgs({
     args,
     allowPositionals: true,
@@ -99,21 +120,33 @@ async function handleIndex(args: string[]): Promise<number> {
   });
 
   if (values.help) { printUsage(); return 0; }
+  if (positionals.length > 1) {
+    throw new Error(`Expected at most 1 positional argument [root], received ${positionals.length}: ${positionals.join(', ')}`);
+  }
+  if (values.root !== undefined && positionals.length > 0) {
+    throw new Error('Cannot specify both --root and a positional [root] argument');
+  }
   const rootDir = resolve(values.root ?? positionals[0] ?? '.');
   const dbPath = values.db ? resolve(values.db) : join(rootDir, '.lore', 'lore.db');
   const concurrency = parseOptionalPositiveInt(values.concurrency, '--concurrency');
   const timeoutMs = parseOptionalPositiveInt(values.timeout, '--timeout');
 
-  const result = await indexCodebase({
-    rootDir,
-    dbPath,
-    scipFiles: values.scip,
-    exclude: values.exclude,
-    respectGitignore: !values['no-gitignore'],
-    runIndexers: !values['no-run-indexers'],
-    concurrency,
-    timeoutMs,
-  });
+  const result = await withSignalAbort(
+    (signal) =>
+      indexCodebase({
+        rootDir,
+        dbPath,
+        scipFiles: values.scip,
+        exclude: values.exclude,
+        respectGitignore: !values['no-gitignore'],
+        runIndexers: !values['no-run-indexers'],
+        concurrency,
+        timeoutMs,
+        signal,
+        onProgress: values.json ? undefined : writeProgress,
+      }),
+    signalSource,
+  );
 
   if (values.json) {
     console.log(JSON.stringify(result, null, 2));
@@ -130,7 +163,7 @@ async function handleIndex(args: string[]): Promise<number> {
   return 0;
 }
 
-async function handleMcp(args: string[]): Promise<number> {
+async function handleMcp(args: string[], signalSource?: SignalSource): Promise<number> {
   const { values } = parseArgs({
     args,
     allowPositionals: false,
@@ -140,15 +173,23 @@ async function handleMcp(args: string[]): Promise<number> {
       http: { type: 'boolean', default: false },
       port: { type: 'string' },
       scip: { type: 'string', multiple: true },
+      exclude: { type: 'string', multiple: true },
       'no-gitignore': { type: 'boolean', default: false },
       'no-run-indexers': { type: 'boolean', default: false },
+      concurrency: { type: 'string' },
+      timeout: { type: 'string' },
       help: { type: 'boolean', short: 'h', default: false },
     },
   });
 
   if (values.help) { printUsage(); return 0; }
+  if (values.port !== undefined && !values.http) {
+    throw new Error('--port requires --http');
+  }
 
-  const httpPort = values.http && values.port !== undefined ? parsePort(values.port) : 0;
+  const httpPort = values.port !== undefined ? parsePort(values.port) : 0;
+  const concurrency = parseOptionalPositiveInt(values.concurrency, '--concurrency');
+  const timeoutMs = parseOptionalPositiveInt(values.timeout, '--timeout');
   const rootDir = values.root ? resolve(values.root) : undefined;
   const dbPath = values.db
     ? resolve(values.db)
@@ -159,13 +200,22 @@ async function handleMcp(args: string[]): Promise<number> {
       console.error(`Lore database not found at ${dbPath}. Pass --root <dir> to auto-index or run \`lore index\` first.`);
       return 1;
     }
-    await indexCodebase({
-      rootDir,
-      dbPath,
-      scipFiles: values.scip,
-      respectGitignore: !values['no-gitignore'],
-      runIndexers: !values['no-run-indexers'],
-    });
+    await withSignalAbort(
+      (signal) =>
+        indexCodebase({
+          rootDir,
+          dbPath,
+          scipFiles: values.scip,
+          exclude: values.exclude,
+          respectGitignore: !values['no-gitignore'],
+          runIndexers: !values['no-run-indexers'],
+          concurrency,
+          timeoutMs,
+          signal,
+          onProgress: writeProgress,
+        }),
+      signalSource,
+    );
   }
 
   const lore = openLore(dbPath);
@@ -173,10 +223,14 @@ async function handleMcp(args: string[]): Promise<number> {
     if (values.http) {
       const httpServer = await startLoreHttpServer(lore, { port: httpPort, version: LORE_VERSION });
       console.log(JSON.stringify({ url: httpServer.url }));
-      await waitForSignal(async () => {
-        await httpServer.stop();
-        lore.close();
-      });
+      await waitForSignal(
+        async () => {
+          await httpServer.stop();
+          lore.close();
+        },
+        undefined,
+        signalSource,
+      );
       return 0;
     }
 
@@ -199,6 +253,7 @@ async function handleMcp(args: string[]): Promise<number> {
           process.stdin.off('end', trigger);
         };
       },
+      signalSource,
     );
     return 0;
   } catch (error) {
@@ -278,6 +333,10 @@ async function handleInstallScip(args: string[]): Promise<number> {
   return failures > 0 && (positionals.length > 0 || results.every((r) => !r.installed)) ? 1 : 0;
 }
 
+function writeProgress(message: string): void {
+  process.stderr.write(`lore: ${message}\n`);
+}
+
 function parseOptionalPositiveInt(raw: string | undefined, flag: string): number | undefined {
   if (raw === undefined) return undefined;
   const n = Number(raw);
@@ -295,9 +354,73 @@ function parsePort(raw: string): number {
   return n;
 }
 
+const SIGNAL_EXIT_CODES = {
+  SIGINT: 130,
+  SIGTERM: 143,
+} as const;
+
+export type CancellationSignal = keyof typeof SIGNAL_EXIT_CODES;
+
+export interface SignalSource {
+  once(event: CancellationSignal, listener: () => void): unknown;
+  off(event: CancellationSignal, listener: () => void): unknown;
+}
+
+export interface RunCliOptions {
+  signalSource?: SignalSource;
+}
+
+export class SignalAbortError extends Error {
+  readonly signal: CancellationSignal;
+  readonly exitCode: number;
+
+  constructor(signal: CancellationSignal) {
+    super(`Cancelled by ${signal}`);
+    this.name = 'SignalAbortError';
+    this.signal = signal;
+    this.exitCode = SIGNAL_EXIT_CODES[signal];
+  }
+}
+
+export async function withSignalAbort<T>(
+  fn: (signal: AbortSignal) => Promise<T>,
+  signalSource: SignalSource = process,
+): Promise<T> {
+  const controller = new AbortController();
+  let abortedBy: CancellationSignal | undefined;
+
+  const onSigint = (): void => {
+    if (abortedBy) return;
+    abortedBy = 'SIGINT';
+    controller.abort(new SignalAbortError('SIGINT'));
+  };
+  const onSigterm = (): void => {
+    if (abortedBy) return;
+    abortedBy = 'SIGTERM';
+    controller.abort(new SignalAbortError('SIGTERM'));
+  };
+
+  signalSource.once('SIGINT', onSigint);
+  signalSource.once('SIGTERM', onSigterm);
+  try {
+    return await fn(controller.signal);
+  } catch (err) {
+    if (abortedBy) {
+      throw controller.signal.reason instanceof SignalAbortError
+        ? controller.signal.reason
+        : new SignalAbortError(abortedBy);
+    }
+    throw err;
+  } finally {
+    signalSource.off('SIGINT', onSigint);
+    signalSource.off('SIGTERM', onSigterm);
+  }
+}
+
 function waitForSignal(
   onShutdown: () => Promise<void>,
   registerExtra?: (trigger: () => void) => () => void,
+  signalSource: SignalSource = process,
 ): Promise<void> {
   return new Promise((resolveWait) => {
     let done = false;
@@ -305,13 +428,13 @@ function waitForSignal(
     const shutdown = (): void => {
       if (done) return;
       done = true;
-      process.off('SIGINT', shutdown);
-      process.off('SIGTERM', shutdown);
+      signalSource.off('SIGINT', shutdown);
+      signalSource.off('SIGTERM', shutdown);
       cleanupExtra?.();
       void onShutdown().finally(() => resolveWait());
     };
-    process.once('SIGINT', shutdown);
-    process.once('SIGTERM', shutdown);
+    signalSource.once('SIGINT', shutdown);
+    signalSource.once('SIGTERM', shutdown);
     cleanupExtra = registerExtra?.(shutdown);
   });
 }

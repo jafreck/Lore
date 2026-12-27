@@ -7,7 +7,7 @@
  */
 
 import * as crypto from 'node:crypto';
-import type { EdgeKind } from '../types.js';
+import type { EdgeKind, SymbolKind } from '../types.js';
 
 /** Deterministic 20-hex-char (80-bit) content-addressed symbol ID from a SCIP symbol string. */
 export function computeSymbolId(scipSymbol: string): string {
@@ -22,16 +22,11 @@ export function extractScipPackage(scipSymbol: string): string | null {
   return pkg && pkg !== '.' ? pkg : null;
 }
 
-/** Extract the 4-token package prefix `<scheme> <manager> <package> <version>`. */
-export function extractScipPackagePrefix(scipSymbol: string): string | null {
-  if (!scipSymbol || scipSymbol.startsWith('local ')) return null;
-  const parts = scipSymbol.split(' ');
-  return parts.length >= 4 ? parts.slice(0, 4).join(' ') : null;
-}
-
 // ─── SCIP SymbolInformation.kind -> Lore kind ────────────────────────────────
 
-const SCIP_KIND_MAP: Readonly<Record<number, string>> = {
+type InferredSymbolKind = SymbolKind | 'module' | 'parameter';
+
+const SCIP_KIND_MAP: Readonly<Record<number, InferredSymbolKind>> = {
   18: 'method', 26: 'method', 45: 'method', 66: 'method', 67: 'method',
   68: 'method', 69: 'method', 70: 'method', 71: 'method', 72: 'method',
   74: 'method', 76: 'method', 80: 'method',
@@ -50,7 +45,7 @@ const SCIP_KIND_MAP: Readonly<Record<number, string>> = {
   25: 'macro',
 };
 
-export function inferSymbolKind(scipSymbol: string, docHint: string, scipKind = 0): string {
+export function inferSymbolKind(scipSymbol: string, docHint: string, scipKind = 0): SymbolKind | 'module' | 'parameter' {
   const mapped = SCIP_KIND_MAP[scipKind];
   if (mapped) {
     if (mapped === 'class' && (docHint.includes('interface ') || docHint.includes('trait '))) {
@@ -138,28 +133,6 @@ function findDescriptorNameStart(s: string, suffixPos: number): number {
   }
   while (i >= 0 && /[_+\-$a-zA-Z0-9]/u.test(s[i]!)) i--;
   return i + 1;
-}
-
-export function descriptorDepth(scipSymbol: string): number {
-  let spaces = 0;
-  let start = 0;
-  for (let i = 0; i < scipSymbol.length; i++) {
-    if (scipSymbol[i] === ' ' && (i === 0 || scipSymbol[i - 1] !== ' ')) {
-      spaces++;
-      if (spaces === 4) { start = i + 1; break; }
-    }
-  }
-  let depth = 0;
-  let inBacktick = false;
-  for (let i = start; i < scipSymbol.length; i++) {
-    const ch = scipSymbol[i];
-    if (ch === '`') {
-      inBacktick = !inBacktick;
-      continue;
-    }
-    if (!inBacktick && (ch === '/' || ch === '#' || ch === '.' || ch === ':' || ch === '!')) depth++;
-  }
-  return depth;
 }
 
 export function extractSymbolName(scipSymbol: string): string {

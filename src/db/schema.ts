@@ -79,7 +79,6 @@ CREATE TABLE edges (
   target_id          TEXT NOT NULL,
   target_name        TEXT NOT NULL,
   target_scip_id     TEXT,
-  target_is_external INTEGER NOT NULL DEFAULT 0,
   line               INTEGER,
   col                INTEGER,
   roles              INTEGER NOT NULL DEFAULT 0

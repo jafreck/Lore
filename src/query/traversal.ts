@@ -15,6 +15,11 @@ export interface FrontierResult {
   truncated: boolean;
 }
 
+/** Canonical identity key for deduplicating graph edges across traversal frontiers. */
+export function edgeDedupeKey(edge: EdgeRecord): string {
+  return `${edge.kind}\0${edge.sourceId ?? ''}\0${edge.targetId}\0${edge.sourceFile}\0${edge.line ?? ''}\0${edge.col ?? ''}`;
+}
+
 /**
  * Expand graph frontiers from `seedId` up to `maxDepth` hops and `limit` edges.
  */
@@ -44,7 +49,7 @@ export function walkFrontiers(
       }
       const stepEdges = fetchStep(nodeId, remaining + 1);
       for (const edge of stepEdges) {
-        const key = `${edge.kind}\0${edge.sourceId ?? ''}\0${edge.targetId}\0${edge.sourceFile}\0${edge.line ?? ''}`;
+        const key = edgeDedupeKey(edge);
         if (seenEdges.has(key)) continue;
         if (collected.length >= limit) {
           truncated = true;
