@@ -146,18 +146,28 @@ export class LoreIndex {
       `SELECT u.* FROM units u ${unitWhere} ORDER BY u.id`,
     ).all(...unitParams) as DbUnitRow[];
 
-    const directories = this.db.prepare(`
-      SELECT CASE WHEN instr(f.path, '/') > 0 THEN substr(f.path, 1, instr(f.path, '/') - 1) ELSE '.' END AS directory,
-             COUNT(*) AS files,
-             COALESCE(SUM(sc.sym_count), 0) AS symbols
+    // Group files by top-level directory
+    const dirRows = this.db.prepare(`
+      SELECT f.path, COALESCE(sc.sym_count, 0) AS sym_count
       FROM files f
       LEFT JOIN (SELECT file_path, COUNT(*) AS sym_count FROM symbols GROUP BY file_path) sc
         ON sc.file_path = f.path
       ${fileWhere}
-      GROUP BY directory
-      ORDER BY symbols DESC, files DESC, directory ASC
-      LIMIT ?
-    `).all(...fileParams, maxDirs) as Array<{ directory: string; files: number; symbols: number }>;
+    `).all(...fileParams) as Array<{ path: string; sym_count: number }>;
+
+    const dirMap = new Map<string, { files: number; symbols: number }>();
+    for (const row of dirRows) {
+      const slash = row.path.indexOf('/');
+      const dir = slash < 0 ? '.' : row.path.slice(0, slash);
+      const entry = dirMap.get(dir) ?? { files: 0, symbols: 0 };
+      entry.files++;
+      entry.symbols += row.sym_count;
+      dirMap.set(dir, entry);
+    }
+    const directories = [...dirMap.entries()]
+      .map(([directory, stats]) => ({ directory, ...stats }))
+      .sort((a, b) => b.symbols - a.symbols || b.files - a.files || a.directory.localeCompare(b.directory))
+      .slice(0, maxDirs);
 
     const hubs = (this.db.prepare(`
       SELECT s.id, s.name, s.qualified_name, s.kind, s.file_path, s.selection_line,
