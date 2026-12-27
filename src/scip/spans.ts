@@ -161,7 +161,6 @@ export function recoverBraceSpan(
   const startOffset = positions.toSourceOffset(defLine, defChar, PositionEncoding.UTF16CodeUnitOffsetFromLineStart);
   if (startOffset === null) return null;
 
-  const isGo = language === 'go';
   const lineLimit = positions.lineStart(defLine + MAX_SCAN_LINES) ?? source.length;
   const scanEnd = Math.min(source.length, startOffset + MAX_SCAN_CHARS, lineLimit);
 
@@ -170,7 +169,7 @@ export function recoverBraceSpan(
   let bracketDepth = 0;
   let bodyStart: number | null = null;
   for (let i = startOffset; i < scanEnd;) {
-    const skipped = skipNonCode(source, i, scanEnd, isGo);
+    const skipped = skipNonCode(source, i, scanEnd, language);
     if (skipped !== i) { i = skipped; continue; }
     const ch = source[i]!;
     const top = parenDepth === 0 && bracketDepth === 0;
@@ -184,7 +183,7 @@ export function recoverBraceSpan(
   }
   if (bodyStart === null) return null;
 
-  const bodyEnd = findMatchingBrace(source, bodyStart, scanEnd, isGo);
+  const bodyEnd = findMatchingBrace(source, bodyStart, scanEnd, language);
   if (bodyEnd === null) return null;
   const endLine = offsetToLine(positions, defLine, bodyEnd);
   const endLineStart = positions.lineStart(endLine);
@@ -192,10 +191,10 @@ export function recoverBraceSpan(
   return { startLine: defLine, endLine, endCharacter: bodyEnd - endLineStart + 1 };
 }
 
-function findMatchingBrace(source: string, openIdx: number, limit: number, isGo: boolean): number | null {
+function findMatchingBrace(source: string, openIdx: number, limit: number, language: string): number | null {
   let depth = 0;
   for (let i = openIdx; i < limit;) {
-    const skipped = skipNonCode(source, i, limit, isGo);
+    const skipped = skipNonCode(source, i, limit, language);
     if (skipped !== i) { i = skipped; continue; }
     const ch = source[i]!;
     if (ch === '{') depth++;
@@ -208,7 +207,7 @@ function findMatchingBrace(source: string, openIdx: number, limit: number, isGo:
   return null;
 }
 
-function skipNonCode(source: string, i: number, limit: number, isGo: boolean): number {
+function skipNonCode(source: string, i: number, limit: number, language: string): number {
   const ch = source[i];
   const next = source[i + 1];
   if (ch === '/' && next === '/') {
@@ -219,14 +218,64 @@ function skipNonCode(source: string, i: number, limit: number, isGo: boolean): n
     const end = source.indexOf('*/', i + 2);
     return end < 0 || end + 2 > limit ? limit : end + 2;
   }
-  if (ch === '"' || ch === "'") {
-    return skipQuoted(source, i + 1, ch, limit);
+  if (ch === '"') {
+    return skipQuoted(source, i + 1, '"', limit);
   }
-  if (isGo && ch === '`') {
-    const end = source.indexOf('`', i + 1);
-    return end < 0 || end >= limit ? limit : end + 1;
+  if (ch === "'") {
+    if (language === 'rust') {
+      return skipRustCharOrLifetime(source, i, limit);
+    }
+    return skipQuoted(source, i + 1, "'", limit);
+  }
+  if (ch === '`') {
+    if (language === 'go') {
+      const end = source.indexOf('`', i + 1);
+      return end < 0 || end >= limit ? limit : end + 1;
+    }
+    if (language === 'javascript' || language === 'typescript') {
+      return skipJsTemplateLiteral(source, i + 1, limit);
+    }
   }
   return i;
+}
+
+/**
+ * In Rust, `'` introduces either a character literal (`'a'`, `'\n'`, `'\u{1f600}'`)
+ * or a lifetime/label (`'a`, `'static`, `'_`). Only consume a closing `'` when it
+ * actually forms a char literal; otherwise advance past the lifetime token.
+ */
+function skipRustCharOrLifetime(source: string, quoteIdx: number, limit: number): number {
+  const next = source[quoteIdx + 1];
+  if (next === '\\') {
+    // Escaped char literal: '\n', '\x7f', '\u{...}'
+    let i = quoteIdx + 2;
+    while (i < limit && source[i] !== "'" && source[i] !== '\n') i++;
+    return i < limit && source[i] === "'" ? i + 1 : quoteIdx + 1;
+  }
+  if (quoteIdx + 2 < limit && source[quoteIdx + 2] === "'" && next !== '\n') {
+    return quoteIdx + 3;
+  }
+  // Lifetime or label: consume identifier characters after `'`
+  let i = quoteIdx + 1;
+  while (i < limit && /[\w]/u.test(source[i]!)) i++;
+  return i > quoteIdx + 1 ? i : quoteIdx + 1;
+}
+
+function skipJsTemplateLiteral(source: string, start: number, limit: number): number {
+  for (let i = start; i < limit; i++) {
+    const ch = source[i]!;
+    if (ch === '\\') {
+      i++;
+      continue;
+    }
+    if (ch === '`') return i + 1;
+    if (ch === '$' && source[i + 1] === '{') {
+      const close = findMatchingBrace(source, i + 1, limit, 'typescript');
+      if (close === null) return limit;
+      i = close;
+    }
+  }
+  return limit;
 }
 
 function skipQuoted(source: string, start: number, quote: '"' | "'", limit: number): number {

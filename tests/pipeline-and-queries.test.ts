@@ -167,7 +167,7 @@ function createFixtureWorkspace() {
     {
       relativePath: 'native/math.h',
       language: 'c',
-      symbols: [{ symbol: SYM.cSum, displayName: 'sum_values', kind: 17 }],
+      symbols: [{ symbol: SYM.cSum, displayName: 'sum_values', kind: 17, documentation: ['```c\nint sum_values(int a, int b)\n```', 'Header doc comment'] }],
       occurrences: [
         { range: [0, 4, 14], symbol: SYM.cSum, symbolRoles: SymbolRole.Definition | SymbolRole.ForwardDefinition },
       ],
@@ -224,6 +224,12 @@ describe('batch pipeline and LoreIndex queries', () => {
 
       const tsOnlyOv = lore.overview({ language: 'typescript' });
       expect(tsOnlyOv.files).toBe(3);
+      expect(tsOnlyOv.units.map((u) => u.id)).toEqual(['js-ts:.']);
+
+      // Uncovered bash unit must NOT be falsely marked indexed when using a precomputed SCIP file
+      const bashUnit = status.units.find((u) => u.id === 'bash:.');
+      expect(bashUnit?.status).toBe('unindexed');
+      expect(bashUnit?.indexer).toBeNull();
 
       const unitOv = lore.overview({ unit: 'js-ts:.' });
       expect(unitOv.files).toBe(3);
@@ -259,11 +265,12 @@ describe('batch pipeline and LoreIndex queries', () => {
       expect(ifaceMethod.counts.implementations).toBe(1);
       expect(ifaceMethod.preview.implementations[0]?.sourceName).toBe('JwtAuth.verify');
 
-      // C forward declaration prefers concrete .c definition + recovered brace span
+      // C forward declaration prefers concrete .c definition, recovers brace span, and preserves .h docs
       const cSum = lore.inspectSymbol({ name: 'sum_values' });
       expect(cSum.symbol.filePath).toBe('native/math.c');
       expect(cSum.symbol.startLine).toBe(1);
       expect(cSum.symbol.endLine).toBe(3);
+      expect(cSum.symbol.documentation).toBe('Header doc comment');
       expect(cSum.counts.references).toBe(1); // header forward declaration recorded as reference
 
       // Ambiguous symbol throws structured candidates
@@ -476,10 +483,114 @@ describe('batch pipeline and LoreIndex queries', () => {
     try {
       const sub = lore.inspectSymbol({ name: 'Sub' });
       expect(sub.preview.supertypes[0]?.kind).toBe('extends');
+      // Must NOT duplicate overrides edge when both class-level and method-level isImplementation are present
       const baseRun = lore.inspectSymbol({ name: 'Base.run' });
-      expect(baseRun.counts.implementations).toBeGreaterThanOrEqual(1);
+      expect(baseRun.counts.implementations).toBe(1);
       const vfile = lore.inspectFile('src/virtual.ts');
       expect(vfile.imports.some((i) => i.externalPackage === 'lodash')).toBe(true);
+    } finally {
+      lore.close();
+    }
+  });
+
+  it('handles pathPrefix boundaries, LIKE escaping, decorated exports, excluded SCIP docs, externalSymbols, and empty/CRLF source', async () => {
+    const root = fs.realpathSync(makeTmpDir());
+    const write = (rel: string, content: string): void => {
+      const full = join(root, rel);
+      fs.mkdirSync(join(full, '..'), { recursive: true });
+      fs.writeFileSync(full, content);
+    };
+
+    write('tsconfig.json', '{}');
+    write('src/my_pkg/svc.ts', '@Injectable()\r\nexport class AuthSvc {\r\n  run() { return extCall(); }\r\n}\r\n');
+    write('src_other/myXpkg/decoy.ts', 'export class Decoy {}\n');
+    write('src/empty.ts', '');
+    write('generated/ignored.ts', 'export function skipped() {}\n');
+
+    const P = 'scip-typescript npm demo 1.0.0';
+    const extFn = 'scip-typescript npm extlib 2.0.0 index/extCall().';
+    const scipPath = join(root, 'index.scip');
+    fs.writeFileSync(scipPath, buildScipBuffer([
+      {
+        relativePath: 'src/my_pkg/svc.ts',
+        language: 'typescript',
+        symbols: [
+          { symbol: `${P} src/my_pkg/\`svc.ts\`/AuthSvc#`, displayName: 'AuthSvc', kind: 7 },
+          { symbol: `${P} src/my_pkg/\`svc.ts\`/AuthSvc#run().`, displayName: 'run', kind: 26 },
+        ],
+        occurrences: [
+          // enclosingRange starts on decorator line 0 while definition is on line 1
+          { range: [1, 13, 20], enclosingRange: [0, 0, 3, 1], symbol: `${P} src/my_pkg/\`svc.ts\`/AuthSvc#`, symbolRoles: SymbolRole.Definition },
+          { range: [2, 2, 5], enclosingRange: [2, 2, 2, 27], symbol: `${P} src/my_pkg/\`svc.ts\`/AuthSvc#run().`, symbolRoles: SymbolRole.Definition },
+          { range: [2, 17, 24], symbol: extFn, symbolRoles: 0 },
+        ],
+      },
+      {
+        relativePath: 'src_other/myXpkg/decoy.ts',
+        language: 'typescript',
+        symbols: [{ symbol: `${P} src_other/myXpkg/\`decoy.ts\`/Decoy#`, displayName: 'Decoy', kind: 7 }],
+        occurrences: [
+          { range: [0, 13, 18], enclosingRange: [0, 0, 0, 21], symbol: `${P} src_other/myXpkg/\`decoy.ts\`/Decoy#`, symbolRoles: SymbolRole.Definition },
+        ],
+      },
+      {
+        // Excluded by `--exclude` and carries no embedded text -> must NOT be inserted as an empty ghost file
+        relativePath: 'generated/ignored.ts',
+        language: 'typescript',
+        symbols: [{ symbol: `${P} generated/\`ignored.ts\`/skipped().`, displayName: 'skipped', kind: 17 }],
+        occurrences: [
+          { range: [0, 16, 23], symbol: `${P} generated/\`ignored.ts\`/skipped().`, symbolRoles: SymbolRole.Definition },
+        ],
+      },
+    ], { projectRoot: pathToFileURL(root).toString() }, [
+      { symbol: extFn, displayName: 'ExternalCallAlias', kind: 17 },
+    ]));
+
+    const dbPath = join(root, '.lore', 'lore.db');
+    const summary = await indexCodebase({
+      rootDir: root,
+      dbPath,
+      scipFiles: [scipPath],
+      exclude: ['**/generated/**'],
+      runIndexers: false,
+    });
+    expect(summary.files).toBe(3); // svc.ts, decoy.ts, empty.ts — NOT generated/ignored.ts
+
+    const lore = openLore(dbPath);
+    try {
+      // Decorated export class is detected as exported
+      const authSvc = lore.inspectSymbol({ name: 'AuthSvc' });
+      expect(authSvc.symbol.isExported).toBe(true);
+
+      // pathPrefix 'src/' must NOT match 'src_other/'
+      const underSrc = lore.search({ query: '', target: 'both', pathPrefix: 'src/' });
+      expect(underSrc.files.every((f) => f.path.startsWith('src/'))).toBe(true);
+      expect(underSrc.symbols.some((s) => s.name === 'Decoy')).toBe(false);
+
+      // Underscore in searchFiles & pathPrefix is escaped (must not match myXpkg)
+      const underscoreFiles = lore.search({ query: 'my_pkg', target: 'files' });
+      expect(underscoreFiles.files.map((f) => f.path)).toEqual(['src/my_pkg/svc.ts']);
+
+      // External symbol metadata comes from index.externalSymbols and retains targetScipId
+      const extEdges = lore.relations({ symbol: { name: 'AuthSvc.run' }, direction: 'outgoing', includeExternal: true });
+      expect(extEdges.edges[0]?.targetName).toBe('ExternalCallAlias');
+      expect(extEdges.edges[0]?.kind).toBe('call');
+      expect(extEdges.edges[0]?.targetIsExternal).toBe(true);
+      expect(extEdges.edges[0]?.targetScipId).toBe(extFn);
+
+      // source() handles empty files and strips CRLF cleanly
+      const emptySrc = lore.source({ path: 'src/empty.ts' });
+      expect(emptySrc.totalLines).toBe(0);
+      expect(emptySrc.content).toBe('');
+
+      const crlfSrc = lore.source({ path: 'src/my_pkg/svc.ts', startLine: 1, endLine: 2 });
+      expect(crlfSrc.content).toBe('@Injectable()\nexport class AuthSvc {');
+      expect(crlfSrc.content).not.toContain('\r');
+
+      // Out-of-bounds/inverted ranges clamp safely
+      const clamped = lore.source({ path: 'src/my_pkg/svc.ts', startLine: 99, endLine: 1 });
+      expect(clamped.startLine).toBe(4);
+      expect(clamped.endLine).toBe(4);
     } finally {
       lore.close();
     }

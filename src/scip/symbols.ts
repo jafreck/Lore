@@ -81,7 +81,7 @@ export function inferSymbolKind(scipSymbol: string, docHint: string, scipKind = 
   }
   if (scipSymbol.endsWith(':')) return 'property';
   if (scipSymbol.endsWith('!')) return 'macro';
-  if (scipSymbol.endsWith(')') && !scipSymbol.endsWith(').')) return 'parameter';
+  if ((scipSymbol.endsWith(')') && !scipSymbol.endsWith(').')) || scipSymbol.endsWith(']')) return 'parameter';
   return 'variable';
 }
 

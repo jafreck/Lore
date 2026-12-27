@@ -9,9 +9,6 @@
     "includes": [
       "src/**/*.ts",
       "!src/scip/scip_pb.ts",
-      "!!**/.benchmark",
-      "!!**/.integration-repos",
-      "!!**/jackson-lore-check",
       "!!**/dist",
       "!!**/coverage",
       "!!**/node_modules"

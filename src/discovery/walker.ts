@@ -11,7 +11,7 @@
 
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
-import { join, relative, resolve, sep } from 'node:path';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { detectLanguage } from './languages.js';
 
 export interface DiscoveredFile {
@@ -21,6 +21,7 @@ export interface DiscoveredFile {
   absolutePath: string;
   language: string;
   hash: string;
+  mtimeMs: number;
   sizeBytes: number;
   lineCount: number;
   source: string;
@@ -150,6 +151,7 @@ export function walkWorkspace(rootDir: string, options: WalkOptions = {}): {
         absolutePath: realPath,
         language,
         hash,
+        mtimeMs: Math.trunc(stat.mtimeMs),
         sizeBytes: buf.byteLength,
         lineCount,
         source,
@@ -164,12 +166,12 @@ export function walkWorkspace(rootDir: string, options: WalkOptions = {}): {
 
 export function isPathInside(root: string, candidate: string): boolean {
   const rel = relative(root, candidate);
-  return rel === '' || (!rel.startsWith('..') && !rel.startsWith(`..${sep}`) && !rel.includes(`:${sep}`));
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
 }
 
 export function toPosixRelative(root: string, absolutePath: string): string {
   const rel = relative(root, absolutePath);
-  if (!rel || rel.startsWith('..')) return '';
+  if (!rel || rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return '';
   return rel.split(sep).join('/');
 }
 
@@ -216,6 +218,8 @@ function compileIgnoreRule(rawPattern: string, baseDir: string): IgnoreRule | nu
   if (pattern.startsWith('!')) {
     negated = true;
     pattern = pattern.slice(1);
+  } else if (pattern.startsWith('\\#') || pattern.startsWith('\\!')) {
+    pattern = pattern.slice(1);
   }
   if (!pattern) return null;
 
@@ -223,6 +227,10 @@ function compileIgnoreRule(rawPattern: string, baseDir: string): IgnoreRule | nu
   if (pattern.endsWith('/')) {
     dirOnly = true;
     pattern = pattern.slice(0, -1);
+  } else if (pattern.endsWith('/**')) {
+    // Allow pruning the directory itself (e.g. `**/generated/**` skips walking `generated/`).
+    dirOnly = true;
+    pattern = pattern.slice(0, -3);
   }
   if (!pattern) return null;
 
@@ -238,7 +246,10 @@ function globToRegExp(pattern: string, anchored: boolean): RegExp {
   let out = '';
   for (let i = 0; i < pattern.length; i++) {
     const ch = pattern[i]!;
-    if (ch === '*') {
+    if (ch === '\\' && i + 1 < pattern.length) {
+      const next = pattern[++i]!;
+      out += '.+^${}()|[]\\*?'.includes(next) ? `\\${next}` : next;
+    } else if (ch === '*') {
       if (pattern[i + 1] === '*') {
         if (pattern[i + 2] === '/') {
           out += '(?:.*/)?';
@@ -252,6 +263,16 @@ function globToRegExp(pattern: string, anchored: boolean): RegExp {
       }
     } else if (ch === '?') {
       out += '[^/]';
+    } else if (ch === '[') {
+      const close = findCharClassEnd(pattern, i);
+      if (close > i) {
+        let inner = pattern.slice(i + 1, close);
+        if (inner.startsWith('!')) inner = `^${inner.slice(1)}`;
+        out += `[${inner}]`;
+        i = close;
+      } else {
+        out += '\\[';
+      }
     } else if ('.+^${}()|[]\\'.includes(ch)) {
       out += `\\${ch}`;
     } else {
@@ -260,6 +281,18 @@ function globToRegExp(pattern: string, anchored: boolean): RegExp {
   }
   const prefix = anchored ? '^' : '(?:^|/)';
   return new RegExp(`${prefix}${out}(?:$|/)`, 'u');
+}
+
+function findCharClassEnd(pattern: string, openIdx: number): number {
+  let i = openIdx + 1;
+  if (i < pattern.length && (pattern[i] === '!' || pattern[i] === '^')) i++;
+  if (i < pattern.length && pattern[i] === ']') i++;
+  while (i < pattern.length) {
+    if (pattern[i] === '\\') { i += 2; continue; }
+    if (pattern[i] === ']') return i;
+    i++;
+  }
+  return -1;
 }
 
 function isIgnored(relPath: string, isDir: boolean, rules: readonly IgnoreRule[]): boolean {

@@ -26,6 +26,7 @@ CREATE TABLE units (
   root_path     TEXT NOT NULL,
   ecosystem     TEXT NOT NULL,
   manifest_path TEXT,
+  manifest_hash TEXT,
   indexer       TEXT,
   status        TEXT NOT NULL,
   error         TEXT
@@ -36,6 +37,7 @@ CREATE TABLE files (
   language      TEXT NOT NULL,
   unit_id       TEXT REFERENCES units(id) ON DELETE SET NULL,
   hash          TEXT NOT NULL,
+  mtime_ms      INTEGER NOT NULL DEFAULT 0,
   size_bytes    INTEGER NOT NULL,
   line_count    INTEGER NOT NULL,
   source        TEXT NOT NULL,
@@ -50,6 +52,7 @@ CREATE TABLE symbols (
   file_path      TEXT NOT NULL REFERENCES files(path) ON DELETE CASCADE,
   name           TEXT NOT NULL,
   qualified_name TEXT NOT NULL,
+  tokens         TEXT NOT NULL DEFAULT '',
   kind           TEXT NOT NULL,
   parent_id      TEXT,
   start_line     INTEGER NOT NULL,
@@ -97,13 +100,31 @@ CREATE INDEX idx_file_imports_source ON file_imports(source_file);
 CREATE INDEX idx_file_imports_target ON file_imports(target_file);
 
 CREATE VIRTUAL TABLE symbols_fts USING fts5(
-  symbol_id UNINDEXED,
   name,
   qualified_name,
   tokens,
   signature,
-  documentation
+  documentation,
+  content='symbols',
+  content_rowid='rowid'
 );
+
+CREATE TRIGGER symbols_ai AFTER INSERT ON symbols BEGIN
+  INSERT INTO symbols_fts(rowid, name, qualified_name, tokens, signature, documentation)
+  VALUES (new.rowid, new.name, new.qualified_name, new.tokens, new.signature, new.documentation);
+END;
+
+CREATE TRIGGER symbols_ad AFTER DELETE ON symbols BEGIN
+  INSERT INTO symbols_fts(symbols_fts, rowid, name, qualified_name, tokens, signature, documentation)
+  VALUES ('delete', old.rowid, old.name, old.qualified_name, old.tokens, old.signature, old.documentation);
+END;
+
+CREATE TRIGGER symbols_au AFTER UPDATE ON symbols BEGIN
+  INSERT INTO symbols_fts(symbols_fts, rowid, name, qualified_name, tokens, signature, documentation)
+  VALUES ('delete', old.rowid, old.name, old.qualified_name, old.tokens, old.signature, old.documentation);
+  INSERT INTO symbols_fts(rowid, name, qualified_name, tokens, signature, documentation)
+  VALUES (new.rowid, new.name, new.qualified_name, new.tokens, new.signature, new.documentation);
+END;
 `;
 
 const REQUIRED_TABLES = [
@@ -131,6 +152,7 @@ export function createFreshDb(dbPath: string): Database.Database {
     db.pragma('journal_mode = WAL');
     db.pragma('synchronous = NORMAL');
     db.pragma('foreign_keys = ON');
+    db.pragma('recursive_triggers = ON');
     db.pragma('cache_size = -64000');
     db.exec(DDL);
     db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run('schema_version', String(LORE_SCHEMA_VERSION));
@@ -157,11 +179,11 @@ export function finalizeAtomicDb(db: Database.Database, tempPath: string, target
   db.close();
 
   fs.mkdirSync(dirname(targetPath), { recursive: true });
-  // Remove any stale WAL/SHM sidecars of an older DB at targetPath before replacing.
+  fs.renameSync(tempPath, targetPath);
+  // Best-effort cleanup of any stale WAL/SHM sidecars left by an older DB at targetPath.
   for (const suffix of ['-wal', '-shm']) {
     try { fs.unlinkSync(`${targetPath}${suffix}`); } catch { /* ignore */ }
   }
-  fs.renameSync(tempPath, targetPath);
 }
 
 /** Allocate a unique staging path alongside `targetPath` for atomic swap. */

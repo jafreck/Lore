@@ -9,16 +9,14 @@
 import { execFile } from 'node:child_process';
 import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, join, resolve } from 'node:path';
+import { basename, delimiter, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { findCompilationDatabase, type DiscoveredUnit } from '../discovery/units.js';
 import type { ScipIndexerSpec, UnitRecord } from '../types.js';
 import {
   buildIndexerRegistry,
-  collectHoistedBinDirs,
   findIndexerForLanguages,
-  getLoreBinDir,
-  getLoreNpmDir,
+  getTrustedBinDirs,
   resolveExecutable,
 } from './registry.js';
 
@@ -31,6 +29,7 @@ export interface CollectedScipIndex {
   buffer: Uint8Array;
   fallbackProjectRoot: string;
   source: string;
+  unitId?: string;
 }
 
 export interface CollectScipOptions {
@@ -88,8 +87,9 @@ export async function collectScipIndexes(options: CollectScipOptions): Promise<C
         rootPath: unit.rootPath,
         ecosystem: unit.ecosystem,
         manifestPath: unit.manifestPath,
+        manifestHash: unit.manifestHash,
         indexer: hasPrecomputed ? 'precomputed' : null,
-        status: hasPrecomputed ? 'indexed' : 'skipped',
+        status: hasPrecomputed ? 'unindexed' : 'skipped',
         error: null,
       });
     }
@@ -108,8 +108,9 @@ export async function collectScipIndexes(options: CollectScipOptions): Promise<C
           rootPath: unit.rootPath,
           ecosystem: unit.ecosystem,
           manifestPath: unit.manifestPath,
+          manifestHash: unit.manifestHash,
           indexer: hasPrecomputed ? 'precomputed' : null,
-          status: hasPrecomputed ? 'indexed' : 'unindexed',
+          status: 'unindexed',
           error: hasPrecomputed ? null : `No SCIP indexer registered for languages: ${unit.languages.join(', ')}`,
         },
       });
@@ -124,8 +125,9 @@ export async function collectScipIndexes(options: CollectScipOptions): Promise<C
           rootPath: unit.rootPath,
           ecosystem: unit.ecosystem,
           manifestPath: unit.manifestPath,
-          indexer: spec.id,
-          status: hasPrecomputed ? 'indexed' : 'skipped',
+          manifestHash: unit.manifestHash,
+          indexer: hasPrecomputed ? 'precomputed' : spec.id,
+          status: hasPrecomputed ? 'unindexed' : 'skipped',
           error: hasPrecomputed
             ? null
             : `SCIP indexer "${spec.command}" not found on PATH or ~/.lore/bin (run \`lore install-scip ${unit.languages[0]}\`)`,
@@ -144,8 +146,9 @@ export async function collectScipIndexes(options: CollectScipOptions): Promise<C
             rootPath: unit.rootPath,
             ecosystem: unit.ecosystem,
             manifestPath: unit.manifestPath,
-            indexer: spec.id,
-            status: hasPrecomputed ? 'indexed' : 'skipped',
+            manifestHash: unit.manifestHash,
+            indexer: hasPrecomputed ? 'precomputed' : spec.id,
+            status: hasPrecomputed ? 'unindexed' : 'skipped',
             error: hasPrecomputed
               ? null
               : 'compile_commands.json not found — generate it with your build system (e.g. cmake -DCMAKE_EXPORT_COMPILE_COMMANDS=ON) or pass --scip <file>',
@@ -157,12 +160,17 @@ export async function collectScipIndexes(options: CollectScipOptions): Promise<C
 
     const tempDir = fs.mkdtempSync(join(tmpdir(), 'lore-scip-'));
     const outputPath = join(tempDir, 'index.scip');
+    const projectName = deriveProjectName(options.canonicalRoot, unit.rootPath);
     try {
       const args = spec.args.map((arg) =>
         arg
           .replaceAll('{output}', outputPath)
-          .replaceAll('{compdb}', compdbPath ?? ''),
+          .replaceAll('{compdb}', compdbPath ?? '')
+          .replaceAll('{projectName}', projectName),
       );
+      if (spec.id === 'scip-typescript' && needsInferredTsconfig(unit.absRootPath) && !args.includes('--infer-tsconfig')) {
+        args.push('--infer-tsconfig');
+      }
       await exec(executable, args, { cwd: unit.absRootPath, timeoutMs, signal: options.signal });
       if (!fs.existsSync(outputPath)) {
         throw new Error(`Indexer "${spec.id}" exited cleanly without writing ${outputPath}`);
@@ -174,6 +182,7 @@ export async function collectScipIndexes(options: CollectScipOptions): Promise<C
           rootPath: unit.rootPath,
           ecosystem: unit.ecosystem,
           manifestPath: unit.manifestPath,
+          manifestHash: unit.manifestHash,
           indexer: spec.id,
           status: 'indexed',
           error: null,
@@ -182,6 +191,7 @@ export async function collectScipIndexes(options: CollectScipOptions): Promise<C
           buffer: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength),
           fallbackProjectRoot: unit.absRootPath,
           source: `${spec.id}@${unit.rootPath}`,
+          unitId: unit.id,
         },
       });
     } catch (error) {
@@ -192,6 +202,7 @@ export async function collectScipIndexes(options: CollectScipOptions): Promise<C
           rootPath: unit.rootPath,
           ecosystem: unit.ecosystem,
           manifestPath: unit.manifestPath,
+          manifestHash: unit.manifestHash,
           indexer: spec.id,
           status: 'failed',
           error: error instanceof Error ? error.message : String(error),
@@ -213,20 +224,21 @@ export async function collectScipIndexes(options: CollectScipOptions): Promise<C
   return { indexes, unitRecords };
 }
 
-async function defaultExecIndexer(
+/**
+ * Execute an external binary cross-platform, wrapping Windows `.cmd`/`.bat` shims
+ * via `cmd.exe` so Node 22+ does not reject them with `EINVAL`.
+ */
+export async function execFileCrossPlatform(
   command: string,
-  args: string[],
-  opts: { cwd: string; timeoutMs: number; signal?: AbortSignal },
+  args: readonly string[],
+  opts: {
+    cwd?: string;
+    timeoutMs?: number;
+    signal?: AbortSignal;
+    env?: NodeJS.ProcessEnv;
+    maxBuffer?: number;
+  } = {},
 ): Promise<void> {
-  const extraBins = [
-    getLoreBinDir(),
-    join(getLoreNpmDir(), 'node_modules', '.bin'),
-    ...collectHoistedBinDirs([opts.cwd, process.cwd()]),
-  ];
-  const currentPath = (process.env.PATH ?? '').split(delimiter).filter(Boolean);
-  const mergedPath = [...new Set([...extraBins, ...currentPath])].join(delimiter);
-
-  // Windows `.cmd` / `.bat` shims cannot be spawned directly without cmd.exe.
   const isWinBatch = process.platform === 'win32' && /\.(?:cmd|bat)$/iu.test(command);
   const quoteCmd = (arg: string): string => {
     const escaped = arg.replaceAll('"', '""');
@@ -235,16 +247,43 @@ async function defaultExecIndexer(
   const execCmd = isWinBatch ? (process.env.ComSpec || process.env.COMSPEC || 'cmd.exe') : command;
   const execArgs = isWinBatch
     ? ['/d', '/s', '/c', `"${[command, ...args].map(quoteCmd).join(' ')}"`]
-    : args;
+    : [...args];
 
   await execFileAsync(execCmd, execArgs, {
-    cwd: opts.cwd,
-    timeout: opts.timeoutMs,
-    signal: opts.signal,
+    ...(opts.cwd ? { cwd: opts.cwd } : {}),
+    ...(opts.timeoutMs !== undefined ? { timeout: opts.timeoutMs } : {}),
+    ...(opts.signal ? { signal: opts.signal } : {}),
     ...(isWinBatch ? { windowsVerbatimArguments: true } : {}),
+    ...(opts.env ? { env: opts.env } : {}),
+    maxBuffer: opts.maxBuffer ?? MAX_OUTPUT_BYTES,
+  });
+}
+
+async function defaultExecIndexer(
+  command: string,
+  args: string[],
+  opts: { cwd: string; timeoutMs: number; signal?: AbortSignal },
+): Promise<void> {
+  const currentPath = (process.env.PATH ?? '').split(delimiter).filter(Boolean);
+  const mergedPath = [...new Set([...getTrustedBinDirs(), ...currentPath])].join(delimiter);
+  await execFileCrossPlatform(command, args, {
+    cwd: opts.cwd,
+    timeoutMs: opts.timeoutMs,
+    signal: opts.signal,
     env: { ...process.env, PATH: mergedPath },
     maxBuffer: MAX_OUTPUT_BYTES,
   });
+}
+
+function deriveProjectName(canonicalRoot: string, unitRootPath: string): string {
+  const raw = unitRootPath === '.' ? basename(canonicalRoot) : unitRootPath;
+  const cleaned = raw.replace(/[^A-Za-z0-9._-]+/gu, '-').replace(/^-+|-+$/gu, '');
+  return cleaned || 'project';
+}
+
+function needsInferredTsconfig(unitAbsRoot: string): boolean {
+  return !fs.existsSync(join(unitAbsRoot, 'tsconfig.json'))
+    && !fs.existsSync(join(unitAbsRoot, 'jsconfig.json'));
 }
 
 async function runWithConcurrency<T>(
