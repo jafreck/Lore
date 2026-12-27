@@ -612,8 +612,9 @@ export class LoreIndex {
         for (const row of rows) {
           if (seen.has(row.id)) continue;
           seen.add(row.id);
-          // Convert negative BM25 rank to positive relevance score in (0, 99)
-          const score = Math.round((1 / (1 + Math.abs(row.rank))) * 990) / 10;
+          // Convert negative BM25 rank (more negative = better) to positive relevance score in [0, 99]
+          const strength = Math.max(0, -row.rank);
+          const score = Math.round((strength / (1 + strength)) * 990) / 10;
           results.push({ ...mapSymbol(row), score });
           if (results.length >= opts.limit) break;
         }

@@ -834,4 +834,104 @@ describe('batch pipeline and LoreIndex queries', () => {
       lore.close();
     }
   });
+
+  it('orders BM25 FTS5 scores monotonically with stronger matches scoring higher and exact matches at 100', async () => {
+    const root = fs.realpathSync(makeTmpDir());
+    const write = (rel: string, content: string): void => {
+      const full = join(root, rel);
+      fs.mkdirSync(join(full, '..'), { recursive: true });
+      fs.writeFileSync(full, content);
+    };
+
+    write('tsconfig.json', '{}');
+    write('src/a.ts', 'export function alphaToken() { return true; }\n');
+    write('src/b.ts', 'export function alphaTokenValidator() { return true; }\n');
+    write('src/c.ts', '/** Mentions alphaToken in docs only. */\nexport function unrelatedHelper() { return true; }\n');
+    const decoys = ['decoyOne', 'decoyTwo', 'decoyThree', 'decoyFour', 'decoyFive', 'decoySix', 'decoySeven', 'decoyEight', 'decoyNine'];
+    write('src/d.ts', decoys.map((name) => `export function ${name}() {}\n`).join(''));
+
+    const P = 'scip-typescript npm bm25demo 1.0.0';
+    const scipPath = join(root, 'bm25.scip');
+    fs.writeFileSync(scipPath, buildScipBuffer([
+      {
+        relativePath: 'src/a.ts',
+        language: 'typescript',
+        symbols: [
+          { symbol: `${P} src/\`a.ts\`/alphaToken().`, displayName: 'alphaToken', kind: 17, documentation: ['```ts\nfunction alphaToken(): boolean\n```'] },
+        ],
+        occurrences: [
+          { range: [0, 16, 26], enclosingRange: [0, 0, 0, 45], symbol: `${P} src/\`a.ts\`/alphaToken().`, symbolRoles: SymbolRole.Definition },
+        ],
+      },
+      {
+        relativePath: 'src/b.ts',
+        language: 'typescript',
+        symbols: [
+          { symbol: `${P} src/\`b.ts\`/alphaTokenValidator().`, displayName: 'alphaTokenValidator', kind: 17, documentation: ['```ts\nfunction alphaTokenValidator(): boolean\n```'] },
+        ],
+        occurrences: [
+          { range: [0, 16, 35], enclosingRange: [0, 0, 0, 54], symbol: `${P} src/\`b.ts\`/alphaTokenValidator().`, symbolRoles: SymbolRole.Definition },
+        ],
+      },
+      {
+        relativePath: 'src/c.ts',
+        language: 'typescript',
+        symbols: [
+          { symbol: `${P} src/\`c.ts\`/unrelatedHelper().`, displayName: 'unrelatedHelper', kind: 17, documentation: ['```ts\nfunction unrelatedHelper(): boolean\n```', 'Mentions alphaToken in docs only.'] },
+        ],
+        occurrences: [
+          { range: [1, 16, 31], enclosingRange: [1, 0, 1, 50], symbol: `${P} src/\`c.ts\`/unrelatedHelper().`, symbolRoles: SymbolRole.Definition },
+        ],
+      },
+      {
+        relativePath: 'src/d.ts',
+        language: 'typescript',
+        symbols: decoys.map((name) => ({ symbol: `${P} src/\`d.ts\`/${name}().`, displayName: name, kind: 17 })),
+        occurrences: decoys.map((name, i) => ({
+          range: [i, 16, 16 + name.length],
+          enclosingRange: [i, 0, i, 21 + name.length],
+          symbol: `${P} src/\`d.ts\`/${name}().`,
+          symbolRoles: SymbolRole.Definition,
+        })),
+      },
+    ], { projectRoot: pathToFileURL(root).toString() }));
+
+    const dbPath = join(root, '.lore', 'lore.db');
+    await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipPath], runIndexers: false });
+
+    const lore = openLore(dbPath);
+    try {
+      const res = lore.search({ query: 'alphaToken' });
+      expect(res.symbols.map((s) => s.name)).toEqual([
+        'alphaToken',
+        'alphaTokenValidator',
+        'unrelatedHelper',
+      ]);
+
+      const [exactHit, nameHit, docHit] = res.symbols;
+      expect(exactHit!.score).toBe(100);
+      expect(nameHit!.score).toBeGreaterThan(0);
+      expect(nameHit!.score).toBeLessThan(99);
+      expect(docHit!.score).toBeGreaterThan(0);
+      expect(docHit!.score).toBeLessThan(99);
+      expect(nameHit!.score).toBeGreaterThan(docHit!.score);
+
+      for (let i = 0; i < res.symbols.length - 1; i++) {
+        expect(res.symbols[i]!.score).toBeGreaterThanOrEqual(res.symbols[i + 1]!.score);
+      }
+
+      // Pure FTS5 query (no exact match): name matches still strictly outscore documentation-only match
+      const ftsOnly = lore.search({ query: 'alpha' });
+      expect(ftsOnly.symbols.length).toBeGreaterThanOrEqual(3);
+      const ftsNameHit = ftsOnly.symbols.find((s) => s.name === 'alphaToken')!;
+      const ftsDocHit = ftsOnly.symbols.find((s) => s.name === 'unrelatedHelper')!;
+      expect(ftsNameHit.score).toBeGreaterThan(ftsDocHit.score);
+      expect(ftsNameHit.score).toBeLessThan(100);
+      for (let i = 0; i < ftsOnly.symbols.length - 1; i++) {
+        expect(ftsOnly.symbols[i]!.score).toBeGreaterThanOrEqual(ftsOnly.symbols[i + 1]!.score);
+      }
+    } finally {
+      lore.close();
+    }
+  });
 });
