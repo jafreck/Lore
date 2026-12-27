@@ -135,28 +135,6 @@ function findDescriptorNameStart(s: string, suffixPos: number): number {
   return i + 1;
 }
 
-export function descriptorDepth(scipSymbol: string): number {
-  let spaces = 0;
-  let start = 0;
-  for (let i = 0; i < scipSymbol.length; i++) {
-    if (scipSymbol[i] === ' ' && (i === 0 || scipSymbol[i - 1] !== ' ')) {
-      spaces++;
-      if (spaces === 4) { start = i + 1; break; }
-    }
-  }
-  let depth = 0;
-  let inBacktick = false;
-  for (let i = start; i < scipSymbol.length; i++) {
-    const ch = scipSymbol[i];
-    if (ch === '`') {
-      inBacktick = !inBacktick;
-      continue;
-    }
-    if (!inBacktick && (ch === '/' || ch === '#' || ch === '.' || ch === ':' || ch === '!')) depth++;
-  }
-  return depth;
-}
-
 export function extractSymbolName(scipSymbol: string): string {
   // Skip the 4-token package prefix `<scheme> <manager> <package> <version> ` if present
   let body = scipSymbol;

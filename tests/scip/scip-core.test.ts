@@ -17,7 +17,6 @@ import {
   classifyOccurrenceEdgeKind,
   collectExplicitExports,
   computeSymbolId,
-  descriptorDepth,
   extractMethodDescriptor,
   extractParentScipSymbol,
   extractParentTypeSymbol,
@@ -165,7 +164,6 @@ describe('scip/symbols', () => {
     expect(extractParentScipSymbol('s m p v src/`a.ts`/Foo#')).toBe('s m p v src/`a.ts`/');
     expect(extractParentScipSymbol('s m p v src/`odd``name`/Foo#')).toBe('s m p v src/`odd``name`/');
     expect(extractParentScipSymbol('s m p v Foo#`back``tick`().')).toBe('s m p v Foo#');
-    expect(descriptorDepth('s m p v src/`a.ts`/Foo#bar().')).toBe(4);
     expect(extractSymbolName('s m p v src/`a.ts`/Foo#bar(+1).')).toBe('bar');
     expect(extractSymbolName('s m p v $ parse(39d222e79bbfb7c0).')).toBe('parse');
     expect(extractSymbolName('s m p v `back``tick`.')).toBe('back`tick');
