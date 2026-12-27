@@ -39,8 +39,8 @@ Lore is a deterministic, SCIP-native code-intelligence engine backed by a portab
 
 ### SCIP collection & execution trust
 
-- Lore does not bundle language-specific SCIP indexers; `resolveExecutable()` searches `~/.lore/bin`, `~/.lore/npm/node_modules/.bin`, Lore's own hoisted `node_modules/.bin`, and `PATH`—never the indexed repository's `node_modules/.bin`.
-- `lore install-scip` installs SCIP indexers on demand into `~/.lore/bin` or `~/.lore/npm`.
+- Lore does not bundle language-specific SCIP indexers; `resolveExecutable()` searches `~/.lore/bin`, `~/.lore/npm/node_modules/.bin`, standard user tool dirs (`~/.dotnet/tools`, Coursier), Lore's own hoisted `node_modules/.bin`, and `PATH`—never the indexed repository's `node_modules/.bin`.
+- `lore install-scip` installs SCIP indexers on demand into `~/.lore/bin` or `~/.lore/npm`, verifying SHA-256 checksums for tarball releases and extracting archives in an isolated temporary directory while rejecting symlinks.
 - Indexer output always writes to an OS private temporary directory (`fs.mkdtempSync`), never polluting the repository.
 - Lore never executes C/C++ build systems (`cmake`, `meson`, `make`); `scip-clang` only reads an existing `compile_commands.json` under `.`, `build/`, or `builddir/`.
 - Note that running SCIP indexers (`runIndexers: true`, the default) invokes language toolchains (`rust-analyzer`, `scip-java`, `scip-dotnet`, `scip-typescript`, etc.) that may execute workspace build scripts or compiler plugins; only run indexers on trusted repositories. Passing `runIndexers: false` (`--no-run-indexers`) guarantees zero subprocesses are spawned.
@@ -66,9 +66,9 @@ Lore is a deterministic, SCIP-native code-intelligence engine backed by a portab
 
 ## Read-only querying & MCP serving
 
-- `openLore(dbPath)` opens SQLite in strict read-only mode (`{ readonly: true, fileMustExist: true }`), asserts schema compatibility synchronously, and returns a `LoreIndex` with `overview`, `search`, `inspectSymbol`, `inspectFile`, `relations`, `trace`, `source`, `status`, and `close`.
+- `openLore(dbPath)` opens SQLite in strict read-only mode (`{ readonly: true, fileMustExist: true }`), asserts schema compatibility synchronously, and returns a `LoreIndex` with `overview`, `search`, `inspectSymbol`, `inspectFile`, `relations`, `trace`, `source`, `status`, and `close`. On POSIX systems, queries automatically detect file-identity changes and reopen the handle after an atomic DB swap.
 - `createLoreMcpServer(lore)` registers 6 orthogonal Zod-validated tools directly onto `@modelcontextprotocol/sdk`'s `McpServer`.
-- `LoreHttpServer` hosts multi-session Streamable HTTP bound strictly to `127.0.0.1` with `Host` header validation (DNS rebinding protection), 4 MiB body limits, session caps, and graceful shutdown.
+- `LoreHttpServer` hosts multi-session Streamable HTTP bound strictly to `127.0.0.1` with `Host` header validation (DNS rebinding protection), 4 MiB body limits, session caps (default 32), idle session eviction (default 30 minutes), and graceful shutdown.
 
 ## Incremental indexing seam (future)
 
