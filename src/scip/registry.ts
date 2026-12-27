@@ -70,7 +70,7 @@ export const DEFAULT_SCIP_INDEXERS: readonly ScipIndexerSpec[] = Object.freeze([
     ecosystem: 'dotnet',
     manifests: ['.sln', '.csproj'],
     command: 'scip-dotnet',
-    args: ['index', '.', '--output', '{output}'],
+    args: ['index', '--output', '{output}'],
   },
   {
     id: 'scip-ruby',
@@ -78,7 +78,7 @@ export const DEFAULT_SCIP_INDEXERS: readonly ScipIndexerSpec[] = Object.freeze([
     ecosystem: 'ruby',
     manifests: ['Gemfile'],
     command: 'scip-ruby',
-    args: ['--output', '{output}'],
+    args: ['--index-file', '{output}', '--gem-metadata', '{projectName}@0.0.0', '--dir', '.'],
   },
   {
     id: 'scip-php',
@@ -86,7 +86,7 @@ export const DEFAULT_SCIP_INDEXERS: readonly ScipIndexerSpec[] = Object.freeze([
     ecosystem: 'php',
     manifests: ['composer.json'],
     command: 'scip-php',
-    args: ['index', '--output', '{output}'],
+    args: [],
   },
   {
     id: 'scip-dart',
@@ -151,9 +151,7 @@ export function resolveExecutable(
 
   const extraDirs = [
     ...(options.extraDirs ?? []),
-    getLoreBinDir(),
-    join(getLoreNpmDir(), 'node_modules', '.bin'),
-    ...collectHoistedBinDirs([PACKAGE_ROOT_DIR]),
+    ...getTrustedBinDirs(),
   ];
   const pathDirs = (env.PATH ?? '').split(delimiter).filter(Boolean);
   const dirs = deduplicateDirs([...extraDirs, ...pathDirs]);
@@ -170,11 +168,18 @@ export function resolveExecutable(
   return null;
 }
 
-/** Return the trusted executable search directories owned by Lore (never a target repo). */
+/** Return the trusted executable search directories owned by Lore or standard user tool managers (never a target repo). */
 export function getTrustedBinDirs(): string[] {
+  const home = homedir();
+  const userToolDirs = [
+    join(home, '.dotnet', 'tools'),
+    join(home, '.local', 'share', 'coursier', 'bin'),
+    ...(process.platform === 'darwin' ? [join(home, 'Library', 'Application Support', 'Coursier', 'bin')] : []),
+  ];
   return deduplicateDirs([
     getLoreBinDir(),
     join(getLoreNpmDir(), 'node_modules', '.bin'),
+    ...userToolDirs,
     ...collectHoistedBinDirs([PACKAGE_ROOT_DIR]),
   ]);
 }

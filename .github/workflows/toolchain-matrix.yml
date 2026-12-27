@@ -18,6 +18,7 @@ on:
           - c-cpp
           - java
           - dotnet
+          - ruby
   schedule:
     # Weekly Monday 09:00 UTC to catch upstream indexer CLI or release-asset drift
     - cron: '0 9 * * 1'
@@ -44,6 +45,7 @@ jobs:
           - c-cpp
           - java
           - dotnet
+          - ruby
     steps:
       - uses: actions/checkout@v7.0.1
 
@@ -114,6 +116,7 @@ jobs:
             c-cpp)      node dist/cli.js install-scip c ;;
             java)       node dist/cli.js install-scip java ;;
             dotnet)     node dist/cli.js install-scip csharp ;;
+            ruby)       node dist/cli.js install-scip ruby ;;
           esac
 
       - name: Run real SCIP toolchain integration test (${{ matrix.language }})

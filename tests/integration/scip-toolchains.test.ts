@@ -1,10 +1,11 @@
+import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { indexCodebase, openLore, resolveExecutable } from '../../src/index.js';
 
-const ALL_LANGS = ['typescript', 'go', 'python', 'rust', 'c-cpp', 'java', 'dotnet'] as const;
+const ALL_LANGS = ['typescript', 'go', 'python', 'rust', 'c-cpp', 'java', 'dotnet', 'ruby', 'php'] as const;
 type ToolchainLang = (typeof ALL_LANGS)[number];
 
 const requestedRaw = (process.env.LORE_SCIP_LANGUAGES ?? 'typescript').trim().toLowerCase();
@@ -408,6 +409,102 @@ describe('real SCIP toolchain integration', () => {
       });
       expect(trace.found).toBe(true);
       expect(trace.steps.map((s) => s.symbol.name)).toEqual(['Run', 'Verify', 'Validate']);
+    } finally {
+      lore.close();
+    }
+  });
+
+  it.runIf(shouldRun('ruby'))('indexes a multi-file Ruby project via real scip-ruby', async () => {
+    assertExecutableAvailable('scip-ruby');
+    const root = makeTmpDir('ruby');
+    writeFiles(root, {
+      'Gemfile': 'source "https://rubygems.org"\n',
+      'auth.rb': [
+        'class Auth',
+        '  def self.verify(token)',
+        '    validate(token)',
+        '  end',
+        '  def self.validate(token)',
+        '    !token.empty?',
+        '  end',
+        'end',
+        '',
+      ].join('\n'),
+      'entry.rb': [
+        'require_relative "auth"',
+        'class Entry',
+        '  def self.run(token)',
+        '    Auth.verify(token)',
+        '  end',
+        'end',
+        '',
+      ].join('\n'),
+    });
+
+    const summary = await indexCodebase({ rootDir: root, runIndexers: true, timeoutMs: 120_000 });
+    expect(summary.files).toBe(2);
+    expect(summary.scipIndexedFiles).toBe(2);
+    expect(summary.units.find((u) => u.ecosystem === 'ruby')?.status).toBe('indexed');
+
+    const lore = openLore(summary.dbPath);
+    try {
+      expect(lore.overview().coveragePercent).toBe(100);
+      const authClass = lore.inspectSymbol({ name: 'Auth' });
+      expect(authClass.symbol.filePath).toBe('auth.rb');
+      const entrySyms = lore.inspectFile('entry.rb');
+      expect(entrySyms.symbols.some((s) => s.name === 'Entry')).toBe(true);
+    } finally {
+      lore.close();
+    }
+  });
+
+  it.runIf(shouldRun('php'))('indexes a Composer PHP project via real scip-php', async () => {
+    assertExecutableAvailable('scip-php');
+    assertExecutableAvailable('composer');
+    const root = makeTmpDir('php');
+    writeFiles(root, {
+      'composer.json': JSON.stringify({
+        name: 'demo/lorephp',
+        autoload: { 'psr-4': { 'Demo\\': 'src/' } },
+      }, null, 2),
+      'src/Auth.php': [
+        '<?php',
+        'namespace Demo;',
+        'class Auth {',
+        '  public static function verify(string $token): bool {',
+        '    return self::validate($token);',
+        '  }',
+        '  private static function validate(string $token): bool {',
+        '    return strlen($token) > 0;',
+        '  }',
+        '}',
+        '',
+      ].join('\n'),
+      'src/Entry.php': [
+        '<?php',
+        'namespace Demo;',
+        'class Entry {',
+        '  public static function run(string $token): bool {',
+        '    return Auth::verify($token);',
+        '  }',
+        '}',
+        '',
+      ].join('\n'),
+    });
+    execFileSync('composer', ['install', '--no-interaction', '--quiet'], { cwd: root, stdio: 'pipe' });
+
+    const summary = await indexCodebase({ rootDir: root, runIndexers: true, timeoutMs: 120_000 });
+    expect(summary.scipIndexedFiles).toBeGreaterThanOrEqual(2);
+    expect(summary.units.find((u) => u.ecosystem === 'php')?.status).toBe('indexed');
+    // Verify cwd index.scip was cleaned up after ingestion
+    expect(fs.existsSync(join(root, 'index.scip'))).toBe(false);
+
+    const lore = openLore(summary.dbPath);
+    try {
+      const authClass = lore.inspectSymbol({ name: 'Auth', path: 'src/Auth.php' });
+      expect(authClass.symbol.kind).toBe('class');
+      const entryFile = lore.inspectFile('src/Entry.php');
+      expect(entryFile.symbols.some((s) => s.name === 'run')).toBe(true);
     } finally {
       lore.close();
     }

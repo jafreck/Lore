@@ -321,8 +321,12 @@ async function installOne(spec: ScipInstallSpec, io: InstallerIO): Promise<ScipI
       case 'dotnet-tool': {
         const dotnet = io.resolveExecutable('dotnet');
         if (!dotnet) return fail(`dotnet not found on PATH (${spec.manualInstructions})`);
-        await io.execFile(dotnet, ['tool', 'install', '--global', spec.packageName!]);
-        return { command: spec.command, languages: spec.languages, installed: true, path: spec.command };
+        const binDir = io.getLoreBinDir();
+        io.mkdirSync(binDir, { recursive: true });
+        await io.execFile(dotnet, ['tool', 'install', '--tool-path', binDir, spec.packageName!]);
+        const binName = io.getPlatformArch().os === 'win32' ? `${spec.command}.exe` : spec.command;
+        const installedPath = io.resolveExecutable(spec.command) ?? join(binDir, binName);
+        return { command: spec.command, languages: spec.languages, installed: true, path: installedPath };
       }
 
       case 'coursier': {

@@ -105,6 +105,29 @@ describe('scip/runner', () => {
     });
     expect(res.unitRecords[0]!.status).toBe('indexed');
     expect(res.indexes).toHaveLength(1);
+
+    // Indexer that writes `index.scip` directly to cwd (no `{output}` arg, like scip-php)
+    const cwdDir = fs.realpathSync(makeTmpDir());
+    const cwdRes = await collectScipIndexes({
+      canonicalRoot: cwdDir,
+      units: [{
+        id: 'php:.',
+        rootPath: '.',
+        absRootPath: cwdDir,
+        ecosystem: 'php',
+        languages: ['php'],
+        manifestPath: 'composer.json',
+        manifestHash: null,
+        files: ['src/App.php'],
+      }],
+      resolveCommand: () => '/bin/scip-php',
+      exec: async (_cmd, _args, opts) => {
+        fs.writeFileSync(join(opts.cwd, 'index.scip'), buildScipBuffer([]));
+      },
+    });
+    expect(cwdRes.unitRecords[0]!.status).toBe('indexed');
+    expect(cwdRes.indexes).toHaveLength(1);
+    expect(fs.existsSync(join(cwdDir, 'index.scip'))).toBe(false);
   });
 
   it('enforces per-indexer timeoutMs on hung subprocesses and preserves unit ordering under bounded concurrency', async () => {

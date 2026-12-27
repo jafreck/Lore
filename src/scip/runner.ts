@@ -159,7 +159,11 @@ export async function collectScipIndexes(options: CollectScipOptions): Promise<C
     }
 
     const tempDir = fs.mkdtempSync(join(tmpdir(), 'lore-scip-'));
-    const outputPath = join(tempDir, 'index.scip');
+    const usesOutputPlaceholder = spec.args.some((arg) => arg.includes('{output}'));
+    const outputPath = usesOutputPlaceholder
+      ? join(tempDir, 'index.scip')
+      : join(unit.absRootPath, 'index.scip');
+    const hadPreexistingCwdIndex = !usesOutputPlaceholder && fs.existsSync(outputPath);
     const projectName = deriveProjectName(options.canonicalRoot, unit.rootPath);
     try {
       const args = spec.args.map((arg) =>
@@ -209,6 +213,9 @@ export async function collectScipIndexes(options: CollectScipOptions): Promise<C
         },
       });
     } finally {
+      if (!usesOutputPlaceholder && !hadPreexistingCwdIndex) {
+        try { fs.unlinkSync(outputPath); } catch { /* best-effort */ }
+      }
       try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch { /* best-effort */ }
     }
   });
