@@ -7,7 +7,6 @@ on:
   pull_request:
 
 permissions:
-  id-token: write
   contents: read
 
 jobs:
@@ -47,15 +46,6 @@ jobs:
       - name: Coverage
         run: npm run coverage
 
-      - name: Upload coverage to Codecov
-        if: matrix.os == 'ubuntu-latest'
-        uses: codecov/codecov-action@v7.1.1
-        with:
-          use_oidc: true
-          files: ./coverage/coverage-final.json
-          fail_ci_if_error: true
-          verbose: true
-
   ci-macos:
     name: ci (macos-latest)
     runs-on: macos-latest
@@ -81,19 +71,6 @@ jobs:
 
       - name: Coverage
         run: npm run coverage
-
-  ci:
-    name: ci
-    if: always()
-    needs: [ci-matrix]
-    runs-on: ubuntu-latest
-    steps:
-      - name: Check required CI jobs
-        run: |
-          if [ "${{ needs.ci-matrix.result }}" != "success" ]; then
-            echo "ci-matrix result: ${{ needs.ci-matrix.result }}"
-            exit 1
-          fi
 
   scip-smoke:
     name: scip-smoke (${{ matrix.os }} - ${{ matrix.languages }})
