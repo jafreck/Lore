@@ -5,9 +5,12 @@ import { pathToFileURL } from 'node:url';
 import { create, toBinary } from '@bufbuild/protobuf';
 import { BinaryWriter, WireType } from '@bufbuild/protobuf/wire';
 import { afterEach, describe, expect, it } from 'vitest';
+import { createFreshDb } from '../src/db/schema.js';
+import { splitIdentifierTokens } from '../src/db/tokenize.js';
 import {
   AmbiguousSymbolError,
   FileNotFoundError,
+  LoreIndex,
   SymbolNotFoundError,
   indexCodebase,
   openLore,
@@ -834,72 +837,49 @@ describe('batch pipeline and LoreIndex queries', () => {
       lore.close();
     }
   });
+});
 
-  it('orders BM25 FTS5 scores monotonically with stronger matches scoring higher and exact matches at 100', async () => {
-    const root = fs.realpathSync(makeTmpDir());
-    const write = (rel: string, content: string): void => {
-      const full = join(root, rel);
-      fs.mkdirSync(join(full, '..'), { recursive: true });
-      fs.writeFileSync(full, content);
-    };
+describe('LoreIndex.search BM25 scoring', () => {
+  function createSearchIndex(
+    symbols: Array<{ name: string; documentation?: string }>,
+  ): LoreIndex {
+    const db = createFreshDb(':memory:');
+    db.prepare(
+      'INSERT INTO files (path, language, hash, mtime_ms, size_bytes, line_count, source, scip_indexed) VALUES (?, ?, ?, ?, ?, ?, ?, 1)',
+    ).run('src/fixture.ts', 'typescript', 'h1', 0, 10, 1, '');
 
-    write('tsconfig.json', '{}');
-    write('src/a.ts', 'export function alphaToken() { return true; }\n');
-    write('src/b.ts', 'export function alphaTokenValidator() { return true; }\n');
-    write('src/c.ts', '/** Mentions alphaToken in docs only. */\nexport function unrelatedHelper() { return true; }\n');
-    const decoys = ['decoyOne', 'decoyTwo', 'decoyThree', 'decoyFour', 'decoyFive', 'decoySix', 'decoySeven', 'decoyEight', 'decoyNine'];
-    write('src/d.ts', decoys.map((name) => `export function ${name}() {}\n`).join(''));
+    const insertSym = db.prepare(`
+      INSERT INTO symbols (
+        id, scip_id, file_path, name, qualified_name, tokens, kind, parent_id,
+        start_line, start_col, end_line, end_col, selection_line, selection_col,
+        signature, documentation, is_exported
+      ) VALUES (?, ?, 'src/fixture.ts', ?, ?, ?, 'function', NULL, 1, 1, 1, 10, 1, 1, ?, ?, 1)
+    `);
 
-    const P = 'scip-typescript npm bm25demo 1.0.0';
-    const scipPath = join(root, 'bm25.scip');
-    fs.writeFileSync(scipPath, buildScipBuffer([
-      {
-        relativePath: 'src/a.ts',
-        language: 'typescript',
-        symbols: [
-          { symbol: `${P} src/\`a.ts\`/alphaToken().`, displayName: 'alphaToken', kind: 17, documentation: ['```ts\nfunction alphaToken(): boolean\n```'] },
-        ],
-        occurrences: [
-          { range: [0, 16, 26], enclosingRange: [0, 0, 0, 45], symbol: `${P} src/\`a.ts\`/alphaToken().`, symbolRoles: SymbolRole.Definition },
-        ],
-      },
-      {
-        relativePath: 'src/b.ts',
-        language: 'typescript',
-        symbols: [
-          { symbol: `${P} src/\`b.ts\`/alphaTokenValidator().`, displayName: 'alphaTokenValidator', kind: 17, documentation: ['```ts\nfunction alphaTokenValidator(): boolean\n```'] },
-        ],
-        occurrences: [
-          { range: [0, 16, 35], enclosingRange: [0, 0, 0, 54], symbol: `${P} src/\`b.ts\`/alphaTokenValidator().`, symbolRoles: SymbolRole.Definition },
-        ],
-      },
-      {
-        relativePath: 'src/c.ts',
-        language: 'typescript',
-        symbols: [
-          { symbol: `${P} src/\`c.ts\`/unrelatedHelper().`, displayName: 'unrelatedHelper', kind: 17, documentation: ['```ts\nfunction unrelatedHelper(): boolean\n```', 'Mentions alphaToken in docs only.'] },
-        ],
-        occurrences: [
-          { range: [1, 16, 31], enclosingRange: [1, 0, 1, 50], symbol: `${P} src/\`c.ts\`/unrelatedHelper().`, symbolRoles: SymbolRole.Definition },
-        ],
-      },
-      {
-        relativePath: 'src/d.ts',
-        language: 'typescript',
-        symbols: decoys.map((name) => ({ symbol: `${P} src/\`d.ts\`/${name}().`, displayName: name, kind: 17 })),
-        occurrences: decoys.map((name, i) => ({
-          range: [i, 16, 16 + name.length],
-          enclosingRange: [i, 0, i, 21 + name.length],
-          symbol: `${P} src/\`d.ts\`/${name}().`,
-          symbolRoles: SymbolRole.Definition,
-        })),
-      },
-    ], { projectRoot: pathToFileURL(root).toString() }));
+    for (const [i, sym] of symbols.entries()) {
+      insertSym.run(
+        `sym-${i}`,
+        `scip-${i}`,
+        sym.name,
+        sym.name,
+        splitIdentifierTokens(sym.name),
+        `function ${sym.name}()`,
+        sym.documentation ?? null,
+      );
+    }
 
-    const dbPath = join(root, '.lore', 'lore.db');
-    await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipPath], runIndexers: false });
+    return new LoreIndex(db);
+  }
 
-    const lore = openLore(dbPath);
+  it('orders BM25 FTS5 scores monotonically with name matches outscoring doc-only matches and exact matches at 100', () => {
+    const lore = createSearchIndex([
+      { name: 'alphaToken' },
+      { name: 'alphaTokenValidator' },
+      { name: 'unrelatedHelper', documentation: 'Mentions alphaToken in docs only.' },
+      // Extra non-matching symbols so IDF > 0 for the 3 matching rows
+      ...Array.from({ length: 7 }, (_, i) => ({ name: `otherSymbol${i}` })),
+    ]);
+
     try {
       const res = lore.search({ query: 'alphaToken' });
       expect(res.symbols.map((s) => s.name)).toEqual([
@@ -910,28 +890,66 @@ describe('batch pipeline and LoreIndex queries', () => {
 
       const [exactHit, nameHit, docHit] = res.symbols;
       expect(exactHit!.score).toBe(100);
-      expect(nameHit!.score).toBeGreaterThan(0);
       expect(nameHit!.score).toBeLessThan(99);
-      expect(docHit!.score).toBeGreaterThan(0);
-      expect(docHit!.score).toBeLessThan(99);
       expect(nameHit!.score).toBeGreaterThan(docHit!.score);
+      expect(docHit!.score).toBeGreaterThan(0);
 
-      for (let i = 0; i < res.symbols.length - 1; i++) {
-        expect(res.symbols[i]!.score).toBeGreaterThanOrEqual(res.symbols[i + 1]!.score);
-      }
-
-      // Pure FTS5 query (no exact match): name matches still strictly outscore documentation-only match
+      // Pure FTS5 query (no exact match): monotonic order and name matches outscore doc-only match
       const ftsOnly = lore.search({ query: 'alpha' });
-      expect(ftsOnly.symbols.length).toBeGreaterThanOrEqual(3);
-      const ftsNameHit = ftsOnly.symbols.find((s) => s.name === 'alphaToken')!;
-      const ftsDocHit = ftsOnly.symbols.find((s) => s.name === 'unrelatedHelper')!;
-      expect(ftsNameHit.score).toBeGreaterThan(ftsDocHit.score);
-      expect(ftsNameHit.score).toBeLessThan(100);
-      for (let i = 0; i < ftsOnly.symbols.length - 1; i++) {
-        expect(ftsOnly.symbols[i]!.score).toBeGreaterThanOrEqual(ftsOnly.symbols[i + 1]!.score);
-      }
+      expect(ftsOnly.symbols.map((s) => s.name)).toEqual([
+        'alphaToken',
+        'alphaTokenValidator',
+        'unrelatedHelper',
+      ]);
+
+      const [ftsName1, ftsName2, ftsDoc] = ftsOnly.symbols;
+      expect(ftsName1!.score).toBeLessThan(100);
+      expect(ftsName1!.score).toBeGreaterThanOrEqual(ftsName2!.score);
+      expect(ftsName2!.score).toBeGreaterThan(ftsDoc!.score);
+      expect(ftsDoc!.score).toBeGreaterThan(0);
     } finally {
       lore.close();
+    }
+  });
+
+  it('keeps non-exact FTS5 scores finite and clamped in [0, 100) when IDF <= 0 in tiny 1- and 2-symbol DBs', () => {
+    const single = createSearchIndex([{ name: 'alphaToken' }]);
+    try {
+      const fts = single.search({ query: 'alpha' });
+      expect(fts.symbols).toHaveLength(1);
+      expect(Number.isFinite(fts.symbols[0]!.score)).toBe(true);
+      expect(fts.symbols[0]!.score).toBeGreaterThanOrEqual(0);
+      expect(fts.symbols[0]!.score).toBeLessThan(100);
+
+      const exact = single.search({ query: 'alphaToken' });
+      expect(exact.symbols).toHaveLength(1);
+      expect(exact.symbols[0]!.score).toBe(100);
+    } finally {
+      single.close();
+    }
+
+    const pair = createSearchIndex([
+      { name: 'alphaToken' },
+      { name: 'alphaTokenValidator' },
+    ]);
+    try {
+      const mixed = pair.search({ query: 'alphaToken' });
+      expect(mixed.symbols.map((s) => s.name)).toEqual(['alphaToken', 'alphaTokenValidator']);
+      expect(mixed.symbols[0]!.score).toBe(100);
+      expect(Number.isFinite(mixed.symbols[1]!.score)).toBe(true);
+      expect(mixed.symbols[1]!.score).toBeGreaterThanOrEqual(0);
+      expect(mixed.symbols[1]!.score).toBeLessThan(100);
+
+      const ftsOnly = pair.search({ query: 'alpha' });
+      expect(ftsOnly.symbols).toHaveLength(2);
+      for (const sym of ftsOnly.symbols) {
+        expect(Number.isFinite(sym.score)).toBe(true);
+        expect(sym.score).toBeGreaterThanOrEqual(0);
+        expect(sym.score).toBeLessThan(100);
+      }
+      expect(ftsOnly.symbols[0]!.score).toBeGreaterThanOrEqual(ftsOnly.symbols[1]!.score);
+    } finally {
+      pair.close();
     }
   });
 });
