@@ -366,7 +366,7 @@ export class LoreIndex {
         anchor,
         direction,
         depthUsed: Math.max(inc.depthUsed, out.depthUsed),
-        edges: [...inc.edges, ...out.edges],
+        edges: dedupeEdges([...inc.edges, ...out.edges]),
         truncated: inc.truncated || out.truncated,
       };
     }
@@ -701,7 +701,13 @@ export class LoreIndex {
         if (inc.truncated && inc.edges.length + out.edges.length < limit) {
           inc = walkFrontiers(fileRow.path, depth, limit - out.edges.length, (p, rem) => fetchFileImports(p, 'incoming', rem), (e) => e.sourceFile);
         }
-        return { anchor, direction, depthUsed: Math.max(inc.depthUsed, out.depthUsed), edges: [...inc.edges, ...out.edges], truncated: inc.truncated || out.truncated };
+        return {
+          anchor,
+          direction,
+          depthUsed: Math.max(inc.depthUsed, out.depthUsed),
+          edges: dedupeEdges([...inc.edges, ...out.edges]),
+          truncated: inc.truncated || out.truncated,
+        };
       }
       const res = walkFrontiers(
         fileRow.path,
@@ -742,7 +748,7 @@ export class LoreIndex {
         anchor,
         direction,
         depthUsed: Math.max(inc.depthUsed, out.depthUsed),
-        edges: [...inc.edges, ...out.edges],
+        edges: dedupeEdges([...inc.edges, ...out.edges]),
         truncated: inc.truncated || out.truncated,
       };
     }
@@ -798,6 +804,18 @@ function addPathPrefixFilter(
     clauses.push(`(${column} = ? OR ${column} LIKE ? ESCAPE '\\')`);
     params.push(filter.prefix, `${escaped}/%`);
   }
+}
+
+function dedupeEdges(edges: readonly EdgeRecord[]): EdgeRecord[] {
+  const seen = new Set<string>();
+  const result: EdgeRecord[] = [];
+  for (const edge of edges) {
+    const key = `${edge.kind}\0${edge.sourceId ?? ''}\0${edge.targetId}\0${edge.sourceFile}\0${edge.line ?? ''}\0${edge.col ?? ''}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push(edge);
+  }
+  return result;
 }
 
 function clamp(value: number | undefined, fallback: number, min: number, max: number): number {

@@ -161,7 +161,7 @@ The MCP server exposes **6 orthogonal, read-only tools** (all annotated with `re
 | Tool | Purpose |
 |---|---|
 | `lore_overview` | Codebase map: languages, project units, SCIP coverage %, directory summary (with `directory_depth` 1–5; auto-descends to 2 when a single top-level directory holds nested files), and top hub symbols. |
-| `lore_search` | Deterministic search across symbols (exact match + FTS5 BM25 with `camelCase`/`snake_case` tokenization) and/or file paths. Supports `unit`, `language`, `kind`, `path_prefix`, `exported_only`, and `include_docs` (compact symbol payloads omitting `scipId`/`documentation` by default). |
+| `lore_search` | Deterministic search across symbols (exact match + FTS5 BM25 with `camelCase`/`snake_case` tokenization) and/or file paths. Supports `unit`, `language`, `kind`, `path_prefix`, `exported_only`, and `include_docs` (compact symbol payloads omitting `scipId`, `documentation`, and column offsets by default). |
 | `lore_inspect` | Inspect a single symbol (definition location, signature, docs, parent/children, relationship summary, optional source) OR a file (imports, importers, symbol outline). |
 | `lore_relations` | Traverse incoming, outgoing, or bidirectional relationships (`call`, `reference`, `type_ref`, `implements`, `extends`, `overrides`, `import`) for a symbol or file up to 5 hops (omitting raw SCIP `roles` bitmasks and null `targetScipId` fields). |
 | `lore_trace` | Find the shortest call path between `from` and `to` symbols, or expand a bounded forward call tree from `from`, with optional source snippets. |

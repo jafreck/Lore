@@ -256,8 +256,16 @@ describe('batch pipeline and LoreIndex queries', () => {
 
       // unit filter on search() for both symbols and files
       const unitSearchHit = lore.search({ query: 'auth', target: 'both', unit: 'js-ts:.' });
-      expect(unitSearchHit.symbols.length).toBeGreaterThan(0);
-      expect(unitSearchHit.files.every((f) => f.unitId === 'js-ts:.')).toBe(true);
+      expect(unitSearchHit.symbols.map((s) => s.qualifiedName).sort()).toEqual([
+        'AuthProvider',
+        'AuthProvider.verify',
+        'JwtAuth',
+        'JwtAuth.verify',
+        'handleRequest',
+      ]);
+      expect(unitSearchHit.files.map((f) => ({ path: f.path, unitId: f.unitId }))).toEqual([
+        { path: 'src/auth.ts', unitId: 'js-ts:.' },
+      ]);
       const unitSearchMiss = lore.search({ query: 'auth', target: 'both', unit: 'bash:.' });
       expect(unitSearchMiss.symbols).toEqual([]);
       expect(unitSearchMiss.files).toEqual([]);
@@ -386,8 +394,10 @@ describe('batch pipeline and LoreIndex queries', () => {
         depth: 2,
       });
       expect(fileOutMultiHop.depthUsed).toBe(2);
-      expect(fileOutMultiHop.edges.some((e) => e.hop === 1 && e.sourceName === 'main' && e.targetName === 'handleRequest')).toBe(true);
-      expect(fileOutMultiHop.edges.some((e) => e.hop === 2 && e.sourceName === 'handleRequest' && e.targetName === 'JwtAuth.verify')).toBe(true);
+      expect(fileOutMultiHop.edges.map((e) => `${e.sourceName}->${e.targetName}@hop${e.hop}`)).toEqual([
+        'main->handleRequest@hop1',
+        'handleRequest->JwtAuth.verify@hop2',
+      ]);
 
       const fileInMultiHop = lore.relations({
         file: 'src/auth.ts',
@@ -396,8 +406,11 @@ describe('batch pipeline and LoreIndex queries', () => {
         depth: 2,
       });
       expect(fileInMultiHop.depthUsed).toBe(2);
-      expect(fileInMultiHop.edges.some((e) => e.hop === 1 && e.sourceName === 'handleRequest')).toBe(true);
-      expect(fileInMultiHop.edges.some((e) => e.hop === 2 && e.sourceName === 'main')).toBe(true);
+      expect(fileInMultiHop.edges.map((e) => `${e.sourceName}->${e.targetName}@hop${e.hop}`)).toEqual([
+        'JwtAuth.verify->validateFormat@hop1',
+        'handleRequest->JwtAuth.verify@hop1',
+        'main->handleRequest@hop2',
+      ]);
 
       const fileBothMultiHop = lore.relations({
         file: 'src/handler.ts',
@@ -406,9 +419,11 @@ describe('batch pipeline and LoreIndex queries', () => {
         depth: 2,
       });
       expect(fileBothMultiHop.depthUsed).toBe(2);
-      expect(fileBothMultiHop.edges.some((e) => e.sourceName === 'main' && e.hop === 1)).toBe(true);
-      expect(fileBothMultiHop.edges.some((e) => e.targetName === 'JwtAuth.verify' && e.hop === 1)).toBe(true);
-      expect(fileBothMultiHop.edges.some((e) => e.targetName === 'validateFormat' && e.hop === 2)).toBe(true);
+      expect(fileBothMultiHop.edges.map((e) => `${e.sourceName}->${e.targetName}@hop${e.hop}`)).toEqual([
+        'main->handleRequest@hop1',
+        'handleRequest->JwtAuth.verify@hop1',
+        'JwtAuth.verify->validateFormat@hop2',
+      ]);
 
       // File-anchored source via SymbolRef
       const byRef = lore.source({ symbol: { name: 'JwtAuth' } });
@@ -913,6 +928,33 @@ describe('batch pipeline and LoreIndex queries', () => {
         'src/query',
         'src/server',
         'src/server/http',
+      ]);
+    } finally {
+      lore.close();
+    }
+  });
+
+  it('does not duplicate intra-file edges in bidirectional file-anchored relations', async () => {
+    const { root, scipPath, dbPath } = createFixtureWorkspace();
+    await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipPath], runIndexers: false });
+
+    const lore = openLore(dbPath);
+    try {
+      // src/auth.ts contains intra-file call JwtAuth.verify -> validateFormat,
+      // plus incoming cross-file calls handleRequest -> JwtAuth.verify -> (hop 2) main -> handleRequest.
+      const res = lore.relations({
+        file: 'src/auth.ts',
+        direction: 'both',
+        kinds: ['call'],
+        depth: 2,
+      });
+      expect(res.anchor).toEqual({ type: 'file', path: 'src/auth.ts' });
+      expect(res.depthUsed).toBe(2);
+      expect(res.truncated).toBe(false);
+      expect(res.edges.map((e) => [e.sourceName, e.targetName, e.sourceFile, e.hop])).toEqual([
+        ['JwtAuth.verify', 'validateFormat', 'src/auth.ts', 1],
+        ['handleRequest', 'JwtAuth.verify', 'src/handler.ts', 1],
+        ['main', 'handleRequest', 'src/entry.ts', 2],
       ]);
     } finally {
       lore.close();

@@ -68,7 +68,7 @@ function parseTextJson(res: unknown): Record<string, unknown> {
 }
 
 describe('MCP server (stdio / in-memory)', () => {
-  it('registers all 6 orthogonal tools and executes every workflow cleanly', async () => {
+  async function withSampleMcpClient(fn: (client: Client) => Promise<void>): Promise<void> {
     const { dbPath } = await buildSampleDb();
     const lore = openLore(dbPath);
     const server = createLoreMcpServer(lore);
@@ -76,8 +76,17 @@ describe('MCP server (stdio / in-memory)', () => {
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
 
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
-
     try {
+      await fn(client);
+    } finally {
+      await client.close();
+      await server.close();
+      lore.close();
+    }
+  }
+
+  it('registers all 6 orthogonal tools and executes every workflow cleanly', async () => {
+    await withSampleMcpClient(async (client) => {
       const listed = await client.listTools();
       const names = listed.tools.map((t) => t.name).sort();
       expect(names).toEqual([
@@ -88,15 +97,8 @@ describe('MCP server (stdio / in-memory)', () => {
         'lore_source',
         'lore_trace',
       ]);
-      for (const tool of listed.tools) {
-        expect(tool.annotations).toEqual({
-          readOnlyHint: true,
-          idempotentHint: true,
-          openWorldHint: false,
-        });
-      }
 
-      // 1. lore_overview (including explicit directory_depth)
+      // 1. lore_overview
       const ov = parseTextJson(await client.callTool({ name: 'lore_overview', arguments: {} }));
       expect(ov.files).toBe(2);
       expect(ov.symbols).toBe(3);
@@ -106,58 +108,21 @@ describe('MCP server (stdio / in-memory)', () => {
       }));
       expect(ovDepth1.directories).toEqual([{ directory: 'src', files: 2, symbols: 3 }]);
 
-      // 2. lore_search (compact default, include_docs: true, and unit filter)
+      // 2. lore_search
       const search = parseTextJson(await client.callTool({
         name: 'lore_search',
         arguments: { query: 'run', target: 'both' },
       }));
-      const syms = search.symbols as Array<Record<string, unknown>>;
+      const syms = search.symbols as Array<{ id: string; name: string }>;
       expect(syms[0]?.name).toBe('run');
-      expect(syms[0]?.id).toBeDefined();
-      expect(syms[0]?.qualifiedName).toBe('run');
-      expect(syms[0]?.kind).toBe('function');
-      expect(syms[0]?.filePath).toBe('src/a.ts');
-      expect(syms[0]?.startLine).toBe(1);
-      expect(syms[0]?.endLine).toBe(3);
-      expect(syms[0]?.selectionLine).toBe(1);
-      expect('signature' in syms[0]!).toBe(true);
-      expect('isExported' in syms[0]!).toBe(true);
-      expect('score' in syms[0]!).toBe(true);
-      expect('parentId' in syms[0]!).toBe(true);
-      expect('scipId' in syms[0]!).toBe(false);
-      expect('documentation' in syms[0]!).toBe(false);
 
-      const searchFull = parseTextJson(await client.callTool({
-        name: 'lore_search',
-        arguments: { query: 'run', include_docs: true },
-      }));
-      const fullSyms = searchFull.symbols as Array<Record<string, unknown>>;
-      expect(typeof fullSyms[0]?.scipId).toBe('string');
-      expect('documentation' in fullSyms[0]!).toBe(true);
-
-      const searchUnitHit = parseTextJson(await client.callTool({
-        name: 'lore_search',
-        arguments: { query: 'run', target: 'both', unit: 'js-ts:.' },
-      }));
-      expect((searchUnitHit.symbols as unknown[]).length).toBe(1);
-      const searchUnitMiss = parseTextJson(await client.callTool({
-        name: 'lore_search',
-        arguments: { query: 'a', target: 'both', unit: 'other:.' },
-      }));
-      expect(searchUnitMiss.symbols).toEqual([]);
-      expect(searchUnitMiss.files).toEqual([]);
-
-      // 3. lore_inspect (symbol, file, ambiguous, not-found)
+      // 3. lore_inspect (symbol, file, ambiguous, not-found, by id)
       const inspected = parseTextJson(await client.callTool({
         name: 'lore_inspect',
         arguments: { name: 'run', include_source: true },
       }));
       expect((inspected.symbol as { name: string }).name).toBe('run');
       expect((inspected.source as { content: string }).content).toContain('return helper()');
-      const previewCallees = (inspected.preview as { callees: Array<Record<string, unknown>> }).callees;
-      expect(previewCallees.length).toBe(1);
-      expect('roles' in previewCallees[0]!).toBe(false);
-      expect('targetScipId' in previewCallees[0]!).toBe(false);
 
       const fileInspected = parseTextJson(await client.callTool({
         name: 'lore_inspect',
@@ -194,26 +159,20 @@ describe('MCP server (stdio / in-memory)', () => {
         name: 'lore_relations',
         arguments: { path: 'src/a.ts', direction: 'outgoing', kinds: ['call'] },
       }));
-      const fileRelEdges = fileRels.edges as Array<Record<string, unknown>>;
-      expect(fileRelEdges.length).toBeGreaterThanOrEqual(1);
-      expect('roles' in fileRelEdges[0]!).toBe(false);
-      expect('targetScipId' in fileRelEdges[0]!).toBe(false);
+      expect((fileRels.edges as unknown[]).length).toBe(1);
 
       const byIdInspect = parseTextJson(await client.callTool({
         name: 'lore_inspect',
-        arguments: { symbol_id: String(syms[0]!.id) },
+        arguments: { symbol_id: syms[0]!.id },
       }));
       expect((byIdInspect.symbol as { name: string }).name).toBe('run');
 
-      // 4. lore_relations (strips roles and null targetScipId)
+      // 4. lore_relations
       const rels = parseTextJson(await client.callTool({
         name: 'lore_relations',
         arguments: { name: 'helper', path: 'src/a.ts', direction: 'incoming', kinds: ['call'] },
       }));
-      const relEdges = rels.edges as Array<Record<string, unknown>>;
-      expect(relEdges[0]?.sourceName).toBe('run');
-      expect('roles' in relEdges[0]!).toBe(false);
-      expect('targetScipId' in relEdges[0]!).toBe(false);
+      expect((rels.edges as Array<{ sourceName: string }>)[0]?.sourceName).toBe('run');
 
       // 5. lore_trace
       const trace = parseTextJson(await client.callTool({
@@ -223,46 +182,177 @@ describe('MCP server (stdio / in-memory)', () => {
       expect(trace.found).toBe(true);
       expect((trace.steps as unknown[]).length).toBe(2);
 
-      // 6. lore_source (by symbol_id, by name, disambiguated name+path+kind, ambiguous, and by path+lines)
+      // 6. lore_source
       const src = parseTextJson(await client.callTool({
         name: 'lore_source',
-        arguments: { symbol_id: String(syms[0]!.id) },
+        arguments: { symbol_id: syms[0]!.id },
       }));
       expect(src.path).toBe('src/a.ts');
       expect(src.startLine).toBe(1);
+    });
+  });
 
-      const srcByName = parseTextJson(await client.callTool({
+  it('annotates all 6 tools as read-only, idempotent, and closed-world', async () => {
+    await withSampleMcpClient(async (client) => {
+      const listed = await client.listTools();
+      expect(listed.tools).toHaveLength(6);
+      for (const tool of listed.tools) {
+        expect(tool.annotations).toEqual({
+          readOnlyHint: true,
+          idempotentHint: true,
+          openWorldHint: false,
+        });
+      }
+    });
+  });
+
+  it('returns compact lore_search payloads by default and supports include_docs and unit filtering', async () => {
+    await withSampleMcpClient(async (client) => {
+      const compact = parseTextJson(await client.callTool({
+        name: 'lore_search',
+        arguments: { query: 'run', target: 'both' },
+      }));
+      const syms = compact.symbols as Array<Record<string, unknown>>;
+      expect(syms).toHaveLength(1);
+      expect(Object.keys(syms[0]!).sort()).toEqual([
+        'endLine',
+        'filePath',
+        'id',
+        'isExported',
+        'kind',
+        'name',
+        'parentId',
+        'qualifiedName',
+        'score',
+        'selectionLine',
+        'signature',
+        'startLine',
+      ]);
+      expect(syms[0]).toMatchObject({
+        name: 'run',
+        qualifiedName: 'run',
+        kind: 'function',
+        filePath: 'src/a.ts',
+        startLine: 1,
+        endLine: 3,
+        selectionLine: 1,
+        isExported: true,
+        parentId: null,
+        score: 100,
+      });
+      expect(typeof syms[0]!.id).toBe('string');
+      expect(syms[0]!.signature).toBe('function run(): number');
+
+      const full = parseTextJson(await client.callTool({
+        name: 'lore_search',
+        arguments: { query: 'run', include_docs: true },
+      }));
+      const fullSyms = full.symbols as Array<Record<string, unknown>>;
+      expect(fullSyms).toHaveLength(1);
+      expect(Object.keys(fullSyms[0]!).sort()).toEqual([
+        'documentation',
+        'endCol',
+        'endLine',
+        'filePath',
+        'id',
+        'isExported',
+        'kind',
+        'name',
+        'parentId',
+        'qualifiedName',
+        'scipId',
+        'score',
+        'selectionCol',
+        'selectionLine',
+        'signature',
+        'startCol',
+        'startLine',
+      ]);
+      expect(typeof fullSyms[0]!.scipId).toBe('string');
+
+      const unitHit = parseTextJson(await client.callTool({
+        name: 'lore_search',
+        arguments: { query: 'run', target: 'both', unit: 'js-ts:.' },
+      }));
+      expect((unitHit.symbols as Array<{ name: string }>).map((s) => s.name)).toEqual(['run']);
+      expect(unitHit.files).toEqual([]);
+
+      const unitMiss = parseTextJson(await client.callTool({
+        name: 'lore_search',
+        arguments: { query: 'a', target: 'both', unit: 'other:.' },
+      }));
+      expect(unitMiss.symbols).toEqual([]);
+      expect(unitMiss.files).toEqual([]);
+    });
+  });
+
+  it('resolves lore_source by name, disambiguated path/kind, ambiguity, and path+line range', async () => {
+    await withSampleMcpClient(async (client) => {
+      const byName = parseTextJson(await client.callTool({
         name: 'lore_source',
         arguments: { name: 'run' },
       }));
-      expect(srcByName.path).toBe('src/a.ts');
-      expect(String(srcByName.content)).toContain('return helper()');
+      expect(byName.path).toBe('src/a.ts');
+      expect(byName.startLine).toBe(1);
+      expect(byName.endLine).toBe(3);
+      expect(String(byName.content)).toContain('return helper()');
 
-      const srcDisambig = parseTextJson(await client.callTool({
+      const disambig = parseTextJson(await client.callTool({
         name: 'lore_source',
         arguments: { name: 'helper', path: 'src/b.ts', kind: 'function' },
       }));
-      expect(srcDisambig.path).toBe('src/b.ts');
-      expect(String(srcDisambig.content)).toContain('return 0;');
+      expect(disambig.path).toBe('src/b.ts');
+      expect(String(disambig.content)).toContain('return 0;');
 
-      const srcAmbiguous = parseTextJson(await client.callTool({
+      const ambiguous = parseTextJson(await client.callTool({
         name: 'lore_source',
         arguments: { name: 'helper' },
       }));
-      expect(srcAmbiguous.ambiguous).toBe(true);
-      expect((srcAmbiguous.candidates as unknown[]).length).toBe(2);
+      expect(ambiguous.ambiguous).toBe(true);
+      expect((ambiguous.candidates as Array<{ filePath: string }>).map((c) => c.filePath).sort()).toEqual([
+        'src/a.ts',
+        'src/b.ts',
+      ]);
 
-      const srcByPath = parseTextJson(await client.callTool({
+      const byPath = parseTextJson(await client.callTool({
         name: 'lore_source',
         arguments: { path: 'src/a.ts', start_line: 4, end_line: 6 },
       }));
-      expect(srcByPath.path).toBe('src/a.ts');
-      expect(String(srcByPath.content)).toContain('return 42;');
-    } finally {
-      await client.close();
-      await server.close();
-      lore.close();
-    }
+      expect(byPath.path).toBe('src/a.ts');
+      expect(String(byPath.content)).toContain('return 42;');
+    });
+  });
+
+  it('strips roles and null targetScipId from lore_inspect preview and lore_relations edges', async () => {
+    await withSampleMcpClient(async (client) => {
+      const inspected = parseTextJson(await client.callTool({
+        name: 'lore_inspect',
+        arguments: { name: 'run' },
+      }));
+      const previewCallees = (inspected.preview as { callees: Array<Record<string, unknown>> }).callees;
+      expect(previewCallees).toHaveLength(1);
+      expect('roles' in previewCallees[0]!).toBe(false);
+      expect('targetScipId' in previewCallees[0]!).toBe(false);
+
+      const fileRels = parseTextJson(await client.callTool({
+        name: 'lore_relations',
+        arguments: { path: 'src/a.ts', direction: 'outgoing', kinds: ['call'] },
+      }));
+      const fileRelEdges = fileRels.edges as Array<Record<string, unknown>>;
+      expect(fileRelEdges).toHaveLength(1);
+      expect('roles' in fileRelEdges[0]!).toBe(false);
+      expect('targetScipId' in fileRelEdges[0]!).toBe(false);
+
+      const symRels = parseTextJson(await client.callTool({
+        name: 'lore_relations',
+        arguments: { name: 'helper', path: 'src/a.ts', direction: 'incoming', kinds: ['call'] },
+      }));
+      const symRelEdges = symRels.edges as Array<Record<string, unknown>>;
+      expect(symRelEdges).toHaveLength(1);
+      expect(symRelEdges[0]?.sourceName).toBe('run');
+      expect('roles' in symRelEdges[0]!).toBe(false);
+      expect('targetScipId' in symRelEdges[0]!).toBe(false);
+    });
   });
 
   it('retains non-null targetScipId on external edges while stripping roles in lore_relations', async () => {
