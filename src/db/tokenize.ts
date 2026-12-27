@@ -23,37 +23,6 @@ export function splitIdentifierTokens(text: string): string {
   return [...unique].join(' ');
 }
 
-/**
- * Extract safe FTS5 search terms from user input.
- * Splits both punctuation and camelCase boundaries so searching either
- * `verifyToken` or `verify token` matches deterministically.
- */
-export function extractSearchTerms(query: string): string[] {
-  const rawTokens = query
-    .trim()
-    .split(/[^A-Za-z0-9_]+/u)
-    .filter((t) => t.length > 0);
-  const terms: string[] = [];
-  const seen = new Set<string>();
-  for (const raw of rawTokens) {
-    const lower = raw.toLowerCase();
-    if (!seen.has(lower)) {
-      seen.add(lower);
-      terms.push(lower);
-    }
-    const split = splitIdentifierTokens(raw);
-    if (split && split !== lower) {
-      for (const part of split.split(' ')) {
-        if (part && !seen.has(part)) {
-          seen.add(part);
-          terms.push(part);
-        }
-      }
-    }
-  }
-  return terms;
-}
-
 /** Build an FTS5 MATCH expression with prefix matching (`AND` or `OR`). */
 export function buildFtsMatchQuery(query: string, operator: 'AND' | 'OR'): string | null {
   const rawTokens = query

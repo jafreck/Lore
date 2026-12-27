@@ -46,8 +46,8 @@ npx @jafreck/lore mcp --db ./my-project/.lore/lore.db
 
 | Command | Usage | Purpose |
 |---|---|---|
-| `lore index` | `lore index [root] [--db <path>] [--scip <file>...] [--exclude <glob>...] [--no-gitignore] [--no-run-indexers] [--json]` | Batch-index a codebase into a portable SQLite database via atomic file swap. |
-| `lore mcp` | `lore mcp [--db <path>] [--root <dir>] [--http] [--port <n>]` | Serve the 6 read-only MCP tools over stdio (default) or loopback Streamable HTTP (`127.0.0.1`). If `--root` is given and `--db` does not exist yet, auto-indexes once first. |
+| `lore index` | `lore index [root] [--db <path>] [--scip <file>...] [--exclude <glob>...] [--no-gitignore] [--no-run-indexers] [--concurrency <n>] [--timeout <ms>] [--json]` | Batch-index a codebase into a portable SQLite database via atomic file swap. |
+| `lore mcp` | `lore mcp [--db <path>] [--root <dir>] [--http] [--port <n>] [--scip <file>...] [--exclude <glob>...] [--no-gitignore] [--no-run-indexers] [--concurrency <n>] [--timeout <ms>]` | Serve the 6 read-only MCP tools over stdio (default) or loopback Streamable HTTP (`127.0.0.1`). If `--root` is given and `--db` does not exist yet, auto-indexes once first. |
 | `lore status` | `lore status [--db <path>] [--json]` | Report index metadata, project units, SCIP coverage %, and any indexer errors. |
 | `lore install-scip` | `lore install-scip [--list] [languages...]` | List availability or install SCIP indexers on demand. |
 
@@ -156,16 +156,16 @@ console.log(httpServer.url); // http://127.0.0.1:<port>/mcp
 
 ## MCP tools
 
-The MCP server exposes **6 orthogonal, read-only tools**. All paths are repo-relative POSIX paths (absolute paths are accepted and normalized), and all line and column numbers are **1-based**.
+The MCP server exposes **6 orthogonal, read-only tools** (all annotated with `readOnlyHint: true`, `idempotentHint: true`, and `openWorldHint: false`). All paths are repo-relative POSIX paths (absolute paths are accepted and normalized), and all line and column numbers are **1-based**.
 
 | Tool | Purpose |
 |---|---|
-| `lore_overview` | Codebase map: languages, project units, SCIP coverage %, directory summary, and top hub symbols. |
-| `lore_search` | Deterministic search across symbols (exact match + FTS5 BM25 with `camelCase`/`snake_case` tokenization) and/or file paths. |
+| `lore_overview` | Codebase map: languages, project units, SCIP coverage %, directory summary (with `directory_depth` 1–5; auto-descends to 2 when a single top-level directory holds nested files), and top hub symbols. |
+| `lore_search` | Deterministic search across symbols (exact match + FTS5 BM25 with `camelCase`/`snake_case` tokenization) and/or file paths. Supports `unit`, `language`, `kind`, `path_prefix`, `exported_only`, and `include_docs` (compact symbol payloads omitting `scipId`, `documentation`, and column offsets by default). |
 | `lore_inspect` | Inspect a single symbol (definition location, signature, docs, parent/children, relationship summary, optional source) OR a file (imports, importers, symbol outline). |
-| `lore_relations` | Traverse incoming, outgoing, or bidirectional relationships (`call`, `reference`, `type_ref`, `implements`, `extends`, `overrides`, `import`) for a symbol or file up to 5 hops. |
+| `lore_relations` | Traverse incoming, outgoing, or bidirectional relationships (`call`, `reference`, `type_ref`, `implements`, `extends`, `overrides`, `import`) for a symbol or file up to 5 hops (omitting raw SCIP `roles` bitmasks and null `targetScipId` fields). |
 | `lore_trace` | Find the shortest call path between `from` and `to` symbols, or expand a bounded forward call tree from `from`, with optional source snippets. |
-| `lore_source` | Read exact persisted 1-based source lines by `symbol_id` or `path` + line range. |
+| `lore_source` | Read exact persisted 1-based source lines by `symbol_id` or `name` (with optional `path`/`kind` to disambiguate), or by `path` + line range. |
 
 Ambiguous symbol names return `{ ambiguous: true, candidates: [...] }` with exact `id`, `qualifiedName`, `kind`, `filePath`, and `line` so agents can disambiguate cleanly on the next call.
 
@@ -193,7 +193,7 @@ npx @jafreck/lore mcp --db /path/to/lore.db --http --port 4321
 Use Node 22:
 
 ```bash
-npm ci --strict-peer-deps --legacy-peer-deps=false
+npm ci
 npm run build
 npm run typecheck
 npm test
