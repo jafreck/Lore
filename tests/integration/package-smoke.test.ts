@@ -107,7 +107,7 @@ describe('packaged npm tarball smoke test', () => {
     const statusJsonRaw = process.platform === 'win32'
       ? (await execFileAsync(
           process.env.ComSpec || 'cmd.exe',
-          ['/d', '/s', '/c', `"${loreBin}" status --db "${dbPath}" --json`],
+          ['/d', '/s', '/c', `""${loreBin}" status --db "${dbPath}" --json"`],
           { cwd: consumerDir, windowsVerbatimArguments: true },
         )).stdout
       : (await execFileAsync(loreBin, ['status', '--db', dbPath, '--json'], { cwd: consumerDir })).stdout;

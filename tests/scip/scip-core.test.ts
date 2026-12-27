@@ -71,8 +71,9 @@ describe('scip/registry', () => {
     // Security invariant: passing a target repo `cwd` must NOT auto-execute its node_modules/.bin
     expect(resolveExecutable('fake-scip', { cwd: dir, env: { PATH: '' } })).toBeNull();
     // Explicit extraDirs or PATH resolves cleanly
-    expect(resolveExecutable('fake-scip', { extraDirs: [binDir], env: { PATH: '' } })).toBe(fakeBin);
-    expect(resolveExecutable('fake-scip', { env: { PATH: binDir } })).toBe(fakeBin);
+    const normWin = (p: string | null): string | null => (process.platform === 'win32' && p ? p.toLowerCase() : p);
+    expect(normWin(resolveExecutable('fake-scip', { extraDirs: [binDir], env: { PATH: '' } }))).toBe(normWin(fakeBin));
+    expect(normWin(resolveExecutable('fake-scip', { env: { PATH: binDir } }))).toBe(normWin(fakeBin));
     expect(resolveExecutable(fakeBin)).toBe(fakeBin);
     expect(resolveExecutable('   ')).toBeNull();
     expect(resolveExecutable('nonexistent-lore-bin-xyz', { env: { PATH: '' } })).toBeNull();
