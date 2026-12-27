@@ -178,14 +178,20 @@ describe('CLI read-only query commands', () => {
     for (const cmd of ['overview', 'search', 'inspect', 'relations', 'trace', 'source']) {
       const res = await execCli([cmd, '--help']);
       expect(res.code).toBe(0);
-      expect(res.stdout).toContain(`Options (lore ${cmd}`);
+      expect(res.stdout).toContain(`Usage: lore ${cmd}`);
     }
+
+    const searchHelp = await execCli(['search', '--help']);
+    expect(searchHelp.code).toBe(0);
+    expect(searchHelp.stdout).toContain('--exported-only');
+    expect(searchHelp.stdout).not.toContain('--directory-depth');
+    expect(searchHelp.stdout).not.toContain('--max-source-lines');
 
     await expect(runCli(['overview', '--db', dbPath, '--directory-depth', '0'])).rejects.toThrow('--directory-depth');
     await expect(runCli(['overview', '--db', dbPath, '--directory-depth', '6'])).rejects.toThrow('--directory-depth');
-    await expect(runCli(['search', '--db', dbPath])).rejects.toThrow('Missing required <query>');
+    await expect(runCli(['search', '--db', dbPath])).rejects.toThrow("missing required argument 'query'");
     await expect(runCli(['search', 'check', '--db', dbPath, '--target', 'bogus'])).rejects.toThrow('--target');
-    await expect(runCli(['inspect', 'a', 'b', '--db', dbPath])).rejects.toThrow('at most 1 positional');
+    await expect(runCli(['inspect', 'a', 'b', '--db', dbPath])).rejects.toThrow('too many arguments');
     await expect(runCli(['inspect', 'check', '--name', 'check', '--db', dbPath])).rejects.toThrow('Cannot specify both');
     await expect(runCli(['inspect', 'check', '--db', dbPath, '--max-preview', '-1'])).rejects.toThrow('--max-preview');
     await expect(runCli(['relations', '--db', dbPath, '--direction', 'sideways'])).rejects.toThrow('--direction');

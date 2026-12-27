@@ -8,7 +8,7 @@
  */
 
 import { join, resolve } from 'node:path';
-import { parseArgs } from 'node:util';
+import { type Command, InvalidArgumentError, Option } from 'commander';
 import { openLore, type LoreIndex } from './query/lore-index.js';
 import {
   AmbiguousSymbolError,
@@ -26,401 +26,268 @@ import {
   type TraceResult,
 } from './types.js';
 
-export type QueryCommand = 'overview' | 'search' | 'inspect' | 'relations' | 'trace' | 'source';
-
 const EDGE_KINDS: readonly EdgeKind[] = [
-  'call',
-  'reference',
-  'type_ref',
-  'implements',
-  'extends',
-  'overrides',
-  'import',
+  'call', 'reference', 'type_ref', 'implements', 'extends', 'overrides', 'import',
 ];
 const SEARCH_TARGETS = ['symbols', 'files', 'both'] as const;
 const RELATION_DIRECTIONS = ['incoming', 'outgoing', 'both'] as const;
 
-export const QUERY_COMMANDS_SUMMARY = `  lore overview [options]           Show codebase map (languages, units, dirs, hubs)
-  lore search <query> [options]     Search symbols (FTS5 BM25) and/or file paths
-  lore inspect [target] [options]   Inspect a symbol or file in detail
-  lore relations [options]          Traverse incoming/outgoing relationships
-  lore trace [options]              Find shortest call path or expand call tree
-  lore source [options]             Read exact 1-based persisted source lines`;
+type BaseOpts = { db?: string; json?: boolean };
+type SelectorOpts = BaseOpts & { symbolId?: string; name?: string; path?: string; kind?: string };
 
-export const QUERY_COMMANDS_USAGE = `Options (lore overview):
-  --db <path>              SQLite DB path (default ".lore/lore.db")
-  --language <lang>        Filter overview to one language
-  --unit <id>              Filter overview to one project unit ID
-  --max-hubs <n>           Maximum hub symbols to return (default 15)
-  --max-directories <n>    Maximum directories to return (default 20)
-  --directory-depth <n>    Directory nesting depth (1-5; auto-descends to 2 when nested)
-  --json                   Emit JSON
+// ─── Shared option parsers ───────────────────────────────────────────────────
 
-Options (lore search <query>):
-  --db <path>              SQLite DB path (default ".lore/lore.db")
-  --target <mode>          symbols, files, or both (default "symbols")
-  --kind <kind>            Filter symbols by kind
-  --language <lang>        Filter by language
-  --unit <id>              Filter by project unit ID
-  --path-prefix <prefix>   Restrict matches to files under this path prefix
-  --exported-only          Return only exported/public symbols
-  --limit <n>              Maximum results per category (default 20)
-  --json                   Emit JSON
-
-Options (lore inspect [name-or-path]):
-  --db <path>              SQLite DB path (default ".lore/lore.db")
-  --symbol-id <id>         Deterministic symbol ID
-  --name <name>            Symbol name or qualified name
-  --path <path>            File path (disambiguates --name, or inspects file)
-  --kind <kind>            Optional symbol kind to disambiguate --name
-  --include-source         Include symbol definition source code
-  --max-preview <n>        Max preview edges per category (default 10)
-  --json                   Emit JSON
-
-Options (lore relations):
-  --db <path>              SQLite DB path (default ".lore/lore.db")
-  --symbol-id <id>         Anchor symbol ID
-  --name <name>            Anchor symbol name or qualified name
-  --path <path>            File path (disambiguates --name, or anchors file query)
-  --kind <kind>            Optional symbol kind to disambiguate --name
-  --direction <dir>        incoming, outgoing, or both (default "incoming")
-  --kinds <k1,k2>          Comma-separated edge kinds (${EDGE_KINDS.join(', ')})
-  --depth <n>              Traversal depth in hops (1-5, default 1)
-  --include-external       Include external/library targets
-  --limit <n>              Maximum edges to return (default 200)
-  --json                   Emit JSON
-
-Options (lore trace):
-  --db <path>              SQLite DB path (default ".lore/lore.db")
-  --from-id <id>           Start symbol ID
-  --from-name <name>       Start symbol name or qualified name
-  --from-path <path>       Optional file path to disambiguate --from-name
-  --to-id <id>             Destination symbol ID (shortest-path mode)
-  --to-name <name>         Destination symbol name (shortest-path mode)
-  --to-path <path>         Optional file path to disambiguate --to-name
-  --max-depth <n>          Maximum call depth (default 5)
-  --max-nodes <n>          Maximum nodes in call-tree mode (default 50)
-  --include-source         Include source snippets for each step
-  --max-source-lines <n>   Max source lines per step (default 40)
-  --json                   Emit JSON
-
-Options (lore source):
-  --db <path>              SQLite DB path (default ".lore/lore.db")
-  --symbol-id <id>         Symbol ID whose definition body should be returned
-  --name <name>            Symbol name or qualified name
-  --path <path>            Repo-relative (or absolute) file path (disambiguates --name, or reads file)
-  --kind <kind>            Optional symbol kind to disambiguate --name
-  --start-line <n>         1-based start line
-  --end-line <n>           1-based inclusive end line
-  --context-lines <n>      Extra context lines above and below (default 0)
-  --json                   Emit JSON`;
-
-export function runQueryCommand(command: QueryCommand, args: string[], printUsage: () => void): number {
-  switch (command) {
-    case 'overview':
-      return handleOverview(args, printUsage);
-    case 'search':
-      return handleSearch(args, printUsage);
-    case 'inspect':
-      return handleInspect(args, printUsage);
-    case 'relations':
-      return handleRelations(args, printUsage);
-    case 'trace':
-      return handleTrace(args, printUsage);
-    case 'source':
-      return handleSource(args, printUsage);
-  }
-}
-
-export function parseOptionalPositiveInt(raw: string | undefined, flag: string): number | undefined {
-  if (raw === undefined) return undefined;
+export function parsePositiveInt(raw: string, flag: string): number {
   const n = Number(raw);
-  if (!Number.isInteger(n) || n <= 0) {
-    throw new Error(`${flag} must be a positive integer (received "${raw}")`);
+  if (raw.trim() === '' || !Number.isInteger(n) || n <= 0) {
+    throw new InvalidArgumentError(`${flag} must be a positive integer (received "${raw}")`);
   }
   return n;
 }
 
-// ─── Subcommand handlers ─────────────────────────────────────────────────────
-
-function handleOverview(args: string[], printUsage: () => void): number {
-  const { values } = parseArgs({
-    args,
-    allowPositionals: false,
-    options: {
-      db: { type: 'string' },
-      language: { type: 'string' },
-      unit: { type: 'string' },
-      'max-hubs': { type: 'string' },
-      'max-directories': { type: 'string' },
-      'directory-depth': { type: 'string' },
-      json: { type: 'boolean', default: false },
-      help: { type: 'boolean', short: 'h', default: false },
-    },
-  });
-
-  if (values.help) { printUsage(); return 0; }
-  const maxHubs = parseOptionalPositiveInt(values['max-hubs'], '--max-hubs');
-  const maxDirectories = parseOptionalPositiveInt(values['max-directories'], '--max-directories');
-  const directoryDepth = parseOptionalIntInRange(values['directory-depth'], '--directory-depth', 1, 5);
-
-  return withLore(values.db, values.json, (lore) => {
-    const result = lore.overview({
-      language: values.language,
-      unit: values.unit,
-      maxHubs,
-      maxDirectories,
-      directoryDepth,
-    });
-    emitResult(result, values.json, printOverview);
-  });
-}
-
-function handleSearch(args: string[], printUsage: () => void): number {
-  const { values, positionals } = parseArgs({
-    args,
-    allowPositionals: true,
-    options: {
-      db: { type: 'string' },
-      target: { type: 'string' },
-      kind: { type: 'string' },
-      language: { type: 'string' },
-      unit: { type: 'string' },
-      'path-prefix': { type: 'string' },
-      'exported-only': { type: 'boolean', default: false },
-      limit: { type: 'string' },
-      json: { type: 'boolean', default: false },
-      help: { type: 'boolean', short: 'h', default: false },
-    },
-  });
-
-  if (values.help) { printUsage(); return 0; }
-  if (positionals.length === 0) {
-    throw new Error('Missing required <query> argument. Usage: lore search <query> [options]');
+export function parseNonNegativeInt(raw: string, flag: string): number {
+  const n = Number(raw);
+  if (raw.trim() === '' || !Number.isInteger(n) || n < 0) {
+    throw new InvalidArgumentError(`${flag} must be a non-negative integer (received "${raw}")`);
   }
-  const query = positionals.join(' ');
-  const target = parseOptionalEnum(values.target, SEARCH_TARGETS, '--target');
-  const limit = parseOptionalPositiveInt(values.limit, '--limit');
-
-  return withLore(values.db, values.json, (lore) => {
-    const result = lore.search({
-      query,
-      target,
-      kind: values.kind,
-      language: values.language,
-      unit: values.unit,
-      pathPrefix: values['path-prefix'],
-      exportedOnly: values['exported-only'] ? true : undefined,
-      limit,
-    });
-    emitResult(result, values.json, printSearch);
-  });
+  return n;
 }
 
-function handleInspect(args: string[], printUsage: () => void): number {
-  const { values, positionals } = parseArgs({
-    args,
-    allowPositionals: true,
-    options: {
-      db: { type: 'string' },
-      'symbol-id': { type: 'string' },
-      name: { type: 'string' },
-      path: { type: 'string' },
-      kind: { type: 'string' },
-      'include-source': { type: 'boolean', default: false },
-      'max-preview': { type: 'string' },
-      json: { type: 'boolean', default: false },
-      help: { type: 'boolean', short: 'h', default: false },
-    },
-  });
-
-  if (values.help) { printUsage(); return 0; }
-  if (positionals.length > 1) {
-    throw new Error(
-      `Expected at most 1 positional argument [name-or-path], received ${positionals.length}: ${positionals.join(', ')}`,
-    );
+export function parseIntInRange(raw: string, flag: string, min: number, max: number): number {
+  const n = Number(raw);
+  if (raw.trim() === '' || !Number.isInteger(n) || n < min || n > max) {
+    throw new InvalidArgumentError(`${flag} must be an integer between ${min} and ${max} (received "${raw}")`);
   }
-  const maxPreview = parseOptionalNonNegativeInt(values['max-preview'], '--max-preview');
-  const inspectOpts = { includeSource: values['include-source'], maxPreview };
-  const explicitRef = buildSymbolRef(values['symbol-id'], values.name, values.path, values.kind);
-  const positional = positionals[0];
-  if (explicitRef && positional) {
-    throw new Error('Cannot specify both a positional [name-or-path] argument and --symbol-id/--name');
-  }
-
-  return withLore(values.db, values.json, (lore) => {
-    if (explicitRef) {
-      emitResult(lore.inspectSymbol(explicitRef, inspectOpts), values.json, printSymbolInspection);
-      return;
-    }
-    if (positional && values.path) {
-      const ref: SymbolRef = {
-        name: positional,
-        path: values.path,
-        ...(values.kind ? { kind: values.kind } : {}),
-      };
-      emitResult(lore.inspectSymbol(ref, inspectOpts), values.json, printSymbolInspection);
-      return;
-    }
-    if (values.path) {
-      emitResult(lore.inspectFile(values.path), values.json, printFileInspection);
-      return;
-    }
-    if (positional) {
-      if (positional.includes('/') || positional.includes('\\')) {
-        emitResult(lore.inspectFile(positional), values.json, printFileInspection);
-        return;
-      }
-      if (values.kind) {
-        emitResult(lore.inspectSymbol({ name: positional, kind: values.kind }, inspectOpts), values.json, printSymbolInspection);
-        return;
-      }
-      try {
-        emitResult(lore.inspectFile(positional), values.json, printFileInspection);
-        return;
-      } catch (error) {
-        if (!(error instanceof FileNotFoundError)) throw error;
-      }
-      emitResult(lore.inspectSymbol({ name: positional }, inspectOpts), values.json, printSymbolInspection);
-      return;
-    }
-    throw new SymbolNotFoundError(
-      'Provide a symbol name, file path, --symbol-id, --name, or --path to lore inspect.',
-    );
-  });
+  return n;
 }
 
-function handleRelations(args: string[], printUsage: () => void): number {
-  const { values } = parseArgs({
-    args,
-    allowPositionals: false,
-    options: {
-      db: { type: 'string' },
-      'symbol-id': { type: 'string' },
-      name: { type: 'string' },
-      path: { type: 'string' },
-      kind: { type: 'string' },
-      direction: { type: 'string' },
-      kinds: { type: 'string' },
-      depth: { type: 'string' },
-      'include-external': { type: 'boolean', default: false },
-      limit: { type: 'string' },
-      json: { type: 'boolean', default: false },
-      help: { type: 'boolean', short: 'h', default: false },
-    },
-  });
-
-  if (values.help) { printUsage(); return 0; }
-  const direction = parseOptionalEnum(values.direction, RELATION_DIRECTIONS, '--direction');
-  const kinds = parseEdgeKinds(values.kinds);
-  const depth = parseOptionalPositiveInt(values.depth, '--depth');
-  const limit = parseOptionalPositiveInt(values.limit, '--limit');
-  const symbol = buildSymbolRef(values['symbol-id'], values.name, values.path, values.kind);
-
-  return withLore(values.db, values.json, (lore) => {
-    const result = lore.relations({
-      symbol,
-      file: symbol ? undefined : values.path,
-      direction,
-      kinds,
-      depth,
-      includeExternal: values['include-external'],
-      limit,
-    });
-    emitResult(result, values.json, printRelations);
-  });
+export function collectRepeatable(value: string, previous?: string[]): string[] {
+  return previous ? [...previous, value] : [value];
 }
 
-function handleTrace(args: string[], printUsage: () => void): number {
-  const { values } = parseArgs({
-    args,
-    allowPositionals: false,
-    options: {
-      db: { type: 'string' },
-      'from-id': { type: 'string' },
-      'from-name': { type: 'string' },
-      'from-path': { type: 'string' },
-      'to-id': { type: 'string' },
-      'to-name': { type: 'string' },
-      'to-path': { type: 'string' },
-      'max-depth': { type: 'string' },
-      'max-nodes': { type: 'string' },
-      'include-source': { type: 'boolean', default: false },
-      'max-source-lines': { type: 'string' },
-      json: { type: 'boolean', default: false },
-      help: { type: 'boolean', short: 'h', default: false },
-    },
-  });
+// ─── Subcommand registration ─────────────────────────────────────────────────
 
-  if (values.help) { printUsage(); return 0; }
-  const maxDepth = parseOptionalPositiveInt(values['max-depth'], '--max-depth');
-  const maxNodes = parseOptionalPositiveInt(values['max-nodes'], '--max-nodes');
-  const maxSourceLines = parseOptionalPositiveInt(values['max-source-lines'], '--max-source-lines');
-  const from = buildSymbolRef(values['from-id'], values['from-name'], values['from-path']);
-  const to = buildSymbolRef(values['to-id'], values['to-name'], values['to-path']);
+export function registerQueryCommands(program: Command, setExitCode: (code: number) => void): void {
+  const posInt = (flag: string) => (v: string): number => parsePositiveInt(v, flag);
+  const nonNegInt = (flag: string) => (v: string): number => parseNonNegativeInt(v, flag);
 
-  return withLore(values.db, values.json, (lore) => {
-    if (!from) {
-      throw new SymbolNotFoundError('Provide --from-id or --from-name to lore trace.');
-    }
-    const result = lore.trace({
-      from,
-      to,
-      maxDepth,
-      maxNodes,
-      includeSource: values['include-source'],
-      maxSourceLines,
+  queryCommand(program, 'overview', 'Show codebase map (languages, units, dirs, hubs)')
+    .option('--language <lang>', 'Filter overview to one language')
+    .option('--unit <id>', 'Filter overview to one project unit ID')
+    .option('--max-hubs <n>', 'Maximum hub symbols to return (default 15)', posInt('--max-hubs'))
+    .option('--max-directories <n>', 'Maximum directories to return (default 20)', posInt('--max-directories'))
+    .option('--directory-depth <n>', 'Directory nesting depth (1-5; auto-descends to 2 when nested)', (v) =>
+      parseIntInRange(v, '--directory-depth', 1, 5),
+    )
+    .action((opts: BaseOpts & { language?: string; unit?: string; maxHubs?: number; maxDirectories?: number; directoryDepth?: number }) => {
+      runWithLore(opts, setExitCode, (lore, json) => {
+        emitResult(lore.overview(opts), json, printOverview);
+      });
     });
-    emitResult(result, values.json, printTrace);
-  });
+
+  queryCommand(program, 'search <query...>', 'Search symbols (FTS5 BM25) and/or file paths')
+    .addOption(new Option('--target <mode>', 'Search target (default "symbols")').choices(SEARCH_TARGETS))
+    .option('--kind <kind>', 'Filter symbols by kind')
+    .option('--language <lang>', 'Filter by language')
+    .option('--unit <id>', 'Filter by project unit ID')
+    .option('--path-prefix <prefix>', 'Restrict matches to files under this path prefix')
+    .option('--exported-only', 'Return only exported/public symbols')
+    .option('--limit <n>', 'Maximum results per category (default 20)', posInt('--limit'))
+    .action((queryParts: string[], opts: BaseOpts & {
+      target?: (typeof SEARCH_TARGETS)[number];
+      kind?: string;
+      language?: string;
+      unit?: string;
+      pathPrefix?: string;
+      exportedOnly?: boolean;
+      limit?: number;
+    }) => {
+      runWithLore(opts, setExitCode, (lore, json) => {
+        const result = lore.search({
+          query: queryParts.join(' '),
+          target: opts.target,
+          kind: opts.kind,
+          language: opts.language,
+          unit: opts.unit,
+          pathPrefix: opts.pathPrefix,
+          exportedOnly: opts.exportedOnly ? true : undefined,
+          limit: opts.limit,
+        });
+        emitResult(result, json, printSearch);
+      });
+    });
+
+  addSymbolSelectorOptions(
+    queryCommand(program, 'inspect [target]', 'Inspect a symbol or file in detail'),
+    'File path (disambiguates --name, or inspects file)',
+  )
+    .option('--include-source', 'Include symbol definition source code')
+    .option('--max-preview <n>', 'Max preview edges per category (default 10)', nonNegInt('--max-preview'))
+    .action((positional: string | undefined, opts: SelectorOpts & { includeSource?: boolean; maxPreview?: number }) => {
+      const inspectOpts = { includeSource: Boolean(opts.includeSource), maxPreview: opts.maxPreview };
+      const explicitRef = buildSymbolRef(opts.symbolId, opts.name, opts.path, opts.kind);
+      if (explicitRef && positional) {
+        throw new Error('Cannot specify both a positional [target] argument and --symbol-id/--name');
+      }
+
+      runWithLore(opts, setExitCode, (lore, json) => {
+        if (explicitRef) {
+          emitResult(lore.inspectSymbol(explicitRef, inspectOpts), json, printSymbolInspection);
+          return;
+        }
+        if (positional && opts.path) {
+          const ref: SymbolRef = { name: positional, path: opts.path, ...(opts.kind ? { kind: opts.kind } : {}) };
+          emitResult(lore.inspectSymbol(ref, inspectOpts), json, printSymbolInspection);
+          return;
+        }
+        if (opts.path) {
+          emitResult(lore.inspectFile(opts.path), json, printFileInspection);
+          return;
+        }
+        if (positional) {
+          if (positional.includes('/') || positional.includes('\\')) {
+            emitResult(lore.inspectFile(positional), json, printFileInspection);
+            return;
+          }
+          if (opts.kind) {
+            emitResult(lore.inspectSymbol({ name: positional, kind: opts.kind }, inspectOpts), json, printSymbolInspection);
+            return;
+          }
+          try {
+            emitResult(lore.inspectFile(positional), json, printFileInspection);
+            return;
+          } catch (error) {
+            if (!(error instanceof FileNotFoundError)) throw error;
+          }
+          emitResult(lore.inspectSymbol({ name: positional }, inspectOpts), json, printSymbolInspection);
+          return;
+        }
+        throw new SymbolNotFoundError('Provide a symbol name, file path, --symbol-id, --name, or --path to lore inspect.');
+      });
+    });
+
+  addSymbolSelectorOptions(
+    queryCommand(program, 'relations', 'Traverse incoming/outgoing relationships'),
+    'File path (disambiguates --name, or anchors file query)',
+  )
+    .addOption(new Option('--direction <dir>', 'Traversal direction (default "incoming")').choices(RELATION_DIRECTIONS))
+    .option('--kinds <k1,k2>', `Comma-separated edge kinds (${EDGE_KINDS.join(', ')})`, parseEdgeKinds)
+    .option('--depth <n>', 'Traversal depth in hops (1-5, default 1)', posInt('--depth'))
+    .option('--include-external', 'Include external/library targets')
+    .option('--limit <n>', 'Maximum edges to return (default 200)', posInt('--limit'))
+    .action((opts: SelectorOpts & {
+      direction?: (typeof RELATION_DIRECTIONS)[number];
+      kinds?: EdgeKind[];
+      depth?: number;
+      includeExternal?: boolean;
+      limit?: number;
+    }) => {
+      const symbol = buildSymbolRef(opts.symbolId, opts.name, opts.path, opts.kind);
+      runWithLore(opts, setExitCode, (lore, json) => {
+        const result = lore.relations({
+          symbol,
+          file: symbol ? undefined : opts.path,
+          direction: opts.direction,
+          kinds: opts.kinds,
+          depth: opts.depth,
+          includeExternal: Boolean(opts.includeExternal),
+          limit: opts.limit,
+        });
+        emitResult(result, json, printRelations);
+      });
+    });
+
+  queryCommand(program, 'trace', 'Find shortest call path or expand call tree')
+    .option('--from-id <id>', 'Start symbol ID')
+    .option('--from-name <name>', 'Start symbol name or qualified name')
+    .option('--from-path <path>', 'Optional file path to disambiguate --from-name')
+    .option('--to-id <id>', 'Destination symbol ID (shortest-path mode)')
+    .option('--to-name <name>', 'Destination symbol name (shortest-path mode)')
+    .option('--to-path <path>', 'Optional file path to disambiguate --to-name')
+    .option('--max-depth <n>', 'Maximum call depth (default 5)', posInt('--max-depth'))
+    .option('--max-nodes <n>', 'Maximum nodes in call-tree mode (default 50)', posInt('--max-nodes'))
+    .option('--include-source', 'Include source snippets for each step')
+    .option('--max-source-lines <n>', 'Max source lines per step (default 40)', posInt('--max-source-lines'))
+    .action((opts: BaseOpts & {
+      fromId?: string;
+      fromName?: string;
+      fromPath?: string;
+      toId?: string;
+      toName?: string;
+      toPath?: string;
+      maxDepth?: number;
+      maxNodes?: number;
+      includeSource?: boolean;
+      maxSourceLines?: number;
+    }) => {
+      const from = buildSymbolRef(opts.fromId, opts.fromName, opts.fromPath);
+      const to = buildSymbolRef(opts.toId, opts.toName, opts.toPath);
+      runWithLore(opts, setExitCode, (lore, json) => {
+        if (!from) throw new SymbolNotFoundError('Provide --from-id or --from-name to lore trace.');
+        const result = lore.trace({
+          from,
+          to,
+          maxDepth: opts.maxDepth,
+          maxNodes: opts.maxNodes,
+          includeSource: Boolean(opts.includeSource),
+          maxSourceLines: opts.maxSourceLines,
+        });
+        emitResult(result, json, printTrace);
+      });
+    });
+
+  addSymbolSelectorOptions(
+    queryCommand(program, 'source', 'Read exact 1-based persisted source lines'),
+    'Repo-relative (or absolute) file path (disambiguates --name, or reads file)',
+  )
+    .option('--start-line <n>', '1-based start line', posInt('--start-line'))
+    .option('--end-line <n>', '1-based inclusive end line', posInt('--end-line'))
+    .option('--context-lines <n>', 'Extra context lines above and below (default 0)', nonNegInt('--context-lines'))
+    .action((opts: SelectorOpts & { startLine?: number; endLine?: number; contextLines?: number }) => {
+      const symbol = buildSymbolRef(opts.symbolId, opts.name, opts.path, opts.kind);
+      runWithLore(opts, setExitCode, (lore, json) => {
+        const result = lore.source({
+          symbol,
+          path: symbol ? undefined : opts.path,
+          startLine: opts.startLine,
+          endLine: opts.endLine,
+          contextLines: opts.contextLines,
+        });
+        emitResult(result, json, printSource);
+      });
+    });
 }
 
-function handleSource(args: string[], printUsage: () => void): number {
-  const { values } = parseArgs({
-    args,
-    allowPositionals: false,
-    options: {
-      db: { type: 'string' },
-      'symbol-id': { type: 'string' },
-      name: { type: 'string' },
-      path: { type: 'string' },
-      kind: { type: 'string' },
-      'start-line': { type: 'string' },
-      'end-line': { type: 'string' },
-      'context-lines': { type: 'string' },
-      json: { type: 'boolean', default: false },
-      help: { type: 'boolean', short: 'h', default: false },
-    },
-  });
+function queryCommand(program: Command, name: string, description: string): Command {
+  return program
+    .command(name)
+    .description(description)
+    .option('--db <path>', 'SQLite DB path (default ".lore/lore.db")')
+    .option('--json', 'Emit JSON');
+}
 
-  if (values.help) { printUsage(); return 0; }
-  const startLine = parseOptionalPositiveInt(values['start-line'], '--start-line');
-  const endLine = parseOptionalPositiveInt(values['end-line'], '--end-line');
-  const contextLines = parseOptionalNonNegativeInt(values['context-lines'], '--context-lines');
-  const symbol = buildSymbolRef(values['symbol-id'], values.name, values.path, values.kind);
-
-  return withLore(values.db, values.json, (lore) => {
-    const result = lore.source({
-      symbol,
-      path: symbol ? undefined : values.path,
-      startLine,
-      endLine,
-      contextLines,
-    });
-    emitResult(result, values.json, printSource);
-  });
+function addSymbolSelectorOptions(cmd: Command, pathDescription: string): Command {
+  return cmd
+    .option('--symbol-id <id>', 'Deterministic symbol ID')
+    .option('--name <name>', 'Symbol name or qualified name')
+    .option('--path <path>', pathDescription)
+    .option('--kind <kind>', 'Optional symbol kind to disambiguate --name');
 }
 
 // ─── DB lifecycle & typed error formatting ───────────────────────────────────
 
-function withLore(dbFlag: string | undefined, json: boolean, fn: (lore: LoreIndex) => void): number {
-  const dbPath = resolve(dbFlag ?? join(process.cwd(), '.lore', 'lore.db'));
+function runWithLore(
+  opts: BaseOpts,
+  setExitCode: (code: number) => void,
+  fn: (lore: LoreIndex, json: boolean) => void,
+): void {
+  const json = Boolean(opts.json);
+  const dbPath = resolve(opts.db ?? join(process.cwd(), '.lore', 'lore.db'));
   const lore = openLore(dbPath);
   try {
-    fn(lore);
-    return 0;
+    fn(lore, json);
   } catch (error) {
-    return handleQueryError(error, json);
+    setExitCode(handleQueryError(error, json));
   } finally {
     lore.close();
   }
@@ -437,11 +304,7 @@ function emitResult<T>(result: T, json: boolean, printHuman: (value: T) => void)
 function handleQueryError(error: unknown, json: boolean): number {
   if (error instanceof AmbiguousSymbolError) {
     if (json) {
-      console.log(JSON.stringify({
-        ambiguous: true,
-        message: error.message,
-        candidates: error.candidates,
-      }, null, 2));
+      console.log(JSON.stringify({ ambiguous: true, message: error.message, candidates: error.candidates }, null, 2));
     } else {
       console.error(error.message);
       for (const c of error.candidates) {
@@ -658,7 +521,7 @@ function printNumberedSource(source: SourceResult, indent: string): void {
   }
 }
 
-// ─── Argument parsers ────────────────────────────────────────────────────────
+// ─── Argument helpers ────────────────────────────────────────────────────────
 
 function buildSymbolRef(
   id: string | undefined,
@@ -671,46 +534,17 @@ function buildSymbolRef(
   return undefined;
 }
 
-function parseOptionalNonNegativeInt(raw: string | undefined, flag: string): number | undefined {
-  if (raw === undefined) return undefined;
-  const n = Number(raw);
-  if (!Number.isInteger(n) || n < 0) {
-    throw new Error(`${flag} must be a non-negative integer (received "${raw}")`);
-  }
-  return n;
-}
-
-function parseOptionalIntInRange(
-  raw: string | undefined,
-  flag: string,
-  min: number,
-  max: number,
-): number | undefined {
-  if (raw === undefined) return undefined;
-  const n = Number(raw);
-  if (!Number.isInteger(n) || n < min || n > max) {
-    throw new Error(`${flag} must be an integer between ${min} and ${max} (received "${raw}")`);
-  }
-  return n;
-}
-
-function parseOptionalEnum<T extends string>(
-  raw: string | undefined,
-  allowed: readonly T[],
-  flag: string,
-): T | undefined {
-  if (raw === undefined) return undefined;
-  if ((allowed as readonly string[]).includes(raw)) {
-    return raw as T;
-  }
-  throw new Error(`${flag} must be one of ${allowed.join(', ')} (received "${raw}")`);
-}
-
-function parseEdgeKinds(raw: string | undefined): EdgeKind[] | undefined {
-  if (raw === undefined) return undefined;
+function parseEdgeKinds(raw: string): EdgeKind[] {
   const parts = raw.split(',').map((s) => s.trim());
   if (parts.length === 0 || parts.some((p) => p.length === 0)) {
-    throw new Error(`--kinds must be a non-empty comma-separated list of ${EDGE_KINDS.join(', ')} (received "${raw}")`);
+    throw new InvalidArgumentError(
+      `--kinds must be a non-empty comma-separated list of ${EDGE_KINDS.join(', ')} (received "${raw}")`,
+    );
   }
-  return parts.map((part) => parseOptionalEnum(part, EDGE_KINDS, '--kinds') as EdgeKind);
+  return parts.map((part) => {
+    if (!(EDGE_KINDS as readonly string[]).includes(part)) {
+      throw new InvalidArgumentError(`--kinds must be one of ${EDGE_KINDS.join(', ')} (received "${part}")`);
+    }
+    return part as EdgeKind;
+  });
 }

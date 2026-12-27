@@ -59,7 +59,7 @@ describe('CLI commands', () => {
     expect(logs.join('\n')).toContain('lore index');
 
     expect(await runCli(['bogus'])).toBe(1);
-    expect(errs.join('\n')).toContain('Unknown command');
+    expect(errs.join('\n')).toContain("unknown command 'bogus'");
 
     const { root, scipPath, dbPath } = createSampleRepo();
 
@@ -147,7 +147,7 @@ describe('CLI commands', () => {
     const root = fs.realpathSync(makeTmpDir());
     const dbPath = join(root, 'out.db');
 
-    await expect(runCli(['index', root, 'extra-dir'])).rejects.toThrow('at most 1 positional');
+    await expect(runCli(['index', root, 'extra-dir'])).rejects.toThrow('too many arguments');
     await expect(runCli(['index', root, '--root', root])).rejects.toThrow('both --root and a positional');
     await expect(runCli(['mcp', '--db', dbPath, '--port', '4321'])).rejects.toThrow('--port requires --http');
     await expect(runCli(['mcp', '--root', root, '--db', dbPath, '--concurrency', '0'])).rejects.toThrow('--concurrency');
