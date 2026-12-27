@@ -181,6 +181,48 @@ describe('MCP server (stdio / in-memory)', () => {
       lore.close();
     }
   });
+
+  it('observes atomically re-indexed DB updates on a long-lived MCP server handle', async () => {
+    const { dbPath, root } = await buildSampleDb();
+    const lore = openLore(dbPath);
+    const server = createLoreMcpServer(lore);
+    const client = new Client({ name: 'reopen-client', version: '1.0.0' });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      const before = parseTextJson(await client.callTool({ name: 'lore_overview', arguments: {} }));
+      expect(before.files).toBe(2);
+      expect(before.symbols).toBe(3);
+
+      fs.writeFileSync(join(root, 'src/c.ts'), 'export function addedAfterStart() {\n  return 7;\n}\n');
+      const P = 'scip-typescript npm demo 1.0.0';
+      const updatedScip = join(root, 'updated.scip');
+      fs.writeFileSync(updatedScip, buildScipBuffer([
+        {
+          relativePath: 'src/c.ts',
+          language: 'typescript',
+          symbols: [{ symbol: `${P} src/\`c.ts\`/addedAfterStart().`, displayName: 'addedAfterStart', kind: 17 }],
+          occurrences: [
+            { range: [0, 16, 31], enclosingRange: [0, 0, 2, 1], symbol: `${P} src/\`c.ts\`/addedAfterStart().`, symbolRoles: SymbolRole.Definition },
+          ],
+        },
+      ], { projectRoot: pathToFileURL(root).toString() }));
+
+      await indexCodebase({ rootDir: root, dbPath, scipFiles: [updatedScip], runIndexers: false });
+
+      const after = parseTextJson(await client.callTool({ name: 'lore_overview', arguments: {} }));
+      expect(after.files).toBe(3);
+      expect(after.symbols).toBe(1);
+      const search = parseTextJson(await client.callTool({ name: 'lore_search', arguments: { query: 'addedAfterStart' } }));
+      expect((search.symbols as Array<{ name: string }>)[0]?.name).toBe('addedAfterStart');
+    } finally {
+      await client.close();
+      await server.close();
+      lore.close();
+    }
+  });
 });
 
 describe('LoreHttpServer (minimal loopback Streamable HTTP)', () => {

@@ -6,6 +6,8 @@
  * relations, trace, source, plus status() and close().
  */
 
+import * as fs from 'node:fs';
+import { resolve } from 'node:path';
 import { getMeta, LORE_SCHEMA_VERSION, openReadOnlyDb, type Database } from '../db/schema.js';
 import { buildFtsMatchQuery, buildSplitFtsMatchQuery } from '../db/tokenize.js';
 import {
@@ -63,21 +65,74 @@ const EDGE_SELECT = `
   LEFT JOIN symbols tgt ON tgt.id = e.target_id
 `;
 
+interface DbFileIdentity {
+  readonly dev: number;
+  readonly ino: number;
+  readonly mtimeMs: number;
+  readonly size: number;
+}
+
+function readDbFileIdentity(dbPath: string): DbFileIdentity | null {
+  try {
+    const stat = fs.statSync(dbPath);
+    return {
+      dev: stat.dev,
+      ino: stat.ino,
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function sameDbFileIdentity(a: DbFileIdentity | null, b: DbFileIdentity): boolean {
+  return (
+    a !== null
+    && a.dev === b.dev
+    && a.ino === b.ino
+    && a.mtimeMs === b.mtimeMs
+    && a.size === b.size
+  );
+}
+
+let pendingDbIdentity: DbFileIdentity | null | undefined;
+
 /** Open an existing Lore database in strict read-only mode. */
 export function openLore(dbPath: string): LoreIndex {
-  return new LoreIndex(openReadOnlyDb(dbPath));
+  const resolvedPath = resolve(dbPath);
+  const identity = readDbFileIdentity(resolvedPath);
+  const db = openReadOnlyDb(resolvedPath);
+  pendingDbIdentity = identity;
+  try {
+    return new LoreIndex(db, resolvedPath);
+  } catch (error) {
+    db.close();
+    throw error;
+  } finally {
+    pendingDbIdentity = undefined;
+  }
 }
 
 export class LoreIndex {
-  private readonly rootDir: string | null;
+  private db: Database.Database;
+  private rootDir: string | null;
+  private readonly dbPath: string | null;
+  private dbIdentity: DbFileIdentity | null;
   private closed = false;
 
-  constructor(private readonly db: Database.Database) {
+  constructor(db: Database.Database, dbPath?: string) {
+    this.db = db;
+    this.dbPath = dbPath !== undefined ? resolve(dbPath) : null;
+    this.dbIdentity = pendingDbIdentity !== undefined
+      ? pendingDbIdentity
+      : (this.dbPath !== null ? readDbFileIdentity(this.dbPath) : null);
     this.rootDir = getMeta(db, 'root_dir');
   }
 
   /** High-level map of the indexed codebase: languages, units, directories, and top hub symbols. */
   overview(options: OverviewOptions = {}): OverviewResult {
+    this.ensureFreshDb();
     const maxHubs = clamp(options.maxHubs, 15, 1, 100);
     const maxDirs = clamp(options.maxDirectories, 20, 1, 200);
     const fileFilters: string[] = [];
@@ -212,6 +267,7 @@ export class LoreIndex {
 
   /** Deterministic search across symbols (exact + FTS5 BM25 with identifier splitting) and/or files. */
   search(options: SearchOptions): SearchResult {
+    this.ensureFreshDb();
     const query = options.query.trim();
     const target = options.target ?? 'symbols';
     const limit = clamp(options.limit, 20, 1, 200);
@@ -237,6 +293,7 @@ export class LoreIndex {
 
   /** Deep dive into a single symbol: definition, signature, docs, parent/children, direct edge summary, and optional source. */
   inspectSymbol(ref: SymbolRef, options: InspectSymbolOptions = {}): SymbolInspection {
+    this.ensureFreshDb();
     const symbol = resolveSymbol(this.db, ref, this.rootDir);
     const maxPreview = clamp(options.maxPreview, 10, 0, 100);
 
@@ -290,13 +347,14 @@ export class LoreIndex {
 
     const result: SymbolInspection = { symbol, parent, children, counts, preview };
     if (options.includeSource) {
-      result.source = this.source({ symbolId: symbol.id });
+      result.source = this.readSource({ symbolId: symbol.id });
     }
     return result;
   }
 
   /** Inspect a single file: metadata, imports, importers, and symbol outline. */
   inspectFile(inputPath: string): FileInspection {
+    this.ensureFreshDb();
     const fileRow = resolveFileRow(this.db, inputPath, this.rootDir);
     const imports = (this.db.prepare(
       'SELECT source_file, target_file, raw_specifier, external_package, line FROM file_imports WHERE source_file = ? ORDER BY line ASC, raw_specifier ASC',
@@ -320,6 +378,7 @@ export class LoreIndex {
 
   /** Query and multi-hop traverse relationships for a symbol or file. */
   relations(options: RelationsOptions): RelationsResult {
+    this.ensureFreshDb();
     const direction = options.direction ?? 'incoming';
     const depth = clamp(options.depth, 1, 1, 5);
     const limit = clamp(options.limit, 200, 1, 1000);
@@ -387,6 +446,7 @@ export class LoreIndex {
 
   /** Find shortest call path between `from` and `to`, or expand a bounded call tree from `from`. */
   trace(options: TraceOptions): TraceResult {
+    this.ensureFreshDb();
     const fromSym = resolveSymbol(this.db, options.from, this.rootDir);
     const maxDepth = clamp(options.maxDepth, 5, 1, 10);
     const maxNodes = clamp(options.maxNodes, 50, 1, 200);
@@ -418,7 +478,7 @@ export class LoreIndex {
         };
         if (includeSource) {
           const endLine = Math.min(sym.endLine, sym.startLine + maxSourceLines - 1);
-          step.source = this.source({ path: sym.filePath, startLine: sym.startLine, endLine }).content;
+          step.source = this.readSource({ path: sym.filePath, startLine: sym.startLine, endLine }).content;
         }
         return step;
       });
@@ -449,6 +509,68 @@ export class LoreIndex {
 
   /** Read exact persisted source lines (1-based inclusive) by `symbolId` or `path`. */
   source(options: SourceOptions): SourceResult {
+    this.ensureFreshDb();
+    return this.readSource(options);
+  }
+
+  /** Return index metadata, unit status, and SCIP coverage metrics. */
+  status(): StatusResult {
+    this.ensureFreshDb();
+    const files = (this.db.prepare('SELECT COUNT(*) AS c FROM files').get() as { c: number }).c;
+    const scipIndexedFiles = (this.db.prepare('SELECT COUNT(*) AS c FROM files WHERE scip_indexed = 1').get() as { c: number }).c;
+    const symbols = (this.db.prepare('SELECT COUNT(*) AS c FROM symbols').get() as { c: number }).c;
+    const edges = (this.db.prepare('SELECT COUNT(*) AS c FROM edges').get() as { c: number }).c;
+    const imports = (this.db.prepare('SELECT COUNT(*) AS c FROM file_imports').get() as { c: number }).c;
+    const units = (this.db.prepare('SELECT * FROM units ORDER BY id').all() as DbUnitRow[]).map(mapUnit);
+    const coveragePercent = files > 0 ? Math.round((scipIndexedFiles / files) * 1000) / 10 : 0;
+
+    return {
+      schemaVersion: Number(getMeta(this.db, 'schema_version') ?? LORE_SCHEMA_VERSION),
+      loreVersion: getMeta(this.db, 'lore_version') ?? 'unknown',
+      rootDir: this.rootDir ?? '',
+      indexedAt: getMeta(this.db, 'indexed_at') ?? '',
+      gitHead: getMeta(this.db, 'git_head'),
+      files,
+      scipIndexedFiles,
+      coveragePercent,
+      symbols,
+      edges,
+      imports,
+      units,
+    };
+  }
+
+  close(): void {
+    if (this.closed) return;
+    this.closed = true;
+    this.db.close();
+  }
+
+  // ─── Internal query helpers ────────────────────────────────────────────────
+
+  /** Reopen the SQLite file transparently if an atomic swap replaced it on disk. */
+  private ensureFreshDb(): void {
+    if (this.closed || this.dbPath === null) return;
+    const current = readDbFileIdentity(this.dbPath);
+    if (current === null || sameDbFileIdentity(this.dbIdentity, current)) return;
+
+    const nextDb = openReadOnlyDb(this.dbPath);
+    let nextRootDir: string | null;
+    try {
+      nextRootDir = getMeta(nextDb, 'root_dir');
+    } catch (error) {
+      nextDb.close();
+      throw error;
+    }
+
+    const prevDb = this.db;
+    this.db = nextDb;
+    this.rootDir = nextRootDir;
+    this.dbIdentity = current;
+    prevDb.close();
+  }
+
+  private readSource(options: SourceOptions): SourceResult {
     const context = clamp(options.contextLines, 0, 0, 50);
     let filePath = options.path;
     let startLine = options.startLine;
@@ -501,40 +623,6 @@ export class LoreIndex {
       ...(symbolCandidate ? { symbol: symbolCandidate } : {}),
     };
   }
-
-  /** Return index metadata, unit status, and SCIP coverage metrics. */
-  status(): StatusResult {
-    const files = (this.db.prepare('SELECT COUNT(*) AS c FROM files').get() as { c: number }).c;
-    const scipIndexedFiles = (this.db.prepare('SELECT COUNT(*) AS c FROM files WHERE scip_indexed = 1').get() as { c: number }).c;
-    const symbols = (this.db.prepare('SELECT COUNT(*) AS c FROM symbols').get() as { c: number }).c;
-    const edges = (this.db.prepare('SELECT COUNT(*) AS c FROM edges').get() as { c: number }).c;
-    const imports = (this.db.prepare('SELECT COUNT(*) AS c FROM file_imports').get() as { c: number }).c;
-    const units = (this.db.prepare('SELECT * FROM units ORDER BY id').all() as DbUnitRow[]).map(mapUnit);
-    const coveragePercent = files > 0 ? Math.round((scipIndexedFiles / files) * 1000) / 10 : 0;
-
-    return {
-      schemaVersion: Number(getMeta(this.db, 'schema_version') ?? LORE_SCHEMA_VERSION),
-      loreVersion: getMeta(this.db, 'lore_version') ?? 'unknown',
-      rootDir: this.rootDir ?? '',
-      indexedAt: getMeta(this.db, 'indexed_at') ?? '',
-      gitHead: getMeta(this.db, 'git_head'),
-      files,
-      scipIndexedFiles,
-      coveragePercent,
-      symbols,
-      edges,
-      imports,
-      units,
-    };
-  }
-
-  close(): void {
-    if (this.closed) return;
-    this.closed = true;
-    this.db.close();
-  }
-
-  // ─── Internal query helpers ────────────────────────────────────────────────
 
   private searchSymbols(
     query: string,
