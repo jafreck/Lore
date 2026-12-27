@@ -33,7 +33,14 @@ export interface WalkOptions {
   maxFileBytes?: number;
 }
 
-const DEFAULT_MAX_FILE_BYTES = 2 * 1024 * 1024; // 2 MiB
+export interface WalkResult {
+  canonicalRoot: string;
+  files: DiscoveredFile[];
+  /** Returns true when a repo-relative POSIX path is excluded by ignored dirs, `.gitignore`, or `exclude`. */
+  isExcluded: (relPath: string) => boolean;
+}
+
+export const DEFAULT_MAX_FILE_BYTES = 2 * 1024 * 1024; // 2 MiB
 
 const ALWAYS_IGNORED_DIRS = new Set([
   '.git',
@@ -64,10 +71,7 @@ interface IgnoreRule {
  * Walk `rootDir` and return all recognized source files with content snapshots
  * and SHA-256 hashes, sorted deterministically by repo-relative POSIX path.
  */
-export function walkWorkspace(rootDir: string, options: WalkOptions = {}): {
-  canonicalRoot: string;
-  files: DiscoveredFile[];
-} {
+export function walkWorkspace(rootDir: string, options: WalkOptions = {}): WalkResult {
   const canonicalRoot = fs.realpathSync(resolve(rootDir));
   const respectGitignore = options.respectGitignore ?? true;
   const maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
@@ -77,6 +81,7 @@ export function walkWorkspace(rootDir: string, options: WalkOptions = {}): {
 
   const visitedDirs = new Set<string>([canonicalRoot]);
   const seenFiles = new Set<string>();
+  const rulesByDir = new Map<string, readonly IgnoreRule[]>();
   const files: DiscoveredFile[] = [];
 
   const walkDir = (absDir: string, relDir: string, inheritedRules: readonly IgnoreRule[]): void => {
@@ -89,6 +94,9 @@ export function walkWorkspace(rootDir: string, options: WalkOptions = {}): {
           rules = [...inheritedRules, ...localRules];
         }
       }
+    }
+    if (relDir === '' || rules !== inheritedRules) {
+      rulesByDir.set(relDir, rules);
     }
 
     let entries: fs.Dirent[];
@@ -161,7 +169,29 @@ export function walkWorkspace(rootDir: string, options: WalkOptions = {}): {
 
   walkDir(canonicalRoot, '', callerRules);
   files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-  return { canonicalRoot, files };
+
+  const isExcluded = (relPath: string): boolean => {
+    const segments = relPath.split('/').filter(Boolean);
+    if (segments.length === 0) return true;
+    let currentRules: readonly IgnoreRule[] = rulesByDir.get('') ?? callerRules;
+    let prefix = '';
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i]!;
+      prefix = prefix ? `${prefix}/${seg}` : seg;
+      const isDir = i < segments.length - 1;
+      if (isDir) {
+        if (ALWAYS_IGNORED_DIRS.has(seg)) return true;
+        if (isIgnored(prefix, true, currentRules)) return true;
+        const dirRules = rulesByDir.get(prefix);
+        if (dirRules) currentRules = dirRules;
+      } else {
+        if (isIgnored(prefix, false, currentRules)) return true;
+      }
+    }
+    return false;
+  };
+
+  return { canonicalRoot, files, isExcluded };
 }
 
 export function isPathInside(root: string, candidate: string): boolean {
@@ -185,7 +215,7 @@ function countLines(source: string): number {
   return count;
 }
 
-function looksBinary(buf: Buffer): boolean {
+export function looksBinary(buf: Buffer): boolean {
   const sampleLen = Math.min(buf.length, 8192);
   for (let i = 0; i < sampleLen; i++) {
     if (buf[i] === 0) return true;
