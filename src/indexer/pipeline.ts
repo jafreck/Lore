@@ -9,6 +9,7 @@
  */
 
 import { execFileSync } from 'node:child_process';
+import * as fs from 'node:fs';
 import { join, resolve } from 'node:path';
 import {
   createFreshDb,
@@ -18,7 +19,7 @@ import {
   setMeta,
 } from '../db/schema.js';
 import { discoverUnits } from '../discovery/units.js';
-import { walkWorkspace } from '../discovery/walker.js';
+import { walkWorkspaceStream } from '../discovery/walker.js';
 import { ingestScipIndexes } from '../scip/ingest.js';
 import { collectScipIndexes, type CollectScipOptions } from '../scip/runner.js';
 import type { IndexOptions, IndexResult, UnitRecord } from '../types.js';
@@ -39,53 +40,59 @@ export async function indexCodebase(options: InternalIndexOptions): Promise<Inde
   const startedAt = performance.now();
   options.signal?.throwIfAborted();
 
-  // Step 1: Discover workspace files & project units
-  const { canonicalRoot, files } = walkWorkspace(options.rootDir, {
-    exclude: options.exclude,
-    respectGitignore: options.respectGitignore,
-    maxFileBytes: options.maxFileBytes,
-  });
+  // Step 1: Resolve root & create staging DB upfront so discovered file sources stream
+  // directly into SQLite instead of staying buffered in RAM during SCIP execution/ingestion.
+  const canonicalRoot = fs.realpathSync(resolve(options.rootDir));
   const dbPath = resolve(options.dbPath ?? join(canonicalRoot, '.lore', 'lore.db'));
-  const { units, fileToUnitId } = discoverUnits(canonicalRoot, files);
-  const filesByPath = new Map(files.map((f) => [f.path, f]));
-
-  // Step 2: Collect SCIP indexes (precomputed and/or executed per unit)
-  const collected = await collectScipIndexes({
-    canonicalRoot,
-    units,
-    scipFiles: options.scipFiles,
-    runIndexers: options.runIndexers,
-    indexers: options.indexers,
-    concurrency: options.concurrency,
-    timeoutMs: options.timeoutMs,
-    signal: options.signal,
-    ...options._runnerSeams,
-  });
-  options.signal?.throwIfAborted();
-
-  // Step 3: Populate staging SQLite database
   const stagingPath = makeStagingDbPath(dbPath);
   const db = createFreshDb(stagingPath);
   try {
+    const insertFile = db.prepare(`
+      INSERT INTO files (path, language, unit_id, hash, mtime_ms, size_bytes, line_count, source, scip_indexed)
+      VALUES (?, ?, NULL, ?, ?, ?, ?, ?, 0)
+    `);
+    const { files } = db.transaction(() => walkWorkspaceStream(canonicalRoot, {
+      exclude: options.exclude,
+      respectGitignore: options.respectGitignore,
+      maxFileBytes: options.maxFileBytes,
+    }, (f) => {
+      insertFile.run(f.path, f.language, f.hash, f.mtimeMs, f.sizeBytes, f.lineCount, f.source);
+    }))();
+
+    const { units, fileToUnitId } = discoverUnits(canonicalRoot, files);
+    options.signal?.throwIfAborted();
+
+    // Step 2: Collect SCIP indexes (precomputed and/or executed per unit)
+    const collected = await collectScipIndexes({
+      canonicalRoot,
+      units,
+      scipFiles: options.scipFiles,
+      runIndexers: options.runIndexers,
+      indexers: options.indexers,
+      concurrency: options.concurrency,
+      timeoutMs: options.timeoutMs,
+      signal: options.signal,
+      ...options._runnerSeams,
+    });
+    options.signal?.throwIfAborted();
+
+    // Step 3: Insert units, assign file->unit ownership, and ingest SCIP indexes
     const insertUnit = db.prepare(`
       INSERT INTO units (id, root_path, ecosystem, manifest_path, manifest_hash, indexer, status, error)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
     `);
-    const insertFile = db.prepare(`
-      INSERT INTO files (path, language, unit_id, hash, mtime_ms, size_bytes, line_count, source, scip_indexed)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)
-    `);
+    const updateFileUnit = db.prepare('UPDATE files SET unit_id = ? WHERE path = ?');
 
     db.transaction(() => {
       for (const u of collected.unitRecords) {
         insertUnit.run(u.id, u.rootPath, u.ecosystem, u.manifestPath, u.manifestHash, u.indexer, u.status, u.error);
       }
-      for (const f of files) {
-        insertFile.run(f.path, f.language, fileToUnitId.get(f.path) ?? null, f.hash, f.mtimeMs, f.sizeBytes, f.lineCount, f.source);
+      for (const [filePath, unitId] of fileToUnitId) {
+        updateFileUnit.run(unitId, filePath);
       }
     })();
 
-    const ingestStats = ingestScipIndexes(db, canonicalRoot, collected.indexes, filesByPath);
+    const ingestStats = ingestScipIndexes(db, canonicalRoot, collected.indexes);
 
     // Step 4: Reconcile precomputed unit statuses, write metadata, and atomically swap DB
     // (symbols_fts is maintained automatically via SQLite triggers on `symbols`).

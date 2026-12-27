@@ -14,7 +14,7 @@ import * as fs from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { detectLanguage } from './languages.js';
 
-export interface DiscoveredFile {
+export interface DiscoveredFileMeta {
   /** Canonical repo-relative POSIX path (e.g. `src/auth/verify.ts`). */
   path: string;
   /** Canonical absolute path on disk. */
@@ -24,6 +24,9 @@ export interface DiscoveredFile {
   mtimeMs: number;
   sizeBytes: number;
   lineCount: number;
+}
+
+export interface DiscoveredFile extends DiscoveredFileMeta {
   source: string;
 }
 
@@ -61,12 +64,17 @@ interface IgnoreRule {
 }
 
 /**
- * Walk `rootDir` and return all recognized source files with content snapshots
- * and SHA-256 hashes, sorted deterministically by repo-relative POSIX path.
+ * Walk `rootDir`, streaming each recognized source file (including `source`) to
+ * `onFile` and returning only lightweight metadata sorted deterministically by
+ * repo-relative POSIX path so callers do not have to retain all file contents in RAM.
  */
-export function walkWorkspace(rootDir: string, options: WalkOptions = {}): {
+export function walkWorkspaceStream(
+  rootDir: string,
+  options: WalkOptions,
+  onFile: (file: DiscoveredFile) => void,
+): {
   canonicalRoot: string;
-  files: DiscoveredFile[];
+  files: DiscoveredFileMeta[];
 } {
   const canonicalRoot = fs.realpathSync(resolve(rootDir));
   const respectGitignore = options.respectGitignore ?? true;
@@ -77,7 +85,7 @@ export function walkWorkspace(rootDir: string, options: WalkOptions = {}): {
 
   const visitedDirs = new Set<string>([canonicalRoot]);
   const seenFiles = new Set<string>();
-  const files: DiscoveredFile[] = [];
+  const files: DiscoveredFileMeta[] = [];
 
   const walkDir = (absDir: string, relDir: string, inheritedRules: readonly IgnoreRule[]): void => {
     let rules = inheritedRules;
@@ -145,8 +153,7 @@ export function walkWorkspace(rootDir: string, options: WalkOptions = {}): {
       const hash = crypto.createHash('sha256').update(buf).digest('hex');
       const lineCount = countLines(source);
 
-      seenFiles.add(canonicalRel);
-      files.push({
+      const meta: DiscoveredFileMeta = {
         path: canonicalRel,
         absolutePath: realPath,
         language,
@@ -154,12 +161,30 @@ export function walkWorkspace(rootDir: string, options: WalkOptions = {}): {
         mtimeMs: Math.trunc(stat.mtimeMs),
         sizeBytes: buf.byteLength,
         lineCount,
-        source,
-      });
+      };
+      seenFiles.add(canonicalRel);
+      onFile({ ...meta, source });
+      files.push(meta);
     }
   };
 
   walkDir(canonicalRoot, '', callerRules);
+  files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  return { canonicalRoot, files };
+}
+
+/**
+ * Walk `rootDir` and return all recognized source files with content snapshots
+ * and SHA-256 hashes, sorted deterministically by repo-relative POSIX path.
+ */
+export function walkWorkspace(rootDir: string, options: WalkOptions = {}): {
+  canonicalRoot: string;
+  files: DiscoveredFile[];
+} {
+  const files: DiscoveredFile[] = [];
+  const { canonicalRoot } = walkWorkspaceStream(rootDir, options, (file) => {
+    files.push(file);
+  });
   files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
   return { canonicalRoot, files };
 }

@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { detectLanguage, getEcosystem, getLanguageDescriptor, resolveLanguage } from '../../src/discovery/languages.js';
 import { discoverUnits, findCompilationDatabase } from '../../src/discovery/units.js';
-import { walkWorkspace } from '../../src/discovery/walker.js';
+import { walkWorkspace, walkWorkspaceStream, type DiscoveredFile } from '../../src/discovery/walker.js';
 
 const tempDirs: string[] = [];
 function makeTmpDir(): string {
@@ -87,6 +87,39 @@ describe('discovery/walker', () => {
     expect(noGiPaths).toContain('ignored_dir/a.ts');
     expect(noGiPaths).toContain('src/skip.gen.ts');
     expect(noGiPaths).not.toContain('src/local-ignore.ts');
+  });
+
+  it('streams full DiscoveredFile snapshots while returning metadata without source sorted deterministically', () => {
+    const root = makeTmpDir();
+    writeFiles(root, {
+      'z/last.ts': 'export const z = 1;\n',
+      'a/first.py': 'x = 1\ny = 2\n',
+      'm/middle.rs': 'pub fn m() {}\n',
+    });
+
+    const streamed: DiscoveredFile[] = [];
+    const streamRes = walkWorkspaceStream(root, {}, (file) => {
+      streamed.push(file);
+    });
+    const batchRes = walkWorkspace(root);
+
+    expect(streamRes.canonicalRoot).toBe(batchRes.canonicalRoot);
+    expect(streamRes.files.map((f) => f.path)).toEqual(['a/first.py', 'm/middle.rs', 'z/last.ts']);
+    expect(streamed).toHaveLength(3);
+
+    const streamedByPath = new Map(streamed.map((f) => [f.path, f]));
+    for (const meta of streamRes.files) {
+      expect('source' in meta).toBe(false);
+      const full = streamedByPath.get(meta.path)!;
+      expect(typeof full.source).toBe('string');
+      expect(full.source.length).toBeGreaterThan(0);
+      const { source: _source, ...expectedMeta } = full;
+      expect(meta).toEqual(expectedMeta);
+    }
+
+    expect(streamRes.files).toEqual(
+      batchRes.files.map(({ source: _source, ...meta }) => meta),
+    );
   });
 });
 

@@ -294,11 +294,14 @@ describe('batch pipeline and LoreIndex queries', () => {
       expect(() => lore.inspectSymbol({ name: 'doesNotExist' })).toThrow(SymbolNotFoundError);
       expect(() => lore.inspectSymbol({ id: '00000000000000000000' })).toThrow(SymbolNotFoundError);
 
-      // 5. inspectFile() — repo-relative AND absolute path normalization
+      // 5. inspectFile() — repo-relative AND absolute path normalization + unit_id assignment
       const authFile = lore.inspectFile(join(root, 'src/auth.ts'));
       expect(authFile.file.path).toBe('src/auth.ts');
+      expect(authFile.file.unitId).toBe('js-ts:.');
       expect(authFile.importers.map((i) => i.sourceFile)).toContain('src/handler.ts');
       expect(authFile.symbols.length).toBe(6);
+      expect(lore.inspectFile('native/math.c').file.unitId).toBe('c-family:.');
+      expect(lore.inspectFile('scripts/check.sh').file.unitId).toBe('bash:.');
       expect(() => lore.inspectFile('src/missing.ts')).toThrow(FileNotFoundError);
 
       // 6. relations() — multi-hop incoming callers, references, outgoing with external, file imports
@@ -635,7 +638,7 @@ describe('batch pipeline and LoreIndex queries', () => {
       signal: preAborted.signal,
     })).rejects.toThrow('cancelled-before-start');
 
-    // Mid-run abort during SCIP collection cleans up cleanly
+    // Mid-run abort during SCIP collection cleans up staging DB files cleanly
     const midAbort = new AbortController();
     await expect(indexCodebase({
       rootDir: root,
@@ -650,6 +653,27 @@ describe('batch pipeline and LoreIndex queries', () => {
         },
       },
     })).rejects.toThrow();
+
+    expect(fs.readdirSync(join(root, '.lore')).filter((f) => f.includes('.lore-staging-'))).toEqual([]);
+    const loreAfterAbort = openLore(dbPath);
+    try {
+      expect(loreAfterAbort.status().symbols).toBe(10);
+    } finally {
+      loreAfterAbort.close();
+    }
+
+    // Failure thrown directly during SCIP execution also cleans up staging DB files
+    await expect(indexCodebase({
+      rootDir: root,
+      dbPath,
+      runIndexers: true,
+      _runnerSeams: {
+        resolveCommand: () => {
+          throw new Error('boom-during-scip');
+        },
+      },
+    })).rejects.toThrow('boom-during-scip');
+    expect(fs.readdirSync(join(root, '.lore')).filter((f) => f.includes('.lore-staging-'))).toEqual([]);
 
     // Atomic re-index overwrite updates existing DB cleanly
     fs.writeFileSync(join(root, 'src/extra.ts'), 'export const extra = 1;\n');
