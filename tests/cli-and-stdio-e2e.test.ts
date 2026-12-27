@@ -42,8 +42,14 @@ function parseToolJson(res: unknown): Record<string, unknown> {
 describe('compiled CLI binary & real stdio MCP server', () => {
   it('executes dist/cli.js as a child process for help, index, status, and error exit codes', async () => {
     const { stdout: helpOut } = await execFileAsync(process.execPath, [DIST_CLI, '--help']);
-    expect(helpOut).toContain('lore index');
-    expect(helpOut).toContain('lore mcp');
+    expect(helpOut).toContain('Usage: lore');
+    expect(helpOut).toContain('index [options] [root]');
+    expect(helpOut).toContain('mcp [options]');
+
+    const { stdout: searchHelpOut } = await execFileAsync(process.execPath, [DIST_CLI, 'search', '--help']);
+    expect(searchHelpOut).toContain('Usage: lore search');
+    expect(searchHelpOut).toContain('--exported-only');
+    expect(searchHelpOut).not.toContain('--directory-depth');
 
     // Unknown command exits non-zero
     let failedCode: number | string | undefined;
