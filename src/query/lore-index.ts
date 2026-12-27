@@ -360,11 +360,19 @@ export class LoreIndex {
       if (inc.truncated && inc.edges.length + out.edges.length < limit) {
         inc = walkFrontiers(sym.id, depth, limit - out.edges.length, (id, rem) => fetchDir(id, 'incoming', rem), (e) => e.sourceId);
       }
+      const seen = new Set<string>();
+      const edges: EdgeRecord[] = [];
+      for (const edge of [...inc.edges, ...out.edges]) {
+        const key = `${edge.kind}\0${edge.sourceId ?? ''}\0${edge.targetId}\0${edge.sourceFile}\0${edge.line ?? ''}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        edges.push(edge);
+      }
       return {
         anchor,
         direction,
         depthUsed: Math.max(inc.depthUsed, out.depthUsed),
-        edges: [...inc.edges, ...out.edges],
+        edges,
         truncated: inc.truncated || out.truncated,
       };
     }

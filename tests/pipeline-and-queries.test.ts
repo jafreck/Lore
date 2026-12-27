@@ -681,11 +681,12 @@ describe('batch pipeline and LoreIndex queries', () => {
     fs.writeFileSync(join(root, 'src/graph.ts'), [
       'export function a() { b(); x(); }',
       'export function b() { c(); a(); }',
-      'export function c() { d(); }',
-      'export function x() { d(); }',
+      'export function c() { d(); sink(); }',
+      'export function x() { d(); sink(); }',
       'export function d() { d(); }',
       'export function iso() {}',
       'export class Svc { ping() { return 1; } }',
+      'export function sink() {}',
       '',
     ].join('\n'));
 
@@ -699,7 +700,7 @@ describe('batch pipeline and LoreIndex queries', () => {
       relativePath: 'src/graph.ts',
       language: 'typescript',
       symbols: [
-        ...['a', 'b', 'c', 'x', 'd', 'iso'].map((n) => ({ symbol: fn(n), displayName: n, kind: 17 })),
+        ...['a', 'b', 'c', 'x', 'd', 'iso', 'sink'].map((n) => ({ symbol: fn(n), displayName: n, kind: 17 })),
         { symbol: svc, displayName: 'Svc', kind: 7 },
         { symbol: ping, displayName: 'ping', kind: 26 },
       ],
@@ -707,19 +708,22 @@ describe('batch pipeline and LoreIndex queries', () => {
         // Definitions
         { range: [0, 16, 17], enclosingRange: [0, 0, 0, 33], symbol: fn('a'), symbolRoles: SymbolRole.Definition },
         { range: [1, 16, 17], enclosingRange: [1, 0, 1, 33], symbol: fn('b'), symbolRoles: SymbolRole.Definition },
-        { range: [2, 16, 17], enclosingRange: [2, 0, 2, 28], symbol: fn('c'), symbolRoles: SymbolRole.Definition },
-        { range: [3, 16, 17], enclosingRange: [3, 0, 3, 28], symbol: fn('x'), symbolRoles: SymbolRole.Definition },
+        { range: [2, 16, 17], enclosingRange: [2, 0, 2, 36], symbol: fn('c'), symbolRoles: SymbolRole.Definition },
+        { range: [3, 16, 17], enclosingRange: [3, 0, 3, 36], symbol: fn('x'), symbolRoles: SymbolRole.Definition },
         { range: [4, 16, 17], enclosingRange: [4, 0, 4, 28], symbol: fn('d'), symbolRoles: SymbolRole.Definition },
         { range: [5, 16, 19], enclosingRange: [5, 0, 5, 24], symbol: fn('iso'), symbolRoles: SymbolRole.Definition },
         { range: [6, 13, 16], enclosingRange: [6, 0, 6, 41], symbol: svc, symbolRoles: SymbolRole.Definition },
         { range: [6, 19, 23], enclosingRange: [6, 19, 6, 39], symbol: ping, symbolRoles: SymbolRole.Definition },
-        // Calls: a -> b, a -> x; b -> c, b -> a (cycle!); c -> d; x -> d; d -> d (self-recursion)
+        { range: [7, 16, 20], enclosingRange: [7, 0, 7, 25], symbol: fn('sink'), symbolRoles: SymbolRole.Definition },
+        // Calls: a -> b, a -> x; b -> c, b -> a (cycle!); c -> d, c -> sink; x -> d, x -> sink; d -> d (self-recursion)
         { range: [0, 22, 23], symbol: fn('b'), symbolRoles: 0 },
         { range: [0, 27, 28], symbol: fn('x'), symbolRoles: 0 },
         { range: [1, 22, 23], symbol: fn('c'), symbolRoles: 0 },
         { range: [1, 27, 28], symbol: fn('a'), symbolRoles: 0 },
         { range: [2, 22, 23], symbol: fn('d'), symbolRoles: 0 },
+        { range: [2, 27, 31], symbol: fn('sink'), symbolRoles: 0 },
         { range: [3, 22, 23], symbol: fn('d'), symbolRoles: 0 },
+        { range: [3, 27, 31], symbol: fn('sink'), symbolRoles: 0 },
         { range: [4, 22, 23], symbol: fn('d'), symbolRoles: 0 },
       ],
     }], { projectRoot: pathToFileURL(root).toString() }));
@@ -741,12 +745,17 @@ describe('batch pipeline and LoreIndex queries', () => {
       // Call tree terminates cleanly in presence of cycles & visits each node once
       const tree = lore.trace({ from: { name: 'a' }, maxDepth: 10, maxNodes: 20 });
       expect(tree.truncated).toBe(false);
-      expect(new Set(tree.steps.map((s) => s.symbol.name))).toEqual(new Set(['a', 'b', 'c', 'x', 'd']));
+      expect(new Set(tree.steps.map((s) => s.symbol.name))).toEqual(new Set(['a', 'b', 'c', 'x', 'd', 'sink']));
 
-      // Bidirectional relations budget reclamation: d has 2 incoming (c, x) and 0 non-self outgoing
+      // Bidirectional relations budget reclamation: sink has 2 incoming (c, x) and 0 outgoing
+      const bothSink = lore.relations({ symbol: { name: 'sink' }, direction: 'both', kinds: ['call'], limit: 2 });
+      expect(bothSink.edges).toHaveLength(2);
+      expect(bothSink.truncated).toBe(false);
+
+      // d has 3 distinct call edges (c -> d, x -> d, and self-recursive d -> d), so limit 2 truncates
       const bothD = lore.relations({ symbol: { name: 'd' }, direction: 'both', kinds: ['call'], limit: 2 });
       expect(bothD.edges).toHaveLength(2);
-      expect(bothD.truncated).toBe(false);
+      expect(bothD.truncated).toBe(true);
 
       // `::` qualified lookup resolves dot-joined `Svc.ping` in both inspectSymbol() and search()
       const viaColons = lore.inspectSymbol({ name: 'Svc::ping' });
@@ -830,6 +839,113 @@ describe('batch pipeline and LoreIndex queries', () => {
       const trace = lore.trace({ from: { name: 'caller' }, to: { name: 'callee' } });
       expect(trace.found).toBe(true);
       expect(trace.steps.map((s) => s.symbol.name)).toEqual(['caller', 'callee']);
+    } finally {
+      lore.close();
+    }
+  });
+
+  it('preserves multi-line and single-line self-recursive call edges while suppressing declaration tokens and non-call self-refs', async () => {
+    const root = fs.realpathSync(makeTmpDir());
+    fs.mkdirSync(join(root, 'src'), { recursive: true });
+    fs.writeFileSync(join(root, 'tsconfig.json'), '{}');
+    fs.writeFileSync(join(root, 'src/recursive.ts'), [
+      'export function factorial(n: number): number {',
+      '  if (n <= 1) return 1;',
+      '  return n * factorial(n - 1);',
+      '}',
+      'export const fib = (n: number): number => n <= 1 ? n : fib(n - 1);',
+      'export class Node {',
+      '  next: Node | null = null;',
+      '  clone(): Node { return this; }',
+      '}',
+      '',
+    ].join('\n'));
+
+    const P = 'scip-typescript npm recdemo 1.0.0';
+    const factorialSym = `${P} src/\`recursive.ts\`/factorial().`;
+    const fibSym = `${P} src/\`recursive.ts\`/fib().`;
+    const nodeSym = `${P} src/\`recursive.ts\`/Node#`;
+
+    const scipPath = join(root, 'recursive.scip');
+    fs.writeFileSync(scipPath, buildScipBuffer([{
+      relativePath: 'src/recursive.ts',
+      language: 'typescript',
+      symbols: [
+        { symbol: factorialSym, displayName: 'factorial', kind: 17 },
+        { symbol: fibSym, displayName: 'fib', kind: 17 },
+        { symbol: nodeSym, displayName: 'Node', kind: 7 },
+      ],
+      occurrences: [
+        // Multi-line recursive function definition + duplicate non-Definition ref at declaration token + recursive call
+        { range: [0, 16, 25], enclosingRange: [0, 0, 3, 1], symbol: factorialSym, symbolRoles: SymbolRole.Definition },
+        { range: [0, 16, 25], symbol: factorialSym, symbolRoles: 0 },
+        { range: [2, 13, 22], symbol: factorialSym, symbolRoles: 0 },
+        // Single-line recursive function definition + duplicate non-Definition ref at declaration token + same-line recursive call
+        { range: [4, 13, 16], enclosingRange: [4, 0, 4, 66], symbol: fibSym, symbolRoles: SymbolRole.Definition },
+        { range: [4, 13, 16], symbol: fibSym, symbolRoles: 0 },
+        { range: [4, 55, 58], symbol: fibSym, symbolRoles: 0 },
+        // Class referencing its own type in a field and method return annotation
+        { range: [5, 13, 17], enclosingRange: [5, 0, 8, 1], symbol: nodeSym, symbolRoles: SymbolRole.Definition },
+        { range: [6, 8, 12], symbol: nodeSym, symbolRoles: 0 },
+        { range: [7, 11, 15], symbol: nodeSym, symbolRoles: 0 },
+      ],
+    }], { projectRoot: pathToFileURL(root).toString() }));
+
+    const dbPath = join(root, '.lore', 'lore.db');
+    await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipPath], runIndexers: false });
+
+    const lore = openLore(dbPath);
+    try {
+      // Multi-line recursive call edge is preserved; duplicate declaration occurrence is suppressed
+      const fact = lore.inspectSymbol({ name: 'factorial' });
+      expect(fact.counts.callers).toBe(1);
+      expect(fact.counts.callees).toBe(1);
+      expect(fact.preview.callers[0]?.sourceId).toBe(fact.symbol.id);
+      expect(fact.preview.callers[0]?.targetId).toBe(fact.symbol.id);
+      expect(fact.preview.callers[0]?.kind).toBe('call');
+      expect(fact.preview.callers[0]?.line).toBe(3);
+      expect(fact.preview.callers[0]?.col).toBe(14);
+
+      const factIn = lore.relations({ symbol: { name: 'factorial' }, direction: 'incoming', kinds: ['call'], depth: 5 });
+      expect(factIn.edges).toHaveLength(1);
+      expect(factIn.edges[0]?.hop).toBe(1);
+      expect(factIn.edges[0]?.sourceId).toBe(fact.symbol.id);
+      expect(factIn.edges[0]?.targetId).toBe(fact.symbol.id);
+
+      const factOut = lore.relations({ symbol: { name: 'factorial' }, direction: 'outgoing', kinds: ['call'], depth: 5 });
+      expect(factOut.edges).toHaveLength(1);
+      expect(factOut.edges[0]?.hop).toBe(1);
+
+      const factBoth = lore.relations({ symbol: { name: 'factorial' }, direction: 'both', kinds: ['call'], depth: 5 });
+      expect(factBoth.edges).toHaveLength(1);
+
+      // Single-line recursive call on same line as declaration is preserved; exact declaration token is suppressed
+      const fib = lore.inspectSymbol({ name: 'fib' });
+      expect(fib.counts.callers).toBe(1);
+      expect(fib.counts.callees).toBe(1);
+      expect(fib.preview.callees[0]?.sourceId).toBe(fib.symbol.id);
+      expect(fib.preview.callees[0]?.targetId).toBe(fib.symbol.id);
+      expect(fib.preview.callees[0]?.line).toBe(5);
+      expect(fib.preview.callees[0]?.col).toBe(56);
+
+      // Non-call self-references (class type_ref in field/method signature) remain suppressed
+      const node = lore.inspectSymbol({ name: 'Node' });
+      expect(node.counts.typeUsers).toBe(0);
+      expect(node.counts.typeDeps).toBe(0);
+
+      // trace() terminates cleanly on recursive functions without infinite loops
+      const factTree = lore.trace({ from: { name: 'factorial' }, maxDepth: 10, maxNodes: 20 });
+      expect(factTree.mode).toBe('call_tree');
+      expect(factTree.truncated).toBe(false);
+      expect(factTree.steps.map((s) => s.symbol.name)).toEqual(['factorial']);
+
+      const selfTrace = lore.trace({ from: { name: 'factorial' }, to: { name: 'factorial' }, maxDepth: 10 });
+      expect(selfTrace.found).toBe(true);
+      expect(selfTrace.steps).toHaveLength(1);
+
+      const unreachableTrace = lore.trace({ from: { name: 'factorial' }, to: { name: 'fib' }, maxDepth: 10 });
+      expect(unreachableTrace.found).toBe(false);
+      expect(unreachableTrace.steps).toEqual([]);
     } finally {
       lore.close();
     }
