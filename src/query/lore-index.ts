@@ -136,8 +136,8 @@ export class LoreIndex {
   /** High-level map of the indexed codebase: languages, units, directories, and top hub symbols. */
   overview(options: OverviewOptions = {}): OverviewResult {
     this.ensureFreshDb();
-    const maxHubs = clamp(options.maxHubs, 15, 1, 100);
-    const maxDirs = clamp(options.maxDirectories, 20, 1, 200);
+    const maxHubs = clampMin(options.maxHubs, 15, 1);
+    const maxDirs = clampMin(options.maxDirectories, 20, 1);
     const fileFilters: string[] = [];
     const fileParams: unknown[] = [];
 
@@ -318,7 +318,7 @@ export class LoreIndex {
   inspectSymbol(ref: SymbolRef, options: InspectSymbolOptions = {}): SymbolInspection {
     this.ensureFreshDb();
     const symbol = resolveSymbol(this.db, ref, this.rootDir);
-    const maxPreview = clamp(options.maxPreview, 10, 0, 100);
+    const maxPreview = clampMin(options.maxPreview, 10, 0);
 
     let parent: SymbolCandidate | null = null;
     if (symbol.parentId) {
@@ -406,7 +406,7 @@ export class LoreIndex {
   relations(options: RelationsOptions): RelationsResult {
     this.ensureFreshDb();
     const direction = options.direction ?? 'incoming';
-    const depth = clamp(options.depth, 1, 1, 5);
+    const depth = clampMin(options.depth, 1, 1);
     const limit = resolveLimit(options.limit, 200);
     const includeExternal = options.includeExternal ?? false;
     const kinds = options.kinds && options.kinds.length > 0 ? options.kinds : undefined;
@@ -476,10 +476,10 @@ export class LoreIndex {
   trace(options: TraceOptions): TraceResult {
     this.ensureFreshDb();
     const fromSym = resolveSymbol(this.db, options.from, this.rootDir);
-    const maxDepth = clamp(options.maxDepth, 5, 1, 10);
-    const maxNodes = clamp(options.maxNodes, 50, 1, 200);
+    const maxDepth = clampMin(options.maxDepth, 5, 1);
+    const maxNodes = clampMin(options.maxNodes, 50, 1);
     const includeSource = options.includeSource ?? false;
-    const maxSourceLines = clamp(options.maxSourceLines, 40, 1, 200);
+    const maxSourceLines = clampMin(options.maxSourceLines, 40, 1);
 
     const calleeStmt = this.db.prepare(`
       SELECT e.target_id, MIN(e.line) AS call_line, e.source_file AS call_file
@@ -552,7 +552,7 @@ export class LoreIndex {
   /** Read exact persisted source lines (1-based inclusive) by `symbol`, `symbolId`, or `path`. */
   source(options: SourceOptions): SourceResult {
     this.ensureFreshDb();
-    const context = clamp(options.contextLines, 0, 0, 50);
+    const context = clampMin(options.contextLines, 0, 0);
     const symRef = options.symbol ?? (options.symbolId ? { id: options.symbolId } : undefined);
     if (symRef) {
       const sym = resolveSymbol(this.db, symRef, this.rootDir);
@@ -920,7 +920,7 @@ function resolveDirectoryDepth(
   explicitDepth: number | undefined,
 ): number {
   if (explicitDepth !== undefined) {
-    return clamp(explicitDepth, 1, 1, 5);
+    return clampMin(explicitDepth, 1, 1);
   }
   const topDirs = new Set<string>();
   let hasNestedUnderDir = false;
@@ -981,9 +981,9 @@ function splitFileLines(rawSource: string, lineCount: number): { lines: string[]
   };
 }
 
-function clamp(value: number | undefined, fallback: number, min: number, max: number): number {
+function clampMin(value: number | undefined, fallback: number, min: number): number {
   if (value === undefined || !Number.isFinite(value)) return fallback;
-  return Math.max(min, Math.min(max, Math.trunc(value)));
+  return Math.max(min, Math.trunc(value));
 }
 
 function resolveLimit(value: number | null | undefined, fallback: number): number {

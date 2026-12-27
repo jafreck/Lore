@@ -2397,6 +2397,64 @@ describe('LoreIndex.search BM25 scoring', () => {
       });
       expect(unboundedFileImportsBoth.edges).toHaveLength(30);
       expect(unboundedFileImportsBoth.truncated).toBe(false);
+
+      // overview(), inspectSymbol(), relations(depth), and trace() honor high library limits without artificial caps
+      expect(lore.overview({ maxHubs: 150 }).hubs).toHaveLength(150);
+      expect(lore.inspectSymbol({ id: 'ts_sym_000' }, { maxPreview: 120 }).preview.callees).toHaveLength(120);
+      const wideTree = lore.trace({ from: { id: 'ts_sym_000' }, maxDepth: 2, maxNodes: 250 });
+      expect(wideTree.steps).toHaveLength(220);
+      expect(wideTree.truncated).toBe(false);
+    } finally {
+      lore.close();
+    }
+  });
+
+  it('supports deep relations() and trace() hops beyond MCP caps in the library API', () => {
+    const dir = makeTmpDir();
+    const dbPath = join(dir, 'chain.db');
+    const db = createFreshDb(dbPath);
+    try {
+      setMeta(db, 'root_dir', dir);
+      setMeta(db, 'indexed_at', '2026-01-01T00:00:00Z');
+      db.prepare(`
+        INSERT INTO files (path, language, unit_id, hash, mtime_ms, size_bytes, line_count, source, scip_indexed)
+        VALUES ('chain.ts', 'typescript', NULL, 'h', 0, 10, 1, 'export {}', 1)
+      `).run();
+      const insertSymbol = db.prepare(`
+        INSERT INTO symbols (
+          id, scip_id, file_path, name, qualified_name, tokens, kind, parent_id,
+          start_line, start_col, end_line, end_col, selection_line, selection_col,
+          signature, documentation, is_exported
+        ) VALUES (?, ?, 'chain.ts', ?, ?, ?, 'function', NULL, 1, 1, 1, 10, 1, 1, NULL, NULL, 1)
+      `);
+      const insertEdge = db.prepare(`
+        INSERT INTO edges (kind, source_id, source_file, target_id, target_name, target_scip_id, line, col, roles)
+        VALUES ('call', ?, 'chain.ts', ?, ?, NULL, ?, 1, 0)
+      `);
+
+      // Linear chain n0 -> n1 -> ... -> n12 (12 hops; exceeds old depth=5 and maxDepth=10 caps)
+      db.transaction(() => {
+        for (let i = 0; i <= 12; i++) {
+          const name = `n${i}`;
+          insertSymbol.run(name, `scip ${name}`, name, name, name);
+        }
+        for (let i = 0; i < 12; i++) {
+          insertEdge.run(`n${i}`, `n${i + 1}`, `n${i + 1}`, i + 1);
+        }
+      })();
+    } finally {
+      db.close();
+    }
+
+    const lore = openLore(dbPath);
+    try {
+      const deepRel = lore.relations({ symbol: { id: 'n0' }, direction: 'outgoing', kinds: ['call'], depth: 12 });
+      expect(deepRel.depthUsed).toBe(12);
+      expect(deepRel.edges).toHaveLength(12);
+
+      const deepPath = lore.trace({ from: { id: 'n0' }, to: { id: 'n12' }, maxDepth: 12 });
+      expect(deepPath.found).toBe(true);
+      expect(deepPath.steps).toHaveLength(13);
     } finally {
       lore.close();
     }
