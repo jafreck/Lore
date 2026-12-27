@@ -97,8 +97,6 @@ describe('scip/runner', () => {
       indexers: [{
         id: 'fake-zig',
         languages: ['zig'],
-        ecosystem: 'zig',
-        manifests: ['build.zig'],
         command: process.execPath,
         args: [scriptPath, '--output', '{output}'],
       }],
@@ -203,8 +201,6 @@ describe('scip/runner', () => {
       indexers: [{
         id: 'hanging-zig',
         languages: ['zig'],
-        ecosystem: 'zig',
-        manifests: ['build.zig'],
         command: process.execPath,
         args: [hangScript, '{output}'],
       }],

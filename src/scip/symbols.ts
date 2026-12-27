@@ -7,7 +7,7 @@
  */
 
 import * as crypto from 'node:crypto';
-import type { EdgeKind } from '../types.js';
+import type { EdgeKind, SymbolKind } from '../types.js';
 
 /** Deterministic 20-hex-char (80-bit) content-addressed symbol ID from a SCIP symbol string. */
 export function computeSymbolId(scipSymbol: string): string {
@@ -22,16 +22,11 @@ export function extractScipPackage(scipSymbol: string): string | null {
   return pkg && pkg !== '.' ? pkg : null;
 }
 
-/** Extract the 4-token package prefix `<scheme> <manager> <package> <version>`. */
-export function extractScipPackagePrefix(scipSymbol: string): string | null {
-  if (!scipSymbol || scipSymbol.startsWith('local ')) return null;
-  const parts = scipSymbol.split(' ');
-  return parts.length >= 4 ? parts.slice(0, 4).join(' ') : null;
-}
-
 // ─── SCIP SymbolInformation.kind -> Lore kind ────────────────────────────────
 
-const SCIP_KIND_MAP: Readonly<Record<number, string>> = {
+type InferredSymbolKind = SymbolKind | 'module' | 'parameter';
+
+const SCIP_KIND_MAP: Readonly<Record<number, InferredSymbolKind>> = {
   18: 'method', 26: 'method', 45: 'method', 66: 'method', 67: 'method',
   68: 'method', 69: 'method', 70: 'method', 71: 'method', 72: 'method',
   74: 'method', 76: 'method', 80: 'method',
@@ -50,7 +45,7 @@ const SCIP_KIND_MAP: Readonly<Record<number, string>> = {
   25: 'macro',
 };
 
-export function inferSymbolKind(scipSymbol: string, docHint: string, scipKind = 0): string {
+export function inferSymbolKind(scipSymbol: string, docHint: string, scipKind = 0): SymbolKind | 'module' | 'parameter' {
   const mapped = SCIP_KIND_MAP[scipKind];
   if (mapped) {
     if (mapped === 'class' && (docHint.includes('interface ') || docHint.includes('trait '))) {

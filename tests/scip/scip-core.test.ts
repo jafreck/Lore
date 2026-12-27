@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
-import { mergeScipDocuments } from '../../src/scip/documents.js';
+import { mergeScipDocumentsWithUnits } from '../../src/scip/documents.js';
 import { normalizeDocumentPositions, SourcePositionConverter } from '../../src/scip/positions.js';
 import {
   DEFAULT_SCIP_INDEXERS,
@@ -22,7 +22,6 @@ import {
   extractParentScipSymbol,
   extractParentTypeSymbol,
   extractScipPackage,
-  extractScipPackagePrefix,
   extractSignatureFromDoc,
   extractSymbolName,
   inferIsExported,
@@ -48,8 +47,6 @@ describe('scip/registry', () => {
     const custom = {
       id: 'custom-ts',
       languages: ['typescript'],
-      ecosystem: 'js-ts',
-      manifests: ['tsconfig.json'],
       command: 'my-ts-scip',
       args: ['--output', '{output}'],
     };
@@ -133,17 +130,18 @@ describe('scip/documents', () => {
       ],
     }], { projectRoot: `/old/ci/workspace/${root.split('/').pop()}` });
 
-    const merged = mergeScipDocuments([
-      { index: idx1, fallbackProjectRoot: join(root, 'pkg-a') },
+    const merged = mergeScipDocumentsWithUnits([
+      { index: idx1, fallbackProjectRoot: join(root, 'pkg-a'), unitId: 'c-family:pkg-a' },
       { index: idx2, fallbackProjectRoot: root },
     ], root);
 
     expect(merged).toHaveLength(1);
-    expect(merged[0]!.relativePath).toBe('pkg-a/src/shared.h');
-    expect(merged[0]!.symbols).toHaveLength(1);
-    expect(merged[0]!.symbols[0]!.documentation).toEqual(['int f()', 'Docs']);
-    expect(merged[0]!.symbols[0]!.relationships[0]!.isImplementation).toBe(true);
-    expect(merged[0]!.occurrences).toHaveLength(2);
+    expect(merged[0]!.unitId).toBe('c-family:pkg-a');
+    expect(merged[0]!.doc.relativePath).toBe('pkg-a/src/shared.h');
+    expect(merged[0]!.doc.symbols).toHaveLength(1);
+    expect(merged[0]!.doc.symbols[0]!.documentation).toEqual(['int f()', 'Docs']);
+    expect(merged[0]!.doc.symbols[0]!.relationships[0]!.isImplementation).toBe(true);
+    expect(merged[0]!.doc.occurrences).toHaveLength(2);
   });
 });
 
@@ -155,8 +153,6 @@ describe('scip/symbols', () => {
     expect(id1).toHaveLength(20);
 
     expect(extractScipPackage('scip-typescript npm react 18.0 index/useState().')).toBe('react');
-    expect(extractScipPackagePrefix('scip-typescript npm react 18.0 index/useState().')).toBe('scip-typescript npm react 18.0');
-    expect(extractScipPackagePrefix('local 1')).toBeNull();
 
     expect(inferSymbolKind('s m p v Foo#bar().', '', 0)).toBe('method');
     expect(inferSymbolKind('s m p v fn().', '', 0)).toBe('function');
