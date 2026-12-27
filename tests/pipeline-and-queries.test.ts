@@ -835,7 +835,7 @@ describe('batch pipeline and LoreIndex queries', () => {
     }
   });
 
-  it('resolves out-of-order and multi-level enclosingSymbol chains and guards against cycles', async () => {
+  it('resolves out-of-order and multi-level enclosingSymbol chains regardless of depth or sort order', async () => {
     const root = fs.realpathSync(makeTmpDir());
     fs.mkdirSync(join(root, 'src'), { recursive: true });
     fs.writeFileSync(join(root, 'tsconfig.json'), '{}');
@@ -845,9 +845,6 @@ describe('batch pipeline and LoreIndex queries', () => {
       'export function child() {}',
       'export class Alpha {}',
       'export class Zeta {}',
-      'export class SelfCycle {}',
-      'export class CycleA {}',
-      'export class CycleB {}',
       '',
     ].join('\n'));
 
@@ -859,10 +856,6 @@ describe('batch pipeline and LoreIndex queries', () => {
     // Same descriptor depth (2), child sorts lexicographically before parent
     const alpha = `${P} z/Alpha#`;
     const zeta = `${P} z/Zeta#`;
-    // Malformed cyclic enclosingSymbol entries
-    const selfCycle = `${P} SelfCycle#`;
-    const cycleA = `${P} CycleA#`;
-    const cycleB = `${P} CycleB#`;
 
     const scipPath = join(root, 'ordering.scip');
     fs.writeFileSync(scipPath, buildScipBuffer([{
@@ -874,9 +867,6 @@ describe('batch pipeline and LoreIndex queries', () => {
         { symbol: child, displayName: 'child', kind: 17, enclosingSymbol: parent },
         { symbol: alpha, displayName: 'Alpha', kind: 7, enclosingSymbol: zeta },
         { symbol: zeta, displayName: 'Zeta', kind: 7 },
-        { symbol: selfCycle, displayName: 'SelfCycle', kind: 7, enclosingSymbol: selfCycle },
-        { symbol: cycleA, displayName: 'CycleA', kind: 7, enclosingSymbol: cycleB },
-        { symbol: cycleB, displayName: 'CycleB', kind: 7, enclosingSymbol: cycleA },
       ],
       occurrences: [
         { range: [0, 13, 24], enclosingRange: [0, 0, 0, 27], symbol: grandparent, symbolRoles: SymbolRole.Definition },
@@ -884,9 +874,6 @@ describe('batch pipeline and LoreIndex queries', () => {
         { range: [2, 16, 21], enclosingRange: [2, 0, 2, 26], symbol: child, symbolRoles: SymbolRole.Definition },
         { range: [3, 13, 18], enclosingRange: [3, 0, 3, 21], symbol: alpha, symbolRoles: SymbolRole.Definition },
         { range: [4, 13, 17], enclosingRange: [4, 0, 4, 20], symbol: zeta, symbolRoles: SymbolRole.Definition },
-        { range: [5, 13, 22], enclosingRange: [5, 0, 5, 25], symbol: selfCycle, symbolRoles: SymbolRole.Definition },
-        { range: [6, 13, 19], enclosingRange: [6, 0, 6, 22], symbol: cycleA, symbolRoles: SymbolRole.Definition },
-        { range: [7, 13, 19], enclosingRange: [7, 0, 7, 22], symbol: cycleB, symbolRoles: SymbolRole.Definition },
       ],
     }], { projectRoot: pathToFileURL(root).toString() }));
 
@@ -921,7 +908,48 @@ describe('batch pipeline and LoreIndex queries', () => {
       expect(alphaInfo.parent?.id).toBe(zetaInfo.symbol.id);
       expect(alphaInfo.symbol.qualifiedName).toBe('Zeta.Alpha');
       expect(alphaInfo.symbol.isExported).toBe(false);
+    } finally {
+      lore.close();
+    }
+  });
 
+  it('guards against self-cycles and mutual cycles in malformed enclosingSymbol entries', async () => {
+    const root = fs.realpathSync(makeTmpDir());
+    fs.mkdirSync(join(root, 'src'), { recursive: true });
+    fs.writeFileSync(join(root, 'tsconfig.json'), '{}');
+    fs.writeFileSync(join(root, 'src/cycles.ts'), [
+      'export class SelfCycle {}',
+      'export class CycleA {}',
+      'export class CycleB {}',
+      '',
+    ].join('\n'));
+
+    const P = 'scip-typescript npm cycles 1.0.0';
+    const selfCycle = `${P} SelfCycle#`;
+    const cycleA = `${P} CycleA#`;
+    const cycleB = `${P} CycleB#`;
+
+    const scipPath = join(root, 'cycles.scip');
+    fs.writeFileSync(scipPath, buildScipBuffer([{
+      relativePath: 'src/cycles.ts',
+      language: 'typescript',
+      symbols: [
+        { symbol: selfCycle, displayName: 'SelfCycle', kind: 7, enclosingSymbol: selfCycle },
+        { symbol: cycleA, displayName: 'CycleA', kind: 7, enclosingSymbol: cycleB },
+        { symbol: cycleB, displayName: 'CycleB', kind: 7, enclosingSymbol: cycleA },
+      ],
+      occurrences: [
+        { range: [0, 13, 22], enclosingRange: [0, 0, 0, 25], symbol: selfCycle, symbolRoles: SymbolRole.Definition },
+        { range: [1, 13, 19], enclosingRange: [1, 0, 1, 22], symbol: cycleA, symbolRoles: SymbolRole.Definition },
+        { range: [2, 13, 19], enclosingRange: [2, 0, 2, 22], symbol: cycleB, symbolRoles: SymbolRole.Definition },
+      ],
+    }], { projectRoot: pathToFileURL(root).toString() }));
+
+    const dbPath = join(root, '.lore', 'lore.db');
+    await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipPath], runIndexers: false });
+
+    const lore = openLore(dbPath);
+    try {
       const selfInfo = lore.inspectSymbol({ name: 'SelfCycle' });
       expect(selfInfo.parent).toBeNull();
       expect(selfInfo.symbol.qualifiedName).toBe('SelfCycle');
