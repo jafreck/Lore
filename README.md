@@ -193,7 +193,7 @@ npx @jafreck/lore mcp --db /path/to/lore.db --http --port 4321
 Use Node 22:
 
 ```bash
-npm ci --strict-peer-deps --legacy-peer-deps=false
+npm ci
 npm run build
 npm run typecheck
 npm test
