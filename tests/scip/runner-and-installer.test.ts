@@ -108,6 +108,11 @@ describe('scip/runner', () => {
 
     // Indexer that writes `index.scip` directly to cwd (no `{output}` arg, like scip-php)
     const cwdDir = fs.realpathSync(makeTmpDir());
+    fs.mkdirSync(join(cwdDir, 'src'), { recursive: true });
+    fs.writeFileSync(join(cwdDir, 'composer.json'), '{}');
+    fs.writeFileSync(join(cwdDir, 'src', 'App.php'), '<?php class App {}');
+    const shadowCwds: string[] = [];
+
     const cwdRes = await collectScipIndexes({
       canonicalRoot: cwdDir,
       units: [{
@@ -122,14 +127,20 @@ describe('scip/runner', () => {
       }],
       resolveCommand: () => '/bin/scip-php',
       exec: async (_cmd, _args, opts) => {
+        shadowCwds.push(opts.cwd);
+        expect(opts.cwd).not.toBe(cwdDir);
+        expect(fs.lstatSync(join(opts.cwd, 'composer.json')).isSymbolicLink()).toBe(true);
+        expect(fs.lstatSync(join(opts.cwd, 'src')).isSymbolicLink()).toBe(true);
+        expect(fs.existsSync(join(opts.cwd, 'src', 'App.php'))).toBe(true);
         fs.writeFileSync(join(opts.cwd, 'index.scip'), buildScipBuffer([]));
       },
     });
     expect(cwdRes.unitRecords[0]!.status).toBe('indexed');
     expect(cwdRes.indexes).toHaveLength(1);
+    expect(cwdRes.indexes[0]!.fallbackProjectRoot).toBe(cwdDir);
     expect(fs.existsSync(join(cwdDir, 'index.scip'))).toBe(false);
 
-    // Pre-existing `index.scip` is backed up & restored (never clobbered or mis-ingested as fresh output)
+    // Pre-existing `index.scip` is never deleted or mutated during execution in the isolated shadow directory
     const preexistingBytes = Buffer.from('PREEXISTING_SENTINEL');
     const freshBytes = Buffer.from(buildScipBuffer([{
       relativePath: 'src/App.php',
@@ -152,11 +163,17 @@ describe('scip/runner', () => {
       }],
       resolveCommand: () => '/bin/scip-php',
       exec: async (_cmd, _args, opts) => {
+        shadowCwds.push(opts.cwd);
+        expect(opts.cwd).not.toBe(cwdDir);
         expect(fs.existsSync(join(opts.cwd, 'index.scip'))).toBe(false);
+        expect(fs.lstatSync(join(opts.cwd, 'composer.json')).isSymbolicLink()).toBe(true);
+        expect(fs.lstatSync(join(opts.cwd, 'src')).isSymbolicLink()).toBe(true);
+        expect(fs.readFileSync(join(cwdDir, 'index.scip')).equals(preexistingBytes)).toBe(true);
         fs.writeFileSync(join(opts.cwd, 'index.scip'), freshBytes);
       },
     });
     expect(cwdWithPreexisting.unitRecords[0]!.status).toBe('indexed');
+    expect(cwdWithPreexisting.indexes[0]!.fallbackProjectRoot).toBe(cwdDir);
     expect(Buffer.from(cwdWithPreexisting.indexes[0]!.buffer).equals(freshBytes)).toBe(true);
     expect(fs.readFileSync(join(cwdDir, 'index.scip')).equals(preexistingBytes)).toBe(true);
 
@@ -173,11 +190,21 @@ describe('scip/runner', () => {
         files: ['src/App.php'],
       }],
       resolveCommand: () => '/bin/scip-php',
-      exec: async () => { /* exits cleanly without writing index.scip */ },
+      exec: async (_cmd, _args, opts) => {
+        shadowCwds.push(opts.cwd);
+        expect(opts.cwd).not.toBe(cwdDir);
+        expect(fs.readFileSync(join(cwdDir, 'index.scip')).equals(preexistingBytes)).toBe(true);
+      },
     });
     expect(cwdSilentNoOutput.unitRecords[0]!.status).toBe('failed');
     expect(cwdSilentNoOutput.unitRecords[0]!.error).toContain('without writing');
     expect(fs.readFileSync(join(cwdDir, 'index.scip')).equals(preexistingBytes)).toBe(true);
+
+    // Every temporary shadow working directory is completely cleaned up
+    expect(shadowCwds).toHaveLength(3);
+    for (const shadowCwd of shadowCwds) {
+      expect(fs.existsSync(shadowCwd)).toBe(false);
+    }
   });
 
   it('enforces per-indexer timeoutMs on hung subprocesses and preserves unit ordering under bounded concurrency', async () => {

@@ -160,17 +160,44 @@ export async function collectScipIndexes(options: CollectScipOptions): Promise<C
 
     const tempDir = fs.mkdtempSync(join(tmpdir(), 'lore-scip-'));
     const usesOutputPlaceholder = spec.args.some((arg) => arg.includes('{output}'));
-    const outputPath = usesOutputPlaceholder
+    let runCwd = unit.absRootPath;
+    let outputPath = usesOutputPlaceholder
       ? join(tempDir, 'index.scip')
       : join(unit.absRootPath, 'index.scip');
-    const backupPath = !usesOutputPlaceholder && fs.existsSync(outputPath)
-      ? join(tempDir, 'preexisting-index.scip')
-      : null;
+    let backupPath: string | null = null;
+    let backupMoved = false;
+    let restoreGuard: (() => void) | null = null;
+    let mayHaveWrittenRepoOutput = false;
     const projectName = deriveProjectName(options.canonicalRoot, unit.rootPath);
     try {
-      if (backupPath) {
-        fs.copyFileSync(outputPath, backupPath);
-        fs.unlinkSync(outputPath);
+      if (!usesOutputPlaceholder) {
+        const shadowDir = createShadowWorkdir(unit.absRootPath, tempDir);
+        if (shadowDir) {
+          runCwd = shadowDir;
+          outputPath = join(shadowDir, 'index.scip');
+        } else {
+          // Fallback when symlinks are unavailable (e.g. unprivileged Windows):
+          // atomically rename any pre-existing index.scip to a sibling backup
+          // and restore it synchronously on process exit as well as in finally.
+          const candidateBackup = join(unit.absRootPath, `.lore-scip-backup-${basename(tempDir)}.scip`);
+          try {
+            fs.renameSync(outputPath, candidateBackup);
+            backupPath = candidateBackup;
+            backupMoved = true;
+            restoreGuard = () => {
+              if (!backupMoved || !backupPath) return;
+              backupMoved = false;
+              try { fs.unlinkSync(outputPath); } catch { /* best-effort */ }
+              try { fs.renameSync(backupPath, outputPath); } catch { /* best-effort */ }
+            };
+            process.once('exit', restoreGuard);
+          } catch (renameErr) {
+            if ((renameErr as NodeJS.ErrnoException).code !== 'ENOENT') {
+              throw renameErr;
+            }
+          }
+          mayHaveWrittenRepoOutput = true;
+        }
       }
       const args = spec.args.map((arg) =>
         arg
@@ -181,7 +208,7 @@ export async function collectScipIndexes(options: CollectScipOptions): Promise<C
       if (spec.id === 'scip-typescript' && needsInferredTsconfig(unit.absRootPath) && !args.includes('--infer-tsconfig')) {
         args.push('--infer-tsconfig');
       }
-      await exec(executable, args, { cwd: unit.absRootPath, timeoutMs, signal: options.signal });
+      await exec(executable, args, { cwd: runCwd, timeoutMs, signal: options.signal });
       if (!fs.existsSync(outputPath)) {
         throw new Error(`Indexer "${spec.id}" exited cleanly without writing ${outputPath}`);
       }
@@ -219,10 +246,12 @@ export async function collectScipIndexes(options: CollectScipOptions): Promise<C
         },
       });
     } finally {
-      if (!usesOutputPlaceholder) {
-        try { fs.unlinkSync(outputPath); } catch { /* best-effort */ }
-        if (backupPath && fs.existsSync(backupPath)) {
-          try { fs.copyFileSync(backupPath, outputPath); } catch { /* best-effort */ }
+      if (!usesOutputPlaceholder && runCwd === unit.absRootPath) {
+        if (restoreGuard) {
+          process.off('exit', restoreGuard);
+          restoreGuard();
+        } else if (mayHaveWrittenRepoOutput) {
+          try { fs.unlinkSync(outputPath); } catch { /* best-effort */ }
         }
       }
       try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch { /* best-effort */ }
@@ -289,6 +318,34 @@ async function defaultExecIndexer(
     env: { ...process.env, PATH: mergedPath },
     maxBuffer: MAX_OUTPUT_BYTES,
   });
+}
+
+function createShadowWorkdir(unitAbsRoot: string, tempDir: string): string | null {
+  const shadowDir = join(tempDir, 'cwd');
+  try {
+    fs.mkdirSync(shadowDir, { recursive: true });
+    for (const entry of fs.readdirSync(unitAbsRoot, { withFileTypes: true })) {
+      if (entry.name === 'index.scip') continue;
+      const target = join(unitAbsRoot, entry.name);
+      const linkPath = join(shadowDir, entry.name);
+      let isDir = entry.isDirectory();
+      if (entry.isSymbolicLink()) {
+        try {
+          isDir = fs.statSync(target).isDirectory();
+        } catch {
+          isDir = false;
+        }
+      }
+      const linkType = isDir
+        ? (process.platform === 'win32' ? 'junction' : 'dir')
+        : 'file';
+      fs.symlinkSync(target, linkPath, linkType);
+    }
+    return shadowDir;
+  } catch {
+    try { fs.rmSync(shadowDir, { recursive: true, force: true }); } catch { /* best-effort */ }
+    return null;
+  }
 }
 
 function deriveProjectName(canonicalRoot: string, unitRootPath: string): string {
