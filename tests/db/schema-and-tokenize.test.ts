@@ -18,7 +18,6 @@ import {
 import {
   buildFtsMatchQuery,
   buildSplitFtsMatchQuery,
-  extractSearchTerms,
   splitIdentifierTokens,
 } from '../../src/db/tokenize.js';
 import { LoreSchemaError } from '../../src/types.js';
@@ -149,9 +148,7 @@ describe('db/tokenize', () => {
     expect(splitIdentifierTokens('AuthService.verify_token')).toBe('auth service verify token');
   });
 
-  it('extracts deduplicated search terms and builds safe FTS5 queries', () => {
-    expect(extractSearchTerms('verifyToken')).toEqual(['verifytoken', 'verify', 'token']);
-    expect(extractSearchTerms('auth_service verify')).toEqual(['auth_service', 'auth', 'service', 'verify']);
+  it('builds safe FTS5 queries', () => {
     expect(buildFtsMatchQuery('verify token', 'AND')).toBe('"verify"* AND "token"*');
     expect(buildFtsMatchQuery('verify token', 'OR')).toBe('"verify"* OR "token"*');
     expect(buildFtsMatchQuery('   !!!  ', 'AND')).toBeNull();

@@ -3,7 +3,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { create, toBinary } from '@bufbuild/protobuf';
-import { BinaryWriter, WireType } from '@bufbuild/protobuf/wire';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createFreshDb } from '../src/db/schema.js';
 import { splitIdentifierTokens } from '../src/db/tokenize.js';
@@ -15,7 +14,15 @@ import {
   indexCodebase,
   openLore,
 } from '../src/index.js';
-import { DocumentSchema, IndexSchema, MetadataSchema, OccurrenceSchema, SymbolInformationSchema } from '../src/scip/scip_pb.js';
+import {
+  DocumentSchema,
+  IndexSchema,
+  MetadataSchema,
+  MultiLineRangeSchema,
+  OccurrenceSchema,
+  SingleLineRangeSchema,
+  SymbolInformationSchema,
+} from '../src/scip/scip_pb.js';
 import { SymbolRole, buildScipBuffer } from './helpers/scip-fixture.js';
 
 const tempDirs: string[] = [];
@@ -779,29 +786,42 @@ describe('batch pipeline and LoreIndex queries', () => {
       '',
     ].join('\n'));
 
-    const encodeLenDelim = (fields: Array<[number, number]>): Uint8Array => {
-      const inner = new BinaryWriter();
-      for (const [no, val] of fields) inner.tag(no, WireType.Varint).int32(val);
-      return new BinaryWriter().bytes(inner.finish()).finish();
-    };
-
     const callerSym = 'scip-go gomod example.com/typed . `example.com/typed`/caller().';
     const calleeSym = 'scip-go gomod example.com/typed . `example.com/typed`/callee().';
 
-    const occCallerDef = create(OccurrenceSchema, { symbol: callerSym, symbolRoles: SymbolRole.Definition });
-    occCallerDef.$unknown = [
-      { no: 8, wireType: WireType.LengthDelimited, data: encodeLenDelim([[1, 1], [2, 5], [3, 11]]) },
-      { no: 11, wireType: WireType.LengthDelimited, data: encodeLenDelim([[1, 1], [2, 0], [3, 3], [4, 1]]) },
-    ];
-    const occCalleeCall = create(OccurrenceSchema, { symbol: calleeSym, symbolRoles: 8 });
-    occCalleeCall.$unknown = [
-      { no: 9, wireType: WireType.LengthDelimited, data: encodeLenDelim([[1, 2], [2, 2], [3, 2], [4, 8]]) },
-    ];
-    const occCalleeDef = create(OccurrenceSchema, { symbol: calleeSym, symbolRoles: SymbolRole.Definition });
-    occCalleeDef.$unknown = [
-      { no: 8, wireType: WireType.LengthDelimited, data: encodeLenDelim([[1, 4], [2, 5], [3, 11]]) },
-      { no: 10, wireType: WireType.LengthDelimited, data: encodeLenDelim([[1, 4], [2, 0], [3, 16]]) },
-    ];
+    const occCallerDef = create(OccurrenceSchema, {
+      symbol: callerSym,
+      symbolRoles: SymbolRole.Definition,
+      range: [99, 0, 1], // deprecated field; typedRange must take precedence
+      typedRange: {
+        case: 'singleLineRange',
+        value: create(SingleLineRangeSchema, { line: 1, startCharacter: 5, endCharacter: 11 }),
+      },
+      typedEnclosingRange: {
+        case: 'multiLineEnclosingRange',
+        value: create(MultiLineRangeSchema, { startLine: 1, startCharacter: 0, endLine: 3, endCharacter: 1 }),
+      },
+    });
+    const occCalleeCall = create(OccurrenceSchema, {
+      symbol: calleeSym,
+      symbolRoles: 8,
+      typedRange: {
+        case: 'multiLineRange',
+        value: create(MultiLineRangeSchema, { startLine: 2, startCharacter: 2, endLine: 2, endCharacter: 8 }),
+      },
+    });
+    const occCalleeDef = create(OccurrenceSchema, {
+      symbol: calleeSym,
+      symbolRoles: SymbolRole.Definition,
+      typedRange: {
+        case: 'singleLineRange',
+        value: create(SingleLineRangeSchema, { line: 4, startCharacter: 5, endCharacter: 11 }),
+      },
+      typedEnclosingRange: {
+        case: 'singleLineEnclosingRange',
+        value: create(SingleLineRangeSchema, { line: 4, startCharacter: 0, endCharacter: 16 }),
+      },
+    });
 
     const idx = create(IndexSchema, {
       metadata: create(MetadataSchema, { projectRoot: pathToFileURL(root).toString() }),
@@ -833,6 +853,137 @@ describe('batch pipeline and LoreIndex queries', () => {
       const trace = lore.trace({ from: { name: 'caller' }, to: { name: 'callee' } });
       expect(trace.found).toBe(true);
       expect(trace.steps.map((s) => s.symbol.name)).toEqual(['caller', 'callee']);
+    } finally {
+      lore.close();
+    }
+  });
+
+  it('resolves out-of-order and multi-level enclosingSymbol chains regardless of depth or sort order', async () => {
+    const root = fs.realpathSync(makeTmpDir());
+    fs.mkdirSync(join(root, 'src'), { recursive: true });
+    fs.writeFileSync(join(root, 'tsconfig.json'), '{}');
+    fs.writeFileSync(join(root, 'src/ordering.ts'), [
+      'export class Grandparent {}',
+      'export class Parent {}',
+      'export function child() {}',
+      'export class Alpha {}',
+      'export class Zeta {}',
+      '',
+    ].join('\n'));
+
+    const P = 'scip-typescript npm ordering 1.0.0';
+    // Deliberately inverted descriptor depths: Grandparent (4) > Parent (2) > child (1)
+    const grandparent = `${P} a/b/c/Grandparent#`;
+    const parent = `${P} m/Parent#`;
+    const child = `${P} child().`;
+    // Same descriptor depth (2), child sorts lexicographically before parent
+    const alpha = `${P} z/Alpha#`;
+    const zeta = `${P} z/Zeta#`;
+
+    const scipPath = join(root, 'ordering.scip');
+    fs.writeFileSync(scipPath, buildScipBuffer([{
+      relativePath: 'src/ordering.ts',
+      language: 'typescript',
+      symbols: [
+        { symbol: grandparent, displayName: 'Grandparent', kind: 7 },
+        { symbol: parent, displayName: 'Parent', kind: 7, enclosingSymbol: grandparent },
+        { symbol: child, displayName: 'child', kind: 17, enclosingSymbol: parent },
+        { symbol: alpha, displayName: 'Alpha', kind: 7, enclosingSymbol: zeta },
+        { symbol: zeta, displayName: 'Zeta', kind: 7 },
+      ],
+      occurrences: [
+        { range: [0, 13, 24], enclosingRange: [0, 0, 0, 27], symbol: grandparent, symbolRoles: SymbolRole.Definition },
+        { range: [1, 13, 19], enclosingRange: [1, 0, 1, 22], symbol: parent, symbolRoles: SymbolRole.Definition },
+        { range: [2, 16, 21], enclosingRange: [2, 0, 2, 26], symbol: child, symbolRoles: SymbolRole.Definition },
+        { range: [3, 13, 18], enclosingRange: [3, 0, 3, 21], symbol: alpha, symbolRoles: SymbolRole.Definition },
+        { range: [4, 13, 17], enclosingRange: [4, 0, 4, 20], symbol: zeta, symbolRoles: SymbolRole.Definition },
+      ],
+    }], { projectRoot: pathToFileURL(root).toString() }));
+
+    const dbPath = join(root, '.lore', 'lore.db');
+    await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipPath], runIndexers: false });
+
+    const lore = openLore(dbPath);
+    try {
+      const gpInfo = lore.inspectSymbol({ name: 'Grandparent' });
+      expect(gpInfo.parent).toBeNull();
+      expect(gpInfo.symbol.qualifiedName).toBe('Grandparent');
+      expect(gpInfo.symbol.isExported).toBe(true);
+      expect(gpInfo.children.map((c) => c.name)).toEqual(['Parent']);
+
+      const parentInfo = lore.inspectSymbol({ name: 'Grandparent.Parent' });
+      expect(parentInfo.parent?.id).toBe(gpInfo.symbol.id);
+      expect(parentInfo.symbol.qualifiedName).toBe('Grandparent.Parent');
+      expect(parentInfo.symbol.isExported).toBe(false);
+      expect(parentInfo.children.map((c) => c.name)).toEqual(['child']);
+
+      const childInfo = lore.inspectSymbol({ name: 'Grandparent.Parent.child' });
+      expect(childInfo.parent?.id).toBe(parentInfo.symbol.id);
+      expect(childInfo.symbol.qualifiedName).toBe('Grandparent.Parent.child');
+      expect(childInfo.symbol.isExported).toBe(false);
+
+      const zetaInfo = lore.inspectSymbol({ name: 'Zeta' });
+      expect(zetaInfo.parent).toBeNull();
+      expect(zetaInfo.symbol.isExported).toBe(true);
+      expect(zetaInfo.children.map((c) => c.name)).toEqual(['Alpha']);
+
+      const alphaInfo = lore.inspectSymbol({ name: 'Zeta.Alpha' });
+      expect(alphaInfo.parent?.id).toBe(zetaInfo.symbol.id);
+      expect(alphaInfo.symbol.qualifiedName).toBe('Zeta.Alpha');
+      expect(alphaInfo.symbol.isExported).toBe(false);
+    } finally {
+      lore.close();
+    }
+  });
+
+  it('guards against self-cycles and mutual cycles in malformed enclosingSymbol entries', async () => {
+    const root = fs.realpathSync(makeTmpDir());
+    fs.mkdirSync(join(root, 'src'), { recursive: true });
+    fs.writeFileSync(join(root, 'tsconfig.json'), '{}');
+    fs.writeFileSync(join(root, 'src/cycles.ts'), [
+      'export class SelfCycle {}',
+      'export class CycleA {}',
+      'export class CycleB {}',
+      '',
+    ].join('\n'));
+
+    const P = 'scip-typescript npm cycles 1.0.0';
+    const selfCycle = `${P} SelfCycle#`;
+    const cycleA = `${P} CycleA#`;
+    const cycleB = `${P} CycleB#`;
+
+    const scipPath = join(root, 'cycles.scip');
+    fs.writeFileSync(scipPath, buildScipBuffer([{
+      relativePath: 'src/cycles.ts',
+      language: 'typescript',
+      symbols: [
+        { symbol: selfCycle, displayName: 'SelfCycle', kind: 7, enclosingSymbol: selfCycle },
+        { symbol: cycleA, displayName: 'CycleA', kind: 7, enclosingSymbol: cycleB },
+        { symbol: cycleB, displayName: 'CycleB', kind: 7, enclosingSymbol: cycleA },
+      ],
+      occurrences: [
+        { range: [0, 13, 22], enclosingRange: [0, 0, 0, 25], symbol: selfCycle, symbolRoles: SymbolRole.Definition },
+        { range: [1, 13, 19], enclosingRange: [1, 0, 1, 22], symbol: cycleA, symbolRoles: SymbolRole.Definition },
+        { range: [2, 13, 19], enclosingRange: [2, 0, 2, 22], symbol: cycleB, symbolRoles: SymbolRole.Definition },
+      ],
+    }], { projectRoot: pathToFileURL(root).toString() }));
+
+    const dbPath = join(root, '.lore', 'lore.db');
+    await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipPath], runIndexers: false });
+
+    const lore = openLore(dbPath);
+    try {
+      const selfInfo = lore.inspectSymbol({ name: 'SelfCycle' });
+      expect(selfInfo.parent).toBeNull();
+      expect(selfInfo.symbol.qualifiedName).toBe('SelfCycle');
+      expect(selfInfo.symbol.isExported).toBe(true);
+
+      const cycleAInfo = lore.inspectSymbol({ name: 'CycleA' });
+      const cycleBInfo = lore.inspectSymbol({ name: 'CycleB' });
+      expect(cycleAInfo.parent?.id).toBe(cycleBInfo.symbol.id);
+      expect(cycleBInfo.parent?.id).toBe(cycleAInfo.symbol.id);
+      expect(cycleAInfo.symbol.qualifiedName).toBe('CycleB.CycleA');
+      expect(cycleBInfo.symbol.qualifiedName).toBe('CycleA.CycleB');
     } finally {
       lore.close();
     }
