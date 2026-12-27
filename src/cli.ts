@@ -3,8 +3,8 @@
  * @module cli
  *
  * Lore CLI — 4 crisp commands built with Node 22 `util.parseArgs`:
- *   lore index [root] [--db <path>] [--scip <file>...] [--exclude <glob>...] [--no-gitignore] [--no-run-indexers] [--json]
- *   lore mcp [--db <path>] [--root <dir>] [--http] [--port <n>]
+ *   lore index [root] [--db <path>] [--scip <file>...] [--exclude <glob>...] [--no-gitignore] [--no-run-indexers] [--concurrency <n>] [--timeout <ms>] [--json]
+ *   lore mcp [--db <path>] [--root <dir>] [--http] [--port <n>] [--scip <file>...] [--exclude <glob>...] [--no-gitignore] [--no-run-indexers] [--concurrency <n>] [--timeout <ms>]
  *   lore status [--db <path>] [--json]
  *   lore install-scip [--list] [languages...]
  */
@@ -29,6 +29,10 @@ Usage:
   lore status [--db <path>]         Inspect index metadata, units, and SCIP coverage
   lore install-scip [languages...]  Install SCIP indexers into ~/.lore/bin or ~/.lore/npm
 
+Global options:
+  -v, --version            Print Lore version
+  -h, --help               Show this help message
+
 Options (lore index):
   --root <dir>             Codebase root directory (alternative to positional [root], default ".")
   --db <path>              Output SQLite DB path (default "<root>/.lore/lore.db")
@@ -46,8 +50,11 @@ Options (lore mcp):
   --http                   Serve Streamable HTTP on 127.0.0.1 instead of stdio
   --port <n>               TCP port for --http (default 0 for ephemeral port)
   --scip <file>            Precomputed .scip file when auto-indexing (repeatable)
+  --exclude <glob>         Exclude glob pattern when auto-indexing (repeatable)
   --no-gitignore           Do not respect .gitignore when auto-indexing
   --no-run-indexers        Do not invoke SCIP indexers when auto-indexing
+  --concurrency <n>        Max parallel SCIP indexers when auto-indexing (default 4)
+  --timeout <ms>           Per-indexer timeout in ms when auto-indexing (default 120000)
 
 Options (lore status):
   --db <path>              SQLite DB path (default ".lore/lore.db")
@@ -61,6 +68,10 @@ export async function runCli(argv: string[], options?: RunCliOptions): Promise<n
   const [command, ...rest] = argv;
   if (!command || command === '-h' || command === '--help') {
     printUsage();
+    return 0;
+  }
+  if (command === '-v' || command === '--version') {
+    console.log(LORE_VERSION);
     return 0;
   }
 
@@ -109,6 +120,12 @@ async function handleIndex(args: string[], signalSource?: SignalSource): Promise
   });
 
   if (values.help) { printUsage(); return 0; }
+  if (positionals.length > 1) {
+    throw new Error(`Expected at most 1 positional argument [root], received ${positionals.length}: ${positionals.join(', ')}`);
+  }
+  if (values.root !== undefined && positionals.length > 0) {
+    throw new Error('Cannot specify both --root and a positional [root] argument');
+  }
   const rootDir = resolve(values.root ?? positionals[0] ?? '.');
   const dbPath = values.db ? resolve(values.db) : join(rootDir, '.lore', 'lore.db');
   const concurrency = parseOptionalPositiveInt(values.concurrency, '--concurrency');
@@ -126,6 +143,7 @@ async function handleIndex(args: string[], signalSource?: SignalSource): Promise
         concurrency,
         timeoutMs,
         signal,
+        onProgress: values.json ? undefined : writeProgress,
       }),
     signalSource,
   );
@@ -155,15 +173,23 @@ async function handleMcp(args: string[], signalSource?: SignalSource): Promise<n
       http: { type: 'boolean', default: false },
       port: { type: 'string' },
       scip: { type: 'string', multiple: true },
+      exclude: { type: 'string', multiple: true },
       'no-gitignore': { type: 'boolean', default: false },
       'no-run-indexers': { type: 'boolean', default: false },
+      concurrency: { type: 'string' },
+      timeout: { type: 'string' },
       help: { type: 'boolean', short: 'h', default: false },
     },
   });
 
   if (values.help) { printUsage(); return 0; }
+  if (values.port !== undefined && !values.http) {
+    throw new Error('--port requires --http');
+  }
 
-  const httpPort = values.http && values.port !== undefined ? parsePort(values.port) : 0;
+  const httpPort = values.port !== undefined ? parsePort(values.port) : 0;
+  const concurrency = parseOptionalPositiveInt(values.concurrency, '--concurrency');
+  const timeoutMs = parseOptionalPositiveInt(values.timeout, '--timeout');
   const rootDir = values.root ? resolve(values.root) : undefined;
   const dbPath = values.db
     ? resolve(values.db)
@@ -180,9 +206,13 @@ async function handleMcp(args: string[], signalSource?: SignalSource): Promise<n
           rootDir,
           dbPath,
           scipFiles: values.scip,
+          exclude: values.exclude,
           respectGitignore: !values['no-gitignore'],
           runIndexers: !values['no-run-indexers'],
+          concurrency,
+          timeoutMs,
           signal,
+          onProgress: writeProgress,
         }),
       signalSource,
     );
@@ -301,6 +331,10 @@ async function handleInstallScip(args: string[]): Promise<number> {
     }
   }
   return failures > 0 && (positionals.length > 0 || results.every((r) => !r.installed)) ? 1 : 0;
+}
+
+function writeProgress(message: string): void {
+  process.stderr.write(`lore: ${message}\n`);
 }
 
 function parseOptionalPositiveInt(raw: string | undefined, flag: string): number | undefined {

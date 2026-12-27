@@ -86,6 +86,60 @@ describe('compiled CLI binary & real stdio MCP server', () => {
     expect(status.loreVersion).not.toBe('0.0.0');
   });
 
+  it('supports --version/-v, rejects --port without --http, and separates human vs --json stderr progress', async () => {
+    const { stdout: helpOut } = await execFileAsync(process.execPath, [DIST_CLI, '--help']);
+    expect(helpOut).toContain('--version');
+
+    const { stdout: verOut } = await execFileAsync(process.execPath, [DIST_CLI, '--version']);
+    const { stdout: shortVerOut } = await execFileAsync(process.execPath, [DIST_CLI, '-v']);
+    expect(verOut.trim()).toMatch(/^\d+\.\d+\.\d+/u);
+    expect(shortVerOut.trim()).toBe(verOut.trim());
+
+    // --port without --http exits non-zero with clear error
+    let portErr: { code?: number | string; stderr?: string } | undefined;
+    try {
+      await execFileAsync(process.execPath, [DIST_CLI, 'mcp', '--port', '4321']);
+    } catch (err) {
+      portErr = err as { code?: number | string; stderr?: string };
+    }
+    expect(portErr?.code).toBe(1);
+    expect(portErr?.stderr).toContain('--port requires --http');
+
+    // --json index keeps stderr completely empty
+    const dbPath = join(makeTmpDir(), 'cli-polish-e2e.db');
+    const { stdout: indexOut, stderr: indexErr } = await execFileAsync(process.execPath, [
+      DIST_CLI,
+      'index',
+      GOLDEN_TS_DIR,
+      '--db',
+      dbPath,
+      '--scip',
+      GOLDEN_TS_SCIP,
+      '--no-run-indexers',
+      '--json',
+    ]);
+    expect(indexErr).toBe('');
+    const indexed = JSON.parse(indexOut) as { files: number; scipIndexedFiles: number; symbols: number };
+    expect(indexed.files).toBe(2);
+    expect(indexed.scipIndexedFiles).toBe(2);
+    expect(indexed.symbols).toBeGreaterThanOrEqual(7);
+
+    // Human-readable index emits progress to stderr, not stdout
+    const { stdout: humanOut, stderr: humanErr } = await execFileAsync(process.execPath, [
+      DIST_CLI,
+      'index',
+      GOLDEN_TS_DIR,
+      '--db',
+      dbPath,
+      '--scip',
+      GOLDEN_TS_SCIP,
+      '--no-run-indexers',
+    ]);
+    expect(humanOut).toContain('Indexed ');
+    expect(humanOut).not.toContain('Discovered');
+    expect(humanErr).toContain('lore: Discovered 2 files');
+  });
+
   it('serves all 6 MCP tools cleanly over real stdin/stdout JSON-RPC with auto-indexing and clean EOF exit', async () => {
     const dbPath = join(makeTmpDir(), 'stdio-auto.db');
     const transport = new StdioClientTransport({
