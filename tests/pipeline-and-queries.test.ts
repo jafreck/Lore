@@ -5,12 +5,13 @@ import { pathToFileURL } from 'node:url';
 import { create, toBinary } from '@bufbuild/protobuf';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createFreshDb } from '../src/db/schema.js';
+import { createFreshDb, setMeta } from '../src/db/schema.js';
 import { splitIdentifierTokens } from '../src/db/tokenize.js';
 import {
   AmbiguousSymbolError,
   FileNotFoundError,
   LoreIndex,
+  LoreSchemaError,
   SymbolNotFoundError,
   indexCodebase,
   openLore,
@@ -1622,6 +1623,195 @@ describe('batch pipeline and LoreIndex queries', () => {
         lore.close();
       }
     });
+  });
+
+  function createReopenFixtureWorkspace() {
+    const root = fs.realpathSync(makeTmpDir());
+    fs.mkdirSync(join(root, 'src'), { recursive: true });
+    fs.writeFileSync(join(root, 'tsconfig.json'), '{}');
+    fs.writeFileSync(join(root, 'src/alpha.ts'), 'export function alpha() {\n  return 1;\n}\n');
+
+    const P = 'scip-typescript npm reopen 1.0.0';
+    const alphaSym = `${P} src/\`alpha.ts\`/alpha().`;
+    const betaSym = `${P} src/\`beta.ts\`/beta().`;
+
+    const scipV1 = join(root, 'v1.scip');
+    fs.writeFileSync(scipV1, buildScipBuffer([{
+      relativePath: 'src/alpha.ts',
+      language: 'typescript',
+      symbols: [{ symbol: alphaSym, displayName: 'alpha', kind: 17 }],
+      occurrences: [
+        { range: [0, 16, 21], enclosingRange: [0, 0, 2, 1], symbol: alphaSym, symbolRoles: SymbolRole.Definition },
+      ],
+    }], { projectRoot: pathToFileURL(root).toString() }));
+
+    const dbPath = join(root, '.lore', 'lore.db');
+
+    const prepareV2Scip = (): string => {
+      fs.writeFileSync(join(root, 'src/alpha.ts'), 'export function alpha() {\n  return 2;\n}\n');
+      fs.writeFileSync(join(root, 'src/beta.ts'), 'import { alpha } from "./alpha";\nexport function beta() {\n  return alpha();\n}\n');
+      const scipV2 = join(root, 'v2.scip');
+      fs.writeFileSync(scipV2, buildScipBuffer([
+        {
+          relativePath: 'src/alpha.ts',
+          language: 'typescript',
+          symbols: [{ symbol: alphaSym, displayName: 'alpha', kind: 17 }],
+          occurrences: [
+            { range: [0, 16, 21], enclosingRange: [0, 0, 2, 1], symbol: alphaSym, symbolRoles: SymbolRole.Definition },
+          ],
+        },
+        {
+          relativePath: 'src/beta.ts',
+          language: 'typescript',
+          symbols: [{ symbol: betaSym, displayName: 'beta', kind: 17 }],
+          occurrences: [
+            { range: [0, 9, 14], symbol: alphaSym, symbolRoles: SymbolRole.Import },
+            { range: [1, 16, 20], enclosingRange: [1, 0, 3, 1], symbol: betaSym, symbolRoles: SymbolRole.Definition },
+            { range: [2, 9, 14], symbol: alphaSym, symbolRoles: 0 },
+          ],
+        },
+      ], { projectRoot: pathToFileURL(root).toString() }));
+      return scipV2;
+    };
+
+    return { root, dbPath, scipV1, prepareV2Scip };
+  }
+
+  function createIncompatibleSchemaDb(dbPath: string): void {
+    const badDb = createFreshDb(dbPath);
+    try {
+      badDb.pragma('user_version = 999');
+      badDb.pragma('journal_mode = DELETE');
+    } finally {
+      badDb.close();
+    }
+  }
+
+  it.skipIf(process.platform === 'win32')('reopens transparently across all query methods after live atomic DB replacement (POSIX)', async () => {
+    const { root, dbPath, scipV1, prepareV2Scip } = createReopenFixtureWorkspace();
+    await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipV1], runIndexers: false });
+
+    const lore = openLore(dbPath);
+    try {
+      expect(lore.status().files).toBe(1);
+      expect(lore.status().symbols).toBe(1);
+      expect(lore.overview().symbols).toBe(1);
+      expect(lore.search({ query: 'beta' }).symbols).toEqual([]);
+      expect(lore.inspectSymbol({ name: 'alpha' }).symbol.name).toBe('alpha');
+
+      const scipV2 = prepareV2Scip();
+      await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipV2], runIndexers: false });
+
+      // Same LoreIndex instance immediately sees all updated data across every query method
+      expect(lore.status().files).toBe(2);
+      expect(lore.status().symbols).toBe(2);
+      expect(lore.overview().files).toBe(2);
+      expect(lore.search({ query: 'beta' }).symbols[0]?.name).toBe('beta');
+      expect(lore.inspectSymbol({ name: 'beta' }).symbol.filePath).toBe('src/beta.ts');
+      expect(lore.inspectFile('src/beta.ts').symbols[0]?.name).toBe('beta');
+      expect(lore.relations({ symbol: { name: 'alpha' }, direction: 'incoming', kinds: ['call'] }).edges[0]?.sourceName).toBe('beta');
+      expect(lore.trace({ from: { name: 'beta' }, to: { name: 'alpha' } }).found).toBe(true);
+      expect(lore.source({ path: 'src/alpha.ts' }).content).toContain('return 2;');
+    } finally {
+      lore.close();
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('preserves live handle across transient deletion, corrupt bytes, and schema-incompatible replacement (POSIX)', async () => {
+    const { root, dbPath, scipV1, prepareV2Scip } = createReopenFixtureWorkspace();
+    await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipV1], runIndexers: false });
+
+    const lore = openLore(dbPath);
+    try {
+      expect(lore.status().files).toBe(1);
+
+      // Transient missing DB file keeps existing handle alive instead of crashing
+      fs.unlinkSync(dbPath);
+      expect(lore.status().files).toBe(1);
+
+      // Corrupt replacement throws a SQLite error without destroying the existing handle
+      fs.writeFileSync(dbPath, Buffer.from('not-a-sqlite-database'));
+      expect(() => lore.status()).toThrow(/not a database/i);
+      fs.unlinkSync(dbPath);
+      expect(lore.status().files).toBe(1);
+
+      // Schema-incompatible SQLite DB throws LoreSchemaError without destroying the existing handle
+      createIncompatibleSchemaDb(dbPath);
+      expect(() => lore.status()).toThrow(LoreSchemaError);
+      expect(() => lore.status()).toThrow(/Incompatible Lore schema/i);
+      fs.unlinkSync(dbPath);
+      expect(lore.status().files).toBe(1);
+
+      // Restoring a valid DB recovers immediately and picks up the new data
+      const scipV2 = prepareV2Scip();
+      await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipV2], runIndexers: false });
+      expect(lore.status().files).toBe(2);
+      expect(lore.search({ query: 'beta' }).symbols[0]?.name).toBe('beta');
+    } finally {
+      lore.close();
+    }
+  });
+
+  it('reopens via ensureFreshDb and handles missing, corrupt, and schema-incompatible files cross-platform', async () => {
+    const { root, dbPath, scipV1 } = createReopenFixtureWorkspace();
+    const memDb = createFreshDb(':memory:');
+    setMeta(memDb, 'root_dir', root);
+    setMeta(memDb, 'indexed_at', '2026-01-01T00:00:00.000Z');
+
+    // Backed by an in-memory handle pointing at a not-yet-created dbPath so every step
+    // runs cleanly on Windows without renaming or unlinking over an open OS file handle.
+    const lore = new LoreIndex(memDb, dbPath);
+    try {
+      expect(lore.status().files).toBe(0);
+
+      fs.mkdirSync(join(root, '.lore'), { recursive: true });
+      fs.writeFileSync(dbPath, Buffer.from('not-a-sqlite-database'));
+      expect(() => lore.status()).toThrow(/not a database/i);
+      fs.unlinkSync(dbPath);
+      expect(lore.status().files).toBe(0);
+
+      createIncompatibleSchemaDb(dbPath);
+      expect(() => lore.status()).toThrow(LoreSchemaError);
+      expect(() => lore.status()).toThrow(/Incompatible Lore schema/i);
+      fs.unlinkSync(dbPath);
+      expect(lore.status().files).toBe(0);
+
+      await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipV1], runIndexers: false });
+      expect(lore.status().files).toBe(1);
+      expect(lore.inspectSymbol({ name: 'alpha' }).symbol.name).toBe('alpha');
+    } finally {
+      lore.close();
+    }
+  });
+
+  it('does not reopen a closed LoreIndex after the database file is replaced', async () => {
+    const { root, dbPath, scipV1, prepareV2Scip } = createReopenFixtureWorkspace();
+    await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipV1], runIndexers: false });
+
+    const lore = openLore(dbPath);
+    expect(lore.status().files).toBe(1);
+    lore.close();
+    lore.close(); // idempotent
+
+    const scipV2 = prepareV2Scip();
+    await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipV2], runIndexers: false });
+    expect(() => lore.status()).toThrow(/database connection is not open/i);
+  });
+
+  it('supports direct in-memory new LoreIndex(db) without a backing file path', () => {
+    const root = fs.realpathSync(makeTmpDir());
+    const memDb = createFreshDb(':memory:');
+    setMeta(memDb, 'root_dir', root);
+    setMeta(memDb, 'indexed_at', '2026-01-01T00:00:00.000Z');
+    const memLore = new LoreIndex(memDb);
+    try {
+      expect(memLore.status().files).toBe(0);
+      expect(memLore.overview().rootDir).toBe(root);
+      expect(memLore.search({ query: 'anything' }).symbols).toEqual([]);
+    } finally {
+      memLore.close();
+      memLore.close();
+    }
   });
 });
 

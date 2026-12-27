@@ -6,6 +6,8 @@
  * relations, trace, source, plus status() and close().
  */
 
+import * as fs from 'node:fs';
+import { resolve } from 'node:path';
 import { getMeta, LORE_SCHEMA_VERSION, openReadOnlyDb, type Database } from '../db/schema.js';
 import { buildFtsMatchQuery, buildSplitFtsMatchQuery } from '../db/tokenize.js';
 import {
@@ -63,21 +65,76 @@ const EDGE_SELECT = `
   LEFT JOIN symbols tgt ON tgt.id = e.target_id
 `;
 
-/** Open an existing Lore database in strict read-only mode. */
+/** @internal */
+export interface DbFileIdentity {
+  readonly dev: number;
+  readonly ino: number;
+  readonly mtimeMs: number;
+  readonly size: number;
+}
+
+function readDbFileIdentity(dbPath: string): DbFileIdentity | null {
+  try {
+    const stat = fs.statSync(dbPath);
+    return {
+      dev: stat.dev,
+      ino: stat.ino,
+      mtimeMs: stat.mtimeMs,
+      size: stat.size,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function sameDbFileIdentity(a: DbFileIdentity | null, b: DbFileIdentity): boolean {
+  return (
+    a !== null
+    && a.dev === b.dev
+    && a.ino === b.ino
+    && a.mtimeMs === b.mtimeMs
+    && a.size === b.size
+  );
+}
+
+/**
+ * Open an existing Lore database in strict read-only mode.
+ *
+ * On POSIX systems, queries automatically detect and reopen the database when
+ * an atomic rename replaces the file on disk while the handle is open (Windows
+ * prevents renaming over open file handles).
+ */
 export function openLore(dbPath: string): LoreIndex {
-  return new LoreIndex(openReadOnlyDb(dbPath));
+  const resolvedPath = resolve(dbPath);
+  const identity = readDbFileIdentity(resolvedPath);
+  const db = openReadOnlyDb(resolvedPath);
+  try {
+    return new LoreIndex(db, resolvedPath, identity);
+  } catch (error) {
+    db.close();
+    throw error;
+  }
 }
 
 export class LoreIndex {
-  private readonly rootDir: string | null;
+  private db: Database.Database;
+  private rootDir: string | null;
+  private readonly dbPath: string | null;
+  private dbIdentity: DbFileIdentity | null;
   private closed = false;
 
-  constructor(private readonly db: Database.Database) {
+  constructor(db: Database.Database, dbPath?: string, /** @internal */ initialIdentity?: DbFileIdentity | null) {
+    this.db = db;
+    this.dbPath = dbPath !== undefined ? resolve(dbPath) : null;
+    this.dbIdentity = initialIdentity !== undefined
+      ? initialIdentity
+      : (this.dbPath !== null ? readDbFileIdentity(this.dbPath) : null);
     this.rootDir = getMeta(db, 'root_dir');
   }
 
   /** High-level map of the indexed codebase: languages, units, directories, and top hub symbols. */
   overview(options: OverviewOptions = {}): OverviewResult {
+    this.ensureFreshDb();
     const maxHubs = clamp(options.maxHubs, 15, 1, 100);
     const maxDirs = clamp(options.maxDirectories, 20, 1, 200);
     const fileFilters: string[] = [];
@@ -216,6 +273,7 @@ export class LoreIndex {
 
   /** Deterministic search across symbols (exact + FTS5 BM25 with identifier splitting) and/or files. */
   search(options: SearchOptions): SearchResult {
+    this.ensureFreshDb();
     const query = options.query.trim();
     const target = options.target ?? 'symbols';
     const limit = clamp(options.limit, 20, 1, 200);
@@ -243,6 +301,7 @@ export class LoreIndex {
 
   /** Deep dive into a single symbol: definition, signature, docs, parent/children, direct edge summary, and optional source. */
   inspectSymbol(ref: SymbolRef, options: InspectSymbolOptions = {}): SymbolInspection {
+    this.ensureFreshDb();
     const symbol = resolveSymbol(this.db, ref, this.rootDir);
     const maxPreview = clamp(options.maxPreview, 10, 0, 100);
 
@@ -306,6 +365,7 @@ export class LoreIndex {
 
   /** Inspect a single file: metadata, imports, importers, and symbol outline. */
   inspectFile(inputPath: string): FileInspection {
+    this.ensureFreshDb();
     const fileRow = resolveFileRow(this.db, inputPath, this.rootDir);
     const imports = (this.db.prepare(
       'SELECT source_file, target_file, raw_specifier, external_package, line FROM file_imports WHERE source_file = ? ORDER BY line ASC, raw_specifier ASC',
@@ -329,6 +389,7 @@ export class LoreIndex {
 
   /** Query and multi-hop traverse relationships for a symbol or file. */
   relations(options: RelationsOptions): RelationsResult {
+    this.ensureFreshDb();
     const direction = options.direction ?? 'incoming';
     const depth = clamp(options.depth, 1, 1, 5);
     const limit = clamp(options.limit, 200, 1, 1000);
@@ -396,6 +457,7 @@ export class LoreIndex {
 
   /** Find shortest call path between `from` and `to`, or expand a bounded call tree from `from`. */
   trace(options: TraceOptions): TraceResult {
+    this.ensureFreshDb();
     const fromSym = resolveSymbol(this.db, options.from, this.rootDir);
     const maxDepth = clamp(options.maxDepth, 5, 1, 10);
     const maxNodes = clamp(options.maxNodes, 50, 1, 200);
@@ -472,6 +534,7 @@ export class LoreIndex {
 
   /** Read exact persisted source lines (1-based inclusive) by `symbol`, `symbolId`, or `path`. */
   source(options: SourceOptions): SourceResult {
+    this.ensureFreshDb();
     const context = clamp(options.contextLines, 0, 0, 50);
     const symRef = options.symbol ?? (options.symbolId ? { id: options.symbolId } : undefined);
     if (symRef) {
@@ -486,6 +549,7 @@ export class LoreIndex {
 
   /** Return index metadata, unit status, and SCIP coverage metrics. */
   status(): StatusResult {
+    this.ensureFreshDb();
     const files = (this.db.prepare('SELECT COUNT(*) AS c FROM files').get() as { c: number }).c;
     const scipIndexedFiles = (this.db.prepare('SELECT COUNT(*) AS c FROM files WHERE scip_indexed = 1').get() as { c: number }).c;
     const symbols = (this.db.prepare('SELECT COUNT(*) AS c FROM symbols').get() as { c: number }).c;
@@ -517,6 +581,33 @@ export class LoreIndex {
   }
 
   // ─── Internal query helpers ────────────────────────────────────────────────
+
+  /**
+   * Reopen the SQLite file transparently if an atomic swap replaced it on disk.
+   *
+   * Live atomic rename over an open reader handle is supported on POSIX;
+   * Windows prevents renaming over files with open handles.
+   */
+  private ensureFreshDb(): void {
+    if (this.closed || this.dbPath === null) return;
+    const current = readDbFileIdentity(this.dbPath);
+    if (current === null || sameDbFileIdentity(this.dbIdentity, current)) return;
+
+    const nextDb = openReadOnlyDb(this.dbPath);
+    let nextRootDir: string | null;
+    try {
+      nextRootDir = getMeta(nextDb, 'root_dir');
+    } catch (error) {
+      nextDb.close();
+      throw error;
+    }
+
+    const prevDb = this.db;
+    this.db = nextDb;
+    this.rootDir = nextRootDir;
+    this.dbIdentity = current;
+    prevDb.close();
+  }
 
   private sourceForSymbol(
     sym: SymbolRecord,
