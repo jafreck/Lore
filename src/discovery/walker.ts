@@ -31,7 +31,9 @@ export interface DiscoveredFile extends DiscoveredFilePath {
 }
 
 export interface WalkOptions {
+  include?: readonly string[];
   exclude?: readonly string[];
+  languages?: readonly string[];
   respectGitignore?: boolean;
   maxFileBytes?: number;
 }
@@ -39,14 +41,14 @@ export interface WalkOptions {
 export interface WalkPathsResult {
   canonicalRoot: string;
   files: DiscoveredFilePath[];
-  /** Returns true when a repo-relative POSIX path is excluded by ignored dirs, `.gitignore`, or `exclude`. */
+  /** Returns true when a repo-relative POSIX path is excluded by ignored dirs, `.gitignore`, `exclude`, `include`, or `languages`. */
   isExcluded: (relPath: string) => boolean;
 }
 
 export interface WalkResult {
   canonicalRoot: string;
   files: DiscoveredFile[];
-  /** Returns true when a repo-relative POSIX path is excluded by ignored dirs, `.gitignore`, or `exclude`. */
+  /** Returns true when a repo-relative POSIX path is excluded by ignored dirs, `.gitignore`, `exclude`, `include`, or `languages`. */
   isExcluded: (relPath: string) => boolean;
 }
 
@@ -89,6 +91,13 @@ export function walkWorkspacePaths(rootDir: string, options: WalkOptions = {}): 
   const callerRules: IgnoreRule[] = (options.exclude ?? [])
     .map((pattern) => compileIgnoreRule(pattern, ''))
     .filter((rule): rule is IgnoreRule => rule !== null);
+  const includeMatchers: RegExp[] = (options.include ?? [])
+    .map(compileIncludePattern)
+    .filter((re): re is RegExp => re !== null);
+  const normalizedLanguages = (options.languages ?? [])
+    .map((lang) => lang.trim().toLowerCase())
+    .filter(Boolean);
+  const allowedLanguages = normalizedLanguages.length > 0 ? new Set(normalizedLanguages) : null;
 
   const visitedDirs = new Set<string>([canonicalRoot]);
   const seenFiles = new Set<string>();
@@ -147,9 +156,11 @@ export function walkWorkspacePaths(rootDir: string, options: WalkOptions = {}): 
 
       const canonicalRel = toPosixRelative(canonicalRoot, realPath);
       if (!canonicalRel || seenFiles.has(canonicalRel)) continue;
+      if (includeMatchers.length > 0 && !includeMatchers.some((re) => re.test(canonicalRel))) continue;
 
       const language = detectLanguage(canonicalRel);
       if (!language) continue;
+      if (allowedLanguages && !allowedLanguages.has(language)) continue;
       if (stat.size > maxFileBytes) continue;
 
       seenFiles.add(canonicalRel);
@@ -183,6 +194,13 @@ export function walkWorkspacePaths(rootDir: string, options: WalkOptions = {}): 
       } else {
         if (isIgnored(prefix, false, currentRules)) return true;
       }
+    }
+    if (includeMatchers.length > 0 && !includeMatchers.some((re) => re.test(relPath))) {
+      return true;
+    }
+    if (allowedLanguages) {
+      const lang = detectLanguage(relPath);
+      if (!lang || !allowedLanguages.has(lang)) return true;
     }
     return false;
   };
@@ -313,6 +331,19 @@ function compileIgnoreRule(rawPattern: string, baseDir: string): IgnoreRule | nu
 
   const regex = globToRegExp(pattern, anchored);
   return { baseDir, negated, dirOnly, anchored, regex };
+}
+
+function compileIncludePattern(rawPattern: string): RegExp | null {
+  let pattern = rawPattern.trim();
+  if (!pattern) return null;
+  if (pattern.startsWith('./')) pattern = pattern.slice(2);
+  const hasLeadingSlash = pattern.startsWith('/');
+  if (hasLeadingSlash) pattern = pattern.slice(1);
+  const hasTrailingSlash = pattern.endsWith('/');
+  if (hasTrailingSlash) pattern = pattern.slice(0, -1);
+  if (!pattern) return null;
+  const anchored = hasLeadingSlash || hasTrailingSlash || pattern.includes('/');
+  return globToRegExp(pattern, anchored);
 }
 
 function globToRegExp(pattern: string, anchored: boolean): RegExp {

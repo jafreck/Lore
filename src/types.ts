@@ -134,8 +134,12 @@ export interface IndexOptions {
   runIndexers?: boolean;
   /** Custom or overridden SCIP indexer specs. */
   indexers?: readonly ScipIndexerSpec[];
+  /** Optional glob patterns restricting which files are walked and indexed. */
+  include?: readonly string[];
   /** Glob patterns to exclude from file discovery. */
   exclude?: readonly string[];
+  /** Optional canonical language IDs restricting file discovery and SCIP unit execution. */
+  languages?: readonly string[];
   /** Whether to respect `.gitignore` files during file discovery. Default: `true`. */
   respectGitignore?: boolean;
   /** Maximum file size in bytes to snapshot. Default: 2 MiB. */

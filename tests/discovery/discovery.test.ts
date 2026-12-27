@@ -121,6 +121,62 @@ describe('discovery/walker', () => {
     expect(readSourceSnapshot(bMeta, 5)).toBeNull();
     expect(readSourceSnapshot({ ...bMeta, absolutePath: join(root, 'src/missing.ts') })).toBeNull();
   });
+
+  it('filters files and isExcluded() by include globs and languages', () => {
+    const root = makeTmpDir();
+    writeFiles(root, {
+      'core/src/App.java': 'class App {}\n',
+      'core/src/Helper.scala': 'object Helper {}\n',
+      'core/test/AppTest.java': 'class AppTest {}\n',
+      'tools/build.py': 'def run(): pass\n',
+      'scripts/helper.ts': 'export const x = 1;\n',
+      'Root.java': 'class Root {}\n',
+    });
+
+    // include glob + exclude precedence
+    const subTree = walkWorkspacePaths(root, {
+      include: ['core/**'],
+      exclude: ['**/test/**'],
+    });
+    expect(subTree.files.map((f) => f.path)).toEqual(['core/src/App.java', 'core/src/Helper.scala']);
+    expect(subTree.isExcluded('core/src/App.java')).toBe(false);
+    expect(subTree.isExcluded('core/test/AppTest.java')).toBe(true);
+    expect(subTree.isExcluded('tools/build.py')).toBe(true);
+
+    // trailing-slash directory include and root-anchored include
+    const dirSlash = walkWorkspacePaths(root, { include: ['./core/'] });
+    expect(dirSlash.files.map((f) => f.path)).toEqual([
+      'core/src/App.java',
+      'core/src/Helper.scala',
+      'core/test/AppTest.java',
+    ]);
+    const rootAnchored = walkWorkspacePaths(root, { include: ['/*.java'] });
+    expect(rootAnchored.files.map((f) => f.path)).toEqual(['Root.java']);
+
+    // unanchored extension glob
+    const anyJava = walkWorkspacePaths(root, { include: ['*.java'] });
+    expect(anyJava.files.map((f) => f.path)).toEqual(['Root.java', 'core/src/App.java', 'core/test/AppTest.java']);
+
+    // languages filter (case-insensitive)
+    const jvmOnly = walkWorkspacePaths(root, { languages: ['Java', 'scala'] });
+    expect(jvmOnly.files.map((f) => f.path)).toEqual([
+      'Root.java',
+      'core/src/App.java',
+      'core/src/Helper.scala',
+      'core/test/AppTest.java',
+    ]);
+    expect(jvmOnly.isExcluded('core/src/App.java')).toBe(false);
+    expect(jvmOnly.isExcluded('tools/build.py')).toBe(true);
+    expect(jvmOnly.isExcluded('README.md')).toBe(true);
+
+    // combined include + languages
+    const combined = walkWorkspacePaths(root, {
+      include: ['core/src/**'],
+      languages: ['java'],
+    });
+    expect(combined.files.map((f) => f.path)).toEqual(['core/src/App.java']);
+    expect(combined.isExcluded('core/src/Helper.scala')).toBe(true);
+  });
 });
 
 describe('discovery/units', () => {

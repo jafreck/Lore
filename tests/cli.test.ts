@@ -244,6 +244,86 @@ describe('CLI commands', () => {
     }
   });
 
+  it('supports --include and --language flags on lore index and lore mcp auto-index', async () => {
+    const logs: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation((...a) => { logs.push(a.join(' ')); });
+
+    const root = fs.realpathSync(makeTmpDir());
+    fs.mkdirSync(join(root, 'src'), { recursive: true });
+    fs.mkdirSync(join(root, 'scripts'), { recursive: true });
+    fs.writeFileSync(join(root, 'src', 'app.ts'), 'export const a = 1;\n');
+    fs.writeFileSync(join(root, 'src', 'util.py'), 'def u(): pass\n');
+    fs.writeFileSync(join(root, 'scripts', 'deploy.ts'), 'export const d = 2;\n');
+
+    const dbPath = join(root, 'filtered.db');
+    expect(await runCli([
+      'index',
+      root,
+      '--db',
+      dbPath,
+      '--include',
+      'src/**',
+      '--language',
+      'typescript,python',
+      '--no-run-indexers',
+      '--json',
+    ])).toBe(0);
+    const out = JSON.parse(logs.join('\n')) as { files: number };
+    expect(out.files).toBe(2);
+
+    // Repeatable --language flag
+    logs.length = 0;
+    const tsOnlyDb = join(root, 'ts-only.db');
+    expect(await runCli([
+      'index',
+      root,
+      '--db',
+      tsOnlyDb,
+      '--include',
+      'src/**',
+      '--language',
+      'typescript',
+      '--no-run-indexers',
+      '--json',
+    ])).toBe(0);
+    expect((JSON.parse(logs.join('\n')) as { files: number }).files).toBe(1);
+
+    // Forwarded on lore mcp auto-index
+    logs.length = 0;
+    const mcpDb = join(root, 'mcp-filtered.db');
+    const mcpSignals = new EventEmitter();
+    const mcpPromise = runCli(
+      [
+        'mcp',
+        '--root',
+        root,
+        '--db',
+        mcpDb,
+        '--include',
+        'src/**',
+        '--language',
+        'python',
+        '--no-run-indexers',
+        '--http',
+        '--port',
+        '0',
+      ],
+      { signalSource: mcpSignals },
+    );
+    for (let i = 0; i < 50 && !logs.some((l) => l.includes('http://127.0.0.1:')); i++) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    mcpSignals.emit('SIGINT');
+    expect(await mcpPromise).toBe(0);
+
+    const lore = openLore(mcpDb);
+    try {
+      expect(lore.search({ query: '', target: 'files' }).files.map((f) => f.path)).toEqual(['src/util.py']);
+    } finally {
+      lore.close();
+    }
+  });
+
   it('aborts in-flight indexing on SIGINT/SIGTERM via isolated signal source and leaves no staging DB', async () => {
     if (process.platform === 'win32') return;
 

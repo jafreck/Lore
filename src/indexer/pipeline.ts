@@ -43,7 +43,9 @@ export async function indexCodebase(options: InternalIndexOptions): Promise<Inde
 
   // Step 1: Discover workspace file paths & project units (lightweight metadata only)
   const { canonicalRoot, files: discoveredFiles, isExcluded } = walkWorkspacePaths(options.rootDir, {
+    include: options.include,
     exclude: options.exclude,
+    languages: options.languages,
     respectGitignore: options.respectGitignore,
     maxFileBytes: options.maxFileBytes,
   });

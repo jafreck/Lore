@@ -3,8 +3,8 @@
  * @module cli
  *
  * Lore CLI — indexing, serving, and read-only query commands built with `commander`:
- *   lore index [root] [--db <path>] [--scip <file>...] [--exclude <glob>...] [--no-gitignore] [--no-run-indexers] [--concurrency <n>] [--timeout <ms>] [--json]
- *   lore mcp [--db <path>] [--root <dir>] [--http] [--port <n>] [--scip <file>...] [--exclude <glob>...] [--no-gitignore] [--no-run-indexers] [--concurrency <n>] [--timeout <ms>]
+ *   lore index [root] [--db <path>] [--scip <file>...] [--include <glob>...] [--exclude <glob>...] [--language <lang>...] [--no-gitignore] [--no-run-indexers] [--concurrency <n>] [--timeout <ms>] [--json]
+ *   lore mcp [--db <path>] [--root <dir>] [--http] [--port <n>] [--scip <file>...] [--include <glob>...] [--exclude <glob>...] [--language <lang>...] [--no-gitignore] [--no-run-indexers] [--concurrency <n>] [--timeout <ms>]
  *   lore status [--db <path>] [--json]
  *   lore overview | search | inspect | relations | trace | source  (read-only queries, see cli-query.ts)
  *   lore install-scip [--list] [languages...]
@@ -31,7 +31,9 @@ type IndexingOpts = {
   root?: string;
   db?: string;
   scip?: string[];
+  include?: string[];
   exclude?: string[];
+  language?: string[];
   gitignore: boolean;
   runIndexers: boolean;
   concurrency?: number;
@@ -135,7 +137,13 @@ function createProgram(setExitCode: (code: number) => void, signalSource?: Signa
 function addIndexingOptions(cmd: Command, context = ''): Command {
   return cmd
     .option('--scip <file>', `Precomputed .scip file${context} (repeatable)`, collectRepeatable)
+    .option('--include <glob>', `Include glob pattern${context} (repeatable)`, collectRepeatable)
     .option('--exclude <glob>', `Exclude glob pattern${context} (repeatable)`, collectRepeatable)
+    .option(
+      '--language <lang>',
+      `Restrict discovery & indexing to language ID(s)${context} (repeatable or comma-separated)`,
+      collectRepeatable,
+    )
     .option('--no-gitignore', `Do not respect .gitignore${context}`)
     .option('--no-run-indexers', `Do not invoke SCIP indexers${context}`)
     .option('--concurrency <n>', `Max parallel SCIP indexers${context} (default 4)`, (v) =>
@@ -164,7 +172,9 @@ async function handleIndex(
         rootDir,
         dbPath,
         scipFiles: opts.scip,
+        include: opts.include,
         exclude: opts.exclude,
+        languages: parseLanguageFilter(opts.language),
         respectGitignore: opts.gitignore,
         runIndexers: opts.runIndexers,
         concurrency: opts.concurrency,
@@ -209,7 +219,9 @@ async function handleMcp(opts: IndexingOpts & { http?: boolean; port?: number },
           rootDir,
           dbPath,
           scipFiles: opts.scip,
+          include: opts.include,
           exclude: opts.exclude,
+          languages: parseLanguageFilter(opts.language),
           respectGitignore: opts.gitignore,
           runIndexers: opts.runIndexers,
           concurrency: opts.concurrency,
@@ -315,6 +327,12 @@ async function handleInstallScip(languages: string[], opts: { list?: boolean }):
 
 function writeProgress(message: string): void {
   process.stderr.write(`lore: ${message}\n`);
+}
+
+function parseLanguageFilter(raw: readonly string[] | undefined): string[] | undefined {
+  if (!raw || raw.length === 0) return undefined;
+  const languages = raw.flatMap((entry) => entry.split(',')).map((s) => s.trim()).filter(Boolean);
+  return languages.length > 0 ? languages : undefined;
 }
 
 const SIGNAL_EXIT_CODES = { SIGINT: 130, SIGTERM: 143 } as const;
