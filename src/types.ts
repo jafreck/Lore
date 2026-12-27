@@ -1,0 +1,355 @@
+/**
+ * @module types
+ *
+ * Shared domain types, query contracts, and typed errors for Lore.
+ * Zero internal dependencies.
+ */
+
+export type SymbolKind =
+  | 'function'
+  | 'method'
+  | 'constructor'
+  | 'class'
+  | 'interface'
+  | 'struct'
+  | 'enum'
+  | 'enum_member'
+  | 'type_alias'
+  | 'constant'
+  | 'property'
+  | 'variable'
+  | 'module'
+  | 'macro'
+  | 'parameter';
+
+export type EdgeKind =
+  | 'call'
+  | 'reference'
+  | 'type_ref'
+  | 'implements'
+  | 'extends'
+  | 'overrides'
+  | 'import';
+
+export type UnitStatus = 'indexed' | 'skipped' | 'failed' | 'unindexed';
+
+export interface UnitRecord {
+  id: string;
+  rootPath: string;
+  ecosystem: string;
+  manifestPath: string | null;
+  indexer: string | null;
+  status: UnitStatus;
+  error: string | null;
+}
+
+export interface FileRecord {
+  path: string;
+  language: string;
+  unitId: string | null;
+  hash: string;
+  sizeBytes: number;
+  lineCount: number;
+  scipIndexed: boolean;
+}
+
+export interface SymbolRecord {
+  id: string;
+  scipId: string;
+  filePath: string;
+  name: string;
+  qualifiedName: string;
+  kind: string;
+  parentId: string | null;
+  startLine: number;
+  startCol: number;
+  endLine: number;
+  endCol: number;
+  selectionLine: number;
+  selectionCol: number;
+  signature: string | null;
+  documentation: string | null;
+  isExported: boolean;
+}
+
+export interface EdgeRecord {
+  kind: EdgeKind;
+  sourceId: string | null;
+  sourceName: string | null;
+  sourceFile: string;
+  targetId: string;
+  targetName: string;
+  targetFile: string | null;
+  targetScipId: string | null;
+  targetIsExternal: boolean;
+  line: number | null;
+  col: number | null;
+  roles: number;
+  hop?: number;
+}
+
+export interface FileImportRecord {
+  sourceFile: string;
+  targetFile: string | null;
+  rawSpecifier: string;
+  externalPackage: string | null;
+  line: number | null;
+}
+
+/** Uniform selector for referencing a symbol by deterministic ID or name. */
+export type SymbolRef =
+  | { id: string }
+  | { name: string; path?: string; kind?: string };
+
+export interface SymbolCandidate {
+  id: string;
+  name: string;
+  qualifiedName: string;
+  kind: string;
+  filePath: string;
+  line: number;
+}
+
+export interface ScipIndexerSpec {
+  readonly id: string;
+  readonly languages: readonly string[];
+  readonly ecosystem: string;
+  readonly manifests: readonly string[];
+  readonly command: string;
+  readonly args: readonly string[];
+  readonly requiresCompdb?: boolean;
+}
+
+export interface IndexOptions {
+  /** Root directory of the codebase to index. */
+  rootDir: string;
+  /** Output SQLite database path. Defaults to `<rootDir>/.lore/lore.db`. */
+  dbPath?: string;
+  /** Precomputed `.scip` file paths to ingest. */
+  scipFiles?: readonly string[];
+  /** Whether to invoke installed SCIP indexers per discovered unit. Default: `true`. */
+  runIndexers?: boolean;
+  /** Custom or overridden SCIP indexer specs. */
+  indexers?: readonly ScipIndexerSpec[];
+  /** Glob patterns to exclude from file discovery. */
+  exclude?: readonly string[];
+  /** Whether to respect `.gitignore` files during file discovery. Default: `true`. */
+  respectGitignore?: boolean;
+  /** Maximum file size in bytes to snapshot. Default: 2 MiB. */
+  maxFileBytes?: number;
+  /** Max concurrent SCIP indexer subprocesses. Default: 4. */
+  concurrency?: number;
+  /** Per-indexer execution timeout in milliseconds. Default: 120_000. */
+  timeoutMs?: number;
+  /** Optional abort signal for cancelling batch indexing. */
+  signal?: AbortSignal;
+}
+
+export interface IndexResult {
+  dbPath: string;
+  rootDir: string;
+  durationMs: number;
+  files: number;
+  scipIndexedFiles: number;
+  symbols: number;
+  edges: number;
+  imports: number;
+  units: UnitRecord[];
+}
+
+export interface OverviewOptions {
+  language?: string;
+  unit?: string;
+  maxHubs?: number;
+  maxDirectories?: number;
+}
+
+export interface OverviewResult {
+  rootDir: string;
+  indexedAt: string;
+  files: number;
+  scipIndexedFiles: number;
+  coveragePercent: number;
+  symbols: number;
+  edges: number;
+  languages: Array<{ language: string; files: number; scipIndexedFiles: number; symbols: number }>;
+  units: UnitRecord[];
+  directories: Array<{ directory: string; files: number; symbols: number }>;
+  hubs: Array<{
+    id: string;
+    name: string;
+    qualifiedName: string;
+    kind: string;
+    filePath: string;
+    line: number;
+    incomingCount: number;
+  }>;
+}
+
+export interface SearchOptions {
+  query: string;
+  target?: 'symbols' | 'files' | 'both';
+  kind?: string;
+  language?: string;
+  pathPrefix?: string;
+  exportedOnly?: boolean;
+  limit?: number;
+}
+
+export interface SearchResult {
+  symbols: Array<SymbolRecord & { score: number }>;
+  files: FileRecord[];
+}
+
+export interface InspectSymbolOptions {
+  includeSource?: boolean;
+  maxPreview?: number;
+}
+
+export interface SymbolInspection {
+  symbol: SymbolRecord;
+  parent: SymbolCandidate | null;
+  children: SymbolCandidate[];
+  counts: {
+    callers: number;
+    callees: number;
+    references: number;
+    implementations: number;
+    supertypes: number;
+    typeUsers: number;
+    typeDeps: number;
+  };
+  preview: {
+    callers: EdgeRecord[];
+    callees: EdgeRecord[];
+    implementations: EdgeRecord[];
+    supertypes: EdgeRecord[];
+  };
+  source?: SourceResult;
+}
+
+export interface FileInspection {
+  file: FileRecord;
+  imports: FileImportRecord[];
+  importers: FileImportRecord[];
+  symbols: SymbolRecord[];
+}
+
+export interface RelationsOptions {
+  symbol?: SymbolRef;
+  file?: string;
+  direction?: 'incoming' | 'outgoing' | 'both';
+  kinds?: readonly EdgeKind[];
+  depth?: number;
+  includeExternal?: boolean;
+  limit?: number;
+}
+
+export interface RelationsResult {
+  anchor:
+    | { type: 'symbol'; symbol: SymbolCandidate }
+    | { type: 'file'; path: string };
+  direction: 'incoming' | 'outgoing' | 'both';
+  depthUsed: number;
+  edges: EdgeRecord[];
+  truncated: boolean;
+}
+
+export interface TraceOptions {
+  from: SymbolRef;
+  to?: SymbolRef;
+  maxDepth?: number;
+  maxNodes?: number;
+  includeSource?: boolean;
+  maxSourceLines?: number;
+}
+
+export interface TraceStep {
+  depth: number;
+  symbol: SymbolCandidate;
+  callLine: number | null;
+  callFile: string | null;
+  source?: string;
+}
+
+export interface TraceResult {
+  mode: 'shortest_path' | 'call_tree';
+  found: boolean;
+  from: SymbolCandidate;
+  to?: SymbolCandidate;
+  steps: TraceStep[];
+  truncated: boolean;
+}
+
+export interface SourceOptions {
+  symbolId?: string;
+  path?: string;
+  startLine?: number;
+  endLine?: number;
+  contextLines?: number;
+}
+
+export interface SourceResult {
+  path: string;
+  language: string;
+  startLine: number;
+  endLine: number;
+  totalLines: number;
+  content: string;
+  symbol?: SymbolCandidate;
+}
+
+export interface StatusResult {
+  schemaVersion: number;
+  loreVersion: string;
+  rootDir: string;
+  indexedAt: string;
+  gitHead: string | null;
+  files: number;
+  scipIndexedFiles: number;
+  coveragePercent: number;
+  symbols: number;
+  edges: number;
+  imports: number;
+  units: UnitRecord[];
+}
+
+// ─── Typed errors ────────────────────────────────────────────────────────────
+
+export class LoreError extends Error {
+  constructor(message: string, readonly code: string) {
+    super(message);
+    this.name = 'LoreError';
+  }
+}
+
+export class SymbolNotFoundError extends LoreError {
+  constructor(message: string) {
+    super(message, 'SYMBOL_NOT_FOUND');
+    this.name = 'SymbolNotFoundError';
+  }
+}
+
+export class AmbiguousSymbolError extends LoreError {
+  constructor(
+    message: string,
+    readonly candidates: readonly SymbolCandidate[],
+  ) {
+    super(message, 'AMBIGUOUS_SYMBOL');
+    this.name = 'AmbiguousSymbolError';
+  }
+}
+
+export class FileNotFoundError extends LoreError {
+  constructor(message: string) {
+    super(message, 'FILE_NOT_FOUND');
+    this.name = 'FileNotFoundError';
+  }
+}
+
+export class LoreSchemaError extends LoreError {
+  constructor(message: string) {
+    super(message, 'SCHEMA_INCOMPATIBLE');
+    this.name = 'LoreSchemaError';
+  }
+}

@@ -2,84 +2,307 @@
 /**
  * @module cli
  *
- * Lore CLI — unified entry point for indexing and the MCP server.
- *
- * Usage:
- *   lore index --root <dir> --db <path> [--embedding-model <id>]
- *                              Index a codebase into a knowledge-base file.
- *   lore mcp --root <dir>                        Start the MCP server, indexing automatically if needed.
- *   lore mcp --db <path>                          Start the MCP server with a pre-indexed DB.
- *   lore refresh --db <path> --root <dir>       Run an incremental index update and exit.
- *   lore refresh --db <path> --root <dir> --watch  Watch for changes and refresh automatically.
- *   lore refresh --db <path> --root <dir> --poll   Poll for changes and refresh automatically.
- *   lore hooks --root <dir> --db <path>         Install git hooks for automatic Lore refresh.
+ * Lore CLI — 4 crisp commands built with Node 22 `util.parseArgs`:
+ *   lore index [root] [--db <path>] [--scip <file>...] [--exclude <glob>...] [--no-gitignore] [--no-run-indexers] [--json]
+ *   lore mcp [--db <path>] [--root <dir>] [--http] [--port <n>]
+ *   lore status [--db <path>] [--json]
+ *   lore install-scip [--list] [languages...]
  */
 
-import { initLogger, LogLevel, LOG_LEVEL_NAMES } from './logger.js';
-import { killAllTracked } from './process-tracker.js';
-import { CliArgumentError, parseCliArgs, usage } from './cli/args.js';
-import { runIndexCommand } from './cli/commands/index-cmd.js';
-import { runServeCommand } from './cli/commands/serve-cmd.js';
-import { runRefreshCommand } from './cli/commands/refresh-cmd.js';
-import { runHooksCommand } from './cli/commands/hooks-cmd.js';
-import { runAnalyzeCommand } from './cli/commands/analyze-cmd.js';
-import { runInstallScipCommand } from './cli/commands/install-scip-cmd.js';
-import { runDoctorCommand } from './cli/commands/doctor-cmd.js';
+import * as fs from 'node:fs';
+import { join, resolve } from 'node:path';
+import { parseArgs } from 'node:util';
+import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+import { indexCodebase, LORE_VERSION } from './indexer/pipeline.js';
+import { openLore } from './query/lore-index.js';
+import { installScipIndexers, listScipInstallStatus } from './scip/installer.js';
+import { startLoreHttpServer } from './server/http-server.js';
+import { createLoreMcpServer } from './server/mcp-server.js';
 
-// ─── Main ─────────────────────────────────────────────────────────────────────
+export function printUsage(): void {
+  console.log(`Lore v${LORE_VERSION} — Deterministic SCIP-native code intelligence
 
-async function main(): Promise<void> {
-  const args = process.argv.slice(2);
+Usage:
+  lore index [root] [options]       Batch-index a codebase into a SQLite DB
+  lore mcp [options]                Serve the 6 MCP tools over stdio (or --http)
+  lore status [--db <path>]         Inspect index metadata, units, and SCIP coverage
+  lore install-scip [languages...]  Install SCIP indexers into ~/.lore/bin or ~/.lore/npm
 
-  if (args.includes('--help') || args.includes('-h') || args.length === 0) {
-    usage();
-    return;
+Options (lore index):
+  --root <dir>             Codebase root directory (alternative to positional [root], default ".")
+  --db <path>              Output SQLite DB path (default "<root>/.lore/lore.db")
+  --scip <file>            Precomputed .scip file to ingest (repeatable)
+  --exclude <glob>         Exclude glob pattern (repeatable)
+  --no-gitignore           Do not respect .gitignore during workspace walk
+  --no-run-indexers        Do not invoke SCIP indexer subprocesses (ingest --scip/snapshots only)
+  --concurrency <n>        Max parallel SCIP indexers (default 4)
+  --timeout <ms>           Per-indexer timeout in ms (default 120000)
+  --json                   Emit machine-readable JSON summary
+
+Options (lore mcp):
+  --db <path>              SQLite DB path (default "<root>/.lore/lore.db" or ".lore/lore.db")
+  --root <dir>             Codebase root; auto-indexes if DB does not exist yet
+  --http                   Serve Streamable HTTP on 127.0.0.1 instead of stdio
+  --port <n>               TCP port for --http (default 0 for ephemeral port)
+  --scip <file>            Precomputed .scip file when auto-indexing (repeatable)
+  --no-gitignore           Do not respect .gitignore when auto-indexing
+  --no-run-indexers        Do not invoke SCIP indexers when auto-indexing
+
+Options (lore status):
+  --db <path>              SQLite DB path (default ".lore/lore.db")
+  --json                   Emit JSON
+
+Options (lore install-scip):
+  --list                   List all supported SCIP indexers and availability`);
+}
+
+export async function runCli(argv: string[]): Promise<number> {
+  const [command, ...rest] = argv;
+  if (!command || command === '-h' || command === '--help') {
+    printUsage();
+    return 0;
   }
 
-  const parsed = parseCliArgs(args);
-  const subcommand = parsed.command;
-
-  // ── Initialise logger (applies to all subcommands) ─────────────────────────
-  const logLevelRaw = parsed.value('--log-level');
-  const logFileRaw = parsed.value('--log-file');
-  const dbPathForLog = parsed.value('--db');
-  const resolvedLogLevel = logLevelRaw
-    ? (LOG_LEVEL_NAMES[logLevelRaw.toLowerCase()] ?? LogLevel.INFO)
-    : LogLevel.INFO;
-  const resolvedLogFile = logFileRaw
-    ?? (dbPathForLog
-      ? dbPathForLog.replace(/\.[^.]+$/, '.log')
-      : undefined);
-  const log = initLogger({ level: resolvedLogLevel, logFile: resolvedLogFile });
-
-  // Safety-net: kill tracked child processes (SCIP indexers, LSP servers)
-  // when the process exits for any reason. Sub-commands that create a
-  // LoreRuntime install their own signal handlers with graceful shutdown;
-  // this covers one-shot flows (index, refresh) where no runtime exists.
-  process.once('exit', () => killAllTracked());
-
-  if (subcommand === 'index') {
-    await runIndexCommand(args, log);
-  } else if (subcommand === 'mcp') {
-    await runServeCommand(args, log);
-  } else if (subcommand === 'refresh') {
-    await runRefreshCommand(args, log);
-  } else if (subcommand === 'hooks') {
-    await runHooksCommand(args, log);
-  } else if (subcommand === 'analyze') {
-    await runAnalyzeCommand(args, log);
-  } else if (subcommand === 'install-scip') {
-    await runInstallScipCommand(args, log);
-  } else if (subcommand === 'doctor' || subcommand === 'validate') {
-    await runDoctorCommand(args, log);
+  switch (command) {
+    case 'index':
+      return handleIndex(rest);
+    case 'mcp':
+      return handleMcp(rest);
+    case 'status':
+      return handleStatus(rest);
+    case 'install-scip':
+      return handleInstallScip(rest);
+    default:
+      console.error(`Unknown command: "${command}"\n`);
+      printUsage();
+      return 1;
   }
 }
 
-main().catch((err) => {
-  if (err instanceof CliArgumentError) {
-    console.error(`Error: ${err.message}\n`);
-    usage();
+async function handleIndex(args: string[]): Promise<number> {
+  const { values, positionals } = parseArgs({
+    args,
+    allowPositionals: true,
+    options: {
+      root: { type: 'string' },
+      db: { type: 'string' },
+      scip: { type: 'string', multiple: true },
+      exclude: { type: 'string', multiple: true },
+      'no-gitignore': { type: 'boolean', default: false },
+      'no-run-indexers': { type: 'boolean', default: false },
+      concurrency: { type: 'string' },
+      timeout: { type: 'string' },
+      json: { type: 'boolean', default: false },
+      help: { type: 'boolean', short: 'h', default: false },
+    },
+  });
+
+  if (values.help) { printUsage(); return 0; }
+  const rootDir = resolve(values.root ?? positionals[0] ?? '.');
+  const dbPath = values.db ? resolve(values.db) : join(rootDir, '.lore', 'lore.db');
+  const concurrency = parseOptionalPositiveInt(values.concurrency, '--concurrency');
+  const timeoutMs = parseOptionalPositiveInt(values.timeout, '--timeout');
+
+  const result = await indexCodebase({
+    rootDir,
+    dbPath,
+    scipFiles: values.scip,
+    exclude: values.exclude,
+    respectGitignore: !values['no-gitignore'],
+    runIndexers: !values['no-run-indexers'],
+    concurrency,
+    timeoutMs,
+  });
+
+  if (values.json) {
+    console.log(JSON.stringify(result, null, 2));
+  } else {
+    const pct = result.files > 0 ? Math.round((result.scipIndexedFiles / result.files) * 1000) / 10 : 0;
+    console.log(`Indexed ${result.rootDir} -> ${result.dbPath} (${result.durationMs}ms)`);
+    console.log(`  Files:   ${result.files} (${result.scipIndexedFiles} SCIP-indexed, ${pct}%)`);
+    console.log(`  Symbols: ${result.symbols}  Edges: ${result.edges}  Imports: ${result.imports}`);
+    for (const unit of result.units) {
+      const note = unit.error ? ` — ${unit.error}` : '';
+      console.log(`  Unit ${unit.id}: ${unit.status} (${unit.indexer ?? 'none'})${note}`);
+    }
   }
-  console.error('lore: fatal error:', err);
-  process.exit(1);
-});
+  return 0;
+}
+
+async function handleMcp(args: string[]): Promise<number> {
+  const { values } = parseArgs({
+    args,
+    allowPositionals: false,
+    options: {
+      db: { type: 'string' },
+      root: { type: 'string' },
+      http: { type: 'boolean', default: false },
+      port: { type: 'string' },
+      scip: { type: 'string', multiple: true },
+      'no-gitignore': { type: 'boolean', default: false },
+      'no-run-indexers': { type: 'boolean', default: false },
+      help: { type: 'boolean', short: 'h', default: false },
+    },
+  });
+
+  if (values.help) { printUsage(); return 0; }
+
+  const rootDir = values.root ? resolve(values.root) : undefined;
+  const dbPath = values.db
+    ? resolve(values.db)
+    : join(rootDir ?? process.cwd(), '.lore', 'lore.db');
+
+  if (!fs.existsSync(dbPath)) {
+    if (!rootDir) {
+      console.error(`Lore database not found at ${dbPath}. Pass --root <dir> to auto-index or run \`lore index\` first.`);
+      return 1;
+    }
+    await indexCodebase({
+      rootDir,
+      dbPath,
+      scipFiles: values.scip,
+      respectGitignore: !values['no-gitignore'],
+      runIndexers: !values['no-run-indexers'],
+    });
+  }
+
+  const lore = openLore(dbPath);
+
+  if (values.http) {
+    const port = values.port !== undefined ? parsePort(values.port) : 0;
+    const httpServer = await startLoreHttpServer(lore, { port, version: LORE_VERSION });
+    console.log(JSON.stringify({ url: httpServer.url }));
+    await waitForSignal(async () => {
+      await httpServer.stop();
+      lore.close();
+    });
+    return 0;
+  }
+
+  const mcpServer = createLoreMcpServer(lore, LORE_VERSION);
+  const transport = new StdioServerTransport();
+  await mcpServer.connect(transport);
+  await waitForSignal(async () => {
+    await mcpServer.close();
+    lore.close();
+  });
+  return 0;
+}
+
+function handleStatus(args: string[]): number {
+  const { values } = parseArgs({
+    args,
+    allowPositionals: false,
+    options: {
+      db: { type: 'string' },
+      json: { type: 'boolean', default: false },
+      help: { type: 'boolean', short: 'h', default: false },
+    },
+  });
+
+  if (values.help) { printUsage(); return 0; }
+  const dbPath = resolve(values.db ?? join(process.cwd(), '.lore', 'lore.db'));
+  const lore = openLore(dbPath);
+  try {
+    const status = lore.status();
+    if (values.json) {
+      console.log(JSON.stringify(status, null, 2));
+    } else {
+      console.log(`Lore Index: ${dbPath}`);
+      console.log(`  Root:       ${status.rootDir}`);
+      console.log(`  Indexed at: ${status.indexedAt}${status.gitHead ? ` (HEAD ${status.gitHead.slice(0, 8)})` : ''}`);
+      console.log(`  Files:      ${status.files} (${status.scipIndexedFiles} SCIP-indexed, ${status.coveragePercent}%)`);
+      console.log(`  Symbols:    ${status.symbols}  Edges: ${status.edges}  Imports: ${status.imports}`);
+      for (const unit of status.units) {
+        const note = unit.error ? ` — ${unit.error}` : '';
+        console.log(`  Unit ${unit.id}: ${unit.status} (${unit.indexer ?? 'none'})${note}`);
+      }
+    }
+    return 0;
+  } finally {
+    lore.close();
+  }
+}
+
+async function handleInstallScip(args: string[]): Promise<number> {
+  const { values, positionals } = parseArgs({
+    args,
+    allowPositionals: true,
+    options: {
+      list: { type: 'boolean', default: false },
+      help: { type: 'boolean', short: 'h', default: false },
+    },
+  });
+
+  if (values.help) { printUsage(); return 0; }
+
+  if (values.list) {
+    for (const item of listScipInstallStatus()) {
+      const state = item.available ? `available (${item.path})` : `missing [${item.method}]`;
+      console.log(`  ${item.command.padEnd(18)} ${item.languages.join(', ').padEnd(22)} ${state}`);
+    }
+    return 0;
+  }
+
+  const results = await installScipIndexers({
+    languages: positionals.length > 0 ? positionals : undefined,
+  });
+  let failures = 0;
+  for (const r of results) {
+    if (r.installed) {
+      const tag = r.alreadyAvailable ? 'already available' : 'installed';
+      console.log(`  [ok] ${r.command} (${tag}: ${r.path})`);
+    } else {
+      failures++;
+      console.log(`  [--] ${r.command}: ${r.error ?? 'failed'}`);
+    }
+  }
+  return failures > 0 && results.every((r) => !r.installed) ? 1 : 0;
+}
+
+function parseOptionalPositiveInt(raw: string | undefined, flag: string): number | undefined {
+  if (raw === undefined) return undefined;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n <= 0) {
+    throw new Error(`${flag} must be a positive integer (received "${raw}")`);
+  }
+  return n;
+}
+
+function parsePort(raw: string): number {
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 0 || n > 65535) {
+    throw new Error(`--port must be an integer between 0 and 65535 (received "${raw}")`);
+  }
+  return n;
+}
+
+function waitForSignal(onShutdown: () => Promise<void>): Promise<void> {
+  return new Promise((resolveWait) => {
+    let done = false;
+    const shutdown = (): void => {
+      if (done) return;
+      done = true;
+      void onShutdown().finally(() => resolveWait());
+    };
+    process.once('SIGINT', shutdown);
+    process.once('SIGTERM', shutdown);
+  });
+}
+
+// Run when executed directly as a CLI binary
+const isMain = process.argv[1] && (
+  process.argv[1].endsWith('/cli.js')
+  || process.argv[1].endsWith('\\cli.js')
+  || process.argv[1].endsWith('/lore')
+);
+if (isMain) {
+  runCli(process.argv.slice(2))
+    .then((code) => {
+      if (code !== 0) process.exit(code);
+    })
+    .catch((err: unknown) => {
+      console.error('lore:', err instanceof Error ? err.message : String(err));
+      process.exit(1);
+    });
+}

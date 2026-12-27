@@ -1,257 +1,280 @@
 /**
- * @module indexer/walker
+ * @module discovery/walker
  *
- * Walks a directory tree using fast-glob and maps each file to a detected
- * programming language based on its extension.
+ * Deterministic, zero-dependency workspace file walker.
+ *
+ * - Respects nested `.gitignore` files by default (opt-out via `respectGitignore: false`).
+ * - Always excludes standard VCS/build directories (`.git`, `node_modules`, `.lore`, etc.).
+ * - Canonicalizes symlinks and rejects links that escape `rootDir`.
+ * - Produces canonical repo-relative POSIX paths sorted deterministically.
  */
 
-import fg from 'fast-glob';
-import { realpathSync } from 'node:fs';
-import { sep } from 'node:path';
-import { CODE_EXT_TO_LANG, SUPPORTED_CODE_LANGUAGES } from '../languages/registry.js';
-import {
-  buildCFamilyLanguageEvidence,
-  sourceExtension,
-  type CFamilyHeaderClassification,
-  type CFamilyLanguageEvidence,
-  type CFamilyLanguageEvidenceOptions,
-} from './c-family-evidence.js';
+import * as crypto from 'node:crypto';
+import * as fs from 'node:fs';
+import { join, relative, resolve, sep } from 'node:path';
+import { detectLanguage } from './languages.js';
 
-export {
-  buildCFamilyLanguageEvidence,
-  sourceExtension,
-  type CFamilyHeaderClassification,
-  type CFamilyLanguageEvidence,
-  type CFamilyLanguageEvidenceOptions,
-};
-
-// ─── Types ────────────────────────────────────────────────────────────────────
-
-/** Configuration for a `walkFiles` call. */
-export interface WalkerConfig {
-  /** Absolute path to the directory to scan. */
-  rootDir: string;
-
-  /**
-   * Glob patterns (relative to `rootDir`) for files to include.
-   * Defaults to `['**\/*']` when empty or omitted.
-   */
-  includeGlobs?: string[];
-
-  /**
-   * Glob patterns (relative to `rootDir`) for paths to exclude.
-   * Merged with the built-in default exclusion list.
-   */
-  excludeGlobs?: string[];
-
-  /**
-   * Explicit file extensions to accept (with leading dot, e.g. `'.ts'`).
-   * When provided, files whose extension is not in this list are skipped.
-   * When omitted, all extensions that map to a known language are accepted.
-   */
-  extensions?: string[];
-
-  /**
-   * Git branch name to associate with indexed files.
-   * When omitted, indexing resolves the current branch from git.
-   */
-  branch?: string;
-
-
-
-}
-
-/** A single file discovered by `walkFiles`. */
-export interface FileEntry {
-  /** Absolute path to the file. */
+export interface DiscoveredFile {
+  /** Canonical repo-relative POSIX path (e.g. `src/auth/verify.ts`). */
   path: string;
-
-  /** Detected programming language (lower-case identifier). */
+  /** Canonical absolute path on disk. */
+  absolutePath: string;
   language: string;
+  hash: string;
+  sizeBytes: number;
+  lineCount: number;
+  source: string;
 }
 
-// ─── Extension → Language mapping ────────────────────────────────────────────
+export interface WalkOptions {
+  exclude?: readonly string[];
+  respectGitignore?: boolean;
+  maxFileBytes?: number;
+}
 
-export const EXT_TO_LANG: Readonly<Record<string, string>> = CODE_EXT_TO_LANG;
+const DEFAULT_MAX_FILE_BYTES = 2 * 1024 * 1024; // 2 MiB
 
-/** Sorted list of all distinct extractor languages supported by the walker. */
-export const SUPPORTED_WALKER_LANGUAGES: readonly string[] = SUPPORTED_CODE_LANGUAGES;
+const ALWAYS_IGNORED_DIRS = new Set([
+  '.git',
+  '.lore',
+  'node_modules',
+  '.hg',
+  '.svn',
+  '__pycache__',
+  '.venv',
+  'venv',
+  '.mypy_cache',
+  '.pytest_cache',
+  '.next',
+  '.nuxt',
+  '.turbo',
+  'coverage',
+]);
 
-// Paths always excluded unless the caller overrides them.
-export const DEFAULT_EXCLUDES = [
-  '**/node_modules/**',
-  '**/.git/**',
-  '**/dist/**',
-  '**/build/**',
-  '**/builddir/**',
-  '**/.lore-compdb/**',
-  '**/__pycache__/**',
-  '**/target/**',
-];
-
-// ─── Public API ───────────────────────────────────────────────────────────────
+interface IgnoreRule {
+  baseDir: string; // POSIX repo-relative dir where rule applies ('' for root)
+  negated: boolean;
+  dirOnly: boolean;
+  anchored: boolean;
+  regex: RegExp;
+}
 
 /**
- * Walks `config.rootDir` and returns every source file that can be mapped
- * to a known programming language.
+ * Walk `rootDir` and return all recognized source files with content snapshots
+ * and SHA-256 hashes, sorted deterministically by repo-relative POSIX path.
  */
-export async function walkFiles(
-  config: WalkerConfig,
-  cFamilyOptions: CFamilyLanguageEvidenceOptions = {},
-): Promise<FileEntry[]> {
-  const paths = await fg(walkerPatterns(config), walkerGlobOptions(config));
-  return classifyWalkedPaths(paths, config, cFamilyOptions);
-}
+export function walkWorkspace(rootDir: string, options: WalkOptions = {}): {
+  canonicalRoot: string;
+  files: DiscoveredFile[];
+} {
+  const canonicalRoot = fs.realpathSync(resolve(rootDir));
+  const respectGitignore = options.respectGitignore ?? true;
+  const maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
+  const callerRules: IgnoreRule[] = (options.exclude ?? [])
+    .map((pattern) => compileIgnoreRule(pattern, ''))
+    .filter((rule): rule is IgnoreRule => rule !== null);
 
-export function walkFilesSync(
-  config: WalkerConfig,
-  cFamilyOptions: CFamilyLanguageEvidenceOptions = {},
-): FileEntry[] {
-  return classifyWalkedPaths(walkFilePathsSync(config), config, cFamilyOptions);
-}
+  const visitedDirs = new Set<string>([canonicalRoot]);
+  const seenFiles = new Set<string>();
+  const files: DiscoveredFile[] = [];
 
-export function walkFilePathsSync(config: WalkerConfig): string[] {
-  return fg.sync(walkerPatterns(config), walkerGlobOptions(config));
-}
-
-function walkerPatterns(config: WalkerConfig): string[] {
-  return config.includeGlobs?.length ? config.includeGlobs : ['**/*'];
-}
-
-function walkerGlobOptions(config: WalkerConfig): fg.Options {
-  return {
-    cwd: config.rootDir,
-    absolute: true,
-    onlyFiles: true,
-    followSymbolicLinks: true,
-    ignore: [...DEFAULT_EXCLUDES, ...(config.excludeGlobs ?? [])],
-    dot: false,
-  };
-}
-
-function classifyWalkedPaths(
-  paths: string[],
-  config: WalkerConfig,
-  cFamilyOptions: CFamilyLanguageEvidenceOptions,
-): FileEntry[] {
-  const { rootDir, extensions } = config;
-  const candidates: string[] = [];
-  const seen = new Set<string>();
-  const canonicalRoot = realpathSync(rootDir);
-
-  for (const filePath of paths) {
-    // Resolve symlinks to canonical paths so each physical file is indexed
-    // once, regardless of how many symlinks point to it.
-    let realPath: string;
-    try {
-      realPath = realpathSync(filePath);
-    } catch (err: unknown) {
-      // File may have been deleted between glob discovery and realpath.
-      // Skip transient filesystem errors (ENOENT, EACCES, etc.) but
-      // re-throw programming errors.
-      if (err instanceof Error && 'code' in err) continue;
-      throw err;
+  const walkDir = (absDir: string, relDir: string, inheritedRules: readonly IgnoreRule[]): void => {
+    let rules = inheritedRules;
+    if (respectGitignore) {
+      const gitignorePath = join(absDir, '.gitignore');
+      if (fs.existsSync(gitignorePath)) {
+        const localRules = loadGitignoreRules(gitignorePath, relDir);
+        if (localRules.length > 0) {
+          rules = [...inheritedRules, ...localRules];
+        }
+      }
     }
 
-    // Reject symlinks that escape the repository root.
-    if (realPath !== canonicalRoot && !realPath.startsWith(canonicalRoot + sep)) continue;
+    let entries: fs.Dirent[];
+    try {
+      entries = fs.readdirSync(absDir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    entries.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
 
-    if (seen.has(realPath)) continue;
-    seen.add(realPath);
+    for (const entry of entries) {
+      const absEntry = join(absDir, entry.name);
+      const relEntry = relDir ? `${relDir}/${entry.name}` : entry.name;
 
-    const ext = sourceExtension(realPath);
+      let realPath: string;
+      let stat: fs.Stats;
+      try {
+        realPath = entry.isSymbolicLink() ? fs.realpathSync(absEntry) : absEntry;
+        stat = fs.statSync(realPath);
+      } catch {
+        continue;
+      }
 
-    // Skip if caller supplied an explicit extension filter.
-    if (extensions && !extensions.includes(ext)) continue;
+      if (!isPathInside(canonicalRoot, realPath)) continue;
 
-    if (!EXT_TO_LANG[ext]) continue;
-    candidates.push(realPath);
-  }
+      if (stat.isDirectory()) {
+        if (ALWAYS_IGNORED_DIRS.has(entry.name)) continue;
+        if (isIgnored(relEntry, true, rules)) continue;
+        if (visitedDirs.has(realPath)) continue;
+        visitedDirs.add(realPath);
+        walkDir(absEntry, relEntry, rules);
+        continue;
+      }
 
-  const cFamilyEvidence = buildCFamilyLanguageEvidence(candidates, {
-    rootDir,
-    ...cFamilyOptions,
-  });
-  return candidates.flatMap((filePath): FileEntry[] => {
-    const language = detectLanguageForPath(filePath, undefined, { cFamilyEvidence });
-    return language ? [{ path: filePath, language }] : [];
-  });
+      if (!stat.isFile()) continue;
+      if (isIgnored(relEntry, false, rules)) continue;
+
+      const canonicalRel = toPosixRelative(canonicalRoot, realPath);
+      if (!canonicalRel || seenFiles.has(canonicalRel)) continue;
+
+      const language = detectLanguage(canonicalRel);
+      if (!language) continue;
+      if (stat.size > maxFileBytes) continue;
+
+      let buf: Buffer;
+      try {
+        buf = fs.readFileSync(realPath);
+      } catch {
+        continue;
+      }
+      if (looksBinary(buf)) continue;
+
+      const source = buf.toString('utf8');
+      const hash = crypto.createHash('sha256').update(buf).digest('hex');
+      const lineCount = countLines(source);
+
+      seenFiles.add(canonicalRel);
+      files.push({
+        path: canonicalRel,
+        absolutePath: realPath,
+        language,
+        hash,
+        sizeBytes: buf.byteLength,
+        lineCount,
+        source,
+      });
+    }
+  };
+
+  walkDir(canonicalRoot, '', callerRules);
+  files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  return { canonicalRoot, files };
 }
 
-
-/**
- * Detect the Lore language for a single file path using extension mapping.
- * Returns `undefined` when the extension is unknown or filtered out.
- */
-export function detectLanguageForPath(
-  filePath: string,
-  config?: Pick<WalkerConfig, 'extensions'>,
-  hints?: { scipLanguage?: 'c' | 'cpp'; cFamilyEvidence?: CFamilyLanguageEvidence },
-): string | undefined {
-  const ext = sourceExtension(filePath);
-  if (config?.extensions && !config.extensions.includes(ext)) return undefined;
-  if (ext === '.h') {
-    return hints?.cFamilyEvidence?.inferHeaderLanguage(filePath, hints.scipLanguage)
-      ?? hints?.scipLanguage
-      ?? 'c';
-  }
-  return EXT_TO_LANG[ext];
+export function isPathInside(root: string, candidate: string): boolean {
+  const rel = relative(root, candidate);
+  return rel === '' || (!rel.startsWith('..') && !rel.startsWith(`..${sep}`) && !rel.includes(`:${sep}`));
 }
 
-/**
- * Tests whether a file should be included for indexing according to the
- * discovery walker's exclude patterns and extension rules.
- *
- * This is a fast synchronous pre-filter used by FileWatcher to skip files
- * that `walkFiles` would never return. It handles:
- *
- * - Default and user-configured directory exclusions (`**\/<name>\/**` patterns)
- * - Extension filtering via `EXT_TO_LANG` and optional explicit `extensions`
- *
- * @param relativePath Forward-slash-separated path relative to rootDir
- * @param config       Walker configuration for exclusion globs and extensions
- */
-export function shouldIndexFile(
-  relativePath: string,
-  config: Pick<WalkerConfig, 'excludeGlobs' | 'extensions'>,
-): boolean {
-  const allExcludes = [...DEFAULT_EXCLUDES, ...(config.excludeGlobs ?? [])];
-
-  // Extract excluded directory names from `**/<name>/**` patterns.
-  const excludedDirs = new Set<string>();
-  for (const p of allExcludes) {
-    const m = /^\*\*\/([^/*]+)\/\*\*$/.exec(p);
-    if (m?.[1]) excludedDirs.add(m[1]);
-  }
-
-  // Check if any path segment matches an excluded directory.
-  const segments = relativePath.replace(/\\/g, '/').split('/');
-  for (const seg of segments) {
-    if (excludedDirs.has(seg)) return false;
-  }
-
-  // Extension + language check.
-  return detectLanguageForPath(relativePath, config) !== undefined;
+export function toPosixRelative(root: string, absolutePath: string): string {
+  const rel = relative(root, absolutePath);
+  if (!rel || rel.startsWith('..')) return '';
+  return rel.split(sep).join('/');
 }
 
-/**
- * Check only directory exclusion rules, without filtering by extension.
- * Used by the watcher to skip changes in excluded dirs (node_modules, .git, etc.)
- * while still forwarding non-source files (e.g. coverage reports) to the pipeline.
- */
-export function isExcludedPath(
-  relativePath: string,
-  config: Pick<WalkerConfig, 'excludeGlobs'>,
-): boolean {
-  const allExcludes = [...DEFAULT_EXCLUDES, ...(config.excludeGlobs ?? [])];
-  const excludedDirs = new Set<string>();
-  for (const p of allExcludes) {
-    const m = /^\*\*\/([^/*]+)\/\*\*$/.exec(p);
-    if (m?.[1]) excludedDirs.add(m[1]);
+function countLines(source: string): number {
+  if (source.length === 0) return 0;
+  let count = 1;
+  for (let i = 0; i < source.length; i++) {
+    if (source.charCodeAt(i) === 10) count++;
   }
-  const segments = relativePath.replace(/\\/g, '/').split('/');
-  for (const seg of segments) {
-    if (excludedDirs.has(seg)) return true;
+  if (source.endsWith('\n')) count--;
+  return count;
+}
+
+function looksBinary(buf: Buffer): boolean {
+  const sampleLen = Math.min(buf.length, 8192);
+  for (let i = 0; i < sampleLen; i++) {
+    if (buf[i] === 0) return true;
   }
   return false;
+}
+
+function loadGitignoreRules(gitignorePath: string, baseDir: string): IgnoreRule[] {
+  let content: string;
+  try {
+    content = fs.readFileSync(gitignorePath, 'utf8');
+  } catch {
+    return [];
+  }
+  const rules: IgnoreRule[] = [];
+  for (const rawLine of content.split(/\r?\n/u)) {
+    const trimmed = rawLine.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    const rule = compileIgnoreRule(trimmed, baseDir);
+    if (rule) rules.push(rule);
+  }
+  return rules;
+}
+
+function compileIgnoreRule(rawPattern: string, baseDir: string): IgnoreRule | null {
+  let pattern = rawPattern.trim();
+  if (!pattern || pattern.startsWith('#')) return null;
+
+  let negated = false;
+  if (pattern.startsWith('!')) {
+    negated = true;
+    pattern = pattern.slice(1);
+  }
+  if (!pattern) return null;
+
+  let dirOnly = false;
+  if (pattern.endsWith('/')) {
+    dirOnly = true;
+    pattern = pattern.slice(0, -1);
+  }
+  if (!pattern) return null;
+
+  const hasLeadingSlash = pattern.startsWith('/');
+  if (hasLeadingSlash) pattern = pattern.slice(1);
+  const anchored = hasLeadingSlash || pattern.includes('/');
+
+  const regex = globToRegExp(pattern, anchored);
+  return { baseDir, negated, dirOnly, anchored, regex };
+}
+
+function globToRegExp(pattern: string, anchored: boolean): RegExp {
+  let out = '';
+  for (let i = 0; i < pattern.length; i++) {
+    const ch = pattern[i]!;
+    if (ch === '*') {
+      if (pattern[i + 1] === '*') {
+        if (pattern[i + 2] === '/') {
+          out += '(?:.*/)?';
+          i += 2;
+        } else {
+          out += '.*';
+          i += 1;
+        }
+      } else {
+        out += '[^/]*';
+      }
+    } else if (ch === '?') {
+      out += '[^/]';
+    } else if ('.+^${}()|[]\\'.includes(ch)) {
+      out += `\\${ch}`;
+    } else {
+      out += ch;
+    }
+  }
+  const prefix = anchored ? '^' : '(?:^|/)';
+  return new RegExp(`${prefix}${out}(?:$|/)`, 'u');
+}
+
+function isIgnored(relPath: string, isDir: boolean, rules: readonly IgnoreRule[]): boolean {
+  let ignored = false;
+  for (const rule of rules) {
+    if (rule.dirOnly && !isDir) continue;
+    let target = relPath;
+    if (rule.baseDir) {
+      if (relPath === rule.baseDir) continue;
+      if (!relPath.startsWith(`${rule.baseDir}/`)) continue;
+      target = relPath.slice(rule.baseDir.length + 1);
+    }
+    if (rule.regex.test(target)) {
+      ignored = !rule.negated;
+    }
+  }
+  return ignored;
 }

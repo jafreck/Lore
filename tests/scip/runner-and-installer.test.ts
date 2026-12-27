@@ -1,0 +1,243 @@
+import * as fs from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, describe, expect, it } from 'vitest';
+import type { DiscoveredUnit } from '../../src/discovery/units.js';
+import {
+  SCIP_INSTALL_SPECS,
+  installScipIndexers,
+  listScipInstallStatus,
+  type InstallerIO,
+} from '../../src/scip/installer.js';
+import { collectScipIndexes } from '../../src/scip/runner.js';
+import { SymbolRole, buildScipBuffer } from '../helpers/scip-fixture.js';
+
+const tempDirs: string[] = [];
+function makeTmpDir(): string {
+  const dir = fs.mkdtempSync(join(tmpdir(), 'lore-runner-test-'));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe('scip/runner', () => {
+  it('loads precomputed .scip files when runIndexers is false', async () => {
+    const dir = makeTmpDir();
+    const scipPath = join(dir, 'index.scip');
+    fs.writeFileSync(scipPath, buildScipBuffer([]));
+
+    const unit: DiscoveredUnit = {
+      id: 'js-ts:.',
+      rootPath: '.',
+      absRootPath: dir,
+      ecosystem: 'js-ts',
+      languages: ['typescript'],
+      manifestPath: 'tsconfig.json',
+      files: ['a.ts'],
+    };
+
+    const res = await collectScipIndexes({
+      canonicalRoot: dir,
+      units: [unit],
+      scipFiles: [scipPath],
+      runIndexers: false,
+    });
+    expect(res.indexes).toHaveLength(1);
+    expect(res.unitRecords[0]!.status).toBe('indexed');
+    expect(res.unitRecords[0]!.indexer).toBe('precomputed');
+
+    const emptySkip = await collectScipIndexes({
+      canonicalRoot: dir,
+      units: [unit],
+      runIndexers: false,
+    });
+    expect(emptySkip.unitRecords[0]!.status).toBe('skipped');
+  });
+
+  it('executes a real subprocess custom SCIP indexer via defaultExecIndexer', async () => {
+    const dir = fs.realpathSync(makeTmpDir());
+    const scriptPath = join(dir, 'fake-indexer.mjs');
+    const scipPayload = Buffer.from(buildScipBuffer([{
+      relativePath: 'app.zig',
+      language: 'zig',
+      symbols: [{ symbol: 'scip-zig . pkg 1 app/main().', displayName: 'main', kind: 17 }],
+      occurrences: [{ range: [0, 0, 4], symbol: 'scip-zig . pkg 1 app/main().', symbolRoles: SymbolRole.Definition }],
+    }])).toString('base64');
+
+    fs.writeFileSync(scriptPath, [
+      `#!${process.execPath}`,
+      'import * as fs from "node:fs";',
+      'const outIdx = process.argv.indexOf("--output");',
+      `fs.writeFileSync(process.argv[outIdx + 1], Buffer.from("${scipPayload}", "base64"));`,
+    ].join('\n'), { mode: 0o755 });
+
+    const unit: DiscoveredUnit = {
+      id: 'zig:.',
+      rootPath: '.',
+      absRootPath: dir,
+      ecosystem: 'zig',
+      languages: ['zig'],
+      manifestPath: 'build.zig',
+      files: ['app.zig'],
+    };
+
+    const res = await collectScipIndexes({
+      canonicalRoot: dir,
+      units: [unit],
+      indexers: [{
+        id: 'fake-zig',
+        languages: ['zig'],
+        ecosystem: 'zig',
+        manifests: ['build.zig'],
+        command: scriptPath,
+        args: ['--output', '{output}'],
+      }],
+    });
+    expect(res.unitRecords[0]!.status).toBe('indexed');
+    expect(res.indexes).toHaveLength(1);
+  });
+
+  it('executes unit indexers, handles missing commands/compdb/output, and records failures cleanly', async () => {
+    const dir = makeTmpDir();
+    fs.mkdirSync(join(dir, 'c-with-db'), { recursive: true });
+    fs.writeFileSync(join(dir, 'c-with-db', 'compile_commands.json'), '[]');
+    fs.mkdirSync(join(dir, 'c-no-db'), { recursive: true });
+
+    const units: DiscoveredUnit[] = [
+      { id: 'js-ts:.', rootPath: '.', absRootPath: dir, ecosystem: 'js-ts', languages: ['typescript'], manifestPath: 'tsconfig.json', files: ['a.ts'] },
+      { id: 'go:go', rootPath: 'go', absRootPath: dir, ecosystem: 'go', languages: ['go'], manifestPath: 'go/go.mod', files: ['go/main.go'] },
+      { id: 'python:py', rootPath: 'py', absRootPath: dir, ecosystem: 'python', languages: ['python'], manifestPath: null, files: ['py/a.py'] },
+      { id: 'rust:rs', rootPath: 'rs', absRootPath: dir, ecosystem: 'rust', languages: ['rust'], manifestPath: 'rs/Cargo.toml', files: ['rs/lib.rs'] },
+      { id: 'c-family:c-no-db', rootPath: 'c-no-db', absRootPath: join(dir, 'c-no-db'), ecosystem: 'c-family', languages: ['c'], manifestPath: null, files: ['c-no-db/a.c'] },
+      { id: 'c-family:c-with-db', rootPath: 'c-with-db', absRootPath: join(dir, 'c-with-db'), ecosystem: 'c-family', languages: ['c'], manifestPath: 'c-with-db/compile_commands.json', files: ['c-with-db/a.c'] },
+      { id: 'bash:sh', rootPath: 'sh', absRootPath: dir, ecosystem: 'bash', languages: ['bash'], manifestPath: null, files: ['sh/run.sh'] },
+    ];
+
+    const res = await collectScipIndexes({
+      canonicalRoot: dir,
+      units,
+      resolveCommand: (cmd) => (cmd === 'scip-python' ? null : `/bin/${cmd}`),
+      exec: async (cmd, args) => {
+        if (cmd.endsWith('rust-analyzer')) throw new Error('cargo check failed');
+        if (cmd.endsWith('scip-go')) return; // exits without writing output file
+        const outArg = args.find((a) => a.includes('index.scip'))!;
+        const outPath = outArg.includes('=') ? outArg.split('=')[1]! : outArg;
+        fs.writeFileSync(outPath, buildScipBuffer([{
+          relativePath: 'a.ts',
+          occurrences: [{ range: [0, 0, 3], symbol: 'scip-typescript npm p 1 a/f().', symbolRoles: SymbolRole.Definition }],
+        }]));
+      },
+    });
+
+    const byId = new Map(res.unitRecords.map((u) => [u.id, u]));
+    expect(byId.get('js-ts:.')?.status).toBe('indexed');
+    expect(byId.get('go:go')?.status).toBe('failed');
+    expect(byId.get('go:go')?.error).toContain('without writing');
+    expect(byId.get('python:py')?.status).toBe('skipped');
+    expect(byId.get('rust:rs')?.status).toBe('failed');
+    expect(byId.get('rust:rs')?.error).toContain('cargo check failed');
+    expect(byId.get('c-family:c-no-db')?.status).toBe('skipped');
+    expect(byId.get('c-family:c-no-db')?.error).toContain('compile_commands.json not found');
+    expect(byId.get('c-family:c-with-db')?.status).toBe('indexed');
+    expect(byId.get('bash:sh')?.status).toBe('unindexed');
+    expect(res.indexes).toHaveLength(2);
+  });
+});
+
+describe('scip/installer', () => {
+  function makeMockIO(overrides: Partial<InstallerIO> = {}): InstallerIO {
+    const files = new Set<string>();
+    return {
+      existsSync: (p) => files.has(p),
+      mkdirSync: () => {},
+      chmodSync: () => {},
+      unlinkSync: (p) => { files.delete(p); },
+      downloadFile: async (_url, dest) => { files.add(dest); },
+      getLatestReleaseTag: async () => 'v0.3.0',
+      execFile: async (cmd, args) => {
+        if (cmd === 'tar') {
+          const destIdx = args.indexOf('-C');
+          if (destIdx >= 0) files.add(join(args[destIdx + 1]!, 'scip-go'));
+        }
+      },
+      resolveExecutable: (cmd) => (cmd === 'npm' || cmd === 'dotnet' || cmd === 'cs' ? `/usr/bin/${cmd}` : null),
+      getPlatformArch: () => ({ os: 'darwin', cpu: 'arm64' }),
+      getLoreBinDir: () => '/tmp/lore-bin',
+      getLoreNpmDir: () => '/tmp/lore-npm',
+      ...overrides,
+    };
+  }
+
+  it('lists availability and installs across all methods and failure paths', async () => {
+    const status = listScipInstallStatus({
+      resolveExecutable: (cmd) => (cmd === 'scip-typescript' ? '/usr/local/bin/scip-typescript' : null),
+    });
+    expect(status.length).toBe(SCIP_INSTALL_SPECS.length);
+    expect(status.find((s) => s.command === 'scip-typescript')?.available).toBe(true);
+    expect(status.find((s) => s.command === 'scip-go')?.available).toBe(false);
+
+    const results = await installScipIndexers({ io: makeMockIO() });
+    const byCmd = new Map(results.map((r) => [r.command, r]));
+
+    expect(byCmd.get('scip-typescript')?.installed).toBe(true);
+    expect(byCmd.get('scip-python')?.installed).toBe(true);
+    expect(byCmd.get('scip-go')?.installed).toBe(true);
+    expect(byCmd.get('scip-clang')?.installed).toBe(true);
+    expect(byCmd.get('scip-ruby')?.installed).toBe(true);
+    expect(byCmd.get('scip-dotnet')?.installed).toBe(true);
+    expect(byCmd.get('scip-java')?.installed).toBe(true);
+    expect(byCmd.get('rust-analyzer')?.installed).toBe(false);
+    expect(byCmd.get('rust-analyzer')?.error).toContain('Manual install required');
+
+    // Linux x64 asset naming coverage
+    const linuxRes = await installScipIndexers({
+      languages: ['c', 'ruby', 'go'],
+      io: makeMockIO({ getPlatformArch: () => ({ os: 'linux', cpu: 'x64' }) }),
+    });
+    expect(linuxRes.every((r) => r.installed)).toBe(true);
+
+    // Already-available & language filter
+    const filtered = await installScipIndexers({
+      languages: ['typescript'],
+      io: makeMockIO({ resolveExecutable: () => '/bin/scip-typescript' }),
+    });
+    expect(filtered).toHaveLength(1);
+    expect(filtered[0]!.alreadyAvailable).toBe(true);
+
+    // Missing tools (npm, dotnet, coursier), missing GitHub release, missing extracted binary, and download error
+    const missingTools = await installScipIndexers({
+      languages: ['typescript', 'csharp', 'java'],
+      io: makeMockIO({ resolveExecutable: () => null }),
+    });
+    expect(missingTools.every((r) => !r.installed)).toBe(true);
+
+    const noRelease = await installScipIndexers({
+      languages: ['go'],
+      io: makeMockIO({ getLatestReleaseTag: async () => null }),
+    });
+    expect(noRelease[0]!.error).toContain('No GitHub releases');
+
+    const badTar = await installScipIndexers({
+      languages: ['go'],
+      io: makeMockIO({ execFile: async () => {} }),
+    });
+    expect(badTar[0]!.error).toContain('did not extract');
+
+    const dlError = await installScipIndexers({
+      languages: ['c'],
+      io: makeMockIO({ downloadFile: async () => { throw new Error('network down'); } }),
+    });
+    expect(dlError[0]!.error).toContain('network down');
+
+    const unsupported = await installScipIndexers({
+      languages: ['c', 'ruby', 'go'],
+      io: makeMockIO({ getPlatformArch: () => ({ os: 'win32', cpu: 'ia32' }) }),
+    });
+    expect(unsupported.every((r) => !r.installed && r.error?.includes('No prebuilt binary'))).toBe(true);
+  });
+});

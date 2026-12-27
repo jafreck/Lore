@@ -2,75 +2,26 @@
 
 ## Project
 
-Lore is a pre-release code-intelligence service. It stores recognized source
-snapshots and SCIP/LSP-derived facts in SQLite, computes deterministic symbol
-complexity metrics and export visibility, optionally ingests Git history and
-vector embeddings, and serves effective index state through 13 MCP tools over
-stdio or Streamable HTTP. Structural extraction uses SCIP and LSP only (no
-documentation corpus or dependency crawler).
+Lore is a simple, deterministic, SCIP-native code-intelligence toolkit. It batch-indexes entire codebases via SCIP into a portable SQLite database (6 tables + FTS5) and exposes structured symbol/relationship insight through a TypeScript library API (`@jafreck/lore`) and a 6-tool MCP server (`@jafreck/lore/mcp`, stdio or loopback Streamable HTTP).
 
 ## Architecture invariants
 
-- Active stage order: `ScipIndexerStage` → `FileDiscoveryStage` →
-  `LspExtractionStage` → `ImportResolutionStage` →
-  [`LspEnrichmentStage` + `git-history`] → `symbol-resolution` →
-  `ReverseDepsStage` → `MetricsStage` → `EmbeddingStage` → `FtsRefreshStage`.
-- Baseline validation and generation promotion run in `IndexRunCoordinator`
-  after the stage pipeline; promotion is not an active pipeline stage.
-- SCIP is the primary baseline structural source and does not run for overlay
-  updates. LSP extracts changed-file overlays and runs bounded baseline
-  supplementation for non-SCIP-sourced files plus SCIP-sourced C/C++ files with
-  zero symbols or repairable spans (`supplementation.maxFiles` and
-  `fileConcurrency`; `strict: true` fails instead of truncating).
-- Schema v1 uses branch-scoped promoted generations, dirty-file selectors,
-  `project_units`, persistent `effective_*` views, and connection-local staging
-  views. Keep candidate generations hidden until validation succeeds.
-- Public query paths read effective state. When overlays replace targets,
-  reconcile stored file IDs and requeue symbol targets before resolution.
-- `IndexService` and `FileDiscoveryStage` canonicalize symlinked roots; MCP
-  tools normalize repo-relative and absolute paths through
-  `src/server/path-resolution.ts` using `index_runs.root_dir`.
-- `createLoreMcpServer()` and `LoreHttpServer` open read-only SQLite
-  connections, enforce schema compatibility via `assertLoreSchemaCompatible()`,
-  and never start writers or LSP servers.
-- Repository `.lore.config` values are requests, never execution authority.
-  Host grants must remain separate and explicit.
-
-## Change policy
-
-Lore may make clean breaking changes before 1.0. Remove dead implementations
-instead of maintaining parallel APIs, and prefer the smallest complete design.
-
-Lore uses a single alpha SQLite schema (`CURRENT_LORE_SCHEMA_VERSION = 1`).
-Both schema markers (`lore_meta.schema_version` and `user_version`) must be
-present and agree, and both writable and read-only opens reject incompatible
-non-empty databases rather than maintaining legacy migration paths. Any schema
-change must update DDL, capability inspection, and tests together.
-
-Keep documentation as a current-state snapshot without development history.
-Update `README.md`, `docs/architecture.md`, `docs/execution-trust.md`, and
-`tests/documentation-contract.test.ts` when public commands, options, pipeline
-stages, schema contracts, trust boundaries, or MCP tools change.
+- **4-step batch pipeline**: `walkWorkspace` + `discoverUnits` → `collectScipIndexes` → `ingestScipIndexes` → FTS5 + `meta` + atomic file swap (`finalizeAtomicDb`).
+- **SCIP-native deterministic IDs**: `symbols.id` is `sha256(scip_id).slice(0, 20)`. `edges.target_id` has no foreign key so external symbols are preserved and future unit-level incremental replacement never breaks incoming edges.
+- **Portable paths & 1-based coordinates**: `files.path` is canonical repo-relative POSIX; all stored and returned line/column coordinates are 1-based.
+- **Read-only query & serving boundary**: `openLore()`, `createLoreMcpServer()`, and `LoreHttpServer` open SQLite strictly read-only and never spawn indexers or writers. Biome `noRestrictedImports` enforces module boundaries.
+- **No bundled SCIP indexers**: Runtime `dependencies` are limited to `better-sqlite3`, `@bufbuild/protobuf`, `@modelcontextprotocol/sdk`, and `zod`. Indexers are resolved on demand from `~/.lore/bin`, `~/.lore/npm/node_modules/.bin`, ancestor `node_modules/.bin`, and `PATH`, or installed via `lore install-scip`.
+- **Safe execution**: Lore never executes repo-supplied config commands or C/C++ build systems (`cmake`/`meson`/`make`).
 
 ## Toolchain
 
-Always use **Node.js 22**. Before `node`, `npx`, `npm`, or `vitest`, run
-`nvm use 22`. The package requires native `better-sqlite3` and `sqlite-vec`
-dependencies.
-
-Build before running the CLI, and run compiled JavaScript rather than `tsx`:
+Use **Node.js 22** (`nvm use 22`).
 
 ```sh
 npm run build
-node dist/cli.js <command>
+npm run typecheck
+npm test
+npm run coverage
 ```
 
-Run focused tests with:
-
-```sh
-npx vitest run <test-path>
-```
-
-Before finishing a change, run `npm run build`, `npm run typecheck`, and
-`npm test` on Node 22. When modifying LSP behavior, also run
-`LORE_RUN_LSP_SMOKE=1 npm run test:lsp-smoke`.
+Run the compiled CLI via `node dist/cli.js <command>`. Keep changes focused, preserve layer boundaries, maintain coverage above Vitest thresholds, and keep `README.md` and `docs/architecture.md` synchronized with public changes.

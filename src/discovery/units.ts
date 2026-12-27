@@ -1,339 +1,257 @@
 /**
  * @module discovery/units
  *
- * Manifest-driven project unit discovery and persistence. Driven by
- * `LANGUAGE_REGISTRY.manifestFiles` with workspace-aware ownership rules for
- * Rust, JVM, and C/C++ so multi-module workspaces map to one owning unit.
+ * Manifest-anchored polyglot project unit discovery.
+ *
+ * Partitions discovered files into logical indexing units (e.g. a Rust
+ * workspace, a TypeScript package, a Go module, a C/C++ project) so each
+ * SCIP indexer executes at the right root directory. Also serves as the
+ * natural boundary for future unit-level incremental indexing.
  */
 
 import * as fs from 'node:fs';
-import * as path from 'node:path';
-import type { Database } from '../db/schema.js';
-import { LANGUAGE_REGISTRY, getLanguageEcosystem } from '../languages/registry.js';
+import { dirname, join, resolve } from 'node:path';
+import { LANGUAGES, getEcosystem } from './languages.js';
+import { isPathInside, toPosixRelative, type DiscoveredFile } from './walker.js';
 
-export type ProjectUnitTier = 'required' | 'best-effort';
-
-export interface ProjectUnit {
-  readonly id: string;           // `${ecosystem}:${rootPath}`
-  readonly rootPath: string;     // canonical repo-relative POSIX path, '.' for root
-  readonly absRootPath: string;  // canonical absolute path strictly inside canonicalRoot
+export interface DiscoveredUnit {
+  /** Stable identifier: `${ecosystem}:${rootPath}` (e.g. `js-ts:.`, `rust:crates/core`). */
+  readonly id: string;
+  /** Repo-relative POSIX path (`.` for repository root). */
+  readonly rootPath: string;
+  /** Canonical absolute root directory of this unit. */
+  readonly absRootPath: string;
   readonly ecosystem: string;
   readonly languages: readonly string[];
-  readonly manifestPath: string | null; // repo-relative POSIX path or null
-  readonly tier: ProjectUnitTier;
-  readonly files: readonly string[]; // sorted canonical absolute file paths
+  /** Repo-relative POSIX path to the anchoring manifest, or `null` for root fallback. */
+  readonly manifestPath: string | null;
+  /** Repo-relative POSIX paths of files owned by this unit. */
+  readonly files: readonly string[];
 }
 
-export interface ResolvedProjectUnits {
-  readonly units: readonly ProjectUnit[];
-  readonly fileToUnit: ReadonlyMap<string, ProjectUnit>;
-  readonly unitById: ReadonlyMap<string, ProjectUnit>;
+export interface DiscoveredWorkspaceUnits {
+  readonly units: readonly DiscoveredUnit[];
+  /** Maps repo-relative POSIX file path -> owning unit ID. */
+  readonly fileToUnitId: ReadonlyMap<string, string>;
 }
 
-export interface UnitDiscoveryOptions {
-  config?: {
-    exclude?: readonly string[];
-    tiers?: Readonly<Record<string, ProjectUnitTier>>;
-  };
-}
-
-const C_FAMILY_COMPDB = [
+const COMPDB_CANDIDATES = [
   'compile_commands.json',
   'build/compile_commands.json',
   'builddir/compile_commands.json',
-  '.lore-compdb/compile_commands.json',
 ] as const;
+
 const C_FAMILY_WS = ['CMakeLists.txt', 'meson.build'] as const;
 const JVM_GRADLE_WS = ['settings.gradle.kts', 'settings.gradle'] as const;
 
 const ECOSYSTEM_MANIFESTS: ReadonlyMap<string, readonly string[]> = (() => {
   const map = new Map<string, string[]>();
-  const add = (eco: string, p: string): void => {
+  const add = (eco: string, manifest: string): void => {
     const list = map.get(eco) ?? [];
-    if (!list.includes(p)) list.push(p);
+    if (!list.includes(manifest)) list.push(manifest);
     map.set(eco, list);
   };
-  for (const p of C_FAMILY_COMPDB) add('c-family', p);
-  for (const desc of LANGUAGE_REGISTRY) {
-    for (const p of desc.manifestFiles ?? []) add(desc.ecosystem, p);
+  for (const p of COMPDB_CANDIDATES) add('c-family', p);
+  for (const desc of LANGUAGES) {
+    for (const m of desc.manifests ?? []) add(desc.ecosystem, m);
   }
   return map;
 })();
 
-interface DiscoveryCaches {
+interface Cache {
   dirEntries: Map<string, string[] | null>;
   isFile: Map<string, boolean>;
-  manifestHit: Map<string, string | null>;
   fileMatch: Map<string, boolean>;
 }
 
-function memo<K, V>(map: Map<K, V>, key: K, compute: () => V): V {
-  const hit = map.get(key);
-  if (hit !== undefined) return hit;
-  const val = compute();
-  map.set(key, val);
-  return val;
-}
-
 /**
- * Discover manifest-bounded project units for a list of indexed files.
- * Empty container units are never retained; directories matching
- * `options.config.exclude` are skipped as manifest boundaries.
+ * Group discovered workspace files into manifest-anchored project units.
  */
-export function discoverProjectUnits(
-  rootDir: string,
-  files: ReadonlyArray<{ path: string; language: string }>,
-  options?: UnitDiscoveryOptions,
-): ResolvedProjectUnits {
-  const canonicalRoot = safeRealpath(rootDir);
-  const exclude = options?.config?.exclude ?? [];
-  const tiers = options?.config?.tiers;
-  const caches: DiscoveryCaches = {
+export function discoverUnits(
+  canonicalRoot: string,
+  files: readonly Pick<DiscoveredFile, 'path' | 'absolutePath' | 'language'>[],
+): DiscoveredWorkspaceUnits {
+  const cache: Cache = {
     dirEntries: new Map(),
     isFile: new Map(),
-    manifestHit: new Map(),
     fileMatch: new Map(),
   };
 
   const accById = new Map<string, {
-    id: string; rootPath: string; absRootPath: string; ecosystem: string;
-    manifestPath: string | null; languages: Set<string>; files: string[];
+    id: string;
+    rootPath: string;
+    absRootPath: string;
+    ecosystem: string;
+    manifestPath: string | null;
+    languages: Set<string>;
+    files: string[];
   }>();
-  const fileUnitIds: Array<[string, string]> = [];
+  const fileToUnitId = new Map<string, string>();
 
   for (const file of files) {
-    const absPath = safeRealpath(file.path);
-    if (!isInsideRoot(absPath, canonicalRoot)) continue;
+    const ecosystem = getEcosystem(file.language);
+    const owner = findOwningUnit(file.absolutePath, ecosystem, canonicalRoot, cache);
+    let unitAbsRoot = owner.absRootPath;
+    try { unitAbsRoot = fs.realpathSync(unitAbsRoot); } catch { /* keep resolved */ }
+    if (!isPathInside(canonicalRoot, unitAbsRoot)) continue;
 
-    const ecosystem = getLanguageEcosystem(file.language);
-    const owner = resolveOwningUnit(absPath, ecosystem, canonicalRoot, exclude, caches);
-    const unitAbsRoot = safeRealpath(owner.absRootPath);
-    if (!isInsideRoot(unitAbsRoot, canonicalRoot)) continue;
-
-    const rootPath = toRelPosix(canonicalRoot, unitAbsRoot) || '.';
-    const manifestPath = owner.manifest ? toRelPosix(canonicalRoot, owner.manifest) : null;
+    const rootPath = toPosixRelative(canonicalRoot, unitAbsRoot) || '.';
+    const manifestPath = owner.manifest ? toPosixRelative(canonicalRoot, owner.manifest) || null : null;
     const id = `${ecosystem}:${rootPath}`;
 
     let acc = accById.get(id);
     if (!acc) {
-      acc = { id, rootPath, absRootPath: unitAbsRoot, ecosystem, manifestPath, languages: new Set(), files: [] };
+      acc = {
+        id,
+        rootPath,
+        absRootPath: unitAbsRoot,
+        ecosystem,
+        manifestPath,
+        languages: new Set(),
+        files: [],
+      };
       accById.set(id, acc);
     }
     acc.languages.add(file.language);
-    acc.files.push(absPath);
-    fileUnitIds.push([absPath, id]);
+    acc.files.push(file.path);
+    fileToUnitId.set(file.path, id);
   }
 
-  const units: ProjectUnit[] = [];
-  const unitById = new Map<string, ProjectUnit>();
-  for (const acc of accById.values()) {
-    if (acc.files.length === 0) continue;
-    const languages = [...acc.languages].sort();
-    const unit: ProjectUnit = {
+  const units: DiscoveredUnit[] = [...accById.values()]
+    .map((acc) => ({
       id: acc.id,
       rootPath: acc.rootPath,
       absRootPath: acc.absRootPath,
       ecosystem: acc.ecosystem,
-      languages,
       manifestPath: acc.manifestPath,
-      tier: resolveUnitTier(acc.id, acc.ecosystem, languages, tiers),
+      languages: [...acc.languages].sort(),
       files: [...new Set(acc.files)].sort(),
-    };
-    units.push(unit);
-    unitById.set(unit.id, unit);
-  }
-  units.sort((a, b) => a.rootPath.localeCompare(b.rootPath) || a.ecosystem.localeCompare(b.ecosystem));
+    }))
+    .sort((a, b) => a.rootPath.localeCompare(b.rootPath) || a.ecosystem.localeCompare(b.ecosystem));
 
-  const fileToUnit = new Map<string, ProjectUnit>();
-  for (const [absPath, id] of fileUnitIds) {
-    const unit = unitById.get(id);
-    if (unit) fileToUnit.set(absPath, unit);
-  }
-  return { units, fileToUnit, unitById };
+  return { units, fileToUnitId };
 }
 
-/** Upsert project units into `project_units` and return `Map<unit.id, rowId>`. */
-export function persistProjectUnits(
-  db: Database.Database,
-  branch: string,
-  generation: number,
-  units: readonly ProjectUnit[],
-): Map<string, number> {
-  const upsert = db.prepare(
-    `INSERT INTO project_units (unit_key, branch, root_path, ecosystem, manifest_path, tier, generation)
-     VALUES (?, ?, ?, ?, ?, ?, ?)
-     ON CONFLICT(unit_key, branch, generation) DO UPDATE SET
-       root_path = excluded.root_path,
-       ecosystem = excluded.ecosystem,
-       manifest_path = excluded.manifest_path,
-       tier = excluded.tier
-     RETURNING id`,
-  );
-  const idMap = new Map<string, number>();
-  db.transaction(() => {
-    for (const u of units) {
-      const row = upsert.get(u.id, branch, u.rootPath, u.ecosystem, u.manifestPath, u.tier, generation) as { id: number };
-      idMap.set(u.id, row.id);
+/** Find an existing `compile_commands.json` under `unitAbsRoot` (read-only). */
+export function findCompilationDatabase(unitAbsRoot: string): string | null {
+  for (const rel of COMPDB_CANDIDATES) {
+    const full = resolve(unitAbsRoot, rel);
+    try {
+      if (fs.statSync(full).isFile()) return full;
+    } catch {
+      // ignore
     }
-  })();
-  return idMap;
+  }
+  return null;
 }
 
-function resolveOwningUnit(
+function findOwningUnit(
   absFilePath: string,
   ecosystem: string,
   canonicalRoot: string,
-  exclude: readonly string[],
-  caches: DiscoveryCaches,
+  cache: Cache,
 ): { absRootPath: string; manifest: string | null } {
-  const eligible = collectAncestors(path.dirname(absFilePath), canonicalRoot).filter((dir) => {
-    const rel = toRelPosix(canonicalRoot, dir);
-    return !rel || !exclude.some((pat) => matchesExcludePattern(rel, pat));
-  });
+  // Ordered from repository root -> nearest enclosing directory
+  const ancestors = collectAncestors(dirname(absFilePath), canonicalRoot);
 
+  // Rust: prefer enclosing Cargo workspace root
   if (ecosystem === 'rust') {
-    for (const dir of eligible) {
-      const cargo = findManifest(dir, 'Cargo.toml', caches);
-      if (cargo && fileMatches(cargo, /^\s*\[workspace(?:\.|\])/mu, caches)) {
+    for (const dir of ancestors) {
+      const cargo = findManifest(dir, 'Cargo.toml', cache);
+      if (cargo && fileMatches(cargo, /^\s*\[workspace(?:\.|\])/mu, cache)) {
         return { absRootPath: dir, manifest: cargo };
       }
     }
   }
 
+  // JVM: prefer Gradle settings root or multi-module Maven pom.xml
   if (ecosystem === 'jvm') {
-    for (const dir of eligible) {
-      const gradle = findFirstManifest(dir, JVM_GRADLE_WS, caches);
+    for (const dir of ancestors) {
+      const gradle = findFirstManifest(dir, JVM_GRADLE_WS, cache);
       if (gradle) return { absRootPath: dir, manifest: gradle };
-      const pom = findManifest(dir, 'pom.xml', caches);
-      if (pom && fileMatches(pom, /<modules\b/u, caches)) {
+      const pom = findManifest(dir, 'pom.xml', cache);
+      if (pom && fileMatches(pom, /<modules\b/u, cache)) {
         return { absRootPath: dir, manifest: pom };
       }
     }
   }
 
+  // C/C++: prefer nearest compdb within/below CMake/Meson root
   if (ecosystem === 'c-family') {
-    const wsIdx = eligible.findIndex((dir) => findFirstManifest(dir, C_FAMILY_WS, caches) !== null);
+    const wsIdx = ancestors.findIndex((dir) => findFirstManifest(dir, C_FAMILY_WS, cache) !== null);
     if (wsIdx !== -1) {
-      for (let i = eligible.length - 1; i >= wsIdx; i--) {
-        const compdb = findFirstManifest(eligible[i]!, C_FAMILY_COMPDB, caches);
-        if (compdb) return { absRootPath: eligible[i]!, manifest: compdb };
+      for (let i = ancestors.length - 1; i >= wsIdx; i--) {
+        const compdb = findFirstManifest(ancestors[i]!, COMPDB_CANDIDATES, cache);
+        if (compdb) return { absRootPath: ancestors[i]!, manifest: compdb };
       }
-      const wsDir = eligible[wsIdx]!;
-      return { absRootPath: wsDir, manifest: findFirstManifest(wsDir, C_FAMILY_WS, caches) };
+      const wsDir = ancestors[wsIdx]!;
+      return { absRootPath: wsDir, manifest: findFirstManifest(wsDir, C_FAMILY_WS, cache) };
     }
   }
 
+  // General rule: nearest enclosing manifest for this ecosystem
   const patterns = ECOSYSTEM_MANIFESTS.get(ecosystem);
   if (patterns) {
-    for (let i = eligible.length - 1; i >= 0; i--) {
-      const hit = findFirstManifest(eligible[i]!, patterns, caches);
-      if (hit) return { absRootPath: eligible[i]!, manifest: hit };
+    for (let i = ancestors.length - 1; i >= 0; i--) {
+      const hit = findFirstManifest(ancestors[i]!, patterns, cache);
+      if (hit) return { absRootPath: ancestors[i]!, manifest: hit };
     }
   }
-  return { absRootPath: canonicalRoot, manifest: null };
-}
 
-function resolveUnitTier(
-  id: string,
-  ecosystem: string,
-  languages: readonly string[],
-  tiers?: Readonly<Record<string, ProjectUnitTier>>,
-): ProjectUnitTier {
-  if (!tiers) return 'required';
-  if (tiers[id] !== undefined) return tiers[id];
-  if (languages.length > 0 && languages.every((l) => tiers[l] === 'best-effort')) return 'best-effort';
-  if (languages.some((l) => tiers[l] === 'required')) return 'required';
-  return tiers[ecosystem] ?? 'required';
+  return { absRootPath: canonicalRoot, manifest: null };
 }
 
 function collectAncestors(startDir: string, canonicalRoot: string): string[] {
   const dirs: string[] = [];
-  for (let curr = startDir; isInsideRoot(curr, canonicalRoot); ) {
-    dirs.push(curr);
-    if (curr === canonicalRoot) break;
-    const parent = path.dirname(curr);
-    if (parent === curr) break;
-    curr = parent;
+  let current = startDir;
+  while (isPathInside(canonicalRoot, current)) {
+    dirs.push(current);
+    if (current === canonicalRoot) break;
+    const parent = dirname(current);
+    if (parent === current) break;
+    current = parent;
   }
-  return dirs.reverse();
+  dirs.reverse();
+  return dirs;
 }
 
-function findFirstManifest(dir: string, patterns: readonly string[], caches: DiscoveryCaches): string | null {
-  for (const p of patterns) {
-    const hit = findManifest(dir, p, caches);
+function findFirstManifest(dir: string, patterns: readonly string[], cache: Cache): string | null {
+  for (const pattern of patterns) {
+    const hit = findManifest(dir, pattern, cache);
     if (hit) return hit;
   }
   return null;
 }
 
-function findManifest(dir: string, pattern: string, caches: DiscoveryCaches): string | null {
-  return memo(caches.manifestHit, `${dir}\0${pattern}`, () => {
-    const isSuffix = pattern.startsWith('*.') || (pattern.startsWith('.') && !pattern.includes('/'));
-    if (isSuffix) {
-      const suffix = pattern.startsWith('*') ? pattern.slice(1) : pattern;
-      const entries = memo(caches.dirEntries, dir, () => {
-        try { return fs.readdirSync(dir).sort(); } catch { return null; }
-      });
-      for (const entry of entries ?? []) {
-        if (entry.endsWith(suffix) && entry.length > suffix.length) {
-          const full = path.join(dir, entry);
-          if (isFile(full, caches)) return full;
-        }
-      }
-      if (pattern.startsWith('*.')) return null;
+function findManifest(dir: string, pattern: string, cache: Cache): string | null {
+  if (pattern.startsWith('.')) {
+    let entries = cache.dirEntries.get(dir);
+    if (entries === undefined) {
+      try { entries = fs.readdirSync(dir); } catch { entries = null; }
+      cache.dirEntries.set(dir, entries);
     }
-    const exact = path.join(dir, pattern);
-    return isFile(exact, caches) ? exact : null;
-  });
-}
-
-function fileMatches(filePath: string, re: RegExp, caches: DiscoveryCaches): boolean {
-  return memo(caches.fileMatch, `${filePath}\0${re.source}`, () => {
-    try { return re.test(fs.readFileSync(filePath, 'utf8')); } catch { return false; }
-  });
-}
-
-function isFile(filePath: string, caches: DiscoveryCaches): boolean {
-  return memo(caches.isFile, filePath, () => {
-    try { return fs.statSync(filePath).isFile(); } catch { return false; }
-  });
-}
-
-function matchesExcludePattern(relPath: string, rawPattern: string): boolean {
-  const pat = rawPattern.replace(/^(\.\/)+/u, '').replace(/\/+$/u, '');
-  if (!pat) return false;
-  if (pat.endsWith('/**')) {
-    const p = pat.slice(0, -3);
-    return relPath === p || relPath.startsWith(`${p}/`);
+    const match = entries?.find((name) => name.endsWith(pattern));
+    return match ? join(dir, match) : null;
   }
-  if (pat.endsWith('/*')) {
-    const p = pat.slice(0, -2);
-    return relPath.startsWith(`${p}/`) && !relPath.slice(p.length + 1).includes('/');
+  const full = join(dir, pattern);
+  let ok = cache.isFile.get(full);
+  if (ok === undefined) {
+    try { ok = fs.statSync(full).isFile(); } catch { ok = false; }
+    cache.isFile.set(full, ok);
   }
-  if (!pat.includes('*')) return relPath === pat || relPath.startsWith(`${pat}/`);
-  const relParts = relPath.split('/');
-  const patParts = pat.split('/');
-  if (relParts.length < patParts.length) return false;
-  for (let i = 0; i < patParts.length; i++) {
-    if (patParts[i] === '**') return true;
-    const seg = relParts[i]!;
-    const segPat = patParts[i]!;
-    if (segPat !== '*' && seg !== segPat) return false;
+  return ok ? full : null;
+}
+
+function fileMatches(filePath: string, regex: RegExp, cache: Cache): boolean {
+  const key = `${filePath}\0${regex.source}`;
+  const cached = cache.fileMatch.get(key);
+  if (cached !== undefined) return cached;
+  let matched = false;
+  try {
+    matched = regex.test(fs.readFileSync(filePath, 'utf8'));
+  } catch {
+    matched = false;
   }
-  return relParts.length === patParts.length;
-}
-
-function safeRealpath(targetPath: string): string {
-  const abs = path.resolve(targetPath);
-  try { return fs.realpathSync(abs); } catch { return abs; }
-}
-
-function isInsideRoot(absPath: string, canonicalRoot: string): boolean {
-  if (absPath === canonicalRoot) return true;
-  const prefix = canonicalRoot.endsWith(path.sep) ? canonicalRoot : canonicalRoot + path.sep;
-  return absPath.startsWith(prefix);
-}
-
-function toRelPosix(canonicalRoot: string, absPath: string): string {
-  return path.relative(canonicalRoot, absPath).split(path.sep).join('/');
+  cache.fileMatch.set(key, matched);
+  return matched;
 }

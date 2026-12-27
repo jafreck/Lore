@@ -1,0 +1,263 @@
+import * as fs from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { afterEach, describe, expect, it } from 'vitest';
+import { mergeScipDocuments } from '../../src/scip/documents.js';
+import { normalizeDocumentPositions, SourcePositionConverter } from '../../src/scip/positions.js';
+import {
+  DEFAULT_SCIP_INDEXERS,
+  buildIndexerRegistry,
+  collectHoistedBinDirs,
+  findIndexerForLanguages,
+  resolveExecutable,
+} from '../../src/scip/registry.js';
+import { SymbolSpanIndex, recoverBraceSpan } from '../../src/scip/spans.js';
+import {
+  classifyOccurrenceEdgeKind,
+  collectExplicitExports,
+  computeSymbolId,
+  descriptorDepth,
+  extractMethodDescriptor,
+  extractParentScipSymbol,
+  extractParentTypeSymbol,
+  extractScipPackage,
+  extractScipPackagePrefix,
+  extractSignatureFromDoc,
+  extractSymbolName,
+  inferIsExported,
+  inferSymbolKind,
+} from '../../src/scip/symbols.js';
+import { PositionEncoding, SymbolRole, buildScipIndex } from '../helpers/scip-fixture.js';
+
+const tempDirs: string[] = [];
+function makeTmpDir(): string {
+  const dir = fs.mkdtempSync(join(tmpdir(), 'lore-scip-core-'));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    fs.rmSync(tempDirs.pop()!, { recursive: true, force: true });
+  }
+});
+
+describe('scip/registry', () => {
+  it('merges custom indexers and resolves languages with custom override precedence', () => {
+    const custom = {
+      id: 'custom-ts',
+      languages: ['typescript'],
+      ecosystem: 'js-ts',
+      manifests: ['tsconfig.json'],
+      command: 'my-ts-scip',
+      args: ['--output', '{output}'],
+    };
+    const reg = buildIndexerRegistry([custom]);
+    expect(reg.length).toBe(DEFAULT_SCIP_INDEXERS.length + 1);
+    expect(findIndexerForLanguages(['typescript'], reg)?.id).toBe('custom-ts');
+    expect(findIndexerForLanguages(['rust'], reg)?.id).toBe('rust-analyzer');
+    expect(findIndexerForLanguages(['unknown-lang'], reg)).toBeNull();
+  });
+
+  it('resolves executables on PATH and hoisted node_modules/.bin', () => {
+    const dir = makeTmpDir();
+    const binDir = join(dir, 'node_modules', '.bin');
+    fs.mkdirSync(binDir, { recursive: true });
+    const fakeBin = join(binDir, 'fake-scip');
+    fs.writeFileSync(fakeBin, '#!/bin/sh\necho ok\n', { mode: 0o755 });
+
+    expect(collectHoistedBinDirs([join(dir, 'sub')])).toContain(binDir);
+    expect(resolveExecutable('fake-scip', { cwd: dir, env: { PATH: '' } })).toBe(fakeBin);
+    expect(resolveExecutable(fakeBin)).toBe(fakeBin);
+    expect(resolveExecutable('   ')).toBeNull();
+    expect(resolveExecutable('nonexistent-lore-bin-xyz', { env: { PATH: '' } })).toBeNull();
+  });
+});
+
+describe('scip/positions', () => {
+  it('converts UTF-8 and UTF-32 offsets to UTF-16 columns', () => {
+    const src = 'const s = "é🚀"; const x = 1;\n';
+    // 'const s = "' = 11 ASCII chars
+    // 'é' = 2 UTF-8 bytes, 1 UTF-16 unit, 1 UTF-32 cp
+    // '🚀' = 4 UTF-8 bytes, 2 UTF-16 units, 1 UTF-32 cp
+    const conv = new SourcePositionConverter(src);
+    expect(conv.toUtf16Column(0, 11 + 2 + 4, PositionEncoding.UTF8CodeUnitOffsetFromLineStart)).toBe(14);
+    expect(conv.toUtf16Column(0, 11 + 1 + 1, PositionEncoding.UTF32CodeUnitOffsetFromLineStart)).toBe(14);
+    expect(conv.toUtf16Column(0, 14, PositionEncoding.UTF16CodeUnitOffsetFromLineStart)).toBe(14);
+    expect(conv.toUtf16Column(99, 0, PositionEncoding.UTF8CodeUnitOffsetFromLineStart)).toBeNull();
+    expect(conv.rangeToUtf16([0, 0, 0, 17], PositionEncoding.UTF8CodeUnitOffsetFromLineStart)).toEqual([0, 0, 0, 14]);
+    expect(conv.rangeToUtf16([0, 5], PositionEncoding.UTF8CodeUnitOffsetFromLineStart)).toEqual([0, 5]);
+    expect(conv.lineText(-1)).toBeNull();
+
+    const idx = buildScipIndex([{
+      relativePath: 'a.c',
+      positionEncoding: PositionEncoding.UnspecifiedPositionEncoding,
+      occurrences: [{ range: [0, 17, 18], symbol: 'scip-clang . . . foo.' }],
+    }]);
+    const normalized = normalizeDocumentPositions(idx.documents[0]!, src, 'c');
+    expect(normalized.positionEncoding).toBe(PositionEncoding.UTF16CodeUnitOffsetFromLineStart);
+    expect(normalized.occurrences[0]!.range).toEqual([0, 14, 15]);
+
+    // ASCII fast path
+    const asciiDoc = normalizeDocumentPositions(idx.documents[0]!, 'int x = 1;\n', 'c');
+    expect(asciiDoc.positionEncoding).toBe(PositionEncoding.UTF16CodeUnitOffsetFromLineStart);
+  });
+});
+
+describe('scip/documents', () => {
+  it('rebases per-unit roots, handles relocated checkouts, and unions duplicate documents', () => {
+    const root = fs.realpathSync(makeTmpDir());
+    fs.mkdirSync(join(root, 'pkg-a', 'src'), { recursive: true });
+    fs.writeFileSync(join(root, 'pkg-a', 'src', 'shared.h'), 'int f();\n');
+
+    const idx1 = buildScipIndex([{
+      relativePath: 'src/shared.h',
+      language: 'c',
+      symbols: [{ symbol: 'scip-clang . . . f.', displayName: 'f', relationships: [{ symbol: 'scip-clang . . . base#', isReference: true }] }],
+      occurrences: [{ range: [0, 4, 5], symbol: 'scip-clang . . . f.', symbolRoles: SymbolRole.Definition }],
+    }], { projectRoot: pathToFileURL(join(root, 'pkg-a')).toString() });
+
+    const idx2 = buildScipIndex([{
+      relativePath: 'pkg-a/src/shared.h',
+      language: 'c',
+      symbols: [{ symbol: 'scip-clang . . . f.', documentation: ['int f()', 'Docs'], relationships: [{ symbol: 'scip-clang . . . base#', isImplementation: true }] }],
+      occurrences: [
+        { range: [0, 4, 5], enclosingRange: [0, 0, 0, 8], symbol: 'scip-clang . . . f.', symbolRoles: SymbolRole.Definition },
+        { range: [0, 0, 3], symbol: 'scip-clang . . . int#', symbolRoles: 0 },
+      ],
+    }], { projectRoot: `/old/ci/workspace/${root.split('/').pop()}` });
+
+    const merged = mergeScipDocuments([
+      { index: idx1, fallbackProjectRoot: join(root, 'pkg-a') },
+      { index: idx2, fallbackProjectRoot: root },
+    ], root);
+
+    expect(merged).toHaveLength(1);
+    expect(merged[0]!.relativePath).toBe('pkg-a/src/shared.h');
+    expect(merged[0]!.symbols).toHaveLength(1);
+    expect(merged[0]!.symbols[0]!.documentation).toEqual(['int f()', 'Docs']);
+    expect(merged[0]!.symbols[0]!.relationships[0]!.isImplementation).toBe(true);
+    expect(merged[0]!.occurrences).toHaveLength(2);
+  });
+});
+
+describe('scip/symbols', () => {
+  it('computes deterministic IDs and parses SCIP symbol grammar across languages', () => {
+    const id1 = computeSymbolId('scip-typescript npm pkg 1.0 src/`a.ts`/Foo#bar().');
+    const id2 = computeSymbolId('scip-typescript npm pkg 1.0 src/`a.ts`/Foo#bar().');
+    expect(id1).toBe(id2);
+    expect(id1).toHaveLength(20);
+
+    expect(extractScipPackage('scip-typescript npm react 18.0 index/useState().')).toBe('react');
+    expect(extractScipPackagePrefix('scip-typescript npm react 18.0 index/useState().')).toBe('scip-typescript npm react 18.0');
+    expect(extractScipPackagePrefix('local 1')).toBeNull();
+
+    expect(inferSymbolKind('s m p v Foo#bar().', '', 0)).toBe('method');
+    expect(inferSymbolKind('s m p v fn().', '', 0)).toBe('function');
+    expect(inferSymbolKind('s m p v MyIface#', 'interface MyIface', 7)).toBe('interface');
+    expect(inferSymbolKind('s m p v MyEnum#', 'enum MyEnum', 0)).toBe('enum');
+    expect(inferSymbolKind('s m p v MyMacro!', '', 0)).toBe('macro');
+    expect(inferSymbolKind('s m p v $ cfunc(deadbeef1234).', '', 0)).toBe('function');
+
+    expect(extractParentScipSymbol('s m p v src/`a.ts`/Foo#bar().')).toBe('s m p v src/`a.ts`/Foo#');
+    expect(extractParentScipSymbol('s m p v src/`a.ts`/Foo#')).toBe('s m p v src/`a.ts`/');
+    expect(descriptorDepth('s m p v src/`a.ts`/Foo#bar().')).toBe(4);
+    expect(extractSymbolName('s m p v src/`a.ts`/Foo#bar(+1).')).toBe('bar');
+    expect(extractSymbolName('s m p v $ parse(39d222e79bbfb7c0).')).toBe('parse');
+    expect(extractSymbolName('s m p v `back``tick`.')).toBe('back`tick');
+    expect(extractSignatureFromDoc('```ts\nfunction foo(): void\n```')).toBe('function foo(): void');
+
+    expect(extractParentTypeSymbol('s m p v Foo#bar().')).toBe('s m p v Foo#');
+    expect(extractMethodDescriptor('s m p v Foo#bar().')).toBe('bar().');
+
+    expect(classifyOccurrenceEdgeKind('s m p v f().', 0)).toBe('call');
+    expect(classifyOccurrenceEdgeKind('s m p v T#', 0)).toBe('type_ref');
+    expect(classifyOccurrenceEdgeKind('s m p v x.', 0)).toBe('reference');
+    expect(classifyOccurrenceEdgeKind('s m p v x.', 15)).toBe('call');
+    expect(classifyOccurrenceEdgeKind('s m p v x.', 19)).toBe('type_ref');
+    expect(classifyOccurrenceEdgeKind('s m p v x.', 0, undefined, true)).toBe('import');
+
+    const tsExports = collectExplicitExports('typescript', 'export { a, b as c };\nexport default d;\n');
+    expect(tsExports.has('a')).toBe(true);
+    expect(tsExports.has('b')).toBe(true);
+    expect(tsExports.has('d')).toBe(true);
+
+    const pyExports = collectExplicitExports('python', '__all__ = ["public_fn"]\n');
+    expect(inferIsExported({ language: 'python', name: 'public_fn', kind: 'function', hasParent: false, sourceLine: 'def public_fn():', signature: null, filePath: 'a.py', explicitExports: pyExports })).toBe(true);
+    expect(inferIsExported({ language: 'python', name: 'other', kind: 'function', hasParent: false, sourceLine: 'def other():', signature: null, filePath: 'a.py', explicitExports: pyExports })).toBe(false);
+    expect(inferIsExported({ language: 'go', name: 'Exported', kind: 'function', hasParent: false, sourceLine: 'func Exported() {}', signature: null, filePath: 'a.go', explicitExports: new Set() })).toBe(true);
+    expect(inferIsExported({ language: 'rust', name: 'pub_fn', kind: 'function', hasParent: false, sourceLine: 'pub fn pub_fn() {}', signature: null, filePath: 'a.rs', explicitExports: new Set() })).toBe(true);
+    expect(inferIsExported({ language: 'java', name: 'run', kind: 'method', hasParent: true, sourceLine: 'public void run() {}', signature: null, filePath: 'A.java', explicitExports: new Set() })).toBe(true);
+    expect(inferIsExported({ language: 'java', name: 'priv', kind: 'method', hasParent: true, sourceLine: 'private void priv() {}', signature: null, filePath: 'A.java', explicitExports: new Set() })).toBe(false);
+    expect(inferIsExported({ language: 'kotlin', name: 'pubKt', kind: 'function', hasParent: false, sourceLine: 'fun pubKt() {}', signature: null, filePath: 'A.kt', explicitExports: new Set() })).toBe(true);
+    expect(inferIsExported({ language: 'zig', name: 'pubZig', kind: 'function', hasParent: false, sourceLine: 'pub fn pubZig() void {}', signature: null, filePath: 'a.zig', explicitExports: new Set() })).toBe(true);
+    expect(inferIsExported({ language: 'ruby', name: 'pub_rb', kind: 'function', hasParent: false, sourceLine: 'def pub_rb; end', signature: null, filePath: 'a.rb', explicitExports: new Set() })).toBe(true);
+    expect(inferIsExported({ language: 'c', name: 'api', kind: 'function', hasParent: false, sourceLine: 'int api();', signature: null, filePath: 'a.h', explicitExports: new Set() })).toBe(true);
+    expect(inferIsExported({ language: 'c', name: 'helper', kind: 'function', hasParent: false, sourceLine: 'static int helper() {}', signature: null, filePath: 'a.c', explicitExports: new Set() })).toBe(false);
+    expect(inferIsExported({ language: 'typescript', name: 'x', kind: 'parameter', hasParent: true, sourceLine: '', signature: null, filePath: 'a.ts', explicitExports: new Set() })).toBe(false);
+
+    expect(extractParentScipSymbol('local 0')).toBeNull();
+    expect(extractParentScipSymbol('short')).toBeNull();
+    expect(extractParentScipSymbol('s m p v foo.')).toBeNull();
+    expect(extractParentScipSymbol('s m p v unknown')).toBeNull();
+    expect(inferSymbolKind('s m p v x/', '', 0)).toBe('module');
+    expect(inferSymbolKind('s m p v x:', '', 0)).toBe('property');
+    expect(inferSymbolKind('s m p v (p)', '', 0)).toBe('parameter');
+    expect(inferSymbolKind('s m p v x.', 'const x', 0)).toBe('constant');
+    expect(inferSymbolKind('s m p v x.', '(property) x', 0)).toBe('property');
+    expect(inferSymbolKind('s m p v x.', '(enum member) x', 0)).toBe('enum_member');
+    expect(inferSymbolKind('s m p v S#', 'struct S', 0)).toBe('struct');
+    expect(inferSymbolKind('s m p v T#', 'type T', 0)).toBe('type_alias');
+    expect(inferSymbolKind('s m p v C#constructor().', 'constructor()', 0)).toBe('constructor');
+    expect(inferSymbolKind('s m p v plain', '', 0)).toBe('variable');
+  });
+});
+
+describe('scip/spans', () => {
+  it('finds narrowest enclosing symbol via sweep-line index', () => {
+    const idx = new SymbolSpanIndex([
+      { id: 'cls', startLine: 1, endLine: 20 },
+      { id: 'm1', startLine: 3, endLine: 8 },
+      { id: 'inner', startLine: 5, endLine: 6 },
+      { id: 'm2', startLine: 10, endLine: 15 },
+    ]);
+    expect(idx.find(1)).toBe('cls');
+    expect(idx.find(4)).toBe('m1');
+    expect(idx.find(5)).toBe('inner');
+    expect(idx.find(9)).toBe('cls');
+    expect(idx.find(12)).toBe('m2');
+    expect(idx.find(25)).toBeNull();
+  });
+
+  it('recovers brace-delimited body spans and C macros when enclosingRange is omitted', () => {
+    const cSource = [
+      'int proto(int x);',
+      'int add(int a, int b) {',
+      '  // comment with } brace',
+      '  const char *s = "{";',
+      '  return a + b;',
+      '}',
+      '#define SUM(a, b) \\',
+      '  ((a) + (b))',
+    ].join('\n');
+    expect(recoverBraceSpan(cSource, 'c', 'function', 0, 4)).toBeNull();
+    expect(recoverBraceSpan(cSource, 'c', 'function', 1, 4)).toEqual({
+      startLine: 1,
+      endLine: 5,
+      endCharacter: 1,
+    });
+    expect(recoverBraceSpan(cSource, 'c', 'macro', 6, 8)).toEqual({
+      startLine: 6,
+      endLine: 7,
+      endCharacter: 13,
+    });
+
+    const goSource = 'func run() {\n  s := `}`\n  _ = s\n}\n';
+    expect(recoverBraceSpan(goSource, 'go', 'function', 0, 5)).toEqual({
+      startLine: 0,
+      endLine: 3,
+      endCharacter: 1,
+    });
+  });
+});
