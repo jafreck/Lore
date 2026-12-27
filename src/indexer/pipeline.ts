@@ -14,6 +14,7 @@ import {
   createFreshDb,
   finalizeAtomicDb,
   makeStagingDbPath,
+  rebuildAndEnableFts,
   removeDbFiles,
   setMeta,
 } from '../db/schema.js';
@@ -65,7 +66,7 @@ export async function indexCodebase(options: InternalIndexOptions): Promise<Inde
 
   // Step 3: Populate staging SQLite database
   const stagingPath = makeStagingDbPath(dbPath);
-  const db = createFreshDb(stagingPath);
+  const db = createFreshDb(stagingPath, { deferFtsTriggers: true });
   try {
     const insertUnit = db.prepare(`
       INSERT INTO units (id, root_path, ecosystem, manifest_path, manifest_hash, indexer, status, error)
@@ -87,8 +88,9 @@ export async function indexCodebase(options: InternalIndexOptions): Promise<Inde
 
     const ingestStats = ingestScipIndexes(db, canonicalRoot, collected.indexes, filesByPath);
 
-    // Step 4: Reconcile precomputed unit statuses, write metadata, and atomically swap DB
-    // (symbols_fts is maintained automatically via SQLite triggers on `symbols`).
+    // Step 4: Bulk-rebuild symbols_fts, install incremental sync triggers,
+    // reconcile precomputed unit statuses, write metadata, and atomically swap DB.
+    rebuildAndEnableFts(db);
     const scipCountByUnit = new Map<string, number>();
     const unitScipRows = db.prepare(
       'SELECT unit_id, COUNT(*) AS c FROM files WHERE scip_indexed = 1 AND unit_id IS NOT NULL GROUP BY unit_id',

@@ -108,18 +108,20 @@ CREATE VIRTUAL TABLE symbols_fts USING fts5(
   content='symbols',
   content_rowid='rowid'
 );
+`;
 
-CREATE TRIGGER symbols_ai AFTER INSERT ON symbols BEGIN
+const FTS_TRIGGERS_DDL = `
+CREATE TRIGGER IF NOT EXISTS symbols_ai AFTER INSERT ON symbols BEGIN
   INSERT INTO symbols_fts(rowid, name, qualified_name, tokens, signature, documentation)
   VALUES (new.rowid, new.name, new.qualified_name, new.tokens, new.signature, new.documentation);
 END;
 
-CREATE TRIGGER symbols_ad AFTER DELETE ON symbols BEGIN
+CREATE TRIGGER IF NOT EXISTS symbols_ad AFTER DELETE ON symbols BEGIN
   INSERT INTO symbols_fts(symbols_fts, rowid, name, qualified_name, tokens, signature, documentation)
   VALUES ('delete', old.rowid, old.name, old.qualified_name, old.tokens, old.signature, old.documentation);
 END;
 
-CREATE TRIGGER symbols_au AFTER UPDATE ON symbols BEGIN
+CREATE TRIGGER IF NOT EXISTS symbols_au AFTER UPDATE ON symbols BEGIN
   INSERT INTO symbols_fts(symbols_fts, rowid, name, qualified_name, tokens, signature, documentation)
   VALUES ('delete', old.rowid, old.name, old.qualified_name, old.tokens, old.signature, old.documentation);
   INSERT INTO symbols_fts(rowid, name, qualified_name, tokens, signature, documentation)
@@ -137,12 +139,17 @@ const REQUIRED_TABLES = [
   'symbols_fts',
 ] as const;
 
+export interface CreateFreshDbOptions {
+  /** Defer installing FTS5 sync triggers so batch ingest can bulk-rebuild once via `rebuildAndEnableFts()`. */
+  deferFtsTriggers?: boolean;
+}
+
 /**
  * Create a brand-new SQLite database at `dbPath` with the Lore schema.
  * Callers typically pass a temporary staging path and atomically swap it into
  * place via `finalizeAtomicDb()`.
  */
-export function createFreshDb(dbPath: string): Database.Database {
+export function createFreshDb(dbPath: string, options: CreateFreshDbOptions = {}): Database.Database {
   if (dbPath !== ':memory:') {
     fs.mkdirSync(dirname(dbPath), { recursive: true });
     removeDbFiles(dbPath);
@@ -155,6 +162,9 @@ export function createFreshDb(dbPath: string): Database.Database {
     db.pragma('recursive_triggers = ON');
     db.pragma('cache_size = -64000');
     db.exec(DDL);
+    if (!options.deferFtsTriggers) {
+      db.exec(FTS_TRIGGERS_DDL);
+    }
     db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run('schema_version', String(LORE_SCHEMA_VERSION));
     db.prepare('INSERT INTO meta (key, value) VALUES (?, ?)').run('schema_format', LORE_SCHEMA_FORMAT);
     db.pragma(`user_version = ${LORE_SCHEMA_VERSION}`);
@@ -164,6 +174,15 @@ export function createFreshDb(dbPath: string): Database.Database {
     if (dbPath !== ':memory:') removeDbFiles(dbPath);
     throw error;
   }
+}
+
+/**
+ * Bulk-rebuild `symbols_fts` from `symbols` and ensure the incremental sync
+ * triggers (`symbols_ai`, `symbols_ad`, `symbols_au`) are installed.
+ */
+export function rebuildAndEnableFts(db: Database.Database): void {
+  db.exec("INSERT INTO symbols_fts(symbols_fts) VALUES('rebuild')");
+  db.exec(FTS_TRIGGERS_DDL);
 }
 
 /**

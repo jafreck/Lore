@@ -4,6 +4,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { create, toBinary } from '@bufbuild/protobuf';
 import { BinaryWriter, WireType } from '@bufbuild/protobuf/wire';
+import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   AmbiguousSymbolError,
@@ -832,6 +833,203 @@ describe('batch pipeline and LoreIndex queries', () => {
       expect(trace.steps.map((s) => s.symbol.name)).toEqual(['caller', 'callee']);
     } finally {
       lore.close();
+    }
+  });
+
+  it('installs FTS5 triggers on finalized batch DBs and produces deterministic overview, inspectSymbol, and same-file trace results', async () => {
+    const { root, scipPath, dbPath } = createFixtureWorkspace();
+    // Add a root-level source file to verify '.' directory grouping alongside 'src', 'native', 'scripts'
+    fs.writeFileSync(join(root, 'root_helper.sh'), '#!/bin/sh\necho root\n');
+
+    await indexCodebase({
+      rootDir: root,
+      dbPath,
+      scipFiles: [scipPath],
+      runIndexers: false,
+    });
+
+    // 1. Finalized DB has all 3 FTS5 triggers installed and active
+    const rawDb = new Database(dbPath);
+    try {
+      const triggers = (
+        rawDb.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name").all() as Array<{ name: string }>
+      ).map((r) => r.name);
+      expect(triggers).toEqual(['symbols_ad', 'symbols_ai', 'symbols_au']);
+
+      // FTS5 index built in bulk passes integrity check and responds to search
+      expect(() => rawDb.prepare("INSERT INTO symbols_fts(symbols_fts) VALUES('integrity-check')").run()).not.toThrow();
+      const initialHits = (rawDb.prepare(`
+        SELECT s.name FROM symbols_fts
+        JOIN symbols s ON s.rowid = symbols_fts.rowid
+        WHERE symbols_fts MATCH '"validateFormat"*'
+      `).all() as Array<{ name: string }>).map((r) => r.name);
+      expect(initialHits).toEqual(['validateFormat']);
+
+      // Mutating symbols after finalize stays synchronized via triggers
+      rawDb.prepare('UPDATE symbols SET name = ?, tokens = ? WHERE name = ?')
+        .run('checkFormat', 'check format', 'validateFormat');
+      const afterUpdate = (rawDb.prepare(`
+        SELECT s.name FROM symbols_fts
+        JOIN symbols s ON s.rowid = symbols_fts.rowid
+        WHERE symbols_fts MATCH '"checkFormat"*'
+      `).all() as Array<{ name: string }>).map((r) => r.name);
+      expect(afterUpdate).toEqual(['checkFormat']);
+
+      rawDb.prepare('DELETE FROM files WHERE path = ?').run('src/auth.ts');
+      const afterDelete = rawDb.prepare(`
+        SELECT s.name FROM symbols_fts
+        JOIN symbols s ON s.rowid = symbols_fts.rowid
+        WHERE symbols_fts MATCH '"checkFormat"*'
+      `).all();
+      expect(afterDelete).toEqual([]);
+      expect(() => rawDb.prepare("INSERT INTO symbols_fts(symbols_fts) VALUES('integrity-check')").run()).not.toThrow();
+    } finally {
+      rawDb.close();
+    }
+
+    // Re-index cleanly for LoreIndex query verification
+    await indexCodebase({
+      rootDir: root,
+      dbPath,
+      scipFiles: [scipPath],
+      runIndexers: false,
+    });
+
+    const lore = openLore(dbPath);
+    try {
+      // 2. overview() with no filter, language filter, unit filter, and combined filters
+      const all = lore.overview();
+      expect(all.files).toBe(7); // 3 ts + 1 c + 1 cpp + 2 sh
+      expect(all.scipIndexedFiles).toBe(5);
+      expect(all.symbols).toBe(10);
+      expect(all.languages.map((l) => [l.language, l.files, l.scipIndexedFiles, l.symbols])).toEqual([
+        ['typescript', 3, 3, 9],
+        ['bash', 2, 0, 0],
+        ['c', 1, 1, 0],
+        ['cpp', 1, 1, 1],
+      ]);
+      expect(all.directories).toEqual([
+        { directory: 'src', files: 3, symbols: 9 },
+        { directory: 'native', files: 2, symbols: 1 },
+        { directory: '.', files: 1, symbols: 0 },
+        { directory: 'scripts', files: 1, symbols: 0 },
+      ]);
+      expect(lore.overview({ maxDirectories: 2 }).directories).toEqual([
+        { directory: 'src', files: 3, symbols: 9 },
+        { directory: 'native', files: 2, symbols: 1 },
+      ]);
+
+      const tsFiltered = lore.overview({ language: 'typescript' });
+      expect(tsFiltered.files).toBe(3);
+      expect(tsFiltered.scipIndexedFiles).toBe(3);
+      expect(tsFiltered.symbols).toBe(9);
+      expect(tsFiltered.directories).toEqual([{ directory: 'src', files: 3, symbols: 9 }]);
+
+      const unitFiltered = lore.overview({ unit: 'bash:.' });
+      expect(unitFiltered.files).toBe(2);
+      expect(unitFiltered.scipIndexedFiles).toBe(0);
+      expect(unitFiltered.symbols).toBe(0);
+      expect(unitFiltered.directories).toEqual([
+        { directory: '.', files: 1, symbols: 0 },
+        { directory: 'scripts', files: 1, symbols: 0 },
+      ]);
+
+      const combinedFiltered = lore.overview({ language: 'c', unit: 'js-ts:.' });
+      expect(combinedFiltered.files).toBe(0);
+      expect(combinedFiltered.scipIndexedFiles).toBe(0);
+      expect(combinedFiltered.symbols).toBe(0);
+      expect(combinedFiltered.coveragePercent).toBe(0);
+      expect(combinedFiltered.languages).toEqual([]);
+      expect(combinedFiltered.directories).toEqual([]);
+
+      // 3. inspectSymbol() edge counts + includeSource without re-resolving symbol
+      const authVerify = lore.inspectSymbol({ name: 'JwtAuth.verify' }, { includeSource: true });
+      expect(authVerify.counts).toEqual({
+        callers: 1, // handleRequest
+        callees: 1, // validateFormat
+        references: 0,
+        implementations: 0,
+        supertypes: 1, // overrides AuthProvider.verify
+        typeUsers: 0,
+        typeDeps: 0,
+      });
+      expect(authVerify.source?.symbol?.id).toBe(authVerify.symbol.id);
+      expect(authVerify.source?.content).toBe([
+        '  verify(token: string): boolean {',
+        '    return validateFormat(token) && MAX_RETRIES > 0;',
+        '  }',
+      ].join('\n'));
+
+      const jwtClass = lore.inspectSymbol({ name: 'JwtAuth' }, { includeSource: true });
+      expect(jwtClass.counts.supertypes).toBe(1);
+      expect(jwtClass.counts.typeUsers).toBeGreaterThanOrEqual(1);
+      expect(jwtClass.source?.symbol?.qualifiedName).toBe('JwtAuth');
+    } finally {
+      lore.close();
+    }
+
+    // 4. Multi-step same-file trace({ includeSource: true }) caches lines accurately per file
+    const graphRoot = fs.realpathSync(makeTmpDir());
+    fs.mkdirSync(join(graphRoot, 'src'), { recursive: true });
+    fs.writeFileSync(join(graphRoot, 'tsconfig.json'), '{}');
+    fs.writeFileSync(join(graphRoot, 'src/chain.ts'), [
+      'export function step1() {',
+      '  step2();',
+      '}',
+      'export function step2() {',
+      '  step3();',
+      '}',
+      'export function step3() {',
+      '  return 42;',
+      '}',
+      '',
+    ].join('\n'));
+
+    const P = 'scip-typescript npm chain 1.0.0';
+    const fnSym = (n: string) => `${P} src/\`chain.ts\`/${n}().`;
+    const chainScip = join(graphRoot, 'chain.scip');
+    fs.writeFileSync(chainScip, buildScipBuffer([{
+      relativePath: 'src/chain.ts',
+      language: 'typescript',
+      symbols: ['step1', 'step2', 'step3'].map((n) => ({ symbol: fnSym(n), displayName: n, kind: 17 })),
+      occurrences: [
+        { range: [0, 16, 21], enclosingRange: [0, 0, 2, 1], symbol: fnSym('step1'), symbolRoles: SymbolRole.Definition },
+        { range: [1, 2, 7], symbol: fnSym('step2'), symbolRoles: 0 },
+        { range: [3, 16, 21], enclosingRange: [3, 0, 5, 1], symbol: fnSym('step2'), symbolRoles: SymbolRole.Definition },
+        { range: [4, 2, 7], symbol: fnSym('step3'), symbolRoles: 0 },
+        { range: [6, 16, 21], enclosingRange: [6, 0, 8, 1], symbol: fnSym('step3'), symbolRoles: SymbolRole.Definition },
+      ],
+    }], { projectRoot: pathToFileURL(graphRoot).toString() }));
+
+    const chainDb = join(graphRoot, '.lore', 'lore.db');
+    await indexCodebase({ rootDir: graphRoot, dbPath: chainDb, scipFiles: [chainScip], runIndexers: false });
+
+    const chainLore = openLore(chainDb);
+    try {
+      const traced = chainLore.trace({
+        from: { name: 'step1' },
+        to: { name: 'step3' },
+        includeSource: true,
+      });
+      expect(traced.found).toBe(true);
+      expect(traced.steps.map((s) => s.symbol.name)).toEqual(['step1', 'step2', 'step3']);
+      expect(traced.steps[0]?.source).toBe('export function step1() {\n  step2();\n}');
+      expect(traced.steps[1]?.source).toBe('export function step2() {\n  step3();\n}');
+      expect(traced.steps[2]?.source).toBe('export function step3() {\n  return 42;\n}');
+
+      // maxSourceLines truncation works accurately on cached lines
+      const capped = chainLore.trace({
+        from: { name: 'step1' },
+        includeSource: true,
+        maxSourceLines: 2,
+      });
+      expect(capped.steps.map((s) => s.source)).toEqual([
+        'export function step1() {\n  step2();',
+        'export function step2() {\n  step3();',
+        'export function step3() {\n  return 42;',
+      ]);
+    } finally {
+      chainLore.close();
     }
   });
 });
