@@ -4,6 +4,8 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { runCli } from '../src/cli.js';
+import { openLore } from '../src/query/lore-index.js';
+import { LORE_VERSION } from '../src/version.js';
 import { SymbolRole, buildScipBuffer } from './helpers/scip-fixture.js';
 
 const tempDirs: string[] = [];
@@ -24,8 +26,13 @@ describe('CLI commands', () => {
   it('prints help, rejects unknown commands and bad args, indexes, inspects status, and lists SCIP indexers', async () => {
     const logs: string[] = [];
     const errs: string[] = [];
+    const stderrWrites: string[] = [];
     vi.spyOn(console, 'log').mockImplementation((...a) => { logs.push(a.join(' ')); });
     vi.spyOn(console, 'error').mockImplementation((...a) => { errs.push(a.join(' ')); });
+    vi.spyOn(process.stderr, 'write').mockImplementation((chunk: Uint8Array | string): boolean => {
+      stderrWrites.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
+      return true;
+    });
 
     expect(await runCli([])).toBe(0);
     expect(await runCli(['--help'])).toBe(0);
@@ -34,6 +41,12 @@ describe('CLI commands', () => {
     expect(await runCli(['status', '--help'])).toBe(0);
     expect(await runCli(['install-scip', '--help'])).toBe(0);
     expect(logs.join('\n')).toContain('lore index');
+    expect(logs.join('\n')).toContain('--version');
+
+    logs.length = 0;
+    expect(await runCli(['--version'])).toBe(0);
+    expect(await runCli(['-v'])).toBe(0);
+    expect(logs).toEqual([LORE_VERSION, LORE_VERSION]);
 
     expect(await runCli(['bogus'])).toBe(1);
     expect(errs.join('\n')).toContain('Unknown command');
@@ -50,22 +63,35 @@ describe('CLI commands', () => {
 
     const dbPath = join(root, 'out.db');
 
-    // Invalid numeric flags
+    // Strict flag & positional validation
     await expect(runCli(['index', root, '--concurrency', '0'])).rejects.toThrow('--concurrency');
     await expect(runCli(['index', root, '--timeout', 'abc'])).rejects.toThrow('--timeout');
+    await expect(runCli(['index', root, 'extra-dir'])).rejects.toThrow('at most 1 positional');
+    await expect(runCli(['index', root, '--root', root])).rejects.toThrow('both --root and a positional');
+    await expect(runCli(['mcp', '--db', dbPath, '--port', '4321'])).rejects.toThrow('--port requires --http');
+    await expect(runCli(['mcp', '--root', root, '--db', dbPath, '--concurrency', '0'])).rejects.toThrow('--concurrency');
+    await expect(runCli(['mcp', '--root', root, '--db', dbPath, '--timeout', 'abc'])).rejects.toThrow('--timeout');
     await expect(runCli(['mcp', '--root', root, '--db', dbPath, '--http', '--port', '99999', '--no-run-indexers'])).rejects.toThrow('--port');
 
-    // lore index --json
+    // lore index --json (no progress output on stderr)
     logs.length = 0;
+    stderrWrites.length = 0;
     expect(await runCli(['index', root, '--db', dbPath, '--scip', scipPath, '--no-run-indexers', '--concurrency', '2', '--timeout', '5000', '--json'])).toBe(0);
     const idxOut = JSON.parse(logs.join('\n')) as { files: number; symbols: number };
     expect(idxOut.files).toBe(1);
     expect(idxOut.symbols).toBe(1);
+    expect(stderrWrites).toEqual([]);
 
-    // lore index (human summary)
+    // lore index (human summary on stdout, progress on stderr)
     logs.length = 0;
+    stderrWrites.length = 0;
     expect(await runCli(['index', '--root', root, '--db', dbPath, '--scip', scipPath, '--no-run-indexers'])).toBe(0);
     expect(logs.join('\n')).toContain('Symbols: 1');
+    expect(logs.join('\n')).not.toContain('Discovered');
+    const indexStderr = stderrWrites.join('');
+    expect(indexStderr).toContain('lore: Discovered 1 file');
+    expect(indexStderr).toContain('lore: Finalizing database');
+    expect(indexStderr).toContain('lore: Indexed 1 file');
 
     // lore status (human & json)
     logs.length = 0;
@@ -83,19 +109,49 @@ describe('CLI commands', () => {
     expect(await runCli(['mcp', '--db', join(root, 'missing.db')])).toBe(1);
     expect(errs.join('\n')).toContain('Lore database not found');
 
-    // lore mcp --http auto-indexes when DB does not exist yet and shuts down cleanly on SIGINT
+    // lore mcp --http auto-indexes when DB does not exist yet, forwards --exclude/--concurrency/--timeout,
+    // emits progress only to stderr, and shuts down cleanly on SIGINT
+    fs.writeFileSync(join(root, 'ignored.ts'), 'export function skipMe() { return 2; }\n');
     const autoDb = join(root, 'auto.db');
     logs.length = 0;
-    const mcpPromise = runCli(['mcp', '--root', root, '--db', autoDb, '--scip', scipPath, '--no-run-indexers', '--http', '--port', '0']);
+    stderrWrites.length = 0;
+    const mcpPromise = runCli([
+      'mcp',
+      '--root',
+      root,
+      '--db',
+      autoDb,
+      '--scip',
+      scipPath,
+      '--no-run-indexers',
+      '--exclude',
+      'ignored.ts',
+      '--concurrency',
+      '2',
+      '--timeout',
+      '5000',
+      '--http',
+      '--port',
+      '0',
+    ]);
     // Wait until URL is logged then send SIGINT
     for (let i = 0; i < 50 && !logs.some((l) => l.includes('http://127.0.0.1:')); i++) {
       await new Promise((r) => setTimeout(r, 20));
     }
     const urlLine = logs.find((l) => l.includes('http://127.0.0.1:'));
     expect(urlLine).toBeDefined();
+    expect(logs).toHaveLength(1);
     process.emit('SIGINT');
     expect(await mcpPromise).toBe(0);
     expect(fs.existsSync(autoDb)).toBe(true);
+    expect(stderrWrites.join('')).toContain('lore: Discovered 1 file');
+
+    const autoLore = openLore(autoDb);
+    try {
+      expect(autoLore.status().files).toBe(1);
+    } finally {
+      autoLore.close();
+    }
 
     // lore install-scip --list & manual-only language install
     logs.length = 0;
