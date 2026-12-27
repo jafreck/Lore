@@ -22,7 +22,7 @@ import { discoverUnits } from '../discovery/units.js';
 import { readSourceSnapshot, walkWorkspacePaths } from '../discovery/walker.js';
 import { ingestScipIndexes } from '../scip/ingest.js';
 import { collectScipIndexes, type CollectScipOptions } from '../scip/runner.js';
-import type { IndexOptions, IndexResult, UnitRecord } from '../types.js';
+import { LoreIndexingError, type IndexOptions, type IndexResult, type UnitRecord } from '../types.js';
 import { LORE_VERSION } from '../version.js';
 
 export { LORE_VERSION };
@@ -75,6 +75,9 @@ export async function indexCodebase(options: InternalIndexOptions): Promise<Inde
     ...options._runnerSeams,
   });
   options.signal?.throwIfAborted();
+  if (options.strict && precomputedCount === 0) {
+    assertStrictUnits(collected.unitRecords);
+  }
   emit?.(`Collected ${collected.indexes.length} SCIP index${collected.indexes.length === 1 ? '' : 'es'}; ingesting into SQLite...`);
 
   // Step 3: Populate staging SQLite database
@@ -140,6 +143,10 @@ export async function indexCodebase(options: InternalIndexOptions): Promise<Inde
       if (gitHead) setMeta(db, 'git_head', gitHead);
     })();
 
+    if (options.strict) {
+      assertStrictUnits(finalUnits);
+    }
+
     const totalFiles = (db.prepare('SELECT COUNT(*) AS c FROM files').get() as { c: number }).c;
     emit?.(`Finalizing database (${ingestStats.symbols} symbols, ${ingestStats.edges} edges)...`);
     finalizeAtomicDb(db, stagingPath, dbPath);
@@ -162,6 +169,18 @@ export async function indexCodebase(options: InternalIndexOptions): Promise<Inde
     removeDbFiles(stagingPath);
     throw error;
   }
+}
+
+function assertStrictUnits(units: readonly UnitRecord[]): void {
+  const failedUnits = units.filter((u) => u.status !== 'indexed');
+  if (failedUnits.length === 0) return;
+  const details = failedUnits
+    .map((u) => `${u.id} (${u.status}${u.error ? `: ${u.error}` : ''})`)
+    .join('; ');
+  throw new LoreIndexingError(
+    `Strict indexing failed for ${failedUnits.length} unit${failedUnits.length === 1 ? '' : 's'}: ${details}`,
+    failedUnits,
+  );
 }
 
 function readGitHead(rootDir: string): string | null {

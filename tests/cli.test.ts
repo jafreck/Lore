@@ -11,6 +11,7 @@ import {
   type SignalSource,
   withSignalAbort,
 } from '../src/cli.js';
+import { LoreIndexingError } from '../src/index.js';
 import { openLore } from '../src/query/lore-index.js';
 import { LORE_VERSION } from '../src/version.js';
 import { createHangingScipIndexer } from './helpers/hanging-indexer.js';
@@ -322,6 +323,25 @@ describe('CLI commands', () => {
     } finally {
       lore.close();
     }
+  });
+
+  it('supports --strict on lore index', async () => {
+    const logs: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation((...a) => { logs.push(a.join(' ')); });
+
+    const { root, scipPath, dbPath } = createSampleRepo();
+
+    // Fails when --no-run-indexers leaves the unit skipped without a precomputed SCIP file
+    await expect(
+      runCli(['index', root, '--db', dbPath, '--no-run-indexers', '--strict']),
+    ).rejects.toBeInstanceOf(LoreIndexingError);
+    expect(fs.existsSync(dbPath)).toBe(false);
+
+    // Succeeds when precomputed --scip covers the discovered unit
+    expect(
+      await runCli(['index', root, '--db', dbPath, '--scip', scipPath, '--no-run-indexers', '--strict', '--json']),
+    ).toBe(0);
+    expect(fs.existsSync(dbPath)).toBe(true);
   });
 
   it('aborts in-flight indexing on SIGINT/SIGTERM via isolated signal source and leaves no staging DB', async () => {

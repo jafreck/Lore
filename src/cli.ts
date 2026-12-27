@@ -3,8 +3,8 @@
  * @module cli
  *
  * Lore CLI — indexing, serving, and read-only query commands built with `commander`:
- *   lore index [root] [--db <path>] [--scip <file>...] [--include <glob>...] [--exclude <glob>...] [--language <lang>...] [--no-gitignore] [--no-run-indexers] [--concurrency <n>] [--timeout <ms>] [--json]
- *   lore mcp [--db <path>] [--root <dir>] [--http] [--port <n>] [--scip <file>...] [--include <glob>...] [--exclude <glob>...] [--language <lang>...] [--no-gitignore] [--no-run-indexers] [--concurrency <n>] [--timeout <ms>]
+ *   lore index [root] [--db <path>] [--scip <file>...] [--include <glob>...] [--exclude <glob>...] [--language <lang>...] [--no-gitignore] [--no-run-indexers] [--strict] [--concurrency <n>] [--timeout <ms>] [--json]
+ *   lore mcp [--db <path>] [--root <dir>] [--http] [--port <n>] [--scip <file>...] [--include <glob>...] [--exclude <glob>...] [--language <lang>...] [--no-gitignore] [--no-run-indexers] [--strict] [--concurrency <n>] [--timeout <ms>]
  *   lore status [--db <path>] [--json]
  *   lore overview | search | inspect | relations | trace | source  (read-only queries, see cli-query.ts)
  *   lore install-scip [--list] [languages...]
@@ -36,6 +36,7 @@ type IndexingOpts = {
   language?: string[];
   gitignore: boolean;
   runIndexers: boolean;
+  strict?: boolean;
   concurrency?: number;
   timeout?: number;
 };
@@ -146,6 +147,7 @@ function addIndexingOptions(cmd: Command, context = ''): Command {
     )
     .option('--no-gitignore', `Do not respect .gitignore${context}`)
     .option('--no-run-indexers', `Do not invoke SCIP indexers${context}`)
+    .option('--strict', `Fail if any discovered project unit is not SCIP-indexed${context}`)
     .option('--concurrency <n>', `Max parallel SCIP indexers${context} (default 4)`, (v) =>
       parsePositiveInt(v, '--concurrency'),
     )
@@ -177,6 +179,7 @@ async function handleIndex(
         languages: parseLanguageFilter(opts.language),
         respectGitignore: opts.gitignore,
         runIndexers: opts.runIndexers,
+        strict: Boolean(opts.strict),
         concurrency: opts.concurrency,
         timeoutMs: opts.timeout,
         signal,
@@ -224,6 +227,7 @@ async function handleMcp(opts: IndexingOpts & { http?: boolean; port?: number },
           languages: parseLanguageFilter(opts.language),
           respectGitignore: opts.gitignore,
           runIndexers: opts.runIndexers,
+          strict: Boolean(opts.strict),
           concurrency: opts.concurrency,
           timeoutMs: opts.timeout,
           signal,

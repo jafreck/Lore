@@ -27,6 +27,7 @@ export {
   AmbiguousSymbolError,
   FileNotFoundError,
   LoreSchemaError,
+  LoreIndexingError,
 } from './types.js';
 export type {
   SymbolKind,

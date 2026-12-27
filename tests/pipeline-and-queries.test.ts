@@ -11,6 +11,7 @@ import {
   AmbiguousSymbolError,
   FileNotFoundError,
   LoreIndex,
+  LoreIndexingError,
   LoreSchemaError,
   SymbolNotFoundError,
   indexCodebase,
@@ -2177,5 +2178,79 @@ describe('LoreIndex.search BM25 scoring', () => {
     } finally {
       lore.close();
     }
+  });
+
+  it('strict mode throws LoreIndexingError, cleans up staging DBs, and leaves any existing dbPath intact', async () => {
+    const root = fs.realpathSync(makeTmpDir());
+    fs.writeFileSync(join(root, 'tsconfig.json'), '{}');
+    fs.writeFileSync(join(root, 'a.ts'), 'export function hi() { return 1; }\n');
+    const scipPath = join(root, 'good.scip');
+    fs.writeFileSync(scipPath, buildScipBuffer([{
+      relativePath: 'a.ts',
+      language: 'typescript',
+      symbols: [{ symbol: 'scip-typescript npm p 1 a/hi().', displayName: 'hi', kind: 17 }],
+      occurrences: [{ range: [0, 16, 18], symbol: 'scip-typescript npm p 1 a/hi().', symbolRoles: SymbolRole.Definition }],
+    }], { projectRoot: pathToFileURL(root).toString() }));
+
+    const outDir = join(root, '.lore');
+    const dbPath = join(outDir, 'lore.db');
+
+    // 1. Precomputed SCIP covering all units succeeds under strict: true
+    const ok = await indexCodebase({
+      rootDir: root,
+      dbPath,
+      scipFiles: [scipPath],
+      runIndexers: false,
+      strict: true,
+    });
+    expect(ok.symbols).toBe(1);
+    const existingBytes = fs.readFileSync(dbPath);
+
+    // 2. Indexer failure without precomputed SCIP fails fast, exposes failedUnits, and preserves existing dbPath
+    let caughtFail: unknown;
+    try {
+      await indexCodebase({
+        rootDir: root,
+        dbPath,
+        strict: true,
+        _runnerSeams: {
+          resolveCommand: () => '/bin/scip-typescript',
+          exec: async () => { throw new Error('tsc exploded'); },
+        },
+      });
+    } catch (err) {
+      caughtFail = err;
+    }
+    expect(caughtFail).toBeInstanceOf(LoreIndexingError);
+    const indexingErr = caughtFail as LoreIndexingError;
+    expect(indexingErr.code).toBe('INDEXING_FAILED');
+    expect(indexingErr.failedUnits).toHaveLength(1);
+    expect(indexingErr.failedUnits[0]!.id).toBe('js-ts:.');
+    expect(indexingErr.failedUnits[0]!.status).toBe('failed');
+    expect(indexingErr.message).toContain('tsc exploded');
+    expect(fs.readFileSync(dbPath).equals(existingBytes)).toBe(true);
+    expect(fs.readdirSync(outDir).filter((f) => f.startsWith('.lore-staging-'))).toEqual([]);
+
+    // 3. Precomputed SCIP leaving an uncovered unit fails after reconciliation, removes staging DB, and preserves dbPath
+    fs.writeFileSync(join(root, 'helper.py'), 'def help(): pass\n');
+    let caughtUncovered: unknown;
+    try {
+      await indexCodebase({
+        rootDir: root,
+        dbPath,
+        scipFiles: [scipPath],
+        runIndexers: false,
+        strict: true,
+      });
+    } catch (err) {
+      caughtUncovered = err;
+    }
+    expect(caughtUncovered).toBeInstanceOf(LoreIndexingError);
+    const uncoveredErr = caughtUncovered as LoreIndexingError;
+    expect(uncoveredErr.failedUnits.map((u) => ({ id: u.id, status: u.status }))).toEqual([
+      { id: 'python:.', status: 'unindexed' },
+    ]);
+    expect(fs.readFileSync(dbPath).equals(existingBytes)).toBe(true);
+    expect(fs.readdirSync(outDir).filter((f) => f.startsWith('.lore-staging-'))).toEqual([]);
   });
 });
