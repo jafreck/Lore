@@ -42,9 +42,13 @@ export interface CollectScipOptions {
   timeoutMs?: number;
   signal?: AbortSignal;
   /** Optional seam for tests. */
-  exec?: (command: string, args: string[], opts: { cwd: string; timeoutMs: number; signal?: AbortSignal }) => Promise<void>;
+  exec?: (
+    command: string,
+    args: string[],
+    opts: { cwd: string; timeoutMs: number; signal?: AbortSignal; env?: Readonly<Record<string, string>> },
+  ) => Promise<void>;
   /** Optional seam for tests. */
-  resolveCommand?: (command: string, cwd: string) => string | null;
+  resolveCommand?: (command: string, cwd: string, env?: NodeJS.ProcessEnv) => string | null;
 }
 
 export interface CollectScipResult {
@@ -63,7 +67,7 @@ export async function collectScipIndexes(options: CollectScipOptions): Promise<C
   const runIndexers = options.runIndexers ?? true;
   const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const concurrency = Math.max(1, Math.floor(options.concurrency ?? DEFAULT_CONCURRENCY));
-  const resolveCmd = options.resolveCommand ?? ((cmd, cwd) => resolveExecutable(cmd, { cwd }));
+  const resolveCmd = options.resolveCommand ?? ((cmd, cwd, env) => resolveExecutable(cmd, { cwd, env }));
   const exec = options.exec ?? defaultExecIndexer;
 
   // 1. Load precomputed .scip files first (works for any SCIP indexer ever written)
@@ -193,11 +197,17 @@ async function executeUnitSpec(
     hasPrecomputed: boolean;
     timeoutMs: number;
     signal?: AbortSignal;
-    resolveCmd: (command: string, cwd: string) => string | null;
-    exec: (command: string, args: string[], opts: { cwd: string; timeoutMs: number; signal?: AbortSignal }) => Promise<void>;
+    resolveCmd: (command: string, cwd: string, env?: NodeJS.ProcessEnv) => string | null;
+    exec: (
+      command: string,
+      args: string[],
+      opts: { cwd: string; timeoutMs: number; signal?: AbortSignal; env?: Readonly<Record<string, string>> },
+    ) => Promise<void>;
   },
 ): Promise<SpecRunOutcome> {
-  const executable = ctx.resolveCmd(spec.command, unit.absRootPath);
+  const execCwd = spec.cwd !== undefined ? resolve(ctx.canonicalRoot, spec.cwd) : unit.absRootPath;
+  const resolveEnv = spec.env ? { ...process.env, ...spec.env } : undefined;
+  const executable = ctx.resolveCmd(spec.command, execCwd, resolveEnv);
   if (!executable) {
     return {
       indexer: ctx.hasPrecomputed ? 'precomputed' : spec.id,
@@ -226,7 +236,7 @@ async function executeUnitSpec(
   const usesOutputPlaceholder = spec.args.some((arg) => arg.includes('{output}'));
   const outputPath = usesOutputPlaceholder
     ? join(tempDir, 'index.scip')
-    : join(unit.absRootPath, 'index.scip');
+    : join(execCwd, 'index.scip');
   const backupPath = !usesOutputPlaceholder && fs.existsSync(outputPath)
     ? join(tempDir, 'preexisting-index.scip')
     : null;
@@ -245,7 +255,12 @@ async function executeUnitSpec(
     if (spec.inferTsconfig && needsInferredTsconfig(unit.absRootPath) && !args.includes('--infer-tsconfig')) {
       args.push('--infer-tsconfig');
     }
-    await ctx.exec(executable, args, { cwd: unit.absRootPath, timeoutMs: ctx.timeoutMs, signal: ctx.signal });
+    await ctx.exec(executable, args, {
+      cwd: execCwd,
+      timeoutMs: ctx.timeoutMs,
+      signal: ctx.signal,
+      ...(spec.env ? { env: spec.env } : {}),
+    });
     if (!fs.existsSync(outputPath)) {
       throw new Error(`Indexer "${spec.id}" exited cleanly without writing ${outputPath}`);
     }
@@ -317,7 +332,7 @@ export async function execFileCrossPlatform(
 async function defaultExecIndexer(
   command: string,
   args: string[],
-  opts: { cwd: string; timeoutMs: number; signal?: AbortSignal },
+  opts: { cwd: string; timeoutMs: number; signal?: AbortSignal; env?: Readonly<Record<string, string>> },
 ): Promise<void> {
   const currentPath = (process.env.PATH ?? '').split(delimiter).filter(Boolean);
   const mergedPath = [...new Set([...getTrustedBinDirs(), ...currentPath])].join(delimiter);
@@ -325,7 +340,7 @@ async function defaultExecIndexer(
     cwd: opts.cwd,
     timeoutMs: opts.timeoutMs,
     signal: opts.signal,
-    env: { ...process.env, PATH: mergedPath },
+    env: { ...process.env, PATH: mergedPath, ...opts.env },
     maxBuffer: MAX_OUTPUT_BYTES,
   });
 }

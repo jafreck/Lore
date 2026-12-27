@@ -117,6 +117,10 @@ export interface ScipIndexerSpec {
   readonly requiresCompdb?: boolean;
   /** If true, append `--infer-tsconfig` when neither `tsconfig.json` nor `jsconfig.json` exists in the unit root. */
   readonly inferTsconfig?: boolean;
+  /** Optional environment variables merged over `process.env` for this indexer. */
+  readonly env?: Readonly<Record<string, string>>;
+  /** Optional working directory (absolute or relative to `rootDir`) overriding `unit.absRootPath`. */
+  readonly cwd?: string;
 }
 
 export interface IndexOptions {
