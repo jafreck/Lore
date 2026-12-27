@@ -8,17 +8,35 @@
 
 import { PositionEncoding, type Document as ScipDocument } from './scip_pb.js';
 
+function resolvePositionEncoding(doc: ScipDocument, language: string): PositionEncoding {
+  // scip-clang emits UTF-8 byte offsets while leaving positionEncoding unspecified.
+  return doc.positionEncoding === PositionEncoding.UnspecifiedPositionEncoding
+    && (language === 'c' || language === 'cpp')
+    ? PositionEncoding.UTF8CodeUnitOffsetFromLineStart
+    : doc.positionEncoding;
+}
+
+/**
+ * Return true when `doc` uses a non-UTF-16 position encoding (UTF-8 or UTF-32,
+ * including `scip-clang`'s unspecified encoding for C/C++) and therefore needs
+ * file source text to normalize occurrence columns into UTF-16.
+ */
+export function needsPositionNormalization(doc: ScipDocument, language: string): boolean {
+  const encoding = resolvePositionEncoding(doc, language);
+  return (
+    encoding !== PositionEncoding.UnspecifiedPositionEncoding
+    && encoding !== PositionEncoding.UTF16CodeUnitOffsetFromLineStart
+  );
+}
+
 /** Normalize every occurrence range in `doc` to UTF-16 columns (0-based, matching JS strings). */
 export function normalizeDocumentPositions(
   doc: ScipDocument,
   source: string,
   language: string,
+  converter?: SourcePositionConverter,
 ): ScipDocument {
-  // scip-clang emits UTF-8 byte offsets while leaving positionEncoding unspecified.
-  const encoding = doc.positionEncoding === PositionEncoding.UnspecifiedPositionEncoding
-    && (language === 'c' || language === 'cpp')
-    ? PositionEncoding.UTF8CodeUnitOffsetFromLineStart
-    : doc.positionEncoding;
+  const encoding = resolvePositionEncoding(doc, language);
 
   if (
     encoding === PositionEncoding.UnspecifiedPositionEncoding
@@ -32,14 +50,14 @@ export function normalizeDocumentPositions(
     return { ...doc, positionEncoding: PositionEncoding.UTF16CodeUnitOffsetFromLineStart };
   }
 
-  const converter = new SourcePositionConverter(source);
+  const conv = converter ?? new SourcePositionConverter(source);
   return {
     ...doc,
     positionEncoding: PositionEncoding.UTF16CodeUnitOffsetFromLineStart,
     occurrences: doc.occurrences.map((occ) => ({
       ...occ,
-      range: converter.rangeToUtf16(occ.range, encoding),
-      enclosingRange: converter.rangeToUtf16(occ.enclosingRange, encoding),
+      range: conv.rangeToUtf16(occ.range, encoding),
+      enclosingRange: conv.rangeToUtf16(occ.enclosingRange, encoding),
     })),
   };
 }
@@ -52,6 +70,20 @@ export class SourcePositionConverter {
   lineStart(line: number): number | null {
     if (!Number.isInteger(line) || line < 0) return null;
     return this.getLineStarts()[line] ?? null;
+  }
+
+  lineOfOffset(offset: number): number {
+    if (offset <= 0) return 0;
+    const starts = this.getLineStarts();
+    if (offset >= this.source.length) return starts.length - 1;
+    let low = 0;
+    let high = starts.length;
+    while (low + 1 < high) {
+      const mid = (low + high) >>> 1;
+      if (starts[mid]! <= offset) low = mid;
+      else high = mid;
+    }
+    return low;
   }
 
   lineEnd(line: number): number | null {

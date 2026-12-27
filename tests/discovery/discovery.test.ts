@@ -2,9 +2,9 @@ import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { detectLanguage, getEcosystem, getLanguageDescriptor, resolveLanguage } from '../../src/discovery/languages.js';
+import { LANGUAGES, detectLanguage, getEcosystem, resolveLanguage } from '../../src/discovery/languages.js';
 import { discoverUnits, findCompilationDatabase } from '../../src/discovery/units.js';
-import { walkWorkspace, walkWorkspaceStream, type DiscoveredFile } from '../../src/discovery/walker.js';
+import { readSourceSnapshot, walkWorkspace, walkWorkspacePaths } from '../../src/discovery/walker.js';
 
 const tempDirs: string[] = [];
 function makeTmpDir(): string {
@@ -42,7 +42,7 @@ describe('discovery/languages', () => {
 
     expect(getEcosystem('typescript')).toBe('js-ts');
     expect(getEcosystem('unknown')).toBe('unknown');
-    expect(getLanguageDescriptor('rust')?.ecosystem).toBe('rust');
+    expect(LANGUAGES.find((l) => l.id === 'rust')?.ecosystem).toBe('rust');
   });
 });
 
@@ -89,37 +89,37 @@ describe('discovery/walker', () => {
     expect(noGiPaths).not.toContain('src/local-ignore.ts');
   });
 
-  it('streams full DiscoveredFile snapshots while returning metadata without source sorted deterministically', () => {
+  it('walkWorkspacePaths collects lightweight metadata without reading file contents and matches walkWorkspace with readSourceSnapshot', () => {
     const root = makeTmpDir();
     writeFiles(root, {
-      'z/last.ts': 'export const z = 1;\n',
-      'a/first.py': 'x = 1\ny = 2\n',
-      'm/middle.rs': 'pub fn m() {}\n',
+      'src/a.ts': 'export const a = 1;\n',
+      'src/b.ts': 'export const b = 2;\nexport const c = 3;\n',
+      'src/binary.ts': Buffer.from([0x61, 0x00, 0x62]),
+      'src/huge.ts': 'x'.repeat(200),
+      'src/notes.txt': 'ignored non-code\n',
     });
 
-    const streamed: DiscoveredFile[] = [];
-    const streamRes = walkWorkspaceStream(root, {}, (file) => {
-      streamed.push(file);
-    });
-    const batchRes = walkWorkspace(root);
-
-    expect(streamRes.canonicalRoot).toBe(batchRes.canonicalRoot);
-    expect(streamRes.files.map((f) => f.path)).toEqual(['a/first.py', 'm/middle.rs', 'z/last.ts']);
-    expect(streamed).toHaveLength(3);
-
-    const streamedByPath = new Map(streamed.map((f) => [f.path, f]));
-    for (const meta of streamRes.files) {
+    const pathRes = walkWorkspacePaths(root, { maxFileBytes: 100 });
+    // Lightweight walk filters huge.ts by stat.size, does not read file bodies, and keeps binary.ts until snapshot read
+    expect(pathRes.files.map((f) => f.path)).toEqual(['src/a.ts', 'src/b.ts', 'src/binary.ts']);
+    for (const meta of pathRes.files) {
       expect('source' in meta).toBe(false);
-      const full = streamedByPath.get(meta.path)!;
-      expect(typeof full.source).toBe('string');
-      expect(full.source.length).toBeGreaterThan(0);
-      const { source: _source, ...expectedMeta } = full;
-      expect(meta).toEqual(expectedMeta);
+      expect('hash' in meta).toBe(false);
+      expect('lineCount' in meta).toBe(false);
+      expect(meta.mtimeMs).toBeGreaterThan(0);
+      expect(meta.sizeBytes).toBeGreaterThan(0);
     }
 
-    expect(streamRes.files).toEqual(
-      batchRes.files.map(({ source: _source, ...meta }) => meta),
-    );
+    const snapshots = pathRes.files
+      .map((f) => readSourceSnapshot(f, 100))
+      .filter((s) => s !== null);
+    const fullRes = walkWorkspace(root, { maxFileBytes: 100 });
+    expect(snapshots).toEqual(fullRes.files);
+
+    // readSourceSnapshot skips files that exceed maxFileBytes at read time or vanish on disk
+    const bMeta = pathRes.files.find((f) => f.path === 'src/b.ts')!;
+    expect(readSourceSnapshot(bMeta, 5)).toBeNull();
+    expect(readSourceSnapshot({ ...bMeta, absolutePath: join(root, 'src/missing.ts') })).toBeNull();
   });
 });
 

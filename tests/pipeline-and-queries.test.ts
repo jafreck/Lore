@@ -3,17 +3,30 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { create, toBinary } from '@bufbuild/protobuf';
-import { BinaryWriter, WireType } from '@bufbuild/protobuf/wire';
-import { afterEach, describe, expect, it } from 'vitest';
+import Database from 'better-sqlite3';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { createFreshDb, setMeta } from '../src/db/schema.js';
+import { splitIdentifierTokens } from '../src/db/tokenize.js';
 import {
   AmbiguousSymbolError,
   FileNotFoundError,
+  LoreIndex,
+  LoreSchemaError,
   SymbolNotFoundError,
   indexCodebase,
   openLore,
 } from '../src/index.js';
-import { DocumentSchema, IndexSchema, MetadataSchema, OccurrenceSchema, SymbolInformationSchema } from '../src/scip/scip_pb.js';
-import { SymbolRole, buildScipBuffer } from './helpers/scip-fixture.js';
+import { ingestScipIndexes } from '../src/scip/ingest.js';
+import {
+  DocumentSchema,
+  IndexSchema,
+  MetadataSchema,
+  MultiLineRangeSchema,
+  OccurrenceSchema,
+  SingleLineRangeSchema,
+  SymbolInformationSchema,
+} from '../src/scip/scip_pb.js';
+import { PositionEncoding, SymbolRole, buildScipBuffer } from './helpers/scip-fixture.js';
 
 const tempDirs: string[] = [];
 function makeTmpDir(): string {
@@ -254,6 +267,24 @@ describe('batch pipeline and LoreIndex queries', () => {
       expect(bothHit.files.map((f) => f.path)).toContain('src/auth.ts');
       expect(bothHit.symbols.length).toBeGreaterThan(0);
 
+      // unit filter on search() for both symbols and files
+      const unitSearchHit = lore.search({ query: 'auth', target: 'both', unit: 'js-ts:.' });
+      expect(unitSearchHit.symbols.map((s) => s.qualifiedName).sort()).toEqual([
+        'AuthProvider',
+        'AuthProvider.verify',
+        'JwtAuth',
+        'JwtAuth.verify',
+        'handleRequest',
+      ]);
+      expect(unitSearchHit.files.map((f) => ({ path: f.path, unitId: f.unitId }))).toEqual([
+        { path: 'src/auth.ts', unitId: 'js-ts:.' },
+      ]);
+      const unitSearchMiss = lore.search({ query: 'auth', target: 'both', unit: 'bash:.' });
+      expect(unitSearchMiss.symbols).toEqual([]);
+      expect(unitSearchMiss.files).toEqual([]);
+      const bashUnitFiles = lore.search({ query: '', target: 'files', unit: 'bash:.' });
+      expect(bashUnitFiles.files.map((f) => f.path)).toEqual(['scripts/check.sh']);
+
       // 4. inspectSymbol() — qualified name, parent/children, virtual dispatch, source
       const jwtDetail = lore.inspectSymbol({ name: 'JwtAuth' }, { includeSource: true });
       expect(jwtDetail.symbol.kind).toBe('class');
@@ -294,14 +325,11 @@ describe('batch pipeline and LoreIndex queries', () => {
       expect(() => lore.inspectSymbol({ name: 'doesNotExist' })).toThrow(SymbolNotFoundError);
       expect(() => lore.inspectSymbol({ id: '00000000000000000000' })).toThrow(SymbolNotFoundError);
 
-      // 5. inspectFile() — repo-relative AND absolute path normalization + unit_id assignment
+      // 5. inspectFile() — repo-relative AND absolute path normalization
       const authFile = lore.inspectFile(join(root, 'src/auth.ts'));
       expect(authFile.file.path).toBe('src/auth.ts');
-      expect(authFile.file.unitId).toBe('js-ts:.');
       expect(authFile.importers.map((i) => i.sourceFile)).toContain('src/handler.ts');
       expect(authFile.symbols.length).toBe(6);
-      expect(lore.inspectFile('native/math.c').file.unitId).toBe('c-family:.');
-      expect(lore.inspectFile('scripts/check.sh').file.unitId).toBe('bash:.');
       expect(() => lore.inspectFile('src/missing.ts')).toThrow(FileNotFoundError);
 
       // 6. relations() — multi-hop incoming callers, references, outgoing with external, file imports
@@ -370,6 +398,51 @@ describe('batch pipeline and LoreIndex queries', () => {
         kinds: ['call'],
       });
       expect(fileBothSyms.edges.length).toBeGreaterThan(0);
+
+      // Multi-hop file-anchored non-import relations (entry.ts -> handler.ts -> auth.ts)
+      const fileOutMultiHop = lore.relations({
+        file: 'src/entry.ts',
+        direction: 'outgoing',
+        kinds: ['call'],
+        depth: 2,
+      });
+      expect(fileOutMultiHop.depthUsed).toBe(2);
+      expect(fileOutMultiHop.edges.map((e) => `${e.sourceName}->${e.targetName}@hop${e.hop}`)).toEqual([
+        'main->handleRequest@hop1',
+        'handleRequest->JwtAuth.verify@hop2',
+      ]);
+
+      const fileInMultiHop = lore.relations({
+        file: 'src/auth.ts',
+        direction: 'incoming',
+        kinds: ['call'],
+        depth: 2,
+      });
+      expect(fileInMultiHop.depthUsed).toBe(2);
+      expect(fileInMultiHop.edges.map((e) => `${e.sourceName}->${e.targetName}@hop${e.hop}`)).toEqual([
+        'JwtAuth.verify->validateFormat@hop1',
+        'handleRequest->JwtAuth.verify@hop1',
+        'main->handleRequest@hop2',
+      ]);
+
+      const fileBothMultiHop = lore.relations({
+        file: 'src/handler.ts',
+        direction: 'both',
+        kinds: ['call'],
+        depth: 2,
+      });
+      expect(fileBothMultiHop.depthUsed).toBe(2);
+      expect(fileBothMultiHop.edges.map((e) => `${e.sourceName}->${e.targetName}@hop${e.hop}`)).toEqual([
+        'main->handleRequest@hop1',
+        'handleRequest->JwtAuth.verify@hop1',
+        'JwtAuth.verify->validateFormat@hop2',
+      ]);
+
+      // File-anchored source via SymbolRef
+      const byRef = lore.source({ symbol: { name: 'JwtAuth' } });
+      expect(byRef.path).toBe('src/auth.ts');
+      expect(byRef.startLine).toBe(7);
+      expect(byRef.content).toContain('class JwtAuth implements AuthProvider');
 
       // Missing anchor in relations() and source()
       expect(() => lore.relations({})).toThrow(SymbolNotFoundError);
@@ -638,7 +711,7 @@ describe('batch pipeline and LoreIndex queries', () => {
       signal: preAborted.signal,
     })).rejects.toThrow('cancelled-before-start');
 
-    // Mid-run abort during SCIP collection cleans up staging DB files cleanly
+    // Mid-run abort during SCIP collection cleans up cleanly
     const midAbort = new AbortController();
     await expect(indexCodebase({
       rootDir: root,
@@ -654,31 +727,182 @@ describe('batch pipeline and LoreIndex queries', () => {
       },
     })).rejects.toThrow();
 
-    expect(fs.readdirSync(join(root, '.lore')).filter((f) => f.includes('.lore-staging-'))).toEqual([]);
-    const loreAfterAbort = openLore(dbPath);
-    try {
-      expect(loreAfterAbort.status().symbols).toBe(10);
-    } finally {
-      loreAfterAbort.close();
-    }
-
-    // Failure thrown directly during SCIP execution also cleans up staging DB files
-    await expect(indexCodebase({
-      rootDir: root,
-      dbPath,
-      runIndexers: true,
-      _runnerSeams: {
-        resolveCommand: () => {
-          throw new Error('boom-during-scip');
-        },
-      },
-    })).rejects.toThrow('boom-during-scip');
-    expect(fs.readdirSync(join(root, '.lore')).filter((f) => f.includes('.lore-staging-'))).toEqual([]);
-
     // Atomic re-index overwrite updates existing DB cleanly
     fs.writeFileSync(join(root, 'src/extra.ts'), 'export const extra = 1;\n');
     const updated = await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipPath], runIndexers: false });
     expect(updated.files).toBe(7);
+  });
+
+  it('streams workspace files in Step 3 without creating a staging DB on Step 2 failure and bounds per-file source reads during SCIP ingest', async () => {
+    const root = fs.realpathSync(makeTmpDir());
+    const write = (rel: string, content: string | Buffer): void => {
+      const full = join(root, rel);
+      fs.mkdirSync(join(full, '..'), { recursive: true });
+      fs.writeFileSync(full, content);
+    };
+
+    write('tsconfig.json', '{}');
+    write('src/app.ts', [
+      'export function alpha() { return beta(); }',
+      'export function beta() { return 1; }',
+      'export const VALUE = 42;',
+      '',
+    ].join('\n'));
+    write('src/refs-only.ts', 'import { alpha } from "./app";\nalpha();\n');
+    write('src/binary.ts', Buffer.from([0x61, 0x00, 0x62]));
+    // Multibyte comment before symbol so UTF-8 byte offset (14) != UTF-16 column (11)
+    write('native/calc.c', '/* é🚀 */ int calc(int a) {\n  return a + 1;\n}\n');
+
+    // Step 2 abort/failure must NOT create `.lore/` or any staging SQLite DB at all
+    const loreDir = join(root, '.lore');
+    const dbPath = join(loreDir, 'lore.db');
+    const step2Abort = new AbortController();
+    await expect(indexCodebase({
+      rootDir: root,
+      dbPath,
+      runIndexers: true,
+      signal: step2Abort.signal,
+      _runnerSeams: {
+        resolveCommand: () => '/bin/fake',
+        exec: async () => {
+          expect(fs.existsSync(loreDir)).toBe(false);
+          step2Abort.abort(new Error('step2-abort'));
+          throw new Error('step2-abort');
+        },
+      },
+    })).rejects.toThrow();
+    expect(fs.existsSync(loreDir)).toBe(false);
+
+    const P = 'scip-typescript npm stream 1.0.0';
+    const scipBuf = buildScipBuffer([
+      {
+        relativePath: 'src/app.ts',
+        language: 'typescript',
+        positionEncoding: PositionEncoding.UTF16CodeUnitOffsetFromLineStart,
+        symbols: [
+          { symbol: `${P} src/\`app.ts\`/alpha().`, displayName: 'alpha', kind: 17 },
+          { symbol: `${P} src/\`app.ts\`/beta().`, displayName: 'beta', kind: 17 },
+          { symbol: `${P} src/\`app.ts\`/VALUE.`, displayName: 'VALUE', kind: 8 },
+        ],
+        occurrences: [
+          { range: [0, 16, 21], enclosingRange: [0, 0, 0, 42], symbol: `${P} src/\`app.ts\`/alpha().`, symbolRoles: SymbolRole.Definition },
+          { range: [0, 33, 37], symbol: `${P} src/\`app.ts\`/beta().`, symbolRoles: 0 },
+          { range: [1, 16, 20], enclosingRange: [1, 0, 1, 36], symbol: `${P} src/\`app.ts\`/beta().`, symbolRoles: SymbolRole.Definition },
+          { range: [2, 13, 18], enclosingRange: [2, 0, 2, 24], symbol: `${P} src/\`app.ts\`/VALUE.`, symbolRoles: SymbolRole.Definition },
+        ],
+      },
+      {
+        relativePath: 'src/refs-only.ts',
+        language: 'typescript',
+        positionEncoding: PositionEncoding.UTF16CodeUnitOffsetFromLineStart,
+        occurrences: [
+          { range: [0, 9, 14], symbol: `${P} src/\`app.ts\`/alpha().`, symbolRoles: SymbolRole.Import },
+          { range: [1, 0, 5], symbol: `${P} src/\`app.ts\`/alpha().`, symbolRoles: 0 },
+        ],
+      },
+      {
+        relativePath: 'native/calc.c',
+        language: 'c',
+        positionEncoding: PositionEncoding.UnspecifiedPositionEncoding,
+        symbols: [{ symbol: 'scip-clang . . . $ calc(1234).', displayName: 'calc', kind: 17 }],
+        occurrences: [
+          // '/* ' (3) + 'é' (2 UTF-8 bytes) + '🚀' (4 UTF-8 bytes) + ' */ int ' (8) = 17 UTF-8 bytes -> UTF-16 col 14
+          { range: [0, 17, 21], symbol: 'scip-clang . . . $ calc(1234).', symbolRoles: SymbolRole.Definition },
+        ],
+      },
+      {
+        // Embedded UTF-8 document not on disk
+        relativePath: 'native/embedded.c',
+        language: 'c',
+        positionEncoding: PositionEncoding.UTF8CodeUnitOffsetFromLineStart,
+        text: '/* é🚀 */ int emb() {\n  return 7;\n}\n',
+        symbols: [{ symbol: 'scip-clang . . . $ emb(5678).', displayName: 'emb', kind: 17 }],
+        occurrences: [
+          { range: [0, 17, 20], symbol: 'scip-clang . . . $ emb(5678).', symbolRoles: SymbolRole.Definition },
+        ],
+      },
+    ], { projectRoot: pathToFileURL(root).toString() });
+
+    const scipPath = join(root, 'stream.scip');
+    fs.writeFileSync(scipPath, scipBuf);
+
+    // End-to-end streaming index: skips binary.ts, assigns unit_id directly on INSERT,
+    // normalizes UTF-8 positions, recovers brace spans, and ingests embedded doc.text
+    const summary = await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipPath], runIndexers: false });
+    expect(summary.files).toBe(4); // app.ts, refs-only.ts, calc.c, embedded.c (binary.ts skipped)
+    expect(summary.scipIndexedFiles).toBe(4);
+    expect(summary.symbols).toBe(5);
+
+    const lore = openLore(dbPath);
+    try {
+      expect(lore.inspectFile('src/app.ts').file.unitId).toBe('js-ts:.');
+      expect(() => lore.inspectFile('src/binary.ts')).toThrow(FileNotFoundError);
+
+      const calc = lore.inspectSymbol({ name: 'calc' });
+      expect(calc.symbol.selectionCol).toBe(15); // 1-based UTF-16 column (0-based 14 + 1)
+      expect(calc.symbol.startLine).toBe(1);
+      expect(calc.symbol.endLine).toBe(3);
+
+      const emb = lore.inspectSymbol({ name: 'emb' });
+      expect(emb.symbol.selectionCol).toBe(15);
+      expect(emb.symbol.startLine).toBe(1);
+      expect(emb.symbol.endLine).toBe(3);
+    } finally {
+      lore.close();
+    }
+
+    // Verify bounded SQLite `SELECT source` reads directly inside ingestScipIndexes:
+    // - UTF-16 `src/app.ts` (3 symbols): 0 reads in Step 2 + 1 read in Step 4 = 1 total
+    // - UTF-16 `src/refs-only.ts` (0 defs): 0 reads in Step 2 + 0 reads in Step 4 = 0 total
+    // - Implicit UTF-8 `native/calc.c` (1 symbol): 1 read in Step 2 + 1 read in Step 4 = 2 total
+    // - Embedded `native/embedded.c` (1 symbol): 0 reads in Step 2 + 1 read in Step 4 = 1 total
+    const memDb = createFreshDb(':memory:');
+    try {
+      const ins = memDb.prepare(
+        'INSERT INTO files (path, language, unit_id, hash, mtime_ms, size_bytes, line_count, source, scip_indexed) VALUES (?, ?, NULL, ?, 0, ?, 1, ?, 0)',
+      );
+      for (const [rel, lang] of [
+        ['src/app.ts', 'typescript'],
+        ['src/refs-only.ts', 'typescript'],
+        ['native/calc.c', 'c'],
+      ] as const) {
+        const src = fs.readFileSync(join(root, rel), 'utf8');
+        ins.run(rel, lang, 'h', Buffer.byteLength(src), src);
+      }
+
+      const sourceReadCounts = new Map<string, number>();
+      const origPrepare = memDb.prepare.bind(memDb);
+      const prepareSpy = vi.spyOn(memDb, 'prepare').mockImplementation(((sql: string) => {
+        const stmt = origPrepare(sql);
+        if (sql.trim() === 'SELECT source FROM files WHERE path = ?') {
+          const origGet = stmt.get.bind(stmt);
+          stmt.get = ((...args: unknown[]) => {
+            const p = String(args[0] ?? '');
+            sourceReadCounts.set(p, (sourceReadCounts.get(p) ?? 0) + 1);
+            return origGet(...args);
+          }) as typeof stmt.get;
+        }
+        return stmt;
+      }) as typeof memDb.prepare);
+
+      try {
+        const stats = ingestScipIndexes(memDb, root, [{
+          buffer: scipBuf,
+          fallbackProjectRoot: root,
+          source: 'test',
+        }]);
+        expect(stats.symbols).toBe(5);
+      } finally {
+        prepareSpy.mockRestore();
+      }
+
+      expect(sourceReadCounts.get('src/app.ts')).toBe(1);
+      expect(sourceReadCounts.get('src/refs-only.ts')).toBeUndefined();
+      expect(sourceReadCounts.get('native/calc.c')).toBe(2);
+      expect(sourceReadCounts.get('native/embedded.c')).toBe(1);
+    } finally {
+      memDb.close();
+    }
   });
 
   it('handles empty repositories and 0%-SCIP repositories cleanly without NaN or errors', async () => {
@@ -705,11 +929,12 @@ describe('batch pipeline and LoreIndex queries', () => {
     fs.writeFileSync(join(root, 'src/graph.ts'), [
       'export function a() { b(); x(); }',
       'export function b() { c(); a(); }',
-      'export function c() { d(); }',
-      'export function x() { d(); }',
+      'export function c() { d(); sink(); }',
+      'export function x() { d(); sink(); }',
       'export function d() { d(); }',
       'export function iso() {}',
       'export class Svc { ping() { return 1; } }',
+      'export function sink() {}',
       '',
     ].join('\n'));
 
@@ -723,7 +948,7 @@ describe('batch pipeline and LoreIndex queries', () => {
       relativePath: 'src/graph.ts',
       language: 'typescript',
       symbols: [
-        ...['a', 'b', 'c', 'x', 'd', 'iso'].map((n) => ({ symbol: fn(n), displayName: n, kind: 17 })),
+        ...['a', 'b', 'c', 'x', 'd', 'iso', 'sink'].map((n) => ({ symbol: fn(n), displayName: n, kind: 17 })),
         { symbol: svc, displayName: 'Svc', kind: 7 },
         { symbol: ping, displayName: 'ping', kind: 26 },
       ],
@@ -731,19 +956,22 @@ describe('batch pipeline and LoreIndex queries', () => {
         // Definitions
         { range: [0, 16, 17], enclosingRange: [0, 0, 0, 33], symbol: fn('a'), symbolRoles: SymbolRole.Definition },
         { range: [1, 16, 17], enclosingRange: [1, 0, 1, 33], symbol: fn('b'), symbolRoles: SymbolRole.Definition },
-        { range: [2, 16, 17], enclosingRange: [2, 0, 2, 28], symbol: fn('c'), symbolRoles: SymbolRole.Definition },
-        { range: [3, 16, 17], enclosingRange: [3, 0, 3, 28], symbol: fn('x'), symbolRoles: SymbolRole.Definition },
+        { range: [2, 16, 17], enclosingRange: [2, 0, 2, 36], symbol: fn('c'), symbolRoles: SymbolRole.Definition },
+        { range: [3, 16, 17], enclosingRange: [3, 0, 3, 36], symbol: fn('x'), symbolRoles: SymbolRole.Definition },
         { range: [4, 16, 17], enclosingRange: [4, 0, 4, 28], symbol: fn('d'), symbolRoles: SymbolRole.Definition },
         { range: [5, 16, 19], enclosingRange: [5, 0, 5, 24], symbol: fn('iso'), symbolRoles: SymbolRole.Definition },
         { range: [6, 13, 16], enclosingRange: [6, 0, 6, 41], symbol: svc, symbolRoles: SymbolRole.Definition },
         { range: [6, 19, 23], enclosingRange: [6, 19, 6, 39], symbol: ping, symbolRoles: SymbolRole.Definition },
-        // Calls: a -> b, a -> x; b -> c, b -> a (cycle!); c -> d; x -> d; d -> d (self-recursion)
+        { range: [7, 16, 20], enclosingRange: [7, 0, 7, 25], symbol: fn('sink'), symbolRoles: SymbolRole.Definition },
+        // Calls: a -> b, a -> x; b -> c, b -> a (cycle!); c -> d, c -> sink; x -> d, x -> sink; d -> d (self-recursion)
         { range: [0, 22, 23], symbol: fn('b'), symbolRoles: 0 },
         { range: [0, 27, 28], symbol: fn('x'), symbolRoles: 0 },
         { range: [1, 22, 23], symbol: fn('c'), symbolRoles: 0 },
         { range: [1, 27, 28], symbol: fn('a'), symbolRoles: 0 },
         { range: [2, 22, 23], symbol: fn('d'), symbolRoles: 0 },
+        { range: [2, 27, 31], symbol: fn('sink'), symbolRoles: 0 },
         { range: [3, 22, 23], symbol: fn('d'), symbolRoles: 0 },
+        { range: [3, 27, 31], symbol: fn('sink'), symbolRoles: 0 },
         { range: [4, 22, 23], symbol: fn('d'), symbolRoles: 0 },
       ],
     }], { projectRoot: pathToFileURL(root).toString() }));
@@ -765,12 +993,17 @@ describe('batch pipeline and LoreIndex queries', () => {
       // Call tree terminates cleanly in presence of cycles & visits each node once
       const tree = lore.trace({ from: { name: 'a' }, maxDepth: 10, maxNodes: 20 });
       expect(tree.truncated).toBe(false);
-      expect(new Set(tree.steps.map((s) => s.symbol.name))).toEqual(new Set(['a', 'b', 'c', 'x', 'd']));
+      expect(new Set(tree.steps.map((s) => s.symbol.name))).toEqual(new Set(['a', 'b', 'c', 'x', 'd', 'sink']));
 
-      // Bidirectional relations budget reclamation: d has 2 incoming (c, x) and 0 non-self outgoing
+      // Bidirectional relations budget reclamation: sink has 2 incoming (c, x) and 0 outgoing
+      const bothSink = lore.relations({ symbol: { name: 'sink' }, direction: 'both', kinds: ['call'], limit: 2 });
+      expect(bothSink.edges).toHaveLength(2);
+      expect(bothSink.truncated).toBe(false);
+
+      // d has 3 distinct call edges (c -> d, x -> d, and self-recursive d -> d), so limit 2 truncates
       const bothD = lore.relations({ symbol: { name: 'd' }, direction: 'both', kinds: ['call'], limit: 2 });
       expect(bothD.edges).toHaveLength(2);
-      expect(bothD.truncated).toBe(false);
+      expect(bothD.truncated).toBe(true);
 
       // `::` qualified lookup resolves dot-joined `Svc.ping` in both inspectSymbol() and search()
       const viaColons = lore.inspectSymbol({ name: 'Svc::ping' });
@@ -800,29 +1033,42 @@ describe('batch pipeline and LoreIndex queries', () => {
       '',
     ].join('\n'));
 
-    const encodeLenDelim = (fields: Array<[number, number]>): Uint8Array => {
-      const inner = new BinaryWriter();
-      for (const [no, val] of fields) inner.tag(no, WireType.Varint).int32(val);
-      return new BinaryWriter().bytes(inner.finish()).finish();
-    };
-
     const callerSym = 'scip-go gomod example.com/typed . `example.com/typed`/caller().';
     const calleeSym = 'scip-go gomod example.com/typed . `example.com/typed`/callee().';
 
-    const occCallerDef = create(OccurrenceSchema, { symbol: callerSym, symbolRoles: SymbolRole.Definition });
-    occCallerDef.$unknown = [
-      { no: 8, wireType: WireType.LengthDelimited, data: encodeLenDelim([[1, 1], [2, 5], [3, 11]]) },
-      { no: 11, wireType: WireType.LengthDelimited, data: encodeLenDelim([[1, 1], [2, 0], [3, 3], [4, 1]]) },
-    ];
-    const occCalleeCall = create(OccurrenceSchema, { symbol: calleeSym, symbolRoles: 8 });
-    occCalleeCall.$unknown = [
-      { no: 9, wireType: WireType.LengthDelimited, data: encodeLenDelim([[1, 2], [2, 2], [3, 2], [4, 8]]) },
-    ];
-    const occCalleeDef = create(OccurrenceSchema, { symbol: calleeSym, symbolRoles: SymbolRole.Definition });
-    occCalleeDef.$unknown = [
-      { no: 8, wireType: WireType.LengthDelimited, data: encodeLenDelim([[1, 4], [2, 5], [3, 11]]) },
-      { no: 10, wireType: WireType.LengthDelimited, data: encodeLenDelim([[1, 4], [2, 0], [3, 16]]) },
-    ];
+    const occCallerDef = create(OccurrenceSchema, {
+      symbol: callerSym,
+      symbolRoles: SymbolRole.Definition,
+      range: [99, 0, 1], // deprecated field; typedRange must take precedence
+      typedRange: {
+        case: 'singleLineRange',
+        value: create(SingleLineRangeSchema, { line: 1, startCharacter: 5, endCharacter: 11 }),
+      },
+      typedEnclosingRange: {
+        case: 'multiLineEnclosingRange',
+        value: create(MultiLineRangeSchema, { startLine: 1, startCharacter: 0, endLine: 3, endCharacter: 1 }),
+      },
+    });
+    const occCalleeCall = create(OccurrenceSchema, {
+      symbol: calleeSym,
+      symbolRoles: 8,
+      typedRange: {
+        case: 'multiLineRange',
+        value: create(MultiLineRangeSchema, { startLine: 2, startCharacter: 2, endLine: 2, endCharacter: 8 }),
+      },
+    });
+    const occCalleeDef = create(OccurrenceSchema, {
+      symbol: calleeSym,
+      symbolRoles: SymbolRole.Definition,
+      typedRange: {
+        case: 'singleLineRange',
+        value: create(SingleLineRangeSchema, { line: 4, startCharacter: 5, endCharacter: 11 }),
+      },
+      typedEnclosingRange: {
+        case: 'singleLineEnclosingRange',
+        value: create(SingleLineRangeSchema, { line: 4, startCharacter: 0, endCharacter: 16 }),
+      },
+    });
 
     const idx = create(IndexSchema, {
       metadata: create(MetadataSchema, { projectRoot: pathToFileURL(root).toString() }),
@@ -856,6 +1102,1003 @@ describe('batch pipeline and LoreIndex queries', () => {
       expect(trace.steps.map((s) => s.symbol.name)).toEqual(['caller', 'callee']);
     } finally {
       lore.close();
+    }
+  });
+
+  it('finalizes batch DBs with FTS5 triggers installed and answers filtered overview() queries accurately', async () => {
+    const { root, scipPath, dbPath } = createFixtureWorkspace();
+    // Add a root-level source file to verify '.' directory grouping alongside 'src', 'native', 'scripts'
+    fs.writeFileSync(join(root, 'root_helper.sh'), '#!/bin/sh\necho root\n');
+
+    await indexCodebase({
+      rootDir: root,
+      dbPath,
+      scipFiles: [scipPath],
+      runIndexers: false,
+    });
+
+    // Finalized DB has all 3 FTS5 triggers installed and passes FTS5 integrity check
+    const rawDb = new Database(dbPath);
+    try {
+      const triggers = (
+        rawDb.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name").all() as Array<{ name: string }>
+      ).map((r) => r.name);
+      expect(triggers).toEqual(['symbols_ad', 'symbols_ai', 'symbols_au']);
+      expect(() => rawDb.prepare("INSERT INTO symbols_fts(symbols_fts) VALUES('integrity-check')").run()).not.toThrow();
+    } finally {
+      rawDb.close();
+    }
+
+    const lore = openLore(dbPath);
+    try {
+      const all = lore.overview();
+      expect(all.files).toBe(7); // 3 ts + 1 c + 1 cpp + 2 sh
+      expect(all.scipIndexedFiles).toBe(5);
+      expect(all.symbols).toBe(10);
+      expect(all.languages.map((l) => [l.language, l.files, l.scipIndexedFiles, l.symbols])).toEqual([
+        ['typescript', 3, 3, 9],
+        ['bash', 2, 0, 0],
+        ['c', 1, 1, 0],
+        ['cpp', 1, 1, 1],
+      ]);
+      expect(all.directories).toEqual([
+        { directory: 'src', files: 3, symbols: 9 },
+        { directory: 'native', files: 2, symbols: 1 },
+        { directory: '.', files: 1, symbols: 0 },
+        { directory: 'scripts', files: 1, symbols: 0 },
+      ]);
+      expect(lore.overview({ maxDirectories: 2 }).directories).toEqual([
+        { directory: 'src', files: 3, symbols: 9 },
+        { directory: 'native', files: 2, symbols: 1 },
+      ]);
+
+      const unitFiltered = lore.overview({ unit: 'bash:.' });
+      expect(unitFiltered.files).toBe(2);
+      expect(unitFiltered.scipIndexedFiles).toBe(0);
+      expect(unitFiltered.symbols).toBe(0);
+      expect(unitFiltered.directories).toEqual([
+        { directory: '.', files: 1, symbols: 0 },
+        { directory: 'scripts', files: 1, symbols: 0 },
+      ]);
+
+      // Combined filters matching zero files produce clean zeroed metrics
+      const emptyFiltered = lore.overview({ language: 'c', unit: 'js-ts:.' });
+      expect(emptyFiltered.files).toBe(0);
+      expect(emptyFiltered.scipIndexedFiles).toBe(0);
+      expect(emptyFiltered.symbols).toBe(0);
+      expect(emptyFiltered.coveragePercent).toBe(0);
+      expect(emptyFiltered.languages).toEqual([]);
+      expect(emptyFiltered.directories).toEqual([]);
+    } finally {
+      lore.close();
+    }
+  });
+
+  it('auto-descends overview directory depth when a single top-level directory holds nested files and respects explicit depth', async () => {
+    const root = fs.realpathSync(makeTmpDir());
+    const write = (rel: string, content: string): void => {
+      const full = join(root, rel);
+      fs.mkdirSync(join(full, '..'), { recursive: true });
+      fs.writeFileSync(full, content);
+    };
+    write('tsconfig.json', '{}');
+    write('src/index.ts', 'export const rootVal = 1;\n');
+    write('src/query/a.ts', 'export const q = 1;\n');
+    write('src/server/b.ts', 'export const s = 1;\n');
+    write('src/server/http/c.ts', 'export const h = 1;\n');
+
+    const dbPath = join(root, '.lore', 'lore.db');
+    await indexCodebase({ rootDir: root, dbPath, runIndexers: false });
+
+    const lore = openLore(dbPath);
+    try {
+      const autoOv = lore.overview();
+      expect(autoOv.directories.map((d) => d.directory).sort()).toEqual(['src', 'src/query', 'src/server']);
+
+      const depth1 = lore.overview({ directoryDepth: 1 });
+      expect(depth1.directories).toEqual([{ directory: 'src', files: 4, symbols: 0 }]);
+
+      const depth3 = lore.overview({ directoryDepth: 3 });
+      expect(depth3.directories.map((d) => d.directory).sort()).toEqual([
+        'src',
+        'src/query',
+        'src/server',
+        'src/server/http',
+      ]);
+    } finally {
+      lore.close();
+    }
+  });
+
+  it('caches per-file source lines across multi-step same-file trace({ includeSource: true })', async () => {
+    const graphRoot = fs.realpathSync(makeTmpDir());
+    fs.mkdirSync(join(graphRoot, 'src'), { recursive: true });
+    fs.writeFileSync(join(graphRoot, 'tsconfig.json'), '{}');
+    fs.writeFileSync(join(graphRoot, 'src/chain.ts'), [
+      'export function step1() {',
+      '  step2();',
+      '}',
+      'export function step2() {',
+      '  step3();',
+      '}',
+      'export function step3() {',
+      '  return 42;',
+      '}',
+      '',
+    ].join('\n'));
+
+    const P = 'scip-typescript npm chain 1.0.0';
+    const fnSym = (n: string) => `${P} src/\`chain.ts\`/${n}().`;
+    const chainScip = join(graphRoot, 'chain.scip');
+    fs.writeFileSync(chainScip, buildScipBuffer([{
+      relativePath: 'src/chain.ts',
+      language: 'typescript',
+      symbols: ['step1', 'step2', 'step3'].map((n) => ({ symbol: fnSym(n), displayName: n, kind: 17 })),
+      occurrences: [
+        { range: [0, 16, 21], enclosingRange: [0, 0, 2, 1], symbol: fnSym('step1'), symbolRoles: SymbolRole.Definition },
+        { range: [1, 2, 7], symbol: fnSym('step2'), symbolRoles: 0 },
+        { range: [3, 16, 21], enclosingRange: [3, 0, 5, 1], symbol: fnSym('step2'), symbolRoles: SymbolRole.Definition },
+        { range: [4, 2, 7], symbol: fnSym('step3'), symbolRoles: 0 },
+        { range: [6, 16, 21], enclosingRange: [6, 0, 8, 1], symbol: fnSym('step3'), symbolRoles: SymbolRole.Definition },
+      ],
+    }], { projectRoot: pathToFileURL(graphRoot).toString() }));
+
+    const chainDb = join(graphRoot, '.lore', 'lore.db');
+    await indexCodebase({ rootDir: graphRoot, dbPath: chainDb, scipFiles: [chainScip], runIndexers: false });
+
+    const rawDb = new Database(chainDb, { readonly: true });
+    const prepareSpy = vi.spyOn(rawDb, 'prepare');
+    const chainLore = new LoreIndex(rawDb);
+    try {
+      prepareSpy.mockClear();
+      const traced = chainLore.trace({
+        from: { name: 'step1' },
+        to: { name: 'step3' },
+        includeSource: true,
+      });
+      expect(traced.found).toBe(true);
+      expect(traced.steps.map((s) => s.symbol.name)).toEqual(['step1', 'step2', 'step3']);
+      expect(traced.steps[0]?.source).toBe('export function step1() {\n  step2();\n}');
+      expect(traced.steps[1]?.source).toBe('export function step2() {\n  step3();\n}');
+      expect(traced.steps[2]?.source).toBe('export function step3() {\n  return 42;\n}');
+
+      // All 3 steps live in src/chain.ts — files table should only be queried once
+      const fileQueries = prepareSpy.mock.calls.filter(([sql]) => /FROM\s+files\b/i.test(sql));
+      expect(fileQueries).toHaveLength(1);
+
+      // maxSourceLines truncation works accurately on cached lines
+      prepareSpy.mockClear();
+      const capped = chainLore.trace({
+        from: { name: 'step1' },
+        includeSource: true,
+        maxSourceLines: 2,
+      });
+      expect(capped.steps.map((s) => s.source)).toEqual([
+        'export function step1() {\n  step2();',
+        'export function step2() {\n  step3();',
+        'export function step3() {\n  return 42;',
+      ]);
+      const cappedFileQueries = prepareSpy.mock.calls.filter(([sql]) => /FROM\s+files\b/i.test(sql));
+      expect(cappedFileQueries).toHaveLength(1);
+    } finally {
+      chainLore.close();
+    }
+  });
+
+  it('does not duplicate intra-file edges in bidirectional file-anchored relations', async () => {
+    const { root, scipPath, dbPath } = createFixtureWorkspace();
+    await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipPath], runIndexers: false });
+
+    const lore = openLore(dbPath);
+    try {
+      // src/auth.ts contains intra-file call JwtAuth.verify -> validateFormat,
+      // plus incoming cross-file calls handleRequest -> JwtAuth.verify -> (hop 2) main -> handleRequest.
+      const res = lore.relations({
+        file: 'src/auth.ts',
+        direction: 'both',
+        kinds: ['call'],
+        depth: 2,
+      });
+      expect(res.anchor).toEqual({ type: 'file', path: 'src/auth.ts' });
+      expect(res.depthUsed).toBe(2);
+      expect(res.truncated).toBe(false);
+      expect(res.edges.map((e) => [e.sourceName, e.targetName, e.sourceFile, e.hop])).toEqual([
+        ['JwtAuth.verify', 'validateFormat', 'src/auth.ts', 1],
+        ['handleRequest', 'JwtAuth.verify', 'src/handler.ts', 1],
+        ['main', 'handleRequest', 'src/entry.ts', 2],
+      ]);
+    } finally {
+      lore.close();
+    }
+  });
+
+  it('resolves out-of-order and multi-level enclosingSymbol chains regardless of depth or sort order', async () => {
+    const root = fs.realpathSync(makeTmpDir());
+    fs.mkdirSync(join(root, 'src'), { recursive: true });
+    fs.writeFileSync(join(root, 'tsconfig.json'), '{}');
+    fs.writeFileSync(join(root, 'src/ordering.ts'), [
+      'export class Grandparent {}',
+      'export class Parent {}',
+      'export function child() {}',
+      'export class Alpha {}',
+      'export class Zeta {}',
+      '',
+    ].join('\n'));
+
+    const P = 'scip-typescript npm ordering 1.0.0';
+    // Deliberately inverted descriptor depths: Grandparent (4) > Parent (2) > child (1)
+    const grandparent = `${P} a/b/c/Grandparent#`;
+    const parent = `${P} m/Parent#`;
+    const child = `${P} child().`;
+    // Same descriptor depth (2), child sorts lexicographically before parent
+    const alpha = `${P} z/Alpha#`;
+    const zeta = `${P} z/Zeta#`;
+
+    const scipPath = join(root, 'ordering.scip');
+    fs.writeFileSync(scipPath, buildScipBuffer([{
+      relativePath: 'src/ordering.ts',
+      language: 'typescript',
+      symbols: [
+        { symbol: grandparent, displayName: 'Grandparent', kind: 7 },
+        { symbol: parent, displayName: 'Parent', kind: 7, enclosingSymbol: grandparent },
+        { symbol: child, displayName: 'child', kind: 17, enclosingSymbol: parent },
+        { symbol: alpha, displayName: 'Alpha', kind: 7, enclosingSymbol: zeta },
+        { symbol: zeta, displayName: 'Zeta', kind: 7 },
+      ],
+      occurrences: [
+        { range: [0, 13, 24], enclosingRange: [0, 0, 0, 27], symbol: grandparent, symbolRoles: SymbolRole.Definition },
+        { range: [1, 13, 19], enclosingRange: [1, 0, 1, 22], symbol: parent, symbolRoles: SymbolRole.Definition },
+        { range: [2, 16, 21], enclosingRange: [2, 0, 2, 26], symbol: child, symbolRoles: SymbolRole.Definition },
+        { range: [3, 13, 18], enclosingRange: [3, 0, 3, 21], symbol: alpha, symbolRoles: SymbolRole.Definition },
+        { range: [4, 13, 17], enclosingRange: [4, 0, 4, 20], symbol: zeta, symbolRoles: SymbolRole.Definition },
+      ],
+    }], { projectRoot: pathToFileURL(root).toString() }));
+
+    const dbPath = join(root, '.lore', 'lore.db');
+    await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipPath], runIndexers: false });
+
+    const lore = openLore(dbPath);
+    try {
+      const gpInfo = lore.inspectSymbol({ name: 'Grandparent' });
+      expect(gpInfo.parent).toBeNull();
+      expect(gpInfo.symbol.qualifiedName).toBe('Grandparent');
+      expect(gpInfo.symbol.isExported).toBe(true);
+      expect(gpInfo.children.map((c) => c.name)).toEqual(['Parent']);
+
+      const parentInfo = lore.inspectSymbol({ name: 'Grandparent.Parent' });
+      expect(parentInfo.parent?.id).toBe(gpInfo.symbol.id);
+      expect(parentInfo.symbol.qualifiedName).toBe('Grandparent.Parent');
+      expect(parentInfo.symbol.isExported).toBe(false);
+      expect(parentInfo.children.map((c) => c.name)).toEqual(['child']);
+
+      const childInfo = lore.inspectSymbol({ name: 'Grandparent.Parent.child' });
+      expect(childInfo.parent?.id).toBe(parentInfo.symbol.id);
+      expect(childInfo.symbol.qualifiedName).toBe('Grandparent.Parent.child');
+      expect(childInfo.symbol.isExported).toBe(false);
+
+      const zetaInfo = lore.inspectSymbol({ name: 'Zeta' });
+      expect(zetaInfo.parent).toBeNull();
+      expect(zetaInfo.symbol.isExported).toBe(true);
+      expect(zetaInfo.children.map((c) => c.name)).toEqual(['Alpha']);
+
+      const alphaInfo = lore.inspectSymbol({ name: 'Zeta.Alpha' });
+      expect(alphaInfo.parent?.id).toBe(zetaInfo.symbol.id);
+      expect(alphaInfo.symbol.qualifiedName).toBe('Zeta.Alpha');
+      expect(alphaInfo.symbol.isExported).toBe(false);
+    } finally {
+      lore.close();
+    }
+  });
+
+  it('guards against self-cycles and mutual cycles in malformed enclosingSymbol entries', async () => {
+    const root = fs.realpathSync(makeTmpDir());
+    fs.mkdirSync(join(root, 'src'), { recursive: true });
+    fs.writeFileSync(join(root, 'tsconfig.json'), '{}');
+    fs.writeFileSync(join(root, 'src/cycles.ts'), [
+      'export class SelfCycle {}',
+      'export class CycleA {}',
+      'export class CycleB {}',
+      '',
+    ].join('\n'));
+
+    const P = 'scip-typescript npm cycles 1.0.0';
+    const selfCycle = `${P} SelfCycle#`;
+    const cycleA = `${P} CycleA#`;
+    const cycleB = `${P} CycleB#`;
+
+    const scipPath = join(root, 'cycles.scip');
+    fs.writeFileSync(scipPath, buildScipBuffer([{
+      relativePath: 'src/cycles.ts',
+      language: 'typescript',
+      symbols: [
+        { symbol: selfCycle, displayName: 'SelfCycle', kind: 7, enclosingSymbol: selfCycle },
+        { symbol: cycleA, displayName: 'CycleA', kind: 7, enclosingSymbol: cycleB },
+        { symbol: cycleB, displayName: 'CycleB', kind: 7, enclosingSymbol: cycleA },
+      ],
+      occurrences: [
+        { range: [0, 13, 22], enclosingRange: [0, 0, 0, 25], symbol: selfCycle, symbolRoles: SymbolRole.Definition },
+        { range: [1, 13, 19], enclosingRange: [1, 0, 1, 22], symbol: cycleA, symbolRoles: SymbolRole.Definition },
+        { range: [2, 13, 19], enclosingRange: [2, 0, 2, 22], symbol: cycleB, symbolRoles: SymbolRole.Definition },
+      ],
+    }], { projectRoot: pathToFileURL(root).toString() }));
+
+    const dbPath = join(root, '.lore', 'lore.db');
+    await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipPath], runIndexers: false });
+
+    const lore = openLore(dbPath);
+    try {
+      const selfInfo = lore.inspectSymbol({ name: 'SelfCycle' });
+      expect(selfInfo.parent).toBeNull();
+      expect(selfInfo.symbol.qualifiedName).toBe('SelfCycle');
+      expect(selfInfo.symbol.isExported).toBe(true);
+
+      const cycleAInfo = lore.inspectSymbol({ name: 'CycleA' });
+      const cycleBInfo = lore.inspectSymbol({ name: 'CycleB' });
+      expect(cycleAInfo.parent?.id).toBe(cycleBInfo.symbol.id);
+      expect(cycleBInfo.parent?.id).toBe(cycleAInfo.symbol.id);
+      expect(cycleAInfo.symbol.qualifiedName).toBe('CycleB.CycleA');
+      expect(cycleBInfo.symbol.qualifiedName).toBe('CycleA.CycleB');
+    } finally {
+      lore.close();
+    }
+  });
+
+  function createEmbeddedExclusionFixture() {
+    const root = fs.realpathSync(makeTmpDir());
+    const write = (rel: string, content: string): void => {
+      const full = join(root, rel);
+      fs.mkdirSync(join(full, '..'), { recursive: true });
+      fs.writeFileSync(full, content);
+    };
+
+    write('.gitignore', 'ignored-dir/\n');
+    write('src/.gitignore', 'local-ignored.ts\n');
+    write('tsconfig.json', '{}');
+    write('src/keep.ts', 'export function keep() { return 1; }\n');
+
+    const P = 'scip-typescript npm demo 1.0.0';
+    const scipPath = join(root, 'embedded-exclusions.scip');
+    const hugeText = `export function hugeFn() { return "${'a'.repeat(200)}"; }\n`;
+
+    fs.writeFileSync(scipPath, buildScipBuffer([
+      {
+        relativePath: 'src/keep.ts',
+        language: 'typescript',
+        symbols: [{ symbol: `${P} src/\`keep.ts\`/keep().`, displayName: 'keep', kind: 17 }],
+        occurrences: [
+          { range: [0, 16, 20], enclosingRange: [0, 0, 0, 36], symbol: `${P} src/\`keep.ts\`/keep().`, symbolRoles: SymbolRole.Definition },
+        ],
+      },
+      {
+        // Valid non-walked embedded doc (not on disk, not excluded/gitignored/binary, under maxFileBytes)
+        relativePath: 'src/virtual-valid.ts',
+        language: 'typescript',
+        text: 'export function virtualValidFn() { return 5; }\n',
+        symbols: [{ symbol: `${P} src/\`virtual-valid.ts\`/virtualValidFn().`, displayName: 'virtualValidFn', kind: 17 }],
+        occurrences: [
+          { range: [0, 16, 30], enclosingRange: [0, 0, 0, 46], symbol: `${P} src/\`virtual-valid.ts\`/virtualValidFn().`, symbolRoles: SymbolRole.Definition },
+        ],
+      },
+      {
+        // Embedded text matching --exclude
+        relativePath: 'generated/excluded.ts',
+        language: 'typescript',
+        text: 'export function excludedFn() { return helper(); }\nexport function helper() { return 0; }\n',
+        symbols: [
+          { symbol: `${P} generated/\`excluded.ts\`/excludedFn().`, displayName: 'excludedFn', kind: 17 },
+          { symbol: `${P} generated/\`excluded.ts\`/helper().`, displayName: 'helper', kind: 17 },
+        ],
+        occurrences: [
+          { range: [0, 16, 26], enclosingRange: [0, 0, 0, 49], symbol: `${P} generated/\`excluded.ts\`/excludedFn().`, symbolRoles: SymbolRole.Definition },
+          { range: [0, 38, 44], symbol: `${P} generated/\`excluded.ts\`/helper().`, symbolRoles: 0 },
+          { range: [1, 16, 22], enclosingRange: [1, 0, 1, 38], symbol: `${P} generated/\`excluded.ts\`/helper().`, symbolRoles: SymbolRole.Definition },
+        ],
+      },
+      {
+        // Embedded text matching root .gitignore
+        relativePath: 'ignored-dir/gitignored.ts',
+        language: 'typescript',
+        text: 'export function gitignoredFn() { return 2; }\n',
+        symbols: [{ symbol: `${P} ignored-dir/\`gitignored.ts\`/gitignoredFn().`, displayName: 'gitignoredFn', kind: 17 }],
+        occurrences: [
+          { range: [0, 16, 28], enclosingRange: [0, 0, 0, 44], symbol: `${P} ignored-dir/\`gitignored.ts\`/gitignoredFn().`, symbolRoles: SymbolRole.Definition },
+        ],
+      },
+      {
+        // Embedded text matching nested src/.gitignore
+        relativePath: 'src/local-ignored.ts',
+        language: 'typescript',
+        text: 'export function localIgnoredFn() { return 3; }\n',
+        symbols: [{ symbol: `${P} src/\`local-ignored.ts\`/localIgnoredFn().`, displayName: 'localIgnoredFn', kind: 17 }],
+        occurrences: [
+          { range: [0, 16, 30], enclosingRange: [0, 0, 0, 46], symbol: `${P} src/\`local-ignored.ts\`/localIgnoredFn().`, symbolRoles: SymbolRole.Definition },
+        ],
+      },
+      {
+        // Embedded text under ALWAYS_IGNORED_DIRS
+        relativePath: 'node_modules/pkg/index.ts',
+        language: 'typescript',
+        text: 'export function depFn() { return 4; }\n',
+        symbols: [{ symbol: `${P} node_modules/pkg/\`index.ts\`/depFn().`, displayName: 'depFn', kind: 17 }],
+        occurrences: [
+          { range: [0, 16, 21], enclosingRange: [0, 0, 0, 37], symbol: `${P} node_modules/pkg/\`index.ts\`/depFn().`, symbolRoles: SymbolRole.Definition },
+        ],
+      },
+      {
+        // Embedded text exceeding maxFileBytes
+        relativePath: 'src/huge.ts',
+        language: 'typescript',
+        text: hugeText,
+        symbols: [{ symbol: `${P} src/\`huge.ts\`/hugeFn().`, displayName: 'hugeFn', kind: 17 }],
+        occurrences: [
+          { range: [0, 16, 22], enclosingRange: [0, 0, 0, hugeText.length - 1], symbol: `${P} src/\`huge.ts\`/hugeFn().`, symbolRoles: SymbolRole.Definition },
+        ],
+      },
+      {
+        // Embedded text containing a NUL byte (binary)
+        relativePath: 'src/binary.ts',
+        language: 'typescript',
+        text: 'export const bin = "\0";\n',
+        symbols: [{ symbol: `${P} src/\`binary.ts\`/bin.`, displayName: 'bin', kind: 8 }],
+        occurrences: [
+          { range: [0, 13, 16], enclosingRange: [0, 0, 0, 23], symbol: `${P} src/\`binary.ts\`/bin.`, symbolRoles: SymbolRole.Definition },
+        ],
+      },
+    ], { projectRoot: pathToFileURL(root).toString() }));
+
+    return { root, scipPath, dbPath: join(root, '.lore', 'lore.db') };
+  }
+
+  it('enforces exclude, .gitignore, ALWAYS_IGNORED_DIRS, maxFileBytes, and binary checks on embedded SCIP docs while ingesting valid non-walked embedded docs', async () => {
+    const { root, scipPath, dbPath } = createEmbeddedExclusionFixture();
+
+    const summary = await indexCodebase({
+      rootDir: root,
+      dbPath,
+      scipFiles: [scipPath],
+      exclude: ['**/generated/**'],
+      respectGitignore: true,
+      maxFileBytes: 120,
+      runIndexers: false,
+    });
+    expect(summary.files).toBe(2); // src/keep.ts + valid non-walked src/virtual-valid.ts
+    expect(summary.symbols).toBe(2);
+    expect(summary.edges).toBe(0);
+
+    const lore = openLore(dbPath);
+    try {
+      // Walked file and valid non-walked embedded doc are both ingested
+      expect(lore.inspectFile('src/keep.ts').file.path).toBe('src/keep.ts');
+      expect(lore.inspectSymbol({ name: 'keep' }).symbol.filePath).toBe('src/keep.ts');
+      expect(lore.inspectFile('src/virtual-valid.ts').file.path).toBe('src/virtual-valid.ts');
+      expect(lore.inspectSymbol({ name: 'virtualValidFn' }).symbol.filePath).toBe('src/virtual-valid.ts');
+
+      // All 6 excluded, gitignored, ignored-dir, oversized, and binary embedded docs are rejected
+      expect(() => lore.inspectFile('generated/excluded.ts')).toThrow(FileNotFoundError);
+      expect(() => lore.inspectFile('ignored-dir/gitignored.ts')).toThrow(FileNotFoundError);
+      expect(() => lore.inspectFile('src/local-ignored.ts')).toThrow(FileNotFoundError);
+      expect(() => lore.inspectFile('node_modules/pkg/index.ts')).toThrow(FileNotFoundError);
+      expect(() => lore.inspectFile('src/huge.ts')).toThrow(FileNotFoundError);
+      expect(() => lore.inspectFile('src/binary.ts')).toThrow(FileNotFoundError);
+      expect(() => lore.inspectSymbol({ name: 'excludedFn' })).toThrow(SymbolNotFoundError);
+      expect(() => lore.inspectSymbol({ name: 'helper' })).toThrow(SymbolNotFoundError);
+      expect(() => lore.inspectSymbol({ name: 'gitignoredFn' })).toThrow(SymbolNotFoundError);
+      expect(() => lore.inspectSymbol({ name: 'localIgnoredFn' })).toThrow(SymbolNotFoundError);
+      expect(() => lore.inspectSymbol({ name: 'depFn' })).toThrow(SymbolNotFoundError);
+      expect(() => lore.inspectSymbol({ name: 'hugeFn' })).toThrow(SymbolNotFoundError);
+      expect(() => lore.inspectSymbol({ name: 'bin' })).toThrow(SymbolNotFoundError);
+    } finally {
+      lore.close();
+    }
+  });
+
+  it('ingests .gitignore-matched and valid embedded SCIP docs when respectGitignore is false while still rejecting exclude, ALWAYS_IGNORED_DIRS, maxFileBytes, and binary docs', async () => {
+    const { root, scipPath, dbPath } = createEmbeddedExclusionFixture();
+
+    const summary = await indexCodebase({
+      rootDir: root,
+      dbPath,
+      scipFiles: [scipPath],
+      exclude: ['**/generated/**'],
+      respectGitignore: false,
+      maxFileBytes: 120,
+      runIndexers: false,
+    });
+    expect(summary.files).toBe(4); // src/keep.ts, src/virtual-valid.ts, ignored-dir/gitignored.ts, src/local-ignored.ts
+    expect(summary.symbols).toBe(4);
+    expect(summary.edges).toBe(0);
+
+    const lore = openLore(dbPath);
+    try {
+      // Walked, valid non-walked, and .gitignore-matched embedded docs are ingested
+      expect(lore.inspectFile('src/keep.ts').file.path).toBe('src/keep.ts');
+      expect(lore.inspectSymbol({ name: 'keep' }).symbol.filePath).toBe('src/keep.ts');
+      expect(lore.inspectFile('src/virtual-valid.ts').file.path).toBe('src/virtual-valid.ts');
+      expect(lore.inspectSymbol({ name: 'virtualValidFn' }).symbol.filePath).toBe('src/virtual-valid.ts');
+      expect(lore.inspectFile('ignored-dir/gitignored.ts').file.path).toBe('ignored-dir/gitignored.ts');
+      expect(lore.inspectSymbol({ name: 'gitignoredFn' }).symbol.filePath).toBe('ignored-dir/gitignored.ts');
+      expect(lore.inspectFile('src/local-ignored.ts').file.path).toBe('src/local-ignored.ts');
+      expect(lore.inspectSymbol({ name: 'localIgnoredFn' }).symbol.filePath).toBe('src/local-ignored.ts');
+
+      // --exclude, ALWAYS_IGNORED_DIRS, maxFileBytes, and binary docs are still rejected
+      expect(() => lore.inspectFile('generated/excluded.ts')).toThrow(FileNotFoundError);
+      expect(() => lore.inspectFile('node_modules/pkg/index.ts')).toThrow(FileNotFoundError);
+      expect(() => lore.inspectFile('src/huge.ts')).toThrow(FileNotFoundError);
+      expect(() => lore.inspectFile('src/binary.ts')).toThrow(FileNotFoundError);
+      expect(() => lore.inspectSymbol({ name: 'excludedFn' })).toThrow(SymbolNotFoundError);
+      expect(() => lore.inspectSymbol({ name: 'helper' })).toThrow(SymbolNotFoundError);
+      expect(() => lore.inspectSymbol({ name: 'depFn' })).toThrow(SymbolNotFoundError);
+      expect(() => lore.inspectSymbol({ name: 'hugeFn' })).toThrow(SymbolNotFoundError);
+      expect(() => lore.inspectSymbol({ name: 'bin' })).toThrow(SymbolNotFoundError);
+    } finally {
+      lore.close();
+    }
+  });
+
+  describe('self-recursive call edges', () => {
+    async function indexRecursiveFixture(): Promise<string> {
+      const root = fs.realpathSync(makeTmpDir());
+      fs.mkdirSync(join(root, 'src'), { recursive: true });
+      fs.writeFileSync(join(root, 'tsconfig.json'), '{}');
+      fs.writeFileSync(join(root, 'src/recursive.ts'), [
+        'export function factorial(n: number): number {',
+        '  if (n <= 1) return 1;',
+        '  return n * factorial(n - 1);',
+        '}',
+        'export const countDown = (n: number): number => n <= 0 ? 0 : countDown(n - 1);',
+        'export function fib(n: number): number {',
+        '  if (n <= 1) return n;',
+        '  return fib(n - 1) + fib(n - 2);',
+        '}',
+        'export class Node {',
+        '  next: Node | null = null;',
+        '  clone(): Node { return this; }',
+        '}',
+        '',
+      ].join('\n'));
+
+      const P = 'scip-typescript npm recdemo 1.0.0';
+      const factorialSym = `${P} src/\`recursive.ts\`/factorial().`;
+      const countDownSym = `${P} src/\`recursive.ts\`/countDown().`;
+      const fibSym = `${P} src/\`recursive.ts\`/fib().`;
+      const nodeSym = `${P} src/\`recursive.ts\`/Node#`;
+
+      const scipPath = join(root, 'recursive.scip');
+      fs.writeFileSync(scipPath, buildScipBuffer([{
+        relativePath: 'src/recursive.ts',
+        language: 'typescript',
+        symbols: [
+          { symbol: factorialSym, displayName: 'factorial', kind: 17 },
+          { symbol: countDownSym, displayName: 'countDown', kind: 17 },
+          { symbol: fibSym, displayName: 'fib', kind: 17 },
+          { symbol: nodeSym, displayName: 'Node', kind: 7 },
+        ],
+        occurrences: [
+          // Multi-line recursive function definition + duplicate non-Definition ref at declaration token + recursive call
+          { range: [0, 16, 25], enclosingRange: [0, 0, 3, 1], symbol: factorialSym, symbolRoles: SymbolRole.Definition },
+          { range: [0, 16, 25], symbol: factorialSym, symbolRoles: 0 },
+          { range: [2, 13, 22], symbol: factorialSym, symbolRoles: 0 },
+          // Single-line recursive function definition + duplicate non-Definition ref at declaration token + same-line recursive call
+          { range: [4, 13, 22], enclosingRange: [4, 0, 4, 78], symbol: countDownSym, symbolRoles: SymbolRole.Definition },
+          { range: [4, 13, 22], symbol: countDownSym, symbolRoles: 0 },
+          { range: [4, 61, 70], symbol: countDownSym, symbolRoles: 0 },
+          // Multi-line function with two recursive calls on the same line at different columns
+          { range: [5, 16, 19], enclosingRange: [5, 0, 8, 1], symbol: fibSym, symbolRoles: SymbolRole.Definition },
+          { range: [7, 9, 12], symbol: fibSym, symbolRoles: 0 },
+          { range: [7, 22, 25], symbol: fibSym, symbolRoles: 0 },
+          // Class referencing its own type in a field and method return annotation
+          { range: [9, 13, 17], enclosingRange: [9, 0, 12, 1], symbol: nodeSym, symbolRoles: SymbolRole.Definition },
+          { range: [10, 8, 12], symbol: nodeSym, symbolRoles: 0 },
+          { range: [11, 11, 15], symbol: nodeSym, symbolRoles: 0 },
+        ],
+      }], { projectRoot: pathToFileURL(root).toString() }));
+
+      const dbPath = join(root, '.lore', 'lore.db');
+      await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipPath], runIndexers: false });
+      return dbPath;
+    }
+
+    it('preserves multi-line and single-line self-recursive calls while suppressing declaration tokens and non-call self-refs', async () => {
+      const lore = openLore(await indexRecursiveFixture());
+      try {
+        // Multi-line recursive call edge is preserved; duplicate declaration occurrence is suppressed
+        const fact = lore.inspectSymbol({ name: 'factorial' });
+        expect(fact.counts.callers).toBe(1);
+        expect(fact.counts.callees).toBe(1);
+        expect(fact.preview.callers[0]?.sourceId).toBe(fact.symbol.id);
+        expect(fact.preview.callers[0]?.targetId).toBe(fact.symbol.id);
+        expect(fact.preview.callers[0]?.kind).toBe('call');
+        expect(fact.preview.callers[0]?.line).toBe(3);
+        expect(fact.preview.callers[0]?.col).toBe(14);
+
+        const factIn = lore.relations({ symbol: { name: 'factorial' }, direction: 'incoming', kinds: ['call'], depth: 5 });
+        expect(factIn.edges).toHaveLength(1);
+        expect(factIn.edges[0]?.hop).toBe(1);
+        expect(factIn.edges[0]?.sourceId).toBe(fact.symbol.id);
+        expect(factIn.edges[0]?.targetId).toBe(fact.symbol.id);
+
+        const factOut = lore.relations({ symbol: { name: 'factorial' }, direction: 'outgoing', kinds: ['call'], depth: 5 });
+        expect(factOut.edges).toHaveLength(1);
+        expect(factOut.edges[0]?.hop).toBe(1);
+
+        const factBoth = lore.relations({ symbol: { name: 'factorial' }, direction: 'both', kinds: ['call'], depth: 5 });
+        expect(factBoth.edges).toHaveLength(1);
+
+        // Single-line recursive call on same line as declaration is preserved; exact declaration token is suppressed
+        const countDown = lore.inspectSymbol({ name: 'countDown' });
+        expect(countDown.counts.callers).toBe(1);
+        expect(countDown.counts.callees).toBe(1);
+        expect(countDown.preview.callees[0]?.sourceId).toBe(countDown.symbol.id);
+        expect(countDown.preview.callees[0]?.targetId).toBe(countDown.symbol.id);
+        expect(countDown.preview.callees[0]?.line).toBe(5);
+        expect(countDown.preview.callees[0]?.col).toBe(62);
+
+        // Non-call self-references (class type_ref in field/method signature) remain suppressed
+        const node = lore.inspectSymbol({ name: 'Node' });
+        expect(node.counts.typeUsers).toBe(0);
+        expect(node.counts.typeDeps).toBe(0);
+      } finally {
+        lore.close();
+      }
+    });
+
+    it('preserves distinct same-line recursive calls in inspectSymbol and relations (incoming, outgoing, and both)', async () => {
+      const lore = openLore(await indexRecursiveFixture());
+      try {
+        const fib = lore.inspectSymbol({ name: 'fib' });
+        expect(fib.counts.callers).toBe(2);
+        expect(fib.counts.callees).toBe(2);
+
+        const expectedEdges = [
+          { sourceId: fib.symbol.id, targetId: fib.symbol.id, kind: 'call', line: 8, col: 10 },
+          { sourceId: fib.symbol.id, targetId: fib.symbol.id, kind: 'call', line: 8, col: 23 },
+        ];
+        const summarize = (edges: ReadonlyArray<{ sourceId: string | null; targetId: string; kind: string; line: number | null; col: number | null }>) =>
+          edges.map((e) => ({
+            sourceId: e.sourceId,
+            targetId: e.targetId,
+            kind: e.kind,
+            line: e.line,
+            col: e.col,
+          }));
+
+        for (const direction of ['incoming', 'outgoing', 'both'] as const) {
+          const res = lore.relations({ symbol: { name: 'fib' }, direction, kinds: ['call'] });
+          expect(res.edges).toHaveLength(2);
+          expect(summarize(res.edges)).toEqual(expectedEdges);
+        }
+      } finally {
+        lore.close();
+      }
+    });
+
+    it('terminates cleanly when tracing call trees and paths on self-recursive functions', async () => {
+      const lore = openLore(await indexRecursiveFixture());
+      try {
+        const factTree = lore.trace({ from: { name: 'factorial' }, maxDepth: 10, maxNodes: 20 });
+        expect(factTree.mode).toBe('call_tree');
+        expect(factTree.truncated).toBe(false);
+        expect(factTree.steps.map((s) => s.symbol.name)).toEqual(['factorial']);
+
+        const fibTree = lore.trace({ from: { name: 'fib' }, maxDepth: 10, maxNodes: 20 });
+        expect(fibTree.mode).toBe('call_tree');
+        expect(fibTree.truncated).toBe(false);
+        expect(fibTree.steps.map((s) => s.symbol.name)).toEqual(['fib']);
+
+        const selfTrace = lore.trace({ from: { name: 'factorial' }, to: { name: 'factorial' }, maxDepth: 10 });
+        expect(selfTrace.found).toBe(true);
+        expect(selfTrace.steps).toHaveLength(1);
+
+        const unreachableTrace = lore.trace({ from: { name: 'factorial' }, to: { name: 'fib' }, maxDepth: 10 });
+        expect(unreachableTrace.found).toBe(false);
+        expect(unreachableTrace.steps).toEqual([]);
+      } finally {
+        lore.close();
+      }
+    });
+  });
+
+  function createReopenFixtureWorkspace() {
+    const root = fs.realpathSync(makeTmpDir());
+    fs.mkdirSync(join(root, 'src'), { recursive: true });
+    fs.writeFileSync(join(root, 'tsconfig.json'), '{}');
+    fs.writeFileSync(join(root, 'src/alpha.ts'), 'export function alpha() {\n  return 1;\n}\n');
+
+    const P = 'scip-typescript npm reopen 1.0.0';
+    const alphaSym = `${P} src/\`alpha.ts\`/alpha().`;
+    const betaSym = `${P} src/\`beta.ts\`/beta().`;
+
+    const scipV1 = join(root, 'v1.scip');
+    fs.writeFileSync(scipV1, buildScipBuffer([{
+      relativePath: 'src/alpha.ts',
+      language: 'typescript',
+      symbols: [{ symbol: alphaSym, displayName: 'alpha', kind: 17 }],
+      occurrences: [
+        { range: [0, 16, 21], enclosingRange: [0, 0, 2, 1], symbol: alphaSym, symbolRoles: SymbolRole.Definition },
+      ],
+    }], { projectRoot: pathToFileURL(root).toString() }));
+
+    const dbPath = join(root, '.lore', 'lore.db');
+
+    const prepareV2Scip = (): string => {
+      fs.writeFileSync(join(root, 'src/alpha.ts'), 'export function alpha() {\n  return 2;\n}\n');
+      fs.writeFileSync(join(root, 'src/beta.ts'), 'import { alpha } from "./alpha";\nexport function beta() {\n  return alpha();\n}\n');
+      const scipV2 = join(root, 'v2.scip');
+      fs.writeFileSync(scipV2, buildScipBuffer([
+        {
+          relativePath: 'src/alpha.ts',
+          language: 'typescript',
+          symbols: [{ symbol: alphaSym, displayName: 'alpha', kind: 17 }],
+          occurrences: [
+            { range: [0, 16, 21], enclosingRange: [0, 0, 2, 1], symbol: alphaSym, symbolRoles: SymbolRole.Definition },
+          ],
+        },
+        {
+          relativePath: 'src/beta.ts',
+          language: 'typescript',
+          symbols: [{ symbol: betaSym, displayName: 'beta', kind: 17 }],
+          occurrences: [
+            { range: [0, 9, 14], symbol: alphaSym, symbolRoles: SymbolRole.Import },
+            { range: [1, 16, 20], enclosingRange: [1, 0, 3, 1], symbol: betaSym, symbolRoles: SymbolRole.Definition },
+            { range: [2, 9, 14], symbol: alphaSym, symbolRoles: 0 },
+          ],
+        },
+      ], { projectRoot: pathToFileURL(root).toString() }));
+      return scipV2;
+    };
+
+    return { root, dbPath, scipV1, prepareV2Scip };
+  }
+
+  function createIncompatibleSchemaDb(dbPath: string): void {
+    const badDb = createFreshDb(dbPath);
+    try {
+      badDb.pragma('user_version = 999');
+      badDb.pragma('journal_mode = DELETE');
+    } finally {
+      badDb.close();
+    }
+  }
+
+  it.skipIf(process.platform === 'win32')('reopens transparently across all query methods after live atomic DB replacement (POSIX)', async () => {
+    const { root, dbPath, scipV1, prepareV2Scip } = createReopenFixtureWorkspace();
+    await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipV1], runIndexers: false });
+
+    const lore = openLore(dbPath);
+    try {
+      expect(lore.status().files).toBe(1);
+      expect(lore.status().symbols).toBe(1);
+      expect(lore.overview().symbols).toBe(1);
+      expect(lore.search({ query: 'beta' }).symbols).toEqual([]);
+      expect(lore.inspectSymbol({ name: 'alpha' }).symbol.name).toBe('alpha');
+
+      const scipV2 = prepareV2Scip();
+      await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipV2], runIndexers: false });
+
+      // Same LoreIndex instance immediately sees all updated data across every query method
+      expect(lore.status().files).toBe(2);
+      expect(lore.status().symbols).toBe(2);
+      expect(lore.overview().files).toBe(2);
+      expect(lore.search({ query: 'beta' }).symbols[0]?.name).toBe('beta');
+      expect(lore.inspectSymbol({ name: 'beta' }).symbol.filePath).toBe('src/beta.ts');
+      expect(lore.inspectFile('src/beta.ts').symbols[0]?.name).toBe('beta');
+      expect(lore.relations({ symbol: { name: 'alpha' }, direction: 'incoming', kinds: ['call'] }).edges[0]?.sourceName).toBe('beta');
+      expect(lore.trace({ from: { name: 'beta' }, to: { name: 'alpha' } }).found).toBe(true);
+      expect(lore.source({ path: 'src/alpha.ts' }).content).toContain('return 2;');
+    } finally {
+      lore.close();
+    }
+  });
+
+  it.skipIf(process.platform === 'win32')('preserves live handle across transient deletion, corrupt bytes, and schema-incompatible replacement (POSIX)', async () => {
+    const { root, dbPath, scipV1, prepareV2Scip } = createReopenFixtureWorkspace();
+    await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipV1], runIndexers: false });
+
+    const lore = openLore(dbPath);
+    try {
+      expect(lore.status().files).toBe(1);
+
+      // Transient missing DB file keeps existing handle alive instead of crashing
+      fs.unlinkSync(dbPath);
+      expect(lore.status().files).toBe(1);
+
+      // Corrupt replacement throws a SQLite error without destroying the existing handle
+      fs.writeFileSync(dbPath, Buffer.from('not-a-sqlite-database'));
+      expect(() => lore.status()).toThrow(/not a database/i);
+      fs.unlinkSync(dbPath);
+      expect(lore.status().files).toBe(1);
+
+      // Schema-incompatible SQLite DB throws LoreSchemaError without destroying the existing handle
+      createIncompatibleSchemaDb(dbPath);
+      expect(() => lore.status()).toThrow(LoreSchemaError);
+      expect(() => lore.status()).toThrow(/Incompatible Lore schema/i);
+      fs.unlinkSync(dbPath);
+      expect(lore.status().files).toBe(1);
+
+      // Restoring a valid DB recovers immediately and picks up the new data
+      const scipV2 = prepareV2Scip();
+      await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipV2], runIndexers: false });
+      expect(lore.status().files).toBe(2);
+      expect(lore.search({ query: 'beta' }).symbols[0]?.name).toBe('beta');
+    } finally {
+      lore.close();
+    }
+  });
+
+  it('reopens via ensureFreshDb and handles missing, corrupt, and schema-incompatible files cross-platform', async () => {
+    const { root, dbPath, scipV1 } = createReopenFixtureWorkspace();
+    const memDb = createFreshDb(':memory:');
+    setMeta(memDb, 'root_dir', root);
+    setMeta(memDb, 'indexed_at', '2026-01-01T00:00:00.000Z');
+
+    // Backed by an in-memory handle pointing at a not-yet-created dbPath so every step
+    // runs cleanly on Windows without renaming or unlinking over an open OS file handle.
+    const lore = new LoreIndex(memDb, dbPath);
+    try {
+      expect(lore.status().files).toBe(0);
+
+      fs.mkdirSync(join(root, '.lore'), { recursive: true });
+      fs.writeFileSync(dbPath, Buffer.from('not-a-sqlite-database'));
+      expect(() => lore.status()).toThrow(/not a database/i);
+      fs.unlinkSync(dbPath);
+      expect(lore.status().files).toBe(0);
+
+      createIncompatibleSchemaDb(dbPath);
+      expect(() => lore.status()).toThrow(LoreSchemaError);
+      expect(() => lore.status()).toThrow(/Incompatible Lore schema/i);
+      fs.unlinkSync(dbPath);
+      expect(lore.status().files).toBe(0);
+
+      await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipV1], runIndexers: false });
+      expect(lore.status().files).toBe(1);
+      expect(lore.inspectSymbol({ name: 'alpha' }).symbol.name).toBe('alpha');
+    } finally {
+      lore.close();
+    }
+  });
+
+  it('does not reopen a closed LoreIndex after the database file is replaced', async () => {
+    const { root, dbPath, scipV1, prepareV2Scip } = createReopenFixtureWorkspace();
+    await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipV1], runIndexers: false });
+
+    const lore = openLore(dbPath);
+    expect(lore.status().files).toBe(1);
+    lore.close();
+    lore.close(); // idempotent
+
+    const scipV2 = prepareV2Scip();
+    await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipV2], runIndexers: false });
+    expect(() => lore.status()).toThrow(/database connection is not open/i);
+  });
+
+  it('supports direct in-memory new LoreIndex(db) without a backing file path', () => {
+    const root = fs.realpathSync(makeTmpDir());
+    const memDb = createFreshDb(':memory:');
+    setMeta(memDb, 'root_dir', root);
+    setMeta(memDb, 'indexed_at', '2026-01-01T00:00:00.000Z');
+    const memLore = new LoreIndex(memDb);
+    try {
+      expect(memLore.status().files).toBe(0);
+      expect(memLore.overview().rootDir).toBe(root);
+      expect(memLore.search({ query: 'anything' }).symbols).toEqual([]);
+    } finally {
+      memLore.close();
+      memLore.close();
+    }
+  });
+});
+
+describe('LoreIndex.search BM25 scoring', () => {
+  function createSearchIndex(
+    symbols: Array<{ name: string; documentation?: string }>,
+  ): LoreIndex {
+    const db = createFreshDb(':memory:');
+    db.prepare(
+      'INSERT INTO files (path, language, hash, mtime_ms, size_bytes, line_count, source, scip_indexed) VALUES (?, ?, ?, ?, ?, ?, ?, 1)',
+    ).run('src/fixture.ts', 'typescript', 'h1', 0, 10, 1, '');
+
+    const insertSym = db.prepare(`
+      INSERT INTO symbols (
+        id, scip_id, file_path, name, qualified_name, tokens, kind, parent_id,
+        start_line, start_col, end_line, end_col, selection_line, selection_col,
+        signature, documentation, is_exported
+      ) VALUES (?, ?, 'src/fixture.ts', ?, ?, ?, 'function', NULL, 1, 1, 1, 10, 1, 1, ?, ?, 1)
+    `);
+
+    for (const [i, sym] of symbols.entries()) {
+      insertSym.run(
+        `sym-${i}`,
+        `scip-${i}`,
+        sym.name,
+        sym.name,
+        splitIdentifierTokens(sym.name),
+        `function ${sym.name}()`,
+        sym.documentation ?? null,
+      );
+    }
+
+    return new LoreIndex(db);
+  }
+
+  it('orders BM25 FTS5 scores monotonically with name matches outscoring doc-only matches and exact matches at 100', () => {
+    const lore = createSearchIndex([
+      { name: 'alphaToken' },
+      { name: 'alphaTokenValidator' },
+      { name: 'unrelatedHelper', documentation: 'Mentions alphaToken in docs only.' },
+      // Extra non-matching symbols so IDF > 0 for the 3 matching rows
+      ...Array.from({ length: 7 }, (_, i) => ({ name: `otherSymbol${i}` })),
+    ]);
+
+    try {
+      const res = lore.search({ query: 'alphaToken' });
+      expect(res.symbols.map((s) => s.name)).toEqual([
+        'alphaToken',
+        'alphaTokenValidator',
+        'unrelatedHelper',
+      ]);
+
+      const [exactHit, nameHit, docHit] = res.symbols;
+      expect(exactHit!.score).toBe(100);
+      expect(nameHit!.score).toBeLessThan(99);
+      expect(nameHit!.score).toBeGreaterThan(docHit!.score);
+      expect(docHit!.score).toBeGreaterThan(0);
+
+      // Pure FTS5 query (no exact match): monotonic order and name matches outscore doc-only match
+      const ftsOnly = lore.search({ query: 'alpha' });
+      expect(ftsOnly.symbols.map((s) => s.name)).toEqual([
+        'alphaToken',
+        'alphaTokenValidator',
+        'unrelatedHelper',
+      ]);
+
+      const [ftsName1, ftsName2, ftsDoc] = ftsOnly.symbols;
+      expect(ftsName1!.score).toBeLessThan(100);
+      expect(ftsName1!.score).toBeGreaterThanOrEqual(ftsName2!.score);
+      expect(ftsName2!.score).toBeGreaterThan(ftsDoc!.score);
+      expect(ftsDoc!.score).toBeGreaterThan(0);
+    } finally {
+      lore.close();
+    }
+  });
+
+  it('keeps non-exact FTS5 scores finite and clamped in [0, 100) when IDF <= 0 in tiny 1- and 2-symbol DBs', () => {
+    const single = createSearchIndex([{ name: 'alphaToken' }]);
+    try {
+      const fts = single.search({ query: 'alpha' });
+      expect(fts.symbols).toHaveLength(1);
+      expect(Number.isFinite(fts.symbols[0]!.score)).toBe(true);
+      expect(fts.symbols[0]!.score).toBeGreaterThanOrEqual(0);
+      expect(fts.symbols[0]!.score).toBeLessThan(100);
+
+      const exact = single.search({ query: 'alphaToken' });
+      expect(exact.symbols).toHaveLength(1);
+      expect(exact.symbols[0]!.score).toBe(100);
+    } finally {
+      single.close();
+    }
+
+    const pair = createSearchIndex([
+      { name: 'alphaToken' },
+      { name: 'alphaTokenValidator' },
+    ]);
+    try {
+      const mixed = pair.search({ query: 'alphaToken' });
+      expect(mixed.symbols.map((s) => s.name)).toEqual(['alphaToken', 'alphaTokenValidator']);
+      expect(mixed.symbols[0]!.score).toBe(100);
+      expect(Number.isFinite(mixed.symbols[1]!.score)).toBe(true);
+      expect(mixed.symbols[1]!.score).toBeGreaterThanOrEqual(0);
+      expect(mixed.symbols[1]!.score).toBeLessThan(100);
+
+      const ftsOnly = pair.search({ query: 'alpha' });
+      expect(ftsOnly.symbols).toHaveLength(2);
+      for (const sym of ftsOnly.symbols) {
+        expect(Number.isFinite(sym.score)).toBe(true);
+        expect(sym.score).toBeGreaterThanOrEqual(0);
+        expect(sym.score).toBeLessThan(100);
+      }
+      expect(ftsOnly.symbols[0]!.score).toBeGreaterThanOrEqual(ftsOnly.symbols[1]!.score);
+    } finally {
+      pair.close();
     }
   });
 });

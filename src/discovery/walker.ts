@@ -14,19 +14,19 @@ import * as fs from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { detectLanguage } from './languages.js';
 
-export interface DiscoveredFileMeta {
+export interface DiscoveredFilePath {
   /** Canonical repo-relative POSIX path (e.g. `src/auth/verify.ts`). */
   path: string;
   /** Canonical absolute path on disk. */
   absolutePath: string;
   language: string;
-  hash: string;
   mtimeMs: number;
   sizeBytes: number;
-  lineCount: number;
 }
 
-export interface DiscoveredFile extends DiscoveredFileMeta {
+export interface DiscoveredFile extends DiscoveredFilePath {
+  hash: string;
+  lineCount: number;
   source: string;
 }
 
@@ -36,7 +36,21 @@ export interface WalkOptions {
   maxFileBytes?: number;
 }
 
-const DEFAULT_MAX_FILE_BYTES = 2 * 1024 * 1024; // 2 MiB
+export interface WalkPathsResult {
+  canonicalRoot: string;
+  files: DiscoveredFilePath[];
+  /** Returns true when a repo-relative POSIX path is excluded by ignored dirs, `.gitignore`, or `exclude`. */
+  isExcluded: (relPath: string) => boolean;
+}
+
+export interface WalkResult {
+  canonicalRoot: string;
+  files: DiscoveredFile[];
+  /** Returns true when a repo-relative POSIX path is excluded by ignored dirs, `.gitignore`, or `exclude`. */
+  isExcluded: (relPath: string) => boolean;
+}
+
+export const DEFAULT_MAX_FILE_BYTES = 2 * 1024 * 1024; // 2 MiB
 
 const ALWAYS_IGNORED_DIRS = new Set([
   '.git',
@@ -64,18 +78,11 @@ interface IgnoreRule {
 }
 
 /**
- * Walk `rootDir`, streaming each recognized source file (including `source`) to
- * `onFile` and returning only lightweight metadata sorted deterministically by
- * repo-relative POSIX path so callers do not have to retain all file contents in RAM.
+ * Walk `rootDir` and return lightweight metadata for all recognized source files
+ * without reading full file bodies into memory, sorted deterministically by
+ * repo-relative POSIX path.
  */
-export function walkWorkspaceStream(
-  rootDir: string,
-  options: WalkOptions,
-  onFile: (file: DiscoveredFile) => void,
-): {
-  canonicalRoot: string;
-  files: DiscoveredFileMeta[];
-} {
+export function walkWorkspacePaths(rootDir: string, options: WalkOptions = {}): WalkPathsResult {
   const canonicalRoot = fs.realpathSync(resolve(rootDir));
   const respectGitignore = options.respectGitignore ?? true;
   const maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
@@ -85,7 +92,8 @@ export function walkWorkspaceStream(
 
   const visitedDirs = new Set<string>([canonicalRoot]);
   const seenFiles = new Set<string>();
-  const files: DiscoveredFileMeta[] = [];
+  const rulesByDir = new Map<string, readonly IgnoreRule[]>();
+  const files: DiscoveredFilePath[] = [];
 
   const walkDir = (absDir: string, relDir: string, inheritedRules: readonly IgnoreRule[]): void => {
     let rules = inheritedRules;
@@ -97,6 +105,9 @@ export function walkWorkspaceStream(
           rules = [...inheritedRules, ...localRules];
         }
       }
+    }
+    if (relDir === '' || rules !== inheritedRules) {
+      rulesByDir.set(relDir, rules);
     }
 
     let entries: fs.Dirent[];
@@ -141,52 +152,89 @@ export function walkWorkspaceStream(
       if (!language) continue;
       if (stat.size > maxFileBytes) continue;
 
-      let buf: Buffer;
-      try {
-        buf = fs.readFileSync(realPath);
-      } catch {
-        continue;
-      }
-      if (looksBinary(buf)) continue;
-
-      const source = buf.toString('utf8');
-      const hash = crypto.createHash('sha256').update(buf).digest('hex');
-      const lineCount = countLines(source);
-
-      const meta: DiscoveredFileMeta = {
+      seenFiles.add(canonicalRel);
+      files.push({
         path: canonicalRel,
         absolutePath: realPath,
         language,
-        hash,
         mtimeMs: Math.trunc(stat.mtimeMs),
-        sizeBytes: buf.byteLength,
-        lineCount,
-      };
-      seenFiles.add(canonicalRel);
-      onFile({ ...meta, source });
-      files.push(meta);
+        sizeBytes: stat.size,
+      });
     }
   };
 
   walkDir(canonicalRoot, '', callerRules);
   files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-  return { canonicalRoot, files };
+
+  const isExcluded = (relPath: string): boolean => {
+    const segments = relPath.split('/').filter(Boolean);
+    if (segments.length === 0) return true;
+    let currentRules: readonly IgnoreRule[] = rulesByDir.get('') ?? callerRules;
+    let prefix = '';
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i]!;
+      prefix = prefix ? `${prefix}/${seg}` : seg;
+      const isDir = i < segments.length - 1;
+      if (isDir) {
+        if (ALWAYS_IGNORED_DIRS.has(seg)) return true;
+        if (isIgnored(prefix, true, currentRules)) return true;
+        const dirRules = rulesByDir.get(prefix);
+        if (dirRules) currentRules = dirRules;
+      } else {
+        if (isIgnored(prefix, false, currentRules)) return true;
+      }
+    }
+    return false;
+  };
+
+  return { canonicalRoot, files, isExcluded };
+}
+
+/**
+ * Read a single discovered file from disk, skipping unreadable, oversized, or
+ * binary files, and compute its SHA-256 content hash and line count.
+ */
+export function readSourceSnapshot(
+  file: DiscoveredFilePath,
+  maxFileBytes: number = DEFAULT_MAX_FILE_BYTES,
+): DiscoveredFile | null {
+  let buf: Buffer;
+  try {
+    buf = fs.readFileSync(file.absolutePath);
+  } catch {
+    return null;
+  }
+  if (buf.byteLength > maxFileBytes || looksBinary(buf)) return null;
+
+  const source = buf.toString('utf8');
+  const hash = crypto.createHash('sha256').update(buf).digest('hex');
+  const lineCount = countLines(source);
+
+  return {
+    path: file.path,
+    absolutePath: file.absolutePath,
+    language: file.language,
+    hash,
+    mtimeMs: file.mtimeMs,
+    sizeBytes: buf.byteLength,
+    lineCount,
+    source,
+  };
 }
 
 /**
  * Walk `rootDir` and return all recognized source files with content snapshots
  * and SHA-256 hashes, sorted deterministically by repo-relative POSIX path.
  */
-export function walkWorkspace(rootDir: string, options: WalkOptions = {}): {
-  canonicalRoot: string;
-  files: DiscoveredFile[];
-} {
+export function walkWorkspace(rootDir: string, options: WalkOptions = {}): WalkResult {
+  const maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
+  const { canonicalRoot, files: paths, isExcluded } = walkWorkspacePaths(rootDir, options);
   const files: DiscoveredFile[] = [];
-  const { canonicalRoot } = walkWorkspaceStream(rootDir, options, (file) => {
-    files.push(file);
-  });
-  files.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-  return { canonicalRoot, files };
+  for (const file of paths) {
+    const snap = readSourceSnapshot(file, maxFileBytes);
+    if (snap) files.push(snap);
+  }
+  return { canonicalRoot, files, isExcluded };
 }
 
 export function isPathInside(root: string, candidate: string): boolean {
@@ -200,7 +248,7 @@ export function toPosixRelative(root: string, absolutePath: string): string {
   return rel.split(sep).join('/');
 }
 
-function countLines(source: string): number {
+export function countLines(source: string): number {
   if (source.length === 0) return 0;
   let count = 1;
   for (let i = 0; i < source.length; i++) {
@@ -210,7 +258,7 @@ function countLines(source: string): number {
   return count;
 }
 
-function looksBinary(buf: Buffer): boolean {
+export function looksBinary(buf: Buffer): boolean {
   const sampleLen = Math.min(buf.length, 8192);
   for (let i = 0; i < sampleLen; i++) {
     if (buf[i] === 0) return true;

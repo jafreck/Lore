@@ -22,16 +22,18 @@ Lore is a deterministic, SCIP-native code-intelligence engine backed by a portab
 `indexCodebase()` executes four linear steps:
 
 ```
-1. Discover   -> walkWorkspace() + discoverUnits()
+1. Discover   -> walkWorkspacePaths() + discoverUnits()
 2. Collect    -> collectScipIndexes() (precomputed .scip files and/or per-unit SCIP indexers)
-3. Ingest     -> ingestScipIndexes() (decode protobuf, rebase/merge docs, normalize positions,
+3. Ingest     -> stream files via readSourceSnapshot() into SQLite + ingestScipIndexes()
+                 (decode protobuf, rebase/merge docs, normalize positions, load source per file,
                  recover brace spans, extract symbols + FTS tokens, build unified edges & file_imports)
-4. Finalize   -> reconcile unit statuses, write meta, atomic swap (symbols_fts is maintained by triggers)
+4. Finalize   -> bulk-rebuild symbols_fts & install incremental sync triggers (rebuildAndEnableFts),
+                 reconcile unit statuses, write meta, atomic swap
 ```
 
 ### Workspace discovery & project units
 
-- `walkWorkspace()` recursively walks `rootDir` with zero external dependencies, respecting nested `.gitignore` files by default (`respectGitignore: true`), skipping standard VCS/build directories (`.git`, `node_modules`, `.lore`, `__pycache__`, etc.), rejecting symlinks that escape `canonicalRoot`, skipping binary/oversized files, and computing SHA-256 content hashes.
+- `walkWorkspacePaths()` recursively walks `rootDir` with zero external dependencies, respecting nested `.gitignore` files by default (`respectGitignore: true`), skipping standard VCS/build directories (`.git`, `node_modules`, `.lore`, `__pycache__`, etc.), rejecting symlinks that escape `canonicalRoot`, and filtering oversized files without reading full file bodies into RAM. Step 3 then streams each file one at a time via `readSourceSnapshot()` (skipping binary/oversized files and computing SHA-256 content hashes) directly into SQLite, and `ingestScipIndexes()` loads `files.source` from SQLite on demand per file. (`walkWorkspace()` wraps `walkWorkspacePaths()` + `readSourceSnapshot()` when in-memory snapshots are desired.)
 - `discoverUnits()` groups discovered files into manifest-anchored project units (`${ecosystem}:${rootPath}`), consolidating Rust Cargo workspaces, Gradle/Maven multi-module workspaces, and C/C++ build roots.
 - Recognized files without SCIP coverage are still stored in `files` with `scip_indexed = 0` so full-repo file search, source reads, and coverage reporting work uniformly.
 
@@ -58,9 +60,9 @@ Lore is a deterministic, SCIP-native code-intelligence engine backed by a portab
 | `units` | Manifest-anchored project units (`id`, `root_path`, `ecosystem`, `manifest_path`, `manifest_hash`, `indexer`, `status`, `error`). |
 | `files` | Every discovered source file (`path PRIMARY KEY`, `language`, `unit_id`, `hash`, `mtime_ms`, `size_bytes`, `line_count`, `source`, `scip_indexed`). |
 | `symbols` | Canonical symbol definitions (`id PRIMARY KEY`, `scip_id UNIQUE`, `file_path`, `name`, `qualified_name`, split identifier `tokens`, `kind`, `parent_id`, 1-based spans & selection, `signature`, `documentation`, `is_exported`). |
-| `edges` | Unified directed relationships (`kind`, `source_id`, `source_file`, `target_id`, `target_name`, `target_scip_id`, `target_is_external`, 1-based `line`/`col`, `roles`). Kinds: `call`, `reference`, `type_ref`, `implements`, `extends`, `overrides`, `import`. Queries derive live `target_is_external` via `LEFT JOIN symbols`. |
+| `edges` | Unified directed relationships (`kind`, `source_id`, `source_file`, `target_id`, `target_name`, `target_scip_id`, 1-based `line`/`col`, `roles`). Kinds: `call`, `reference`, `type_ref`, `implements`, `extends`, `overrides`, `import`. Queries derive live `target_is_external` via `LEFT JOIN symbols`. |
 | `file_imports` | File-to-file internal imports and external package dependencies derived from SCIP import and cross-file occurrences. |
-| `symbols_fts` | External-content FTS5 virtual table (`content='symbols', content_rowid='rowid'`) over `name`, `qualified_name`, `tokens`, `signature`, and `documentation`, kept in sync automatically via `AFTER INSERT`/`DELETE`/`UPDATE` triggers on `symbols`. |
+| `symbols_fts` | External-content FTS5 virtual table (`content='symbols', content_rowid='rowid'`) over `name`, `qualified_name`, `tokens`, `signature`, and `documentation`, bulk-rebuilt after batch ingest (`rebuildAndEnableFts`) and kept in sync via `AFTER INSERT`/`DELETE`/`UPDATE` triggers on `symbols`. |
 
 ## Read-only querying & MCP serving
 
