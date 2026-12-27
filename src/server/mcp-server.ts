@@ -22,6 +22,7 @@ import {
   type EdgeKind,
   type SymbolRef,
 } from '../types.js';
+import { LORE_VERSION } from '../version.js';
 
 const EDGE_KIND_ENUM = z.enum([
   'call',
@@ -94,7 +95,7 @@ function buildSymbolRef(
 /**
  * Create a read-only `McpServer` wired to `lore` with all 6 orthogonal tools.
  */
-export function createLoreMcpServer(lore: LoreIndex, version = '1.0.0'): McpServer {
+export function createLoreMcpServer(lore: LoreIndex, version = LORE_VERSION): McpServer {
   const server = new McpServer(
     { name: 'lore', version },
     { capabilities: { tools: {} }, instructions: MCP_INSTRUCTIONS },

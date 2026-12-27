@@ -51,13 +51,17 @@ npx @jafreck/lore mcp --db ./my-project/.lore/lore.db
 | `lore status` | `lore status [--db <path>] [--json]` | Report index metadata, project units, SCIP coverage %, and any indexer errors. |
 | `lore install-scip` | `lore install-scip [--list] [languages...]` | List availability or install SCIP indexers on demand. |
 
-### Bring-your-own `.scip` files
+### Bring-your-own `.scip` files & untrusted repositories
 
-Any language or build system that can produce a `.scip` file works directly without running subprocesses:
+By default, `lore index` invokes installed SCIP indexers (`scip-typescript`, `rust-analyzer`, `scip-java`, etc.), which may run language toolchains or build plugins inside the target workspace. Only run indexer subprocesses on **trusted repositories**.
+
+For untrusted checkouts—or any language/build system that already produces a `.scip` file—pass `--scip` with `--no-run-indexers` so zero subprocesses are spawned:
 
 ```bash
 npx @jafreck/lore index ./my-project --scip ./index.scip --no-run-indexers
 ```
+
+Lore resolves indexer executables only from `~/.lore/bin`, `~/.lore/npm/node_modules/.bin`, Lore's own package directory, and `PATH`—never from the indexed repository's `node_modules/.bin`.
 
 ## Supported languages
 

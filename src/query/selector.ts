@@ -6,7 +6,7 @@
  */
 
 import * as fs from 'node:fs';
-import { isAbsolute, relative, sep } from 'node:path';
+import { isAbsolute, posix, relative, sep } from 'node:path';
 import type { Database } from '../db/schema.js';
 import {
   AmbiguousSymbolError,
@@ -58,6 +58,7 @@ export interface DbUnitRow {
   root_path: string;
   ecosystem: string;
   manifest_path: string | null;
+  manifest_hash: string | null;
   indexer: string | null;
   status: string;
   error: string | null;
@@ -136,6 +137,7 @@ export function mapUnit(row: DbUnitRow): UnitRecord {
     rootPath: row.root_path,
     ecosystem: row.ecosystem,
     manifestPath: row.manifest_path,
+    manifestHash: row.manifest_hash ?? null,
     indexer: row.indexer,
     status: row.status as UnitStatus,
     error: row.error,
@@ -181,11 +183,32 @@ export function normalizeQueryPath(inputPath: string, rootDir: string | null): s
     let candidate = trimmed;
     try { candidate = fs.realpathSync(trimmed); } catch { /* use lexical */ }
     const rel = relative(rootDir, candidate);
-    if (rel && !rel.startsWith('..') && !isAbsolute(rel)) {
+    if (rel && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)) {
       return rel.split(sep).join('/');
     }
   }
-  return trimmed.replace(/\\/gu, '/').replace(/^\.\//u, '').replace(/\/+$/u, '');
+  const normalized = posix.normalize(trimmed.replace(/\\/gu, '/')).replace(/^\.\//u, '').replace(/\/+$/u, '');
+  return normalized === '.' ? '' : normalized;
+}
+
+/**
+ * Normalize a path prefix for `search({ pathPrefix })`, preserving whether the
+ * caller explicitly requested a directory boundary (trailing slash) and
+ * escaping SQL `LIKE` wildcards (`%`, `_`, `\`).
+ */
+export function normalizePathPrefix(inputPath: string, rootDir: string | null): {
+  prefix: string;
+  dirOnly: boolean;
+} {
+  const trimmed = inputPath.trim();
+  const dirOnly = trimmed.endsWith('/') || trimmed.endsWith('\\');
+  const prefix = normalizeQueryPath(trimmed, rootDir);
+  return { prefix, dirOnly };
+}
+
+/** Escape `%`, `_`, and `\` for SQLite `LIKE ... ESCAPE '\'`. */
+export function escapeLikePattern(value: string): string {
+  return value.replace(/[\\_%]/gu, '\\$&');
 }
 
 /** Resolve an indexed file by repo-relative or absolute path. */

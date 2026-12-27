@@ -6,12 +6,12 @@ Lore is a simple, deterministic, SCIP-native code-intelligence toolkit. It batch
 
 ## Architecture invariants
 
-- **4-step batch pipeline**: `walkWorkspace` + `discoverUnits` → `collectScipIndexes` → `ingestScipIndexes` → FTS5 + `meta` + atomic file swap (`finalizeAtomicDb`).
-- **SCIP-native deterministic IDs**: `symbols.id` is `sha256(scip_id).slice(0, 20)`. `edges.target_id` has no foreign key so external symbols are preserved and future unit-level incremental replacement never breaks incoming edges.
+- **4-step batch pipeline**: `walkWorkspace` + `discoverUnits` → `collectScipIndexes` → `ingestScipIndexes` (with trigger-maintained external-content `symbols_fts`) → unit status reconciliation + `meta` + atomic file swap (`finalizeAtomicDb`).
+- **SCIP-native deterministic IDs**: `symbols.id` is `sha256(scip_id).slice(0, 20)`. `edges.target_id` has no foreign key and queries derive `target_is_external` live via `LEFT JOIN symbols`, so external symbols are preserved and future unit/file-level incremental replacement never breaks or stales incoming edges.
 - **Portable paths & 1-based coordinates**: `files.path` is canonical repo-relative POSIX; all stored and returned line/column coordinates are 1-based.
 - **Read-only query & serving boundary**: `openLore()`, `createLoreMcpServer()`, and `LoreHttpServer` open SQLite strictly read-only and never spawn indexers or writers. Biome `noRestrictedImports` enforces module boundaries.
-- **No bundled SCIP indexers**: Runtime `dependencies` are limited to `better-sqlite3`, `@bufbuild/protobuf`, `@modelcontextprotocol/sdk`, and `zod`. Indexers are resolved on demand from `~/.lore/bin`, `~/.lore/npm/node_modules/.bin`, ancestor `node_modules/.bin`, and `PATH`, or installed via `lore install-scip`.
-- **Safe execution**: Lore never executes repo-supplied config commands or C/C++ build systems (`cmake`/`meson`/`make`).
+- **No bundled SCIP indexers**: Runtime `dependencies` are limited to `better-sqlite3`, `@bufbuild/protobuf`, `@modelcontextprotocol/sdk`, and `zod`. Indexers are resolved on demand from `~/.lore/bin`, `~/.lore/npm/node_modules/.bin`, Lore's own hoisted `node_modules/.bin`, and `PATH` (never the indexed repo's `node_modules/.bin`), or installed via `lore install-scip`.
+- **Execution trust**: Lore never invokes C/C++ build systems (`cmake`/`meson`/`make`) or target-repo `node_modules/.bin`, and `--no-run-indexers` guarantees zero subprocesses. Running SCIP indexers (`runIndexers: true`) invokes language toolchains on the workspace and is intended for trusted checkouts.
 
 ## Toolchain
 

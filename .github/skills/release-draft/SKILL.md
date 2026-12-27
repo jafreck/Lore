@@ -40,7 +40,7 @@ When the user asks to draft, prepare, cut, or publish a release:
 
 3. **Refresh documentation from the release delta**
    - Review the changes since the last release and update any docs that no longer match reality.
-   - Check `README.md`, `docs/architecture.md`, `docs/execution-trust.md`, `CLAUDE.md`, `tests/FIXTURES.md`, `.github/skills/`, and `tests/documentation-contract.test.ts`.
+   - Check `README.md`, `docs/architecture.md`, `CLAUDE.md`, and `.github/skills/`.
    - Keep repository docs as a current-state snapshot without adding version upgrade notes or development history; release notes belong in the GitHub release body.
    - Do not treat docs as optional for a release PR when the delta changes behavior, APIs, workflows, architecture, or supported capabilities.
 
@@ -54,7 +54,7 @@ When the user asks to draft, prepare, cut, or publish a release:
    - Verify both files match before opening the PR.
 
 6. **Validate the release branch**
-   - Switch to Node.js 22 (`nvm use 22`) and run `npm run build`, `npm run typecheck`, and `npm test` (plus `LORE_RUN_LSP_SMOKE=1 npm run test:lsp-smoke` if LSP behavior changed).
+   - Switch to Node.js 22 (`nvm use 22`) and run `npm run build`, `npm run typecheck`, `npm test`, and `npm run coverage`.
    - If validation fails, fix the issue or stop and report the blocker before opening the PR.
 
 7. **Prepare a clear release summary**

@@ -25,8 +25,8 @@ Lore is a deterministic, SCIP-native code-intelligence engine backed by a portab
 1. Discover   -> walkWorkspace() + discoverUnits()
 2. Collect    -> collectScipIndexes() (precomputed .scip files and/or per-unit SCIP indexers)
 3. Ingest     -> ingestScipIndexes() (decode protobuf, rebase/merge docs, normalize positions,
-                 recover brace spans, extract symbols, build unified edges & file_imports)
-4. Finalize   -> populate symbols_fts (with camelCase/snake_case tokens), write meta, atomic swap
+                 recover brace spans, extract symbols + FTS tokens, build unified edges & file_imports)
+4. Finalize   -> reconcile unit statuses, write meta, atomic swap (symbols_fts is maintained by triggers)
 ```
 
 ### Workspace discovery & project units
@@ -35,13 +35,13 @@ Lore is a deterministic, SCIP-native code-intelligence engine backed by a portab
 - `discoverUnits()` groups discovered files into manifest-anchored project units (`${ecosystem}:${rootPath}`), consolidating Rust Cargo workspaces, Gradle/Maven multi-module workspaces, and C/C++ build roots.
 - Recognized files without SCIP coverage are still stored in `files` with `scip_indexed = 0` so full-repo file search, source reads, and coverage reporting work uniformly.
 
-### SCIP collection & execution safety
+### SCIP collection & execution trust
 
-- Lore does not bundle language-specific SCIP indexers; `resolveExecutable()` searches `~/.lore/bin`, `~/.lore/npm/node_modules/.bin`, ancestor `node_modules/.bin`, and `PATH`.
+- Lore does not bundle language-specific SCIP indexers; `resolveExecutable()` searches `~/.lore/bin`, `~/.lore/npm/node_modules/.bin`, Lore's own hoisted `node_modules/.bin`, and `PATH`—never the indexed repository's `node_modules/.bin`.
 - `lore install-scip` installs SCIP indexers on demand into `~/.lore/bin` or `~/.lore/npm`.
 - Indexer output always writes to an OS private temporary directory (`fs.mkdtempSync`), never polluting the repository.
-- Lore never executes repository-supplied configuration commands or C/C++ build systems (`cmake`, `meson`, `make`); `scip-clang` only reads an existing `compile_commands.json` under `.`, `build/`, or `builddir/`.
-- Passing `runIndexers: false` (`--no-run-indexers`) guarantees zero subprocesses are spawned.
+- Lore never executes C/C++ build systems (`cmake`, `meson`, `make`); `scip-clang` only reads an existing `compile_commands.json` under `.`, `build/`, or `builddir/`.
+- Note that running SCIP indexers (`runIndexers: true`, the default) invokes language toolchains (`rust-analyzer`, `scip-java`, `scip-dotnet`, `scip-typescript`, etc.) that may execute workspace build scripts or compiler plugins; only run indexers on trusted repositories. Passing `runIndexers: false` (`--no-run-indexers`) guarantees zero subprocesses are spawned.
 
 ### SCIP ingestion primitives
 
@@ -55,12 +55,12 @@ Lore is a deterministic, SCIP-native code-intelligence engine backed by a portab
 | Table | Role |
 |---|---|
 | `meta` | Key-value metadata: `schema_version`, `schema_format`, `lore_version`, `root_dir`, `indexed_at`, `git_head`. |
-| `units` | Manifest-anchored project units (`id`, `root_path`, `ecosystem`, `manifest_path`, `indexer`, `status`, `error`). |
-| `files` | Every discovered source file (`path PRIMARY KEY`, `language`, `unit_id`, `hash`, `size_bytes`, `line_count`, `source`, `scip_indexed`). |
-| `symbols` | Canonical symbol definitions (`id PRIMARY KEY`, `scip_id UNIQUE`, `file_path`, `name`, `qualified_name`, `kind`, `parent_id`, 1-based spans & selection, `signature`, `documentation`, `is_exported`). |
-| `edges` | Unified directed relationships (`kind`, `source_id`, `source_file`, `target_id`, `target_name`, `target_scip_id`, `target_is_external`, 1-based `line`/`col`, `roles`). Kinds: `call`, `reference`, `type_ref`, `implements`, `extends`, `overrides`, `import`. |
+| `units` | Manifest-anchored project units (`id`, `root_path`, `ecosystem`, `manifest_path`, `manifest_hash`, `indexer`, `status`, `error`). |
+| `files` | Every discovered source file (`path PRIMARY KEY`, `language`, `unit_id`, `hash`, `mtime_ms`, `size_bytes`, `line_count`, `source`, `scip_indexed`). |
+| `symbols` | Canonical symbol definitions (`id PRIMARY KEY`, `scip_id UNIQUE`, `file_path`, `name`, `qualified_name`, split identifier `tokens`, `kind`, `parent_id`, 1-based spans & selection, `signature`, `documentation`, `is_exported`). |
+| `edges` | Unified directed relationships (`kind`, `source_id`, `source_file`, `target_id`, `target_name`, `target_scip_id`, `target_is_external`, 1-based `line`/`col`, `roles`). Kinds: `call`, `reference`, `type_ref`, `implements`, `extends`, `overrides`, `import`. Queries derive live `target_is_external` via `LEFT JOIN symbols`. |
 | `file_imports` | File-to-file internal imports and external package dependencies derived from SCIP import and cross-file occurrences. |
-| `symbols_fts` | FTS5 virtual table over `symbol_id UNINDEXED`, `name`, `qualified_name`, split identifier `tokens`, `signature`, and `documentation`. |
+| `symbols_fts` | External-content FTS5 virtual table (`content='symbols', content_rowid='rowid'`) over `name`, `qualified_name`, `tokens`, `signature`, and `documentation`, kept in sync automatically via `AFTER INSERT`/`DELETE`/`UPDATE` triggers on `symbols`. |
 
 ## Read-only querying & MCP serving
 
@@ -70,9 +70,9 @@ Lore is a deterministic, SCIP-native code-intelligence engine backed by a portab
 
 ## Incremental indexing seam (future)
 
-Although v1 focuses on batch indexing, the schema requires zero structural changes to add incremental indexing later:
+Although v1 focuses on batch indexing, the schema requires zero structural changes to add unit-level or file-level incremental indexing later:
 
-1. Diff workspace file SHA-256 hashes against `files.hash` to identify added, modified, and deleted paths and their owning `unit_id`s.
-2. Re-run SCIP indexers only for dirty units.
-3. In a single `BEGIN IMMEDIATE` WAL transaction: `DELETE FROM files WHERE unit_id IN (...)` (cascading cleanly to `symbols`, outgoing `edges`, and `file_imports`), delete affected `symbols_fts` rows by `symbol_id`, and insert the re-indexed unit's rows.
-4. Because `edges.target_id` is the deterministic hash of the SCIP symbol string (not an auto-increment integer), incoming edges from unchanged units stay valid automatically without overlay tables, generation views, or repair triggers.
+1. Diff workspace file `mtime_ms`/SHA-256 `hash` and unit `manifest_hash` against SQLite to identify added, modified, and deleted paths and their owning `unit_id`s.
+2. Re-run SCIP indexers only for dirty units (or per-file incremental providers where supported).
+3. In a single `BEGIN IMMEDIATE` WAL transaction: `DELETE FROM files WHERE unit_id IN (...)` (or `WHERE path IN (...)`) cascades cleanly to `symbols`, outgoing `edges`, `file_imports`, and—via `AFTER DELETE` triggers on `symbols`—automatically updates `symbols_fts` in $O(\log N)$ time by `rowid`.
+4. Because `edges.target_id` is the deterministic hash of the SCIP symbol string (not an auto-increment integer) and read queries derive `target_is_external` dynamically via `LEFT JOIN symbols`, incoming edges from unchanged units stay valid and accurate without overlay tables, generation views, or repair triggers.

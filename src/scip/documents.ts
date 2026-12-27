@@ -21,6 +21,12 @@ import type {
 export interface ParsedScipInput {
   index: ScipIndex;
   fallbackProjectRoot: string;
+  unitId?: string;
+}
+
+export interface MergedScipDocument {
+  doc: ScipDocument;
+  unitId: string | null;
 }
 
 /**
@@ -32,26 +38,42 @@ export function mergeScipDocuments(
   inputs: readonly ParsedScipInput[],
   canonicalRoot: string,
 ): ScipDocument[] {
-  const grouped = new Map<string, ScipDocument[]>();
+  return mergeScipDocumentsWithUnits(inputs, canonicalRoot).map((item) => item.doc);
+}
 
-  for (const { index, fallbackProjectRoot } of inputs) {
+/**
+ * Same as `mergeScipDocuments`, also returning the originating `unitId` (if any)
+ * for each canonical document.
+ */
+export function mergeScipDocumentsWithUnits(
+  inputs: readonly ParsedScipInput[],
+  canonicalRoot: string,
+): MergedScipDocument[] {
+  const grouped = new Map<string, { docs: ScipDocument[]; unitId: string | null }>();
+
+  for (const { index, fallbackProjectRoot, unitId } of inputs) {
     const projectRoot = resolveProjectRoot(index.metadata?.projectRoot ?? '', canonicalRoot, fallbackProjectRoot);
     for (const doc of index.documents) {
       const normalized = rebaseDocument(doc, projectRoot, canonicalRoot);
       if (!normalized) continue;
-      let list = grouped.get(normalized.relativePath);
-      if (!list) {
-        list = [];
-        grouped.set(normalized.relativePath, list);
+      let entry = grouped.get(normalized.relativePath);
+      if (!entry) {
+        entry = { docs: [], unitId: unitId ?? null };
+        grouped.set(normalized.relativePath, entry);
+      } else if (!entry.unitId && unitId) {
+        entry.unitId = unitId;
       }
-      list.push(normalized);
+      entry.docs.push(normalized);
     }
   }
 
   const paths = [...grouped.keys()].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
   return paths.map((relPath) => {
-    const docs = grouped.get(relPath)!;
-    return docs.length === 1 ? docs[0]! : unionDocuments(docs);
+    const entry = grouped.get(relPath)!;
+    return {
+      doc: entry.docs.length === 1 ? entry.docs[0]! : unionDocuments(entry.docs),
+      unitId: entry.unitId,
+    };
   });
 }
 
@@ -60,7 +82,7 @@ function rebaseDocument(
   projectRoot: string,
   canonicalRoot: string,
 ): ScipDocument | null {
-  const portable = doc.relativePath.replace(/\\/gu, '/');
+  const portable = doc.relativePath.replace(/\\/gu, '/').replace(/^(?:\.\/)+/u, '').replace(/\/+/gu, '/');
   const parts = portable.split('/');
   if (!portable || isAbsolute(portable) || parts.some((p) => !p || p === '.' || p === '..')) {
     return null;
@@ -150,7 +172,7 @@ function unionDocuments(docs: readonly ScipDocument[]): ScipDocument {
   };
 }
 
-function mergeSymbolInfo(a: SymbolInformation, b: SymbolInformation): SymbolInformation {
+export function mergeSymbolInfo(a: SymbolInformation, b: SymbolInformation): SymbolInformation {
   const relMap = new Map<string, Relationship>();
   for (const rel of [...a.relationships, ...b.relationships]) {
     if (!rel.symbol) continue;
