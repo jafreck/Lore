@@ -75,7 +75,8 @@ When the user asks to draft, prepare, cut, or publish a release:
 
 9. **Merge the PR**
    - Do not create the GitHub release before the PR is merged.
-   - Merge only after checks are green and the PR is ready.
+   - `release/*` PRs automatically trigger the full 8-toolchain `release-toolchain-gate` workflow (`toolchain-matrix.yml`) in addition to cross-platform CI, SCIP smoke, and `package-smoke`.
+   - Merge only after all checks (including `release-toolchain-gate`) are green and the PR is ready.
    - Prefer the repo's normal merge method.
 
 10. **Create and publish the GitHub release**
@@ -85,7 +86,7 @@ When the user asks to draft, prepare, cut, or publish a release:
     - The release body must contain a clear changelog derived from the delta since the last release.
 
 11. **Confirm publish automation**
-    - Note that publishing the GitHub release should trigger `.github/workflows/publish.yml`.
+    - Note that publishing the GitHub release triggers `.github/workflows/publish.yml`, which gates `npm publish` on deterministic cross-platform `verify` and `package-smoke` (while the 8-toolchain `release-toolchain-gate` is enforced pre-merge on `release/*` PRs).
     - Confirm that the release event is the mechanism used to publish to npm.
 
 ## Changelog requirements

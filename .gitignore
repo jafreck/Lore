@@ -30,6 +30,7 @@ coverage/
 # SCIP indexing artifacts
 .scip-indexes/
 index.scip
+!tests/fixtures/golden/**/index.scip
 .lore-scip-*.scip
 
 # Benchmark repo cache & results

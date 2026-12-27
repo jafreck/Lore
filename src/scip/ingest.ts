@@ -12,6 +12,7 @@
 
 import * as crypto from 'node:crypto';
 import { fromBinary } from '@bufbuild/protobuf';
+import { BinaryReader, WireType } from '@bufbuild/protobuf/wire';
 import type { Database } from '../db/schema.js';
 import { splitIdentifierTokens } from '../db/tokenize.js';
 import { resolveLanguage } from '../discovery/languages.js';
@@ -104,12 +105,16 @@ export function ingestScipIndexes(
     return { scipIndexedFiles: 0, symbols: 0, edges: 0, imports: 0 };
   }
 
-  // 1. Decode protobufs & merge documents by canonical repo-relative path
-  const parsed: ParsedScipInput[] = collected.map((item) => ({
-    index: fromBinary(IndexSchema, item.buffer),
-    fallbackProjectRoot: item.fallbackProjectRoot,
-    unitId: item.unitId,
-  }));
+  // 1. Decode protobufs, hydrate SCIP typed ranges (fields 8-11), & merge documents
+  const parsed: ParsedScipInput[] = collected.map((item) => {
+    const index = fromBinary(IndexSchema, item.buffer, { readUnknownFields: true });
+    hydrateTypedRanges(index);
+    return {
+      index,
+      fallbackProjectRoot: item.fallbackProjectRoot,
+      unitId: item.unitId,
+    };
+  });
   const mergedDocs = mergeScipDocumentsWithUnits(parsed, canonicalRoot);
   if (mergedDocs.length === 0) {
     return { scipIndexedFiles: 0, symbols: 0, edges: 0, imports: 0 };
@@ -622,4 +627,74 @@ function getLine(source: string, line0: number): string | null {
   const end = source.indexOf('\n', start);
   const raw = end < 0 ? source.slice(start) : source.slice(start, end);
   return raw.endsWith('\r') ? raw.slice(0, -1) : raw;
+}
+
+/**
+ * Hydrate SCIP typed range fields (`single_line_range` = 8, `multi_line_range` = 9,
+ * `single_line_enclosing_range` = 10, `multi_line_enclosing_range` = 11) into
+ * `occ.range` and `occ.enclosingRange` so indexers emitting the newer typed
+ * encoding (e.g. `scip-go` >= 0.2.10) work transparently alongside legacy indexers.
+ * Per the SCIP spec, typed ranges take precedence over deprecated repeated int32 fields.
+ */
+function hydrateTypedRanges(index: { documents: readonly ScipDocument[] }): void {
+  for (const doc of index.documents) {
+    for (const occ of doc.occurrences) {
+      const unknown = occ.$unknown;
+      if (!unknown || unknown.length === 0) continue;
+      for (const field of unknown) {
+        if (field.wireType !== WireType.LengthDelimited) continue;
+        if (field.no === 8 || field.no === 10) {
+          const decoded = decodeSingleLineRange(field.data);
+          if (field.no === 8) occ.range = decoded;
+          else occ.enclosingRange = decoded;
+        } else if (field.no === 9 || field.no === 11) {
+          const decoded = decodeMultiLineRange(field.data);
+          if (field.no === 9) occ.range = decoded;
+          else occ.enclosingRange = decoded;
+        }
+      }
+    }
+  }
+}
+
+function decodeSingleLineRange(raw: Uint8Array): number[] {
+  const payload = new BinaryReader(raw).bytes();
+  const r = new BinaryReader(payload);
+  let line = 0;
+  let startChar = 0;
+  let endChar = 0;
+  while (r.pos < r.len) {
+    const [no, wt] = r.tag();
+    if (wt === WireType.Varint) {
+      const val = r.int32();
+      if (no === 1) line = val;
+      else if (no === 2) startChar = val;
+      else if (no === 3) endChar = val;
+    } else {
+      r.skip(wt);
+    }
+  }
+  return [line, startChar, endChar];
+}
+
+function decodeMultiLineRange(raw: Uint8Array): number[] {
+  const payload = new BinaryReader(raw).bytes();
+  const r = new BinaryReader(payload);
+  let startLine = 0;
+  let startChar = 0;
+  let endLine = 0;
+  let endChar = 0;
+  while (r.pos < r.len) {
+    const [no, wt] = r.tag();
+    if (wt === WireType.Varint) {
+      const val = r.int32();
+      if (no === 1) startLine = val;
+      else if (no === 2) startChar = val;
+      else if (no === 3) endLine = val;
+      else if (no === 4) endChar = val;
+    } else {
+      r.skip(wt);
+    }
+  }
+  return [startLine, startChar, endLine, endChar];
 }
