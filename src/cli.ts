@@ -57,19 +57,21 @@ Options (lore install-scip):
   --list                   List all supported SCIP indexers and availability`);
 }
 
-export async function runCli(argv: string[]): Promise<number> {
+export async function runCli(argv: string[], options?: RunCliOptions): Promise<number> {
   const [command, ...rest] = argv;
   if (!command || command === '-h' || command === '--help') {
     printUsage();
     return 0;
   }
 
+  const signalSource = options?.signalSource;
+
   try {
     switch (command) {
       case 'index':
-        return await handleIndex(rest);
+        return await handleIndex(rest, signalSource);
       case 'mcp':
-        return await handleMcp(rest);
+        return await handleMcp(rest, signalSource);
       case 'status':
         return handleStatus(rest);
       case 'install-scip':
@@ -88,7 +90,7 @@ export async function runCli(argv: string[]): Promise<number> {
   }
 }
 
-async function handleIndex(args: string[]): Promise<number> {
+async function handleIndex(args: string[], signalSource?: SignalSource): Promise<number> {
   const { values, positionals } = parseArgs({
     args,
     allowPositionals: true,
@@ -112,18 +114,20 @@ async function handleIndex(args: string[]): Promise<number> {
   const concurrency = parseOptionalPositiveInt(values.concurrency, '--concurrency');
   const timeoutMs = parseOptionalPositiveInt(values.timeout, '--timeout');
 
-  const result = await withSignalAbort((signal) =>
-    indexCodebase({
-      rootDir,
-      dbPath,
-      scipFiles: values.scip,
-      exclude: values.exclude,
-      respectGitignore: !values['no-gitignore'],
-      runIndexers: !values['no-run-indexers'],
-      concurrency,
-      timeoutMs,
-      signal,
-    }),
+  const result = await withSignalAbort(
+    (signal) =>
+      indexCodebase({
+        rootDir,
+        dbPath,
+        scipFiles: values.scip,
+        exclude: values.exclude,
+        respectGitignore: !values['no-gitignore'],
+        runIndexers: !values['no-run-indexers'],
+        concurrency,
+        timeoutMs,
+        signal,
+      }),
+    signalSource,
   );
 
   if (values.json) {
@@ -141,7 +145,7 @@ async function handleIndex(args: string[]): Promise<number> {
   return 0;
 }
 
-async function handleMcp(args: string[]): Promise<number> {
+async function handleMcp(args: string[], signalSource?: SignalSource): Promise<number> {
   const { values } = parseArgs({
     args,
     allowPositionals: false,
@@ -170,15 +174,17 @@ async function handleMcp(args: string[]): Promise<number> {
       console.error(`Lore database not found at ${dbPath}. Pass --root <dir> to auto-index or run \`lore index\` first.`);
       return 1;
     }
-    await withSignalAbort((signal) =>
-      indexCodebase({
-        rootDir,
-        dbPath,
-        scipFiles: values.scip,
-        respectGitignore: !values['no-gitignore'],
-        runIndexers: !values['no-run-indexers'],
-        signal,
-      }),
+    await withSignalAbort(
+      (signal) =>
+        indexCodebase({
+          rootDir,
+          dbPath,
+          scipFiles: values.scip,
+          respectGitignore: !values['no-gitignore'],
+          runIndexers: !values['no-run-indexers'],
+          signal,
+        }),
+      signalSource,
     );
   }
 
@@ -187,10 +193,14 @@ async function handleMcp(args: string[]): Promise<number> {
     if (values.http) {
       const httpServer = await startLoreHttpServer(lore, { port: httpPort, version: LORE_VERSION });
       console.log(JSON.stringify({ url: httpServer.url }));
-      await waitForSignal(async () => {
-        await httpServer.stop();
-        lore.close();
-      });
+      await waitForSignal(
+        async () => {
+          await httpServer.stop();
+          lore.close();
+        },
+        undefined,
+        signalSource,
+      );
       return 0;
     }
 
@@ -213,6 +223,7 @@ async function handleMcp(args: string[]): Promise<number> {
           process.stdin.off('end', trigger);
         };
       },
+      signalSource,
     );
     return 0;
   } catch (error) {
@@ -314,9 +325,18 @@ const SIGNAL_EXIT_CODES = {
   SIGTERM: 143,
 } as const;
 
-type CancellationSignal = keyof typeof SIGNAL_EXIT_CODES;
+export type CancellationSignal = keyof typeof SIGNAL_EXIT_CODES;
 
-class SignalAbortError extends Error {
+export interface SignalSource {
+  once(event: CancellationSignal, listener: () => void): unknown;
+  off(event: CancellationSignal, listener: () => void): unknown;
+}
+
+export interface RunCliOptions {
+  signalSource?: SignalSource;
+}
+
+export class SignalAbortError extends Error {
   readonly signal: CancellationSignal;
   readonly exitCode: number;
 
@@ -328,7 +348,10 @@ class SignalAbortError extends Error {
   }
 }
 
-async function withSignalAbort<T>(fn: (signal: AbortSignal) => Promise<T>): Promise<T> {
+export async function withSignalAbort<T>(
+  fn: (signal: AbortSignal) => Promise<T>,
+  signalSource: SignalSource = process,
+): Promise<T> {
   const controller = new AbortController();
   let abortedBy: CancellationSignal | undefined;
 
@@ -343,8 +366,8 @@ async function withSignalAbort<T>(fn: (signal: AbortSignal) => Promise<T>): Prom
     controller.abort(new SignalAbortError('SIGTERM'));
   };
 
-  process.once('SIGINT', onSigint);
-  process.once('SIGTERM', onSigterm);
+  signalSource.once('SIGINT', onSigint);
+  signalSource.once('SIGTERM', onSigterm);
   try {
     return await fn(controller.signal);
   } catch (err) {
@@ -355,14 +378,15 @@ async function withSignalAbort<T>(fn: (signal: AbortSignal) => Promise<T>): Prom
     }
     throw err;
   } finally {
-    process.off('SIGINT', onSigint);
-    process.off('SIGTERM', onSigterm);
+    signalSource.off('SIGINT', onSigint);
+    signalSource.off('SIGTERM', onSigterm);
   }
 }
 
 function waitForSignal(
   onShutdown: () => Promise<void>,
   registerExtra?: (trigger: () => void) => () => void,
+  signalSource: SignalSource = process,
 ): Promise<void> {
   return new Promise((resolveWait) => {
     let done = false;
@@ -370,13 +394,13 @@ function waitForSignal(
     const shutdown = (): void => {
       if (done) return;
       done = true;
-      process.off('SIGINT', shutdown);
-      process.off('SIGTERM', shutdown);
+      signalSource.off('SIGINT', shutdown);
+      signalSource.off('SIGTERM', shutdown);
       cleanupExtra?.();
       void onShutdown().finally(() => resolveWait());
     };
-    process.once('SIGINT', shutdown);
-    process.once('SIGTERM', shutdown);
+    signalSource.once('SIGINT', shutdown);
+    signalSource.once('SIGTERM', shutdown);
     cleanupExtra = registerExtra?.(shutdown);
   });
 }

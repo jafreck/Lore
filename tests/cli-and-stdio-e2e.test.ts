@@ -7,6 +7,7 @@ import { promisify } from 'node:util';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { createHangingScipIndexer } from './helpers/hanging-indexer.js';
 
 const execFileAsync = promisify(execFile);
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -309,26 +310,16 @@ describe('compiled CLI binary & real stdio MCP server', () => {
     fs.mkdirSync(outDir, { recursive: true });
     const dbPath = join(outDir, 'abort-e2e.db');
 
-    const fakeHome = fs.realpathSync(makeTmpDir());
-    const binDir = join(fakeHome, '.lore', 'bin');
-    fs.mkdirSync(binDir, { recursive: true });
-    const readyFile = join(fakeHome, 'indexer.pid');
-    const fakeIndexer = join(binDir, 'scip-typescript');
-    const escapedReady = readyFile.replaceAll("'", "'\\''");
-    fs.writeFileSync(fakeIndexer, `#!/bin/sh\necho "$$" > '${escapedReady}'\nexec sleep 30\n`, { mode: 0o755 });
-
+    const indexer = createHangingScipIndexer(makeTmpDir());
     const child = spawn(process.execPath, [DIST_CLI, 'index', root, '--db', dbPath], {
-      env: { ...process.env, HOME: fakeHome },
+      env: { ...process.env, HOME: indexer.fakeHome },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let stderr = '';
     child.stderr.on('data', (chunk: Buffer) => { stderr += chunk.toString('utf8'); });
 
     try {
-      for (let i = 0; i < 200 && !fs.existsSync(readyFile); i++) {
-        await new Promise((r) => setTimeout(r, 25));
-      }
-      expect(fs.existsSync(readyFile)).toBe(true);
+      await indexer.waitForReady();
 
       const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolveExit) => {
         child.once('exit', (code, signal) => resolveExit({ code, signal }));
@@ -341,12 +332,7 @@ describe('compiled CLI binary & real stdio MCP server', () => {
       expect(fs.existsSync(dbPath)).toBe(false);
       expect(fs.readdirSync(outDir).filter((f) => f.startsWith('.lore-staging-'))).toEqual([]);
     } finally {
-      if (fs.existsSync(readyFile)) {
-        const pid = Number(fs.readFileSync(readyFile, 'utf8').trim());
-        if (Number.isInteger(pid) && pid > 0) {
-          try { process.kill(pid, 'SIGKILL'); } catch { /* already exited */ }
-        }
-      }
+      indexer.kill();
       if (child.exitCode === null && child.signalCode === null) {
         child.kill('SIGKILL');
       }

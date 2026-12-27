@@ -1,9 +1,11 @@
+import { EventEmitter } from 'node:events';
 import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { runCli } from '../src/cli.js';
+import { SignalAbortError, runCli, withSignalAbort, type CancellationSignal, type SignalSource } from '../src/cli.js';
+import { createHangingScipIndexer } from './helpers/hanging-indexer.js';
 import { SymbolRole, buildScipBuffer } from './helpers/scip-fixture.js';
 
 const tempDirs: string[] = [];
@@ -89,20 +91,22 @@ describe('CLI commands', () => {
 
     // lore mcp --http auto-indexes when DB does not exist yet and shuts down cleanly on SIGINT
     const autoDb = join(root, 'auto.db');
-    const sigintBeforeMcp = process.listenerCount('SIGINT');
-    const sigtermBeforeMcp = process.listenerCount('SIGTERM');
+    const mcpSignals = new EventEmitter();
     logs.length = 0;
-    const mcpPromise = runCli(['mcp', '--root', root, '--db', autoDb, '--scip', scipPath, '--no-run-indexers', '--http', '--port', '0']);
-    // Wait until URL is logged then send SIGINT
+    const mcpPromise = runCli(
+      ['mcp', '--root', root, '--db', autoDb, '--scip', scipPath, '--no-run-indexers', '--http', '--port', '0'],
+      { signalSource: mcpSignals },
+    );
+    // Wait until URL is logged then emit SIGINT on the isolated signal source
     for (let i = 0; i < 50 && !logs.some((l) => l.includes('http://127.0.0.1:')); i++) {
       await new Promise((r) => setTimeout(r, 20));
     }
     const urlLine = logs.find((l) => l.includes('http://127.0.0.1:'));
     expect(urlLine).toBeDefined();
-    process.emit('SIGINT');
+    mcpSignals.emit('SIGINT');
     expect(await mcpPromise).toBe(0);
-    expect(process.listenerCount('SIGINT')).toBe(sigintBeforeMcp);
-    expect(process.listenerCount('SIGTERM')).toBe(sigtermBeforeMcp);
+    expect(mcpSignals.listenerCount('SIGINT')).toBe(0);
+    expect(mcpSignals.listenerCount('SIGTERM')).toBe(0);
     expect(fs.existsSync(autoDb)).toBe(true);
 
     // lore install-scip --list & manual-only language install
@@ -117,7 +121,7 @@ describe('CLI commands', () => {
     expect(logs.join('\n')).toContain('scip-php');
   });
 
-  it('aborts in-flight indexing on SIGINT/SIGTERM, removes signal listeners, and leaves no staging DB', async () => {
+  it('aborts in-flight indexing on SIGINT/SIGTERM via isolated signal source and leaves no staging DB', async () => {
     if (process.platform === 'win32') return;
 
     const errs: string[] = [];
@@ -130,65 +134,176 @@ describe('CLI commands', () => {
     const outDir = join(root, 'out');
     fs.mkdirSync(outDir, { recursive: true });
 
-    const fakeHome = fs.realpathSync(makeTmpDir());
-    const binDir = join(fakeHome, '.lore', 'bin');
-    fs.mkdirSync(binDir, { recursive: true });
-    const readyFile = join(fakeHome, 'indexer.pid');
-    const fakeIndexer = join(binDir, 'scip-typescript');
-    const escapedReady = readyFile.replaceAll("'", "'\\''");
-    fs.writeFileSync(fakeIndexer, `#!/bin/sh\necho "$$" > '${escapedReady}'\nexec sleep 30\n`, { mode: 0o755 });
-
-    const killFakeIndexer = (): void => {
-      if (!fs.existsSync(readyFile)) return;
-      const pid = Number(fs.readFileSync(readyFile, 'utf8').trim());
-      if (Number.isInteger(pid) && pid > 0) {
-        try { process.kill(pid, 'SIGKILL'); } catch { /* already exited */ }
-      }
-    };
-
-    const waitForReady = async (): Promise<void> => {
-      for (let i = 0; i < 200 && !fs.existsSync(readyFile); i++) {
-        await new Promise((r) => setTimeout(r, 25));
-      }
-      expect(fs.existsSync(readyFile)).toBe(true);
-    };
-
+    const indexer = createHangingScipIndexer(makeTmpDir());
     const prevHome = process.env.HOME;
-    process.env.HOME = fakeHome;
+    process.env.HOME = indexer.fakeHome;
     try {
-      const sigintBefore = process.listenerCount('SIGINT');
-      const sigtermBefore = process.listenerCount('SIGTERM');
-
       // SIGINT during `lore index`
+      const indexSignals = new EventEmitter();
       const indexDb = join(outDir, 'index-abort.db');
-      const indexPromise = runCli(['index', root, '--db', indexDb]);
-      await waitForReady();
-      process.emit('SIGINT');
+      const indexPromise = runCli(['index', root, '--db', indexDb], { signalSource: indexSignals });
+      await indexer.waitForReady();
+      indexSignals.emit('SIGINT');
       expect(await indexPromise).toBe(130);
       expect(errs.join('\n')).toContain('Cancelled by SIGINT');
-      expect(process.listenerCount('SIGINT')).toBe(sigintBefore);
-      expect(process.listenerCount('SIGTERM')).toBe(sigtermBefore);
+      expect(indexSignals.listenerCount('SIGINT')).toBe(0);
+      expect(indexSignals.listenerCount('SIGTERM')).toBe(0);
       expect(fs.existsSync(indexDb)).toBe(false);
       expect(fs.readdirSync(outDir).filter((f) => f.startsWith('.lore-staging-'))).toEqual([]);
 
       // SIGTERM during `lore mcp` auto-indexing
-      killFakeIndexer();
-      fs.rmSync(readyFile, { force: true });
+      indexer.kill();
+      indexer.resetReady();
       errs.length = 0;
+      const mcpSignals = new EventEmitter();
       const mcpDb = join(outDir, 'mcp-abort.db');
-      const mcpPromise = runCli(['mcp', '--root', root, '--db', mcpDb]);
-      await waitForReady();
-      process.emit('SIGTERM');
+      const mcpPromise = runCli(['mcp', '--root', root, '--db', mcpDb], { signalSource: mcpSignals });
+      await indexer.waitForReady();
+      mcpSignals.emit('SIGTERM');
       expect(await mcpPromise).toBe(143);
       expect(errs.join('\n')).toContain('Cancelled by SIGTERM');
-      expect(process.listenerCount('SIGINT')).toBe(sigintBefore);
-      expect(process.listenerCount('SIGTERM')).toBe(sigtermBefore);
+      expect(mcpSignals.listenerCount('SIGINT')).toBe(0);
+      expect(mcpSignals.listenerCount('SIGTERM')).toBe(0);
       expect(fs.existsSync(mcpDb)).toBe(false);
       expect(fs.readdirSync(outDir).filter((f) => f.startsWith('.lore-staging-'))).toEqual([]);
     } finally {
-      killFakeIndexer();
+      indexer.kill();
       if (prevHome === undefined) delete process.env.HOME;
       else process.env.HOME = prevHome;
     }
   }, 15_000);
+
+  it('maps SignalAbortError from handleIndex and handleMcp to exit codes 130/143 on all platforms', async () => {
+    const errs: string[] = [];
+    vi.spyOn(console, 'error').mockImplementation((...a) => { errs.push(a.join(' ')); });
+
+    const root = fs.realpathSync(makeTmpDir());
+    fs.writeFileSync(join(root, 'index.ts'), 'export const value = 42;\n');
+    const outDir = join(root, 'out');
+    fs.mkdirSync(outDir, { recursive: true });
+
+    const makeImmediateSignalSource = (target: CancellationSignal): SignalSource => ({
+      once(event, listener) {
+        if (event === target) listener();
+      },
+      off() {},
+    });
+
+    const indexDb = join(outDir, 'immediate-sigint.db');
+    expect(
+      await runCli(['index', root, '--db', indexDb, '--no-run-indexers'], {
+        signalSource: makeImmediateSignalSource('SIGINT'),
+      }),
+    ).toBe(130);
+    expect(errs.join('\n')).toContain('Cancelled by SIGINT');
+    expect(fs.existsSync(indexDb)).toBe(false);
+
+    errs.length = 0;
+    const mcpDb = join(outDir, 'immediate-sigterm.db');
+    expect(
+      await runCli(['mcp', '--root', root, '--db', mcpDb, '--no-run-indexers'], {
+        signalSource: makeImmediateSignalSource('SIGTERM'),
+      }),
+    ).toBe(143);
+    expect(errs.join('\n')).toContain('Cancelled by SIGTERM');
+    expect(fs.existsSync(mcpDb)).toBe(false);
+  });
+});
+
+describe('withSignalAbort', () => {
+  it('resolves normally and removes SIGINT/SIGTERM listeners on completion', async () => {
+    const signalSource = new EventEmitter();
+    let seenAborted = true;
+    const result = await withSignalAbort(async (signal) => {
+      seenAborted = signal.aborted;
+      expect(signalSource.listenerCount('SIGINT')).toBe(1);
+      expect(signalSource.listenerCount('SIGTERM')).toBe(1);
+      return 'done';
+    }, signalSource);
+
+    expect(result).toBe('done');
+    expect(seenAborted).toBe(false);
+    expect(signalSource.listenerCount('SIGINT')).toBe(0);
+    expect(signalSource.listenerCount('SIGTERM')).toBe(0);
+  });
+
+  it('passes through non-signal errors unchanged and removes listeners', async () => {
+    const signalSource = new EventEmitter();
+    const boom = new Error('boom');
+
+    await expect(
+      withSignalAbort(async () => {
+        throw boom;
+      }, signalSource),
+    ).rejects.toBe(boom);
+
+    expect(signalSource.listenerCount('SIGINT')).toBe(0);
+    expect(signalSource.listenerCount('SIGTERM')).toBe(0);
+  });
+
+  it('aborts with SignalAbortError (exitCode 130) on SIGINT and removes listeners', async () => {
+    const signalSource = new EventEmitter();
+    let capturedSignal: AbortSignal | undefined;
+
+    const promise = withSignalAbort(
+      (signal) =>
+        new Promise<never>((_resolve, reject) => {
+          capturedSignal = signal;
+          signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+        }),
+      signalSource,
+    );
+
+    expect(signalSource.listenerCount('SIGINT')).toBe(1);
+    expect(signalSource.listenerCount('SIGTERM')).toBe(1);
+    signalSource.emit('SIGINT');
+
+    let caught: unknown;
+    try {
+      await promise;
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(SignalAbortError);
+    expect(caught).toMatchObject({ signal: 'SIGINT', exitCode: 130, message: 'Cancelled by SIGINT' });
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(capturedSignal?.reason).toBe(caught);
+    expect(signalSource.listenerCount('SIGINT')).toBe(0);
+    expect(signalSource.listenerCount('SIGTERM')).toBe(0);
+  });
+
+  it('aborts with SignalAbortError (exitCode 143) on SIGTERM, normalizes inner errors, and ignores subsequent signals', async () => {
+    const signalSource = new EventEmitter();
+
+    const promise = withSignalAbort(
+      (signal) =>
+        new Promise<never>((_resolve, reject) => {
+          signal.addEventListener(
+            'abort',
+            () => {
+              // Emit a second signal before settling; first signal must win.
+              signalSource.emit('SIGINT');
+              reject(new Error('subprocess killed'));
+            },
+            { once: true },
+          );
+        }),
+      signalSource,
+    );
+
+    signalSource.emit('SIGTERM');
+
+    let caught: unknown;
+    try {
+      await promise;
+    } catch (err) {
+      caught = err;
+    }
+
+    expect(caught).toBeInstanceOf(SignalAbortError);
+    expect(caught).toMatchObject({ signal: 'SIGTERM', exitCode: 143, message: 'Cancelled by SIGTERM' });
+    expect(signalSource.listenerCount('SIGINT')).toBe(0);
+    expect(signalSource.listenerCount('SIGTERM')).toBe(0);
+  });
 });
