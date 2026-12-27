@@ -53,7 +53,7 @@ export interface ScipInstallResult {
 export interface InstallerIO {
   existsSync(p: string): boolean;
   lstatSync?(p: string): { isFile(): boolean; isSymbolicLink(): boolean };
-  readFileSync?(p: string): Buffer;
+  readFileSync(p: string): Buffer;
   mkdirSync(p: string, opts?: { recursive: boolean }): void;
   chmodSync(p: string, mode: number): void;
   unlinkSync(p: string): void;
@@ -61,7 +61,7 @@ export interface InstallerIO {
   mkdtempSync?(prefix: string): string;
   rmSync?(p: string, opts?: { recursive?: boolean; force?: boolean }): void;
   downloadFile(url: string, destPath: string): Promise<void>;
-  downloadText?(url: string): Promise<string>;
+  downloadText(url: string): Promise<string>;
   getLatestReleaseTag(repo: string): Promise<string | null>;
   execFile(cmd: string, args: string[], opts?: { timeout?: number }): Promise<void>;
   resolveExecutable(command: string): string | null;
@@ -285,7 +285,7 @@ async function verifyAssetChecksum(
   filePath: string,
   io: InstallerIO,
 ): Promise<string | null> {
-  if (!spec.checksumAssetName || !io.downloadText || !io.readFileSync) {
+  if (!spec.checksumAssetName) {
     return null;
   }
   const checksumAsset = spec.checksumAssetName(asset);
@@ -371,16 +371,6 @@ async function installOne(spec: ScipInstallSpec, io: InstallerIO): Promise<ScipI
         }
 
         await io.downloadFile(url, destPath);
-        try {
-          const checksumError = await verifyAssetChecksum(spec, tag, asset, destPath, io);
-          if (checksumError) {
-            try { io.unlinkSync(destPath); } catch { /* ignore */ }
-            return fail(checksumError);
-          }
-        } catch (error) {
-          try { io.unlinkSync(destPath); } catch { /* ignore */ }
-          throw error;
-        }
         if (os !== 'win32') io.chmodSync(destPath, 0o755);
         return { command: spec.command, languages: spec.languages, installed: true, path: destPath };
       }
