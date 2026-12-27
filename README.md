@@ -49,7 +49,15 @@ npx @jafreck/lore mcp --db ./my-project/.lore/lore.db
 | `lore index` | `lore index [root] [--db <path>] [--scip <file>...] [--exclude <glob>...] [--no-gitignore] [--no-run-indexers] [--json]` | Batch-index a codebase into a portable SQLite database via atomic file swap. |
 | `lore mcp` | `lore mcp [--db <path>] [--root <dir>] [--http] [--port <n>]` | Serve the 6 read-only MCP tools over stdio (default) or loopback Streamable HTTP (`127.0.0.1`). If `--root` is given and `--db` does not exist yet, auto-indexes once first. |
 | `lore status` | `lore status [--db <path>] [--json]` | Report index metadata, project units, SCIP coverage %, and any indexer errors. |
+| `lore overview` | `lore overview [--db <path>] [--language <lang>] [--unit <id>] [--max-hubs <n>] [--max-directories <n>] [--json]` | Codebase map: languages, project units, SCIP coverage %, directories, and top hub symbols. |
+| `lore search` | `lore search <query> [--db <path>] [--target symbols\|files\|both] [--kind <kind>] [--language <lang>] [--path-prefix <prefix>] [--exported-only] [--limit <n>] [--json]` | Deterministic symbol (exact + FTS5 BM25) and/or file path search. |
+| `lore inspect` | `lore inspect [name-or-path] [--db <path>] [--symbol-id <id>] [--name <name>] [--path <path>] [--kind <kind>] [--include-source] [--max-preview <n>] [--json]` | Inspect a single symbol (definition, signature, docs, parent/children, edges, optional source) or file (imports, importers, symbols). |
+| `lore relations` | `lore relations [--db <path>] [--symbol-id <id>] [--name <name>] [--path <path>] [--kind <kind>] [--direction incoming\|outgoing\|both] [--kinds <k1,k2>] [--depth <n>] [--include-external] [--limit <n>] [--json]` | Traverse incoming, outgoing, or bidirectional relationships for a symbol or file (1–5 hops). |
+| `lore trace` | `lore trace [--db <path>] [--from-id <id>] [--from-name <name>] [--from-path <path>] [--to-id <id>] [--to-name <name>] [--to-path <path>] [--max-depth <n>] [--max-nodes <n>] [--include-source] [--max-source-lines <n>] [--json]` | Find the shortest call path between two symbols or expand a bounded forward call tree. |
+| `lore source` | `lore source [--db <path>] [--symbol-id <id>] [--path <path>] [--start-line <n>] [--end-line <n>] [--context-lines <n>] [--json]` | Read exact persisted 1-based source lines by symbol ID or file path/range. |
 | `lore install-scip` | `lore install-scip [--list] [languages...]` | List availability or install SCIP indexers on demand. |
+
+All 6 query commands (`overview`, `search`, `inspect`, `relations`, `trace`, `source`) open SQLite strictly read-only, default `--db` to `.lore/lore.db`, and support `--json` for machine-readable output. On ambiguous symbols or missing symbols/files, they exit with code `1` (emitting `{ ambiguous: true, message, candidates }` or `{ error, message }` in `--json` mode).
 
 ### Bring-your-own `.scip` files & untrusted repositories
 
