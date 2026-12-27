@@ -12,12 +12,11 @@
 
 import * as crypto from 'node:crypto';
 import { fromBinary } from '@bufbuild/protobuf';
-import { BinaryReader, WireType } from '@bufbuild/protobuf/wire';
 import type { Database } from '../db/schema.js';
 import { splitIdentifierTokens } from '../db/tokenize.js';
 import { resolveLanguage } from '../discovery/languages.js';
 import type { DiscoveredFile } from '../discovery/walker.js';
-import type { EdgeKind } from '../types.js';
+import type { EdgeKind, SymbolKind } from '../types.js';
 import { mergeScipDocumentsWithUnits, mergeSymbolInfo, type ParsedScipInput } from './documents.js';
 import { SourcePositionConverter, normalizeDocumentPositions } from './positions.js';
 import type { CollectedScipIndex } from './runner.js';
@@ -32,7 +31,6 @@ import {
   classifyOccurrenceEdgeKind,
   collectExplicitExports,
   computeSymbolId,
-  descriptorDepth,
   extractMethodDescriptor,
   extractParentScipSymbol,
   extractParentTypeSymbol,
@@ -69,7 +67,7 @@ interface IngestedSymbol {
   filePath: string;
   name: string;
   qualifiedName: string;
-  kind: string;
+  kind: SymbolKind;
   parentId: string | null;
   startLine: number;     // 1-based
   startCol: number;
@@ -105,10 +103,10 @@ export function ingestScipIndexes(
     return { scipIndexedFiles: 0, symbols: 0, edges: 0, imports: 0 };
   }
 
-  // 1. Decode protobufs, hydrate SCIP typed ranges (fields 8-11), & merge documents
+  // 1. Decode protobufs, resolve SCIP typed ranges (fields 8-11), & merge documents
   const parsed: ParsedScipInput[] = collected.map((item) => {
-    const index = fromBinary(IndexSchema, item.buffer, { readUnknownFields: true });
-    hydrateTypedRanges(index);
+    const index = fromBinary(IndexSchema, item.buffer);
+    resolveTypedRanges(index);
     return {
       index,
       fallbackProjectRoot: item.fallbackProjectRoot,
@@ -211,7 +209,8 @@ export function ingestScipIndexes(
     }
   }
 
-  // 4. Build canonical symbols sorted shallowest-first so parents precede children
+  // 4. Build canonical symbols in two passes so enclosingSymbol parents always
+  //    resolve regardless of descriptor depth or lexicographical order.
   const sourceByPath = new Map(docs.map((d) => [d.doc.relativePath, d]));
   const explicitExportsByPath = new Map<string, ReadonlySet<string>>();
   const getExplicitExports = (filePath: string, language: string, source: string): ReadonlySet<string> => {
@@ -224,12 +223,13 @@ export function ingestScipIndexes(
   };
 
   const orderedScipIds = [...canonicalDefs.keys()].sort((a, b) =>
-    descriptorDepth(a) - descriptorDepth(b) || (a < b ? -1 : a > b ? 1 : 0),
+    a < b ? -1 : a > b ? 1 : 0,
   );
 
   const symbolsByScip = new Map<string, IngestedSymbol>();
   const spansByFile = new Map<string, SymbolSpan[]>();
 
+  // Pass 1: construct and register all canonical symbols and their body spans
   for (const scipId of orderedScipIds) {
     const def = canonicalDefs.get(scipId)!;
     const entry = sourceByPath.get(def.filePath);
@@ -259,31 +259,15 @@ export function ingestScipIndexes(
       }
     }
 
-    const parentSym = resolveParentSymbol(scipId, info, symbolsByScip);
-    const qualifiedName = parentSym ? `${parentSym.qualifiedName}.${name}` : name;
-    // Prefer the declaration line (def.line) over enclosingRange start so decorators/attributes
-    // or doc comments on startLine0 do not hide `export` / `pub` / `public`.
-    const sourceLine = getDeclarationContext(entry.positions, startLine0, def.line);
-    const isExported = inferIsExported({
-      language: entry.language,
-      name,
-      kind,
-      hasParent: parentSym !== null,
-      sourceLine,
-      signature,
-      filePath: def.filePath,
-      explicitExports: getExplicitExports(def.filePath, entry.language, entry.source),
-    });
-
     const id = computeSymbolId(scipId);
     const sym: IngestedSymbol = {
       id,
       scipId,
       filePath: def.filePath,
       name,
-      qualifiedName,
+      qualifiedName: name,
       kind,
-      parentId: parentSym?.id ?? null,
+      parentId: null,
       startLine: startLine0 + 1,
       startCol: startChar0 + 1,
       endLine: endLine0 + 1,
@@ -292,7 +276,7 @@ export function ingestScipIndexes(
       selectionCol: def.character + 1,
       signature,
       documentation,
-      isExported,
+      isExported: false,
     };
     symbolsByScip.set(scipId, sym);
 
@@ -302,6 +286,43 @@ export function ingestScipIndexes(
       spansByFile.set(def.filePath, fileSpans);
     }
     fileSpans.push({ id, startLine: sym.startLine, endLine: sym.endLine });
+  }
+
+  // Pass 2: resolve parent links, cycle-safe qualified names, and export visibility
+  const parentByScip = new Map<string, IngestedSymbol | null>();
+  for (const sym of symbolsByScip.values()) {
+    const info = symbolInfoMap.get(sym.scipId);
+    const parentSym = resolveParentSymbol(sym.scipId, info, symbolsByScip);
+    parentByScip.set(sym.scipId, parentSym);
+    sym.parentId = parentSym?.id ?? null;
+  }
+
+  for (const sym of symbolsByScip.values()) {
+    const parts: string[] = [sym.name];
+    const visited = new Set<string>([sym.scipId]);
+    let cur = parentByScip.get(sym.scipId) ?? null;
+    while (cur && !visited.has(cur.scipId)) {
+      visited.add(cur.scipId);
+      parts.push(cur.name);
+      cur = parentByScip.get(cur.scipId) ?? null;
+    }
+    parts.reverse();
+    sym.qualifiedName = parts.join('.');
+
+    const entry = sourceByPath.get(sym.filePath)!;
+    // Prefer the declaration line (def.line) over enclosingRange start so decorators/attributes
+    // or doc comments on startLine0 do not hide `export` / `pub` / `public`.
+    const sourceLine = getDeclarationContext(entry.positions, sym.startLine - 1, sym.selectionLine - 1);
+    sym.isExported = inferIsExported({
+      language: entry.language,
+      name: sym.name,
+      kind: sym.kind,
+      hasParent: sym.parentId !== null,
+      sourceLine,
+      signature: sym.signature,
+      filePath: sym.filePath,
+      explicitExports: getExplicitExports(sym.filePath, entry.language, entry.source),
+    });
   }
 
   // 5. Write symbols, edges, and file_imports in a single fast transaction
@@ -316,8 +337,8 @@ export function ingestScipIndexes(
   const insertEdge = db.prepare(`
     INSERT INTO edges (
       kind, source_id, source_file, target_id, target_name, target_scip_id,
-      target_is_external, line, col, roles
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      line, col, roles
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   const insertImport = db.prepare(`
@@ -373,7 +394,6 @@ export function ingestScipIndexes(
         const extMeta = target ? null : resolveExternalTargetInfo(rel.symbol);
         const targetId = target?.id ?? computeSymbolId(rel.symbol);
         const targetName = target?.name ?? extMeta!.name;
-        const isExt = target ? 0 : 1;
 
         let kind: EdgeKind | null = null;
         if (rel.isImplementation) {
@@ -405,7 +425,6 @@ export function ingestScipIndexes(
           targetId,
           targetName,
           target ? null : rel.symbol,
-          isExt,
           sym.selectionLine,
           sym.selectionCol,
           0,
@@ -451,7 +470,6 @@ export function ingestScipIndexes(
           ifaceMethod.id,
           ifaceMethod.name,
           null,
-          0,
           concrete.selectionLine,
           concrete.selectionCol,
           0,
@@ -471,7 +489,6 @@ export function ingestScipIndexes(
         target.id,
         target.name,
         null,
-        0,
         fwd.line,
         fwd.col,
         fwd.roles,
@@ -496,7 +513,6 @@ export function ingestScipIndexes(
         const extMeta = target ? null : resolveExternalTargetInfo(occ.symbol);
         const targetId = target?.id ?? computeSymbolId(occ.symbol);
         const targetName = target?.name ?? extMeta!.name;
-        const isExt = target ? 0 : 1;
 
         if (isImport) {
           if (target) {
@@ -522,7 +538,6 @@ export function ingestScipIndexes(
           targetId,
           targetName,
           target ? null : occ.symbol,
-          isExt,
           line1,
           col1,
           occ.symbolRoles,
@@ -596,7 +611,7 @@ function resolveParentSymbol(
   info: SymbolInformation | undefined,
   symbolsByScip: ReadonlyMap<string, IngestedSymbol>,
 ): IngestedSymbol | null {
-  if (info?.enclosingSymbol) {
+  if (info?.enclosingSymbol && info.enclosingSymbol !== scipId) {
     const direct = symbolsByScip.get(info.enclosingSymbol);
     if (direct) return direct;
   }
@@ -617,71 +632,29 @@ function getDeclarationContext(positions: SourcePositionConverter, startLine0: n
 }
 
 /**
- * Hydrate SCIP typed range fields (`single_line_range` = 8, `multi_line_range` = 9,
- * `single_line_enclosing_range` = 10, `multi_line_enclosing_range` = 11) into
- * `occ.range` and `occ.enclosingRange` so indexers emitting the newer typed
- * encoding (e.g. `scip-go` >= 0.2.10) work transparently alongside legacy indexers.
- * Per the SCIP spec, typed ranges take precedence over deprecated repeated int32 fields.
+ * Resolve SCIP typed range fields (`typedRange` / `typedEnclosingRange`,
+ * proto fields 8-11) into `occ.range` and `occ.enclosingRange` so indexers
+ * emitting typed ranges (e.g. `scip-go` >= 0.2.10) work transparently alongside
+ * legacy indexers. Per the SCIP spec, typed ranges take precedence over the
+ * deprecated repeated int32 fields.
  */
-function hydrateTypedRanges(index: { documents: readonly ScipDocument[] }): void {
+function resolveTypedRanges(index: { documents: readonly ScipDocument[] }): void {
   for (const doc of index.documents) {
     for (const occ of doc.occurrences) {
-      const unknown = occ.$unknown;
-      if (!unknown || unknown.length === 0) continue;
-      for (const field of unknown) {
-        if (field.wireType !== WireType.LengthDelimited) continue;
-        if (field.no === 8 || field.no === 10) {
-          const decoded = decodeSingleLineRange(field.data);
-          if (field.no === 8) occ.range = decoded;
-          else occ.enclosingRange = decoded;
-        } else if (field.no === 9 || field.no === 11) {
-          const decoded = decodeMultiLineRange(field.data);
-          if (field.no === 9) occ.range = decoded;
-          else occ.enclosingRange = decoded;
-        }
+      if (occ.typedRange.case === 'singleLineRange') {
+        const { line, startCharacter, endCharacter } = occ.typedRange.value;
+        occ.range = [line, startCharacter, endCharacter];
+      } else if (occ.typedRange.case === 'multiLineRange') {
+        const { startLine, startCharacter, endLine, endCharacter } = occ.typedRange.value;
+        occ.range = [startLine, startCharacter, endLine, endCharacter];
+      }
+      if (occ.typedEnclosingRange.case === 'singleLineEnclosingRange') {
+        const { line, startCharacter, endCharacter } = occ.typedEnclosingRange.value;
+        occ.enclosingRange = [line, startCharacter, endCharacter];
+      } else if (occ.typedEnclosingRange.case === 'multiLineEnclosingRange') {
+        const { startLine, startCharacter, endLine, endCharacter } = occ.typedEnclosingRange.value;
+        occ.enclosingRange = [startLine, startCharacter, endLine, endCharacter];
       }
     }
   }
-}
-
-function decodeSingleLineRange(raw: Uint8Array): number[] {
-  const payload = new BinaryReader(raw).bytes();
-  const r = new BinaryReader(payload);
-  let line = 0;
-  let startChar = 0;
-  let endChar = 0;
-  while (r.pos < r.len) {
-    const [no, wt] = r.tag();
-    if (wt === WireType.Varint) {
-      const val = r.int32();
-      if (no === 1) line = val;
-      else if (no === 2) startChar = val;
-      else if (no === 3) endChar = val;
-    } else {
-      r.skip(wt);
-    }
-  }
-  return [line, startChar, endChar];
-}
-
-function decodeMultiLineRange(raw: Uint8Array): number[] {
-  const payload = new BinaryReader(raw).bytes();
-  const r = new BinaryReader(payload);
-  let startLine = 0;
-  let startChar = 0;
-  let endLine = 0;
-  let endChar = 0;
-  while (r.pos < r.len) {
-    const [no, wt] = r.tag();
-    if (wt === WireType.Varint) {
-      const val = r.int32();
-      if (no === 1) startLine = val;
-      else if (no === 2) startChar = val;
-      else if (no === 3) endLine = val;
-      else if (no === 4) endChar = val;
-    } else {
-      r.skip(wt);
-    }
-  }
-  return [startLine, startChar, endLine, endChar];
 }

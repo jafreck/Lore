@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
@@ -97,8 +98,6 @@ describe('scip/runner', () => {
       indexers: [{
         id: 'fake-zig',
         languages: ['zig'],
-        ecosystem: 'zig',
-        manifests: ['build.zig'],
         command: process.execPath,
         args: [scriptPath, '--output', '{output}'],
       }],
@@ -203,8 +202,6 @@ describe('scip/runner', () => {
       indexers: [{
         id: 'hanging-zig',
         languages: ['zig'],
-        ecosystem: 'zig',
-        manifests: ['build.zig'],
         command: process.execPath,
         args: [hangScript, '{output}'],
       }],
@@ -326,21 +323,32 @@ describe('scip/runner', () => {
 });
 
 describe('scip/installer', () => {
-  function makeMockIO(overrides: Partial<InstallerIO> = {}): InstallerIO {
-    const files = new Set<string>();
+  const DEFAULT_TARBALL_PAYLOAD = Buffer.from('fake-scip-go-tarball');
+  const DEFAULT_TARBALL_SHA256 = createHash('sha256').update(DEFAULT_TARBALL_PAYLOAD).digest('hex');
+
+  function makeTarExtractMock(files: Set<string>, binName = 'scip-go'): InstallerIO['execFile'] {
+    return async (cmd, args) => {
+      if (cmd === 'tar') {
+        const destIdx = args.indexOf('-C');
+        if (destIdx >= 0) files.add(join(args[destIdx + 1]!, binName));
+      }
+    };
+  }
+
+  function makeMockIO(
+    overrides: Partial<InstallerIO> = {},
+    files: Set<string> = new Set<string>(),
+  ): InstallerIO {
     return {
       existsSync: (p) => files.has(p),
+      readFileSync: () => DEFAULT_TARBALL_PAYLOAD,
       mkdirSync: () => {},
       chmodSync: () => {},
       unlinkSync: (p) => { files.delete(p); },
       downloadFile: async (_url, dest) => { files.add(dest); },
+      downloadText: async () => `${DEFAULT_TARBALL_SHA256}  scip-go-darwin-arm64.tar.gz\n`,
       getLatestReleaseTag: async () => 'v0.3.0',
-      execFile: async (cmd, args) => {
-        if (cmd === 'tar') {
-          const destIdx = args.indexOf('-C');
-          if (destIdx >= 0) files.add(join(args[destIdx + 1]!, 'scip-go'));
-        }
-      },
+      execFile: makeTarExtractMock(files),
       resolveExecutable: (cmd) => (cmd === 'npm' || cmd === 'dotnet' || cmd === 'cs' ? `/usr/bin/${cmd}` : null),
       getPlatformArch: () => ({ os: 'darwin', cpu: 'arm64' }),
       getLoreBinDir: () => '/tmp/lore-bin',
@@ -428,6 +436,124 @@ describe('scip/installer', () => {
       io: makeMockIO({ getPlatformArch: () => ({ os: 'win32', cpu: 'ia32' }) }),
     });
     expect(unsupported.every((r) => !r.installed && r.error?.includes('No prebuilt binary'))).toBe(true);
+
+    // scip-php manual instructions point to the valid upstream repository
+    const phpSpec = SCIP_INSTALL_SPECS.find((s) => s.command === 'scip-php');
+    expect(phpSpec?.manualInstructions).toContain('https://github.com/davidrjenni/scip-php');
+    expect(phpSpec?.manualInstructions).not.toContain('nicovank/scip-php');
+  });
+
+  it('verifies SHA-256 checksums and cleans up archives on mismatch, malformed, or missing checksums', async () => {
+    // Valid checksum in standard sha256sum format passes
+    const validRes = await installScipIndexers({
+      languages: ['go'],
+      io: makeMockIO({
+        downloadText: async () => `${DEFAULT_TARBALL_SHA256}  scip-go-darwin-arm64.tar.gz\n`,
+      }),
+    });
+    expect(validRes[0]?.installed).toBe(true);
+
+    // Valid bare uppercase hex checksum passes
+    const bareRes = await installScipIndexers({
+      languages: ['go'],
+      io: makeMockIO({
+        downloadText: async () => `${DEFAULT_TARBALL_SHA256.toUpperCase()}\n`,
+      }),
+    });
+    expect(bareRes[0]?.installed).toBe(true);
+
+    // Checksum mismatch fails cleanly, deletes downloaded archive, and skips extraction
+    const mismatchFiles = new Set<string>();
+    const unlinked: string[] = [];
+    let tarRan = false;
+    const mismatchRes = await installScipIndexers({
+      languages: ['go'],
+      io: makeMockIO({
+        unlinkSync: (p) => { unlinked.push(p); mismatchFiles.delete(p); },
+        downloadText: async () => `${'0'.repeat(64)}  scip-go-darwin-arm64.tar.gz\n`,
+        execFile: async (cmd) => { if (cmd === 'tar') tarRan = true; },
+      }, mismatchFiles),
+    });
+    expect(mismatchRes[0]?.installed).toBe(false);
+    expect(mismatchRes[0]?.error).toContain('SHA-256 checksum mismatch');
+    expect(tarRan).toBe(false);
+    expect(unlinked).toContain(join('/tmp/lore-bin', 'scip-go.tar.gz'));
+    expect(mismatchFiles.size).toBe(0);
+
+    // Malformed checksum text fails cleanly and deletes downloaded archive
+    const malformedFiles = new Set<string>();
+    const malformedRes = await installScipIndexers({
+      languages: ['go'],
+      io: makeMockIO({
+        downloadText: async () => 'not-a-valid-sha256\n',
+      }, malformedFiles),
+    });
+    expect(malformedRes[0]?.installed).toBe(false);
+    expect(malformedRes[0]?.error).toContain('Malformed SHA-256 checksum');
+    expect(malformedFiles.size).toBe(0);
+
+    // HTTP 404 / download error fetching .sha256 fails cleanly, skips extraction, and deletes downloaded archive
+    const missingChecksumFiles = new Set<string>();
+    const unlinkedMissing: string[] = [];
+    let tarRanOnMissing = false;
+    const missingChecksumRes = await installScipIndexers({
+      languages: ['go'],
+      io: makeMockIO({
+        unlinkSync: (p) => { unlinkedMissing.push(p); missingChecksumFiles.delete(p); },
+        downloadText: async (url) => { throw new Error(`Failed to download ${url}: HTTP 404`); },
+        execFile: async (cmd) => { if (cmd === 'tar') tarRanOnMissing = true; },
+      }, missingChecksumFiles),
+    });
+    expect(missingChecksumRes[0]?.installed).toBe(false);
+    expect(missingChecksumRes[0]?.error).toContain('HTTP 404');
+    expect(tarRanOnMissing).toBe(false);
+    expect(unlinkedMissing).toContain(join('/tmp/lore-bin', 'scip-go.tar.gz'));
+    expect(missingChecksumFiles.size).toBe(0);
+  });
+
+  it('rejects symlinks and non-regular files extracted from tarballs', async () => {
+    const symlinkFiles = new Set<string>();
+    const symlinkRes = await installScipIndexers({
+      languages: ['go'],
+      io: makeMockIO({
+        lstatSync: () => ({ isFile: () => false, isSymbolicLink: () => true }),
+      }, symlinkFiles),
+    });
+    expect(symlinkRes[0]?.installed).toBe(false);
+    expect(symlinkRes[0]?.error).toContain('symlink');
+    expect(symlinkFiles.has(join('/tmp/lore-bin', 'scip-go'))).toBe(false);
+
+    const nonRegularFiles = new Set<string>();
+    const nonRegularRes = await installScipIndexers({
+      languages: ['go'],
+      io: makeMockIO({
+        lstatSync: () => ({ isFile: () => false, isSymbolicLink: () => false }),
+      }, nonRegularFiles),
+    });
+    expect(nonRegularRes[0]?.installed).toBe(false);
+    expect(nonRegularRes[0]?.error).toContain('non-regular file');
+    expect(nonRegularFiles.has(join('/tmp/lore-bin', 'scip-go'))).toBe(false);
+  });
+
+  it('resolves the installed executable path after coursier cs install', async () => {
+    let javaInstalled = false;
+    const coursierRes = await installScipIndexers({
+      languages: ['java'],
+      io: makeMockIO({
+        resolveExecutable: (cmd) => {
+          if (cmd === 'cs') return '/usr/local/bin/cs';
+          if (cmd === 'scip-java' && javaInstalled) return '/home/user/.local/share/coursier/bin/scip-java';
+          return null;
+        },
+        execFile: async (cmd, args) => {
+          if (cmd === '/usr/local/bin/cs' && args[0] === 'install' && args[1] === 'scip-java') {
+            javaInstalled = true;
+          }
+        },
+      }),
+    });
+    expect(coursierRes[0]?.installed).toBe(true);
+    expect(coursierRes[0]?.path).toBe('/home/user/.local/share/coursier/bin/scip-java');
   });
 
   it('exercises real createDefaultInstallerIO download, redirect, error cleanup, and isolated tarball extraction', async () => {
@@ -441,6 +567,24 @@ describe('scip/installer', () => {
     const archivePath = join(dir, 'scip-go.tar.gz');
     await execFileCrossPlatform('tar', ['czf', archivePath, '-C', srcTarDir, binName, 'README.md']);
     const archiveBytes = fs.readFileSync(archivePath);
+    const archiveSha256 = createHash('sha256').update(archiveBytes).digest('hex');
+
+    const symlinkTarDir = join(dir, 'tar-symlink');
+    fs.mkdirSync(symlinkTarDir, { recursive: true });
+    fs.writeFileSync(join(symlinkTarDir, 'target'), '#!/bin/sh\necho target\n', { mode: 0o755 });
+    let symlinkArchiveBytes: Buffer | null = null;
+    let symlinkArchiveSha256: string | null = null;
+    try {
+      fs.symlinkSync('target', join(symlinkTarDir, binName));
+      const symlinkArchivePath = join(dir, 'scip-go-symlink.tar.gz');
+      await execFileCrossPlatform('tar', ['czf', symlinkArchivePath, '-C', symlinkTarDir, 'target', binName]);
+      symlinkArchiveBytes = fs.readFileSync(symlinkArchivePath);
+      symlinkArchiveSha256 = createHash('sha256').update(symlinkArchiveBytes).digest('hex');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'EPERM') {
+        throw error;
+      }
+    }
 
     const server = http.createServer((req, res) => {
       if (req.url === '/redirect') {
@@ -449,6 +593,22 @@ describe('scip/installer', () => {
       }
       if (req.url === '/archive.tar.gz') {
         res.writeHead(200, { 'Content-Type': 'application/octet-stream' }).end(archiveBytes);
+        return;
+      }
+      if (req.url === '/archive.tar.gz.sha256') {
+        res.writeHead(200, { 'Content-Type': 'text/plain' }).end(`${archiveSha256}  scip-go-linux-amd64.tar.gz\n`);
+        return;
+      }
+      if (req.url === '/symlink.tar.gz' && symlinkArchiveBytes) {
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream' }).end(symlinkArchiveBytes);
+        return;
+      }
+      if (req.url === '/symlink.tar.gz.sha256' && symlinkArchiveSha256) {
+        res.writeHead(200, { 'Content-Type': 'text/plain' }).end(`${symlinkArchiveSha256}  scip-go-linux-amd64.tar.gz\n`);
+        return;
+      }
+      if (req.url === '/bad.sha256') {
+        res.writeHead(200, { 'Content-Type': 'text/plain' }).end(`${'f'.repeat(64)}  scip-go-linux-amd64.tar.gz\n`);
         return;
       }
       if (req.url === '/missing') {
@@ -475,7 +635,63 @@ describe('scip/installer', () => {
       await expect(defaultIO.downloadFile(`${baseUrl}/missing`, badDest)).rejects.toThrow('HTTP 404');
       expect(fs.existsSync(badDest)).toBe(false);
 
-      // Isolated tarball install moves ONLY scip-go binary into binDir (no README.md pollution)
+      // Mismatched checksum rejects and leaves binDir empty with no temp extraction dir
+      const badBinDir = join(dir, 'bin-bad-sha');
+      const [badShaRes] = await installScipIndexers({
+        languages: ['go'],
+        io: {
+          ...defaultIO,
+          getPlatformArch: () => ({ os: 'linux', cpu: 'x64' }),
+          resolveExecutable: () => null,
+          getLoreBinDir: () => badBinDir,
+          getLatestReleaseTag: async () => 'v0.9.0',
+          downloadFile: (_url, dest) => defaultIO.downloadFile(`${baseUrl}/redirect`, dest),
+          downloadText: () => defaultIO.downloadText(`${baseUrl}/bad.sha256`),
+        },
+      });
+      expect(badShaRes?.installed).toBe(false);
+      expect(badShaRes?.error).toContain('SHA-256 checksum mismatch');
+      expect(fs.readdirSync(badBinDir)).toEqual([]);
+
+      // Missing .sha256 (HTTP 404) rejects and leaves binDir empty with no temp extraction dir
+      const missingShaBinDir = join(dir, 'bin-missing-sha');
+      const [missingShaRes] = await installScipIndexers({
+        languages: ['go'],
+        io: {
+          ...defaultIO,
+          getPlatformArch: () => ({ os: 'linux', cpu: 'x64' }),
+          resolveExecutable: () => null,
+          getLoreBinDir: () => missingShaBinDir,
+          getLatestReleaseTag: async () => 'v0.9.0',
+          downloadFile: (_url, dest) => defaultIO.downloadFile(`${baseUrl}/redirect`, dest),
+          downloadText: () => defaultIO.downloadText(`${baseUrl}/missing`),
+        },
+      });
+      expect(missingShaRes?.installed).toBe(false);
+      expect(missingShaRes?.error).toContain('HTTP 404');
+      expect(fs.readdirSync(missingShaBinDir)).toEqual([]);
+
+      // Symlinked binary in tarball is rejected and leaves binDir empty (skipped on unprivileged Windows EPERM)
+      if (symlinkArchiveBytes && symlinkArchiveSha256) {
+        const symlinkBinDir = join(dir, 'bin-symlink');
+        const [symlinkGoRes] = await installScipIndexers({
+          languages: ['go'],
+          io: {
+            ...defaultIO,
+            getPlatformArch: () => ({ os: 'linux', cpu: 'x64' }),
+            resolveExecutable: () => null,
+            getLoreBinDir: () => symlinkBinDir,
+            getLatestReleaseTag: async () => 'v0.9.0',
+            downloadFile: (_url, dest) => defaultIO.downloadFile(`${baseUrl}/symlink.tar.gz`, dest),
+            downloadText: () => defaultIO.downloadText(`${baseUrl}/symlink.tar.gz.sha256`),
+          },
+        });
+        expect(symlinkGoRes?.installed).toBe(false);
+        expect(symlinkGoRes?.error).toContain('symlink');
+        expect(fs.readdirSync(symlinkBinDir)).toEqual([]);
+      }
+
+      // Isolated tarball install verifies .sha256 and moves ONLY scip-go binary into binDir
       const [goRes] = await installScipIndexers({
         languages: ['go'],
         io: {
@@ -485,6 +701,7 @@ describe('scip/installer', () => {
           getLoreBinDir: () => binDir,
           getLatestReleaseTag: async () => 'v0.9.0',
           downloadFile: (_url, dest) => defaultIO.downloadFile(`${baseUrl}/redirect`, dest),
+          downloadText: () => defaultIO.downloadText(`${baseUrl}/archive.tar.gz.sha256`),
         },
       });
       expect(goRes?.installed).toBe(true);
