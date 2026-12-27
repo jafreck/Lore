@@ -50,7 +50,7 @@ import {
   type DbSymbolRow,
   type DbUnitRow,
 } from './selector.js';
-import { expandCallTree, findShortestPath, walkFrontiers, type CallStepEdge } from './traversal.js';
+import { edgeDedupeKey, expandCallTree, findShortestPath, walkFrontiers, type CallStepEdge } from './traversal.js';
 
 const EDGE_SELECT = `
   SELECT e.kind, e.source_id, src.qualified_name AS source_name, e.source_file,
@@ -265,7 +265,7 @@ export class LoreIndex {
       const rows = this.db.prepare(`
         ${EDGE_SELECT}
         WHERE ${col} = ? AND e.kind IN (${placeholders})
-        ORDER BY e.source_file ASC, e.line ASC
+        ORDER BY e.source_file ASC, e.line ASC, e.col ASC
         LIMIT ?
       `).all(symbol.id, ...kinds, maxPreview) as DbEdgeJoinRow[];
       return rows.map((r) => mapEdge(r));
@@ -347,7 +347,7 @@ export class LoreIndex {
       const rows = this.db.prepare(`
         ${EDGE_SELECT}
         WHERE ${clauses.join(' AND ')}
-        ORDER BY e.source_file ASC, e.line ASC
+        ORDER BY e.source_file ASC, e.line ASC, e.col ASC
         LIMIT ?
       `).all(...params, remaining) as DbEdgeJoinRow[];
       return rows.map((r) => mapEdge(r));
@@ -364,7 +364,7 @@ export class LoreIndex {
         anchor,
         direction,
         depthUsed: Math.max(inc.depthUsed, out.depthUsed),
-        edges: [...inc.edges, ...out.edges],
+        edges: dedupeEdges([...inc.edges, ...out.edges]),
         truncated: inc.truncated || out.truncated,
       };
     }
@@ -736,6 +736,18 @@ export class LoreIndex {
     const edges = rows.slice(0, limit).map((r) => mapEdge(r, 1));
     return { anchor, direction, depthUsed: edges.length > 0 ? 1 : 0, edges, truncated };
   }
+}
+
+function dedupeEdges(edges: readonly EdgeRecord[]): EdgeRecord[] {
+  const seen = new Set<string>();
+  const unique: EdgeRecord[] = [];
+  for (const edge of edges) {
+    const key = edgeDedupeKey(edge);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(edge);
+  }
+  return unique;
 }
 
 function addPathPrefixFilter(

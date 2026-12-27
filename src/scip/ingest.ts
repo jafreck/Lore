@@ -524,9 +524,15 @@ export function ingestScipIndexes(
         }
 
         const sourceId = isImport ? null : spanIndex.find(line1);
-        if (sourceId === targetId) continue;
-
         const kind = classifyOccurrenceEdgeKind(occ.symbol, occ.syntaxKind, target?.kind ?? extMeta?.kind, isImport);
+        if (sourceId === targetId) {
+          const isDeclarationToken =
+            target !== undefined &&
+            doc.relativePath === target.filePath &&
+            line1 === target.selectionLine &&
+            col1 === target.selectionCol;
+          if (kind !== 'call' || isDeclarationToken) continue;
+        }
         const dedupeKey = `${kind}\0${sourceId ?? ''}\0${targetId}\0${line1}\0${col1}`;
         if (seenOccEdges.has(dedupeKey)) continue;
         seenOccEdges.add(dedupeKey);
