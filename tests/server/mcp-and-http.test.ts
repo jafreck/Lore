@@ -1,4 +1,5 @@
 import * as fs from 'node:fs';
+import http from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -65,6 +66,28 @@ async function buildSampleDb(): Promise<{ dbPath: string; root: string }> {
 function parseTextJson(res: unknown): Record<string, unknown> {
   const items = (res as { content: Array<{ type: string; text: string }> }).content;
   return JSON.parse(items[0]!.text) as Record<string, unknown>;
+}
+
+const MCP_JSON_HEADERS = {
+  'Content-Type': 'application/json',
+  Accept: 'application/json, text/event-stream',
+};
+
+function postInitialize(url: string, clientName = 'http-test'): Promise<Response> {
+  return fetch(url, {
+    method: 'POST',
+    headers: MCP_JSON_HEADERS,
+    body: JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: {
+        protocolVersion: '2025-03-26',
+        capabilities: {},
+        clientInfo: { name: clientName, version: '1.0.0' },
+      },
+    }),
+  });
 }
 
 describe('MCP server (stdio / in-memory)', () => {
@@ -243,20 +266,7 @@ describe('LoreHttpServer (minimal loopback Streamable HTTP)', () => {
       expect(forbiddenStatus).toBe(403);
 
       // Initialize MCP session
-      const initRes = await fetch(httpServer.url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
-        body: JSON.stringify({
-          jsonrpc: '2.0',
-          id: 1,
-          method: 'initialize',
-          params: {
-            protocolVersion: '2025-03-26',
-            capabilities: {},
-            clientInfo: { name: 'http-test', version: '1.0.0' },
-          },
-        }),
-      });
+      const initRes = await postInitialize(httpServer.url, 'http-test');
       expect(initRes.status).toBe(200);
       const sessionId = initRes.headers.get('mcp-session-id');
       expect(sessionId).toBeTruthy();
@@ -310,28 +320,10 @@ describe('LoreHttpServer (minimal loopback Streamable HTTP)', () => {
       expect(repeatDel.status).toBe(404);
 
       // Concurrent multi-session isolation + localhost Host header + graceful stop() cleanup
-      const initPayload = JSON.stringify({
-        jsonrpc: '2.0',
-        id: 1,
-        method: 'initialize',
-        params: {
-          protocolVersion: '2025-03-26',
-          capabilities: {},
-          clientInfo: { name: 'multi-client', version: '1.0.0' },
-        },
-      });
       const localhostUrl = `http://localhost:${httpServer.port}/mcp`;
       const [s1Res, s2Res] = await Promise.all([
-        fetch(httpServer.url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
-          body: initPayload,
-        }),
-        fetch(localhostUrl, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
-          body: initPayload,
-        }),
+        postInitialize(httpServer.url, 'multi-client'),
+        postInitialize(localhostUrl, 'multi-client'),
       ]);
       expect(s1Res.status).toBe(200);
       expect(s2Res.status).toBe(200);
@@ -360,16 +352,7 @@ describe('LoreHttpServer (minimal loopback Streamable HTTP)', () => {
 
       const capServer = await startLoreHttpServer(lore, { port: 0, maxSessions: 0 });
       try {
-        const capped = await fetch(capServer.url, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
-          body: JSON.stringify({
-            jsonrpc: '2.0',
-            id: 1,
-            method: 'initialize',
-            params: { protocolVersion: '2025-03-26', capabilities: {}, clientInfo: { name: 'cap', version: '1.0' } },
-          }),
-        });
+        const capped = await postInitialize(capServer.url, 'cap');
         expect(capped.status).toBe(503);
       } finally {
         await capServer.stop();
@@ -400,33 +383,21 @@ describe('LoreHttpServer (minimal loopback Streamable HTTP)', () => {
     const dateNowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
     const httpServer = await startLoreHttpServer(lore, { port: 0, maxSessions: 1, idleTimeoutMs: 5_000 });
 
-    const initBody = JSON.stringify({
-      jsonrpc: '2.0',
-      id: 1,
-      method: 'initialize',
-      params: {
-        protocolVersion: '2025-03-26',
-        capabilities: {},
-        clientInfo: { name: 'evict-test', version: '1.0.0' },
-      },
-    });
-    const initHeaders = { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' };
-
     try {
-      const first = await fetch(httpServer.url, { method: 'POST', headers: initHeaders, body: initBody });
+      const first = await postInitialize(httpServer.url, 'evict-test');
       expect(first.status).toBe(200);
       const firstSessionId = first.headers.get('mcp-session-id')!;
       expect(httpServer.sessionCount).toBe(1);
 
       // Still before idleTimeoutMs -> rejected with 503
       now += 4_999;
-      const beforeTimeout = await fetch(httpServer.url, { method: 'POST', headers: initHeaders, body: initBody });
+      const beforeTimeout = await postInitialize(httpServer.url, 'evict-test');
       expect(beforeTimeout.status).toBe(503);
       expect(httpServer.sessionCount).toBe(1);
 
       // At idleTimeoutMs -> expired session is evicted and new initialize succeeds
       now += 1;
-      const afterTimeout = await fetch(httpServer.url, { method: 'POST', headers: initHeaders, body: initBody });
+      const afterTimeout = await postInitialize(httpServer.url, 'evict-test');
       expect(afterTimeout.status).toBe(200);
       const secondSessionId = afterTimeout.headers.get('mcp-session-id')!;
       expect(secondSessionId).not.toBe(firstSessionId);
@@ -453,20 +424,7 @@ describe('LoreHttpServer (minimal loopback Streamable HTTP)', () => {
     const httpServer = await startLoreHttpServer(lore, { port: 0, maxSessions: 4, idleTimeoutMs: 5_000 });
 
     const initSession = async (): Promise<string> => {
-      const res = await fetch(httpServer.url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
-        body: JSON.stringify({
-          jsonrpc: '2.0',
-          id: 1,
-          method: 'initialize',
-          params: {
-            protocolVersion: '2025-03-26',
-            capabilities: {},
-            clientInfo: { name: 'activity-test', version: '1.0.0' },
-          },
-        }),
-      });
+      const res = await postInitialize(httpServer.url, 'activity-test');
       expect(res.status).toBe(200);
       return res.headers.get('mcp-session-id')!;
     };
@@ -481,13 +439,12 @@ describe('LoreHttpServer (minimal loopback Streamable HTTP)', () => {
       const notifyRes = await fetch(httpServer.url, {
         method: 'POST',
         headers: {
-          'Content-Type': 'application/json',
-          Accept: 'application/json, text/event-stream',
+          ...MCP_JSON_HEADERS,
           'mcp-session-id': activeSid,
         },
         body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
       });
-      expect([200, 202]).toContain(notifyRes.status);
+      expect(notifyRes.status).toBe(202);
 
       // At +5_500ms only idleSid has expired; activeSid was refreshed at +3_000ms
       now += 2_500;
@@ -526,55 +483,148 @@ describe('LoreHttpServer (minimal loopback Streamable HTTP)', () => {
   it('evicts idle sessions via an unref\'d timer and clears it on stop()', async () => {
     const { dbPath } = await buildSampleDb();
     const lore = openLore(dbPath);
+    let now = 1_700_000_000_000;
+    const dateNowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
     const setIntervalSpy = vi.spyOn(globalThis, 'setInterval');
     const clearIntervalSpy = vi.spyOn(globalThis, 'clearInterval');
-    const callIndex = setIntervalSpy.mock.calls.length;
-    const httpServer = await startLoreHttpServer(lore, { port: 0, idleTimeoutMs: 200 });
+    const expectedSweepMs = 5_000;
+    const httpServer = await startLoreHttpServer(lore, { port: 0, idleTimeoutMs: 10_000 });
 
     try {
-      expect(setIntervalSpy.mock.calls.length).toBeGreaterThan(callIndex);
-      const timer = setIntervalSpy.mock.results[callIndex]?.value as ReturnType<typeof setInterval>;
+      const sweepEntries = setIntervalSpy.mock.calls
+        .map((args, idx) => ({
+          callback: args[0] as () => void,
+          delay: args[1],
+          timer: setIntervalSpy.mock.results[idx]?.value as ReturnType<typeof setInterval>,
+        }))
+        .filter((entry) => entry.delay === expectedSweepMs);
+      expect(sweepEntries).toHaveLength(1);
+
+      const { callback: sweepCallback, timer } = sweepEntries[0]!;
       expect(timer.hasRef()).toBe(false);
 
-      const res = await fetch(httpServer.url, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
-        body: JSON.stringify({
-          jsonrpc: '2.0',
-          id: 1,
-          method: 'initialize',
-          params: {
-            protocolVersion: '2025-03-26',
-            capabilities: {},
-            clientInfo: { name: 'timer-test', version: '1.0.0' },
-          },
-        }),
-      });
+      const res = await postInitialize(httpServer.url, 'timer-test');
       expect(res.status).toBe(200);
       const sid = res.headers.get('mcp-session-id')!;
       expect(httpServer.sessionCount).toBe(1);
 
-      const deadline = Date.now() + 2_000;
-      while (httpServer.sessionCount > 0 && Date.now() < deadline) {
-        await new Promise((resolve) => setTimeout(resolve, 20));
-      }
+      const evictSpy = vi.spyOn(httpServer, 'evictIdleSessions');
+
+      // Sweep before idleTimeoutMs keeps the session active
+      now += 9_999;
+      sweepCallback();
+      expect(evictSpy).toHaveBeenCalledTimes(1);
+      expect(await evictSpy.mock.results[0]!.value).toBe(0);
+      expect(httpServer.sessionCount).toBe(1);
+
+      // Sweep at idleTimeoutMs evicts the idle session
+      now += 1;
+      sweepCallback();
+      expect(evictSpy).toHaveBeenCalledTimes(2);
+      expect(await evictSpy.mock.results[1]!.value).toBe(1);
       expect(httpServer.sessionCount).toBe(0);
 
       const delRes = await fetch(httpServer.url, { method: 'DELETE', headers: { 'mcp-session-id': sid } });
       expect(delRes.status).toBe(404);
 
-      const clearCallsBeforeStop = clearIntervalSpy.mock.calls.length;
       await httpServer.stop();
-      expect(clearIntervalSpy).toHaveBeenCalledWith(timer);
-      expect(clearIntervalSpy.mock.calls.length).toBe(clearCallsBeforeStop + 1);
+      expect(clearIntervalSpy.mock.calls.filter(([handle]) => handle === timer)).toHaveLength(1);
 
       // Repeated stop() is idempotent and does not clear again
       await httpServer.stop();
-      expect(clearIntervalSpy.mock.calls.length).toBe(clearCallsBeforeStop + 1);
+      expect(clearIntervalSpy.mock.calls.filter(([handle]) => handle === timer)).toHaveLength(1);
     } finally {
       await httpServer.stop();
       setIntervalSpy.mockRestore();
       clearIntervalSpy.mockRestore();
+      dateNowSpy.mockRestore();
+      lore.close();
+    }
+  });
+
+  it('rejects a streaming POST with 400 if the session is evicted before the body completes', async () => {
+    const { dbPath } = await buildSampleDb();
+    const lore = openLore(dbPath);
+    let now = 1_700_000_000_000;
+    const dateNowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const createServerSpy = vi.spyOn(http, 'createServer');
+    const httpServer = await startLoreHttpServer(lore, { port: 0, idleTimeoutMs: 5_000 });
+    const rawServer = createServerSpy.mock.results.at(-1)?.value as http.Server;
+    expect(rawServer).toBeDefined();
+
+    let streamingReq: http.ClientRequest | undefined;
+    try {
+      const initRes = await postInitialize(httpServer.url, 'toctou-test');
+      expect(initRes.status).toBe(200);
+      const sid = initRes.headers.get('mcp-session-id')!;
+      expect(httpServer.sessionCount).toBe(1);
+
+      let resolveStarted!: () => void;
+      let resolveFirstChunk!: () => void;
+      const started = new Promise<void>((resolve) => { resolveStarted = resolve; });
+      const firstChunkReceived = new Promise<void>((resolve) => { resolveFirstChunk = resolve; });
+
+      rawServer.once('request', (incomingReq) => {
+        incomingReq.once('data', () => resolveFirstChunk());
+        resolveStarted();
+      });
+
+      const payload = JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' });
+      const midpoint = Math.floor(payload.length / 2);
+      const firstChunk = payload.slice(0, midpoint);
+      const secondChunk = payload.slice(midpoint);
+
+      const req = http.request({
+        host: '127.0.0.1',
+        port: httpServer.port!,
+        path: '/mcp',
+        method: 'POST',
+        agent: false,
+        headers: {
+          ...MCP_JSON_HEADERS,
+          'mcp-session-id': sid,
+          'Content-Length': String(Buffer.byteLength(payload)),
+        },
+      });
+      streamingReq = req;
+
+      const responsePromise = new Promise<{ status: number; body: string }>((resolveResp, rejectResp) => {
+        req.on('error', rejectResp);
+        req.on('response', (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', (chunk: Buffer) => chunks.push(chunk));
+          res.on('end', () => resolveResp({
+            status: res.statusCode ?? 0,
+            body: Buffer.concat(chunks).toString('utf8'),
+          }));
+        });
+      });
+      // Prevent unhandled rejection if an earlier assertion fails before awaiting responsePromise
+      void responsePromise.catch(() => undefined);
+
+      req.flushHeaders();
+      await started;
+
+      req.write(firstChunk);
+      await firstChunkReceived;
+
+      // Session expires and is evicted while the POST body is still streaming
+      now += 5_000;
+      expect(await httpServer.evictIdleSessions()).toBe(1);
+      expect(httpServer.sessionCount).toBe(0);
+
+      req.end(secondChunk);
+
+      const response = await responsePromise;
+      expect(response.status).toBe(400);
+      const parsed = JSON.parse(response.body) as { error: { message: string } };
+      expect(parsed.error.message).toContain('unknown session ID');
+      expect(httpServer.sessionCount).toBe(0);
+    } finally {
+      streamingReq?.destroy();
+      await httpServer.stop();
+      createServerSpy.mockRestore();
+      dateNowSpy.mockRestore();
       lore.close();
     }
   });
