@@ -2253,4 +2253,210 @@ describe('LoreIndex.search BM25 scoring', () => {
     expect(fs.readFileSync(dbPath).equals(existingBytes)).toBe(true);
     expect(fs.readdirSync(outDir).filter((f) => f.startsWith('.lore-staging-'))).toEqual([]);
   });
+
+  it('lists all files deterministically and supports unbounded/high-limit library reads on search() and relations()', () => {
+    const dir = makeTmpDir();
+    const dbPath = join(dir, 'bulk.db');
+    const db = createFreshDb(dbPath);
+    try {
+      setMeta(db, 'root_dir', dir);
+      setMeta(db, 'indexed_at', '2026-01-01T00:00:00Z');
+      db.prepare(`
+        INSERT INTO units (id, root_path, ecosystem, manifest_path, manifest_hash, indexer, status, error)
+        VALUES ('js-ts:.', '.', 'js-ts', 'package.json', NULL, 'scip-typescript', 'indexed', NULL),
+               ('python:py', 'py', 'python', 'py/pyproject.toml', NULL, 'scip-python', 'indexed', NULL)
+      `).run();
+
+      const insertFile = db.prepare(`
+        INSERT INTO files (path, language, unit_id, hash, mtime_ms, size_bytes, line_count, source, scip_indexed)
+        VALUES (?, ?, ?, 'h', 0, 10, 1, 'export {}', 1)
+      `);
+      const insertSymbol = db.prepare(`
+        INSERT INTO symbols (
+          id, scip_id, file_path, name, qualified_name, tokens, kind, parent_id,
+          start_line, start_col, end_line, end_col, selection_line, selection_col,
+          signature, documentation, is_exported
+        ) VALUES (?, ?, ?, ?, ?, ?, 'function', NULL, 1, 1, 1, 10, 1, 1, NULL, NULL, 1)
+      `);
+      const insertEdge = db.prepare(`
+        INSERT INTO edges (kind, source_id, source_file, target_id, target_name, target_scip_id, line, col, roles)
+        VALUES ('call', ?, ?, ?, ?, NULL, ?, 1, 0)
+      `);
+      const insertImport = db.prepare(`
+        INSERT INTO file_imports (source_file, target_file, raw_specifier, external_package, line)
+        VALUES (?, ?, ?, NULL, 1)
+      `);
+
+      db.transaction(() => {
+        // 220 TS files + 30 Python files = 250 total files (exceeds the old 200 clamp)
+        for (let i = 0; i < 220; i++) {
+          const pad = String(i).padStart(3, '0');
+          const filePath = `src/mod_${pad}.ts`;
+          insertFile.run(filePath, 'typescript', 'js-ts:.');
+          const symId = `ts_sym_${pad}`;
+          const name = `handleItem_${pad}`;
+          insertSymbol.run(symId, `scip-ts ${pad}`, filePath, name, name, splitIdentifierTokens(name));
+        }
+        for (let i = 0; i < 30; i++) {
+          const pad = String(i).padStart(3, '0');
+          const filePath = `py/worker_${pad}.py`;
+          insertFile.run(filePath, 'python', 'python:py');
+          insertImport.run('src/mod_000.ts', filePath, filePath);
+        }
+
+        // Hub symbol & hub file with 1,050 outgoing call edges (exceeds the old 1,000 clamp)
+        for (let i = 1; i <= 1050; i++) {
+          const targetIdx = String(i % 220).padStart(3, '0');
+          insertEdge.run('ts_sym_000', 'src/mod_000.ts', `ts_sym_${targetIdx}`, `handleItem_${targetIdx}`, i);
+        }
+      })();
+    } finally {
+      db.close();
+    }
+
+    const lore = openLore(dbPath);
+    try {
+      // listFiles(): all files in deterministic path ASC order without cap
+      const allFiles = lore.listFiles();
+      expect(allFiles).toHaveLength(250);
+      expect(allFiles[0]!.path).toBe('py/worker_000.py');
+      expect(allFiles[249]!.path).toBe('src/mod_219.ts');
+
+      const tsFiles = lore.listFiles({ language: 'typescript' });
+      expect(tsFiles).toHaveLength(220);
+
+      const pyFiles = lore.listFiles({ unit: 'python:py' });
+      expect(pyFiles).toHaveLength(30);
+
+      const prefixedFiles = lore.listFiles({ pathPrefix: 'src/' });
+      expect(prefixedFiles).toHaveLength(220);
+
+      const absPrefixedFiles = lore.listFiles({ pathPrefix: join(dir, 'py') });
+      expect(absPrefixedFiles).toHaveLength(30);
+
+      // search(): default limit stays 20; limit: null and high explicit limit exceed 200
+      expect(lore.search({ query: '', target: 'both' }).symbols).toHaveLength(20);
+      expect(lore.search({ query: '', target: 'both' }).files).toHaveLength(20);
+
+      const unboundedSearch = lore.search({ query: '', target: 'both', limit: null });
+      expect(unboundedSearch.symbols).toHaveLength(220);
+      expect(unboundedSearch.files).toHaveLength(250);
+
+      const highLimitFts = lore.search({ query: 'handleItem', target: 'symbols', limit: 215 });
+      expect(highLimitFts.symbols).toHaveLength(215);
+
+      const unboundedFts = lore.search({ query: 'handleItem', target: 'symbols', limit: null });
+      expect(unboundedFts.symbols).toHaveLength(220);
+
+      // relations(): default limit stays 200; limit: null and high explicit limit exceed 1000
+      const defaultRel = lore.relations({ symbol: { id: 'ts_sym_000' }, direction: 'outgoing', kinds: ['call'] });
+      expect(defaultRel.edges).toHaveLength(200);
+      expect(defaultRel.truncated).toBe(true);
+
+      const unboundedSymRel = lore.relations({
+        symbol: { id: 'ts_sym_000' },
+        direction: 'outgoing',
+        kinds: ['call'],
+        limit: null,
+      });
+      expect(unboundedSymRel.edges).toHaveLength(1050);
+      expect(unboundedSymRel.truncated).toBe(false);
+
+      const unboundedSymBoth = lore.relations({
+        symbol: { id: 'ts_sym_000' },
+        direction: 'both',
+        kinds: ['call'],
+        limit: null,
+      });
+      expect(unboundedSymBoth.edges).toHaveLength(1050);
+      expect(unboundedSymBoth.truncated).toBe(false);
+
+      const highLimitFileEdges = lore.relations({
+        file: 'src/mod_000.ts',
+        direction: 'outgoing',
+        kinds: ['call'],
+        limit: 1025,
+      });
+      expect(highLimitFileEdges.edges).toHaveLength(1025);
+      expect(highLimitFileEdges.truncated).toBe(true);
+
+      const unboundedFileEdgesBoth = lore.relations({
+        file: 'src/mod_000.ts',
+        direction: 'both',
+        kinds: ['call'],
+        limit: null,
+      });
+      expect(unboundedFileEdgesBoth.edges).toHaveLength(1050);
+      expect(unboundedFileEdgesBoth.truncated).toBe(false);
+
+      const unboundedFileImportsBoth = lore.relations({
+        file: 'src/mod_000.ts',
+        direction: 'both',
+        kinds: ['import'],
+        limit: null,
+      });
+      expect(unboundedFileImportsBoth.edges).toHaveLength(30);
+      expect(unboundedFileImportsBoth.truncated).toBe(false);
+
+      // overview(), inspectSymbol(), relations(depth), and trace() honor high library limits without artificial caps
+      expect(lore.overview({ maxHubs: 150 }).hubs).toHaveLength(150);
+      expect(lore.inspectSymbol({ id: 'ts_sym_000' }, { maxPreview: 120 }).preview.callees).toHaveLength(120);
+      const wideTree = lore.trace({ from: { id: 'ts_sym_000' }, maxDepth: 2, maxNodes: 250 });
+      expect(wideTree.steps).toHaveLength(220);
+      expect(wideTree.truncated).toBe(false);
+    } finally {
+      lore.close();
+    }
+  });
+
+  it('supports deep relations() and trace() hops beyond MCP caps in the library API', () => {
+    const dir = makeTmpDir();
+    const dbPath = join(dir, 'chain.db');
+    const db = createFreshDb(dbPath);
+    try {
+      setMeta(db, 'root_dir', dir);
+      setMeta(db, 'indexed_at', '2026-01-01T00:00:00Z');
+      db.prepare(`
+        INSERT INTO files (path, language, unit_id, hash, mtime_ms, size_bytes, line_count, source, scip_indexed)
+        VALUES ('chain.ts', 'typescript', NULL, 'h', 0, 10, 1, 'export {}', 1)
+      `).run();
+      const insertSymbol = db.prepare(`
+        INSERT INTO symbols (
+          id, scip_id, file_path, name, qualified_name, tokens, kind, parent_id,
+          start_line, start_col, end_line, end_col, selection_line, selection_col,
+          signature, documentation, is_exported
+        ) VALUES (?, ?, 'chain.ts', ?, ?, ?, 'function', NULL, 1, 1, 1, 10, 1, 1, NULL, NULL, 1)
+      `);
+      const insertEdge = db.prepare(`
+        INSERT INTO edges (kind, source_id, source_file, target_id, target_name, target_scip_id, line, col, roles)
+        VALUES ('call', ?, 'chain.ts', ?, ?, NULL, ?, 1, 0)
+      `);
+
+      // Linear chain n0 -> n1 -> ... -> n12 (12 hops; exceeds old depth=5 and maxDepth=10 caps)
+      db.transaction(() => {
+        for (let i = 0; i <= 12; i++) {
+          const name = `n${i}`;
+          insertSymbol.run(name, `scip ${name}`, name, name, name);
+        }
+        for (let i = 0; i < 12; i++) {
+          insertEdge.run(`n${i}`, `n${i + 1}`, `n${i + 1}`, i + 1);
+        }
+      })();
+    } finally {
+      db.close();
+    }
+
+    const lore = openLore(dbPath);
+    try {
+      const deepRel = lore.relations({ symbol: { id: 'n0' }, direction: 'outgoing', kinds: ['call'], depth: 12 });
+      expect(deepRel.depthUsed).toBe(12);
+      expect(deepRel.edges).toHaveLength(12);
+
+      const deepPath = lore.trace({ from: { id: 'n0' }, to: { id: 'n12' }, maxDepth: 12 });
+      expect(deepPath.found).toBe(true);
+      expect(deepPath.steps).toHaveLength(13);
+    } finally {
+      lore.close();
+    }
+  });
 });

@@ -198,6 +198,12 @@ export interface OverviewResult {
   }>;
 }
 
+export interface ListFilesOptions {
+  language?: string;
+  unit?: string;
+  pathPrefix?: string;
+}
+
 export interface SearchOptions {
   query: string;
   target?: 'symbols' | 'files' | 'both';
@@ -206,7 +212,8 @@ export interface SearchOptions {
   unit?: string;
   pathPrefix?: string;
   exportedOnly?: boolean;
-  limit?: number;
+  /** Maximum results per category (default 20; pass `null` for unbounded). */
+  limit?: number | null;
 }
 
 export interface SearchResult {
@@ -255,7 +262,8 @@ export interface RelationsOptions {
   kinds?: readonly EdgeKind[];
   depth?: number;
   includeExternal?: boolean;
-  limit?: number;
+  /** Maximum edges to return (default 200; pass `null` for unbounded). */
+  limit?: number | null;
 }
 
 export interface RelationsResult {

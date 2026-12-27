@@ -120,6 +120,7 @@ const summary = await indexCodebase({
 const lore = openLore(summary.dbPath);
 try {
   const map = lore.overview();
+  const files = lore.listFiles({ language: 'typescript', pathPrefix: 'src/' });
   const hits = lore.search({ query: 'verifyToken', kind: 'method' });
 
   const detail = lore.inspectSymbol(
