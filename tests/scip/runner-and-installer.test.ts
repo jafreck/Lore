@@ -418,6 +418,109 @@ describe('scip/runner', () => {
     expect(partialRes.unitRecords[0]!.error).toContain('scala failed');
     expect(partialRes.indexes).toHaveLength(1);
   });
+
+  it('passes per-indexer env overrides and cwd (relative or absolute) to real subprocesses without mutating process.env', async () => {
+    const root = fs.realpathSync(makeTmpDir());
+    const subUnitDir = join(root, 'packages', 'app');
+    const relWorkDir = join(root, 'tools', 'runner');
+    const absWorkDir = fs.realpathSync(makeTmpDir());
+    fs.mkdirSync(subUnitDir, { recursive: true });
+    fs.mkdirSync(relWorkDir, { recursive: true });
+
+    const captureFile = join(root, 'captured.json');
+    const scriptPath = join(root, 'env-cwd-indexer.mjs');
+    const scipPayload = Buffer.from(buildScipBuffer([])).toString('base64');
+    fs.writeFileSync(scriptPath, [
+      'import * as fs from "node:fs";',
+      'const outIdx = process.argv.indexOf("--output");',
+      `fs.writeFileSync(${JSON.stringify(captureFile)}, JSON.stringify({`,
+      '  cwd: fs.realpathSync(process.cwd()),',
+      '  customFlag: process.env.LORE_TEST_CUSTOM_FLAG ?? null,',
+      '  hasPath: Boolean(process.env.PATH),',
+      '}));',
+      `fs.writeFileSync(process.argv[outIdx + 1], Buffer.from("${scipPayload}", "base64"));`,
+    ].join('\n'));
+
+    const unit: DiscoveredUnit = {
+      id: 'zig:packages/app',
+      rootPath: 'packages/app',
+      absRootPath: subUnitDir,
+      ecosystem: 'zig',
+      languages: ['zig'],
+      manifestPath: 'packages/app/build.zig',
+      manifestHash: null,
+      files: ['packages/app/app.zig'],
+    };
+
+    // 1. Relative cwd (resolved against canonicalRoot) + env merge
+    const relRes = await collectScipIndexes({
+      canonicalRoot: root,
+      units: [unit],
+      indexers: [{
+        id: 'env-cwd-zig',
+        languages: ['zig'],
+        command: process.execPath,
+        args: [scriptPath, '--output', '{output}'],
+        env: { LORE_TEST_CUSTOM_FLAG: 'from-spec' },
+        cwd: 'tools/runner',
+      }],
+    });
+    expect(relRes.unitRecords[0]!.status).toBe('indexed');
+    expect(process.env.LORE_TEST_CUSTOM_FLAG).toBeUndefined();
+    expect(JSON.parse(fs.readFileSync(captureFile, 'utf8'))).toEqual({
+      cwd: relWorkDir,
+      customFlag: 'from-spec',
+      hasPath: true,
+    });
+
+    // 2. Absolute cwd
+    const absRes = await collectScipIndexes({
+      canonicalRoot: root,
+      units: [unit],
+      indexers: [{
+        id: 'env-cwd-zig',
+        languages: ['zig'],
+        command: process.execPath,
+        args: [scriptPath, '--output', '{output}'],
+        cwd: absWorkDir,
+      }],
+    });
+    expect(absRes.unitRecords[0]!.status).toBe('indexed');
+    expect(JSON.parse(fs.readFileSync(captureFile, 'utf8'))).toEqual({
+      cwd: absWorkDir,
+      customFlag: null,
+      hasPath: true,
+    });
+
+    // 3. spec.env.PATH is honored when resolving spec.command
+    const customBinDir = join(root, 'custom-bin');
+    fs.mkdirSync(customBinDir, { recursive: true });
+    const binName = process.platform === 'win32' ? 'my-custom-scip.cmd' : 'my-custom-scip';
+    fs.writeFileSync(
+      join(customBinDir, binName),
+      process.platform === 'win32' ? '@echo off\r\n' : '#!/bin/sh\nexit 0\n',
+      { mode: 0o755 },
+    );
+
+    let resolvedExecPath = '';
+    const pathRes = await collectScipIndexes({
+      canonicalRoot: root,
+      units: [unit],
+      indexers: [{
+        id: 'path-env-zig',
+        languages: ['zig'],
+        command: 'my-custom-scip',
+        args: ['--output', '{output}'],
+        env: { PATH: customBinDir },
+      }],
+      exec: async (cmd, args) => {
+        resolvedExecPath = cmd;
+        fs.writeFileSync(args[args.indexOf('--output') + 1]!, buildScipBuffer([]));
+      },
+    });
+    expect(pathRes.unitRecords[0]!.status).toBe('indexed');
+    expect(resolvedExecPath.toLowerCase()).toBe(join(customBinDir, binName).toLowerCase());
+  });
 });
 
 describe('scip/installer', () => {
