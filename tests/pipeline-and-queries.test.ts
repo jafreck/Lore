@@ -844,110 +844,166 @@ describe('batch pipeline and LoreIndex queries', () => {
     }
   });
 
-  it('preserves multi-line and single-line self-recursive call edges while suppressing declaration tokens and non-call self-refs', async () => {
-    const root = fs.realpathSync(makeTmpDir());
-    fs.mkdirSync(join(root, 'src'), { recursive: true });
-    fs.writeFileSync(join(root, 'tsconfig.json'), '{}');
-    fs.writeFileSync(join(root, 'src/recursive.ts'), [
-      'export function factorial(n: number): number {',
-      '  if (n <= 1) return 1;',
-      '  return n * factorial(n - 1);',
-      '}',
-      'export const fib = (n: number): number => n <= 1 ? n : fib(n - 1);',
-      'export class Node {',
-      '  next: Node | null = null;',
-      '  clone(): Node { return this; }',
-      '}',
-      '',
-    ].join('\n'));
+  describe('self-recursive call edges', () => {
+    async function indexRecursiveFixture(): Promise<string> {
+      const root = fs.realpathSync(makeTmpDir());
+      fs.mkdirSync(join(root, 'src'), { recursive: true });
+      fs.writeFileSync(join(root, 'tsconfig.json'), '{}');
+      fs.writeFileSync(join(root, 'src/recursive.ts'), [
+        'export function factorial(n: number): number {',
+        '  if (n <= 1) return 1;',
+        '  return n * factorial(n - 1);',
+        '}',
+        'export const countDown = (n: number): number => n <= 0 ? 0 : countDown(n - 1);',
+        'export function fib(n: number): number {',
+        '  if (n <= 1) return n;',
+        '  return fib(n - 1) + fib(n - 2);',
+        '}',
+        'export class Node {',
+        '  next: Node | null = null;',
+        '  clone(): Node { return this; }',
+        '}',
+        '',
+      ].join('\n'));
 
-    const P = 'scip-typescript npm recdemo 1.0.0';
-    const factorialSym = `${P} src/\`recursive.ts\`/factorial().`;
-    const fibSym = `${P} src/\`recursive.ts\`/fib().`;
-    const nodeSym = `${P} src/\`recursive.ts\`/Node#`;
+      const P = 'scip-typescript npm recdemo 1.0.0';
+      const factorialSym = `${P} src/\`recursive.ts\`/factorial().`;
+      const countDownSym = `${P} src/\`recursive.ts\`/countDown().`;
+      const fibSym = `${P} src/\`recursive.ts\`/fib().`;
+      const nodeSym = `${P} src/\`recursive.ts\`/Node#`;
 
-    const scipPath = join(root, 'recursive.scip');
-    fs.writeFileSync(scipPath, buildScipBuffer([{
-      relativePath: 'src/recursive.ts',
-      language: 'typescript',
-      symbols: [
-        { symbol: factorialSym, displayName: 'factorial', kind: 17 },
-        { symbol: fibSym, displayName: 'fib', kind: 17 },
-        { symbol: nodeSym, displayName: 'Node', kind: 7 },
-      ],
-      occurrences: [
-        // Multi-line recursive function definition + duplicate non-Definition ref at declaration token + recursive call
-        { range: [0, 16, 25], enclosingRange: [0, 0, 3, 1], symbol: factorialSym, symbolRoles: SymbolRole.Definition },
-        { range: [0, 16, 25], symbol: factorialSym, symbolRoles: 0 },
-        { range: [2, 13, 22], symbol: factorialSym, symbolRoles: 0 },
-        // Single-line recursive function definition + duplicate non-Definition ref at declaration token + same-line recursive call
-        { range: [4, 13, 16], enclosingRange: [4, 0, 4, 66], symbol: fibSym, symbolRoles: SymbolRole.Definition },
-        { range: [4, 13, 16], symbol: fibSym, symbolRoles: 0 },
-        { range: [4, 55, 58], symbol: fibSym, symbolRoles: 0 },
-        // Class referencing its own type in a field and method return annotation
-        { range: [5, 13, 17], enclosingRange: [5, 0, 8, 1], symbol: nodeSym, symbolRoles: SymbolRole.Definition },
-        { range: [6, 8, 12], symbol: nodeSym, symbolRoles: 0 },
-        { range: [7, 11, 15], symbol: nodeSym, symbolRoles: 0 },
-      ],
-    }], { projectRoot: pathToFileURL(root).toString() }));
+      const scipPath = join(root, 'recursive.scip');
+      fs.writeFileSync(scipPath, buildScipBuffer([{
+        relativePath: 'src/recursive.ts',
+        language: 'typescript',
+        symbols: [
+          { symbol: factorialSym, displayName: 'factorial', kind: 17 },
+          { symbol: countDownSym, displayName: 'countDown', kind: 17 },
+          { symbol: fibSym, displayName: 'fib', kind: 17 },
+          { symbol: nodeSym, displayName: 'Node', kind: 7 },
+        ],
+        occurrences: [
+          // Multi-line recursive function definition + duplicate non-Definition ref at declaration token + recursive call
+          { range: [0, 16, 25], enclosingRange: [0, 0, 3, 1], symbol: factorialSym, symbolRoles: SymbolRole.Definition },
+          { range: [0, 16, 25], symbol: factorialSym, symbolRoles: 0 },
+          { range: [2, 13, 22], symbol: factorialSym, symbolRoles: 0 },
+          // Single-line recursive function definition + duplicate non-Definition ref at declaration token + same-line recursive call
+          { range: [4, 13, 22], enclosingRange: [4, 0, 4, 78], symbol: countDownSym, symbolRoles: SymbolRole.Definition },
+          { range: [4, 13, 22], symbol: countDownSym, symbolRoles: 0 },
+          { range: [4, 61, 70], symbol: countDownSym, symbolRoles: 0 },
+          // Multi-line function with two recursive calls on the same line at different columns
+          { range: [5, 16, 19], enclosingRange: [5, 0, 8, 1], symbol: fibSym, symbolRoles: SymbolRole.Definition },
+          { range: [7, 9, 12], symbol: fibSym, symbolRoles: 0 },
+          { range: [7, 22, 25], symbol: fibSym, symbolRoles: 0 },
+          // Class referencing its own type in a field and method return annotation
+          { range: [9, 13, 17], enclosingRange: [9, 0, 12, 1], symbol: nodeSym, symbolRoles: SymbolRole.Definition },
+          { range: [10, 8, 12], symbol: nodeSym, symbolRoles: 0 },
+          { range: [11, 11, 15], symbol: nodeSym, symbolRoles: 0 },
+        ],
+      }], { projectRoot: pathToFileURL(root).toString() }));
 
-    const dbPath = join(root, '.lore', 'lore.db');
-    await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipPath], runIndexers: false });
-
-    const lore = openLore(dbPath);
-    try {
-      // Multi-line recursive call edge is preserved; duplicate declaration occurrence is suppressed
-      const fact = lore.inspectSymbol({ name: 'factorial' });
-      expect(fact.counts.callers).toBe(1);
-      expect(fact.counts.callees).toBe(1);
-      expect(fact.preview.callers[0]?.sourceId).toBe(fact.symbol.id);
-      expect(fact.preview.callers[0]?.targetId).toBe(fact.symbol.id);
-      expect(fact.preview.callers[0]?.kind).toBe('call');
-      expect(fact.preview.callers[0]?.line).toBe(3);
-      expect(fact.preview.callers[0]?.col).toBe(14);
-
-      const factIn = lore.relations({ symbol: { name: 'factorial' }, direction: 'incoming', kinds: ['call'], depth: 5 });
-      expect(factIn.edges).toHaveLength(1);
-      expect(factIn.edges[0]?.hop).toBe(1);
-      expect(factIn.edges[0]?.sourceId).toBe(fact.symbol.id);
-      expect(factIn.edges[0]?.targetId).toBe(fact.symbol.id);
-
-      const factOut = lore.relations({ symbol: { name: 'factorial' }, direction: 'outgoing', kinds: ['call'], depth: 5 });
-      expect(factOut.edges).toHaveLength(1);
-      expect(factOut.edges[0]?.hop).toBe(1);
-
-      const factBoth = lore.relations({ symbol: { name: 'factorial' }, direction: 'both', kinds: ['call'], depth: 5 });
-      expect(factBoth.edges).toHaveLength(1);
-
-      // Single-line recursive call on same line as declaration is preserved; exact declaration token is suppressed
-      const fib = lore.inspectSymbol({ name: 'fib' });
-      expect(fib.counts.callers).toBe(1);
-      expect(fib.counts.callees).toBe(1);
-      expect(fib.preview.callees[0]?.sourceId).toBe(fib.symbol.id);
-      expect(fib.preview.callees[0]?.targetId).toBe(fib.symbol.id);
-      expect(fib.preview.callees[0]?.line).toBe(5);
-      expect(fib.preview.callees[0]?.col).toBe(56);
-
-      // Non-call self-references (class type_ref in field/method signature) remain suppressed
-      const node = lore.inspectSymbol({ name: 'Node' });
-      expect(node.counts.typeUsers).toBe(0);
-      expect(node.counts.typeDeps).toBe(0);
-
-      // trace() terminates cleanly on recursive functions without infinite loops
-      const factTree = lore.trace({ from: { name: 'factorial' }, maxDepth: 10, maxNodes: 20 });
-      expect(factTree.mode).toBe('call_tree');
-      expect(factTree.truncated).toBe(false);
-      expect(factTree.steps.map((s) => s.symbol.name)).toEqual(['factorial']);
-
-      const selfTrace = lore.trace({ from: { name: 'factorial' }, to: { name: 'factorial' }, maxDepth: 10 });
-      expect(selfTrace.found).toBe(true);
-      expect(selfTrace.steps).toHaveLength(1);
-
-      const unreachableTrace = lore.trace({ from: { name: 'factorial' }, to: { name: 'fib' }, maxDepth: 10 });
-      expect(unreachableTrace.found).toBe(false);
-      expect(unreachableTrace.steps).toEqual([]);
-    } finally {
-      lore.close();
+      const dbPath = join(root, '.lore', 'lore.db');
+      await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipPath], runIndexers: false });
+      return dbPath;
     }
+
+    it('preserves multi-line and single-line self-recursive calls while suppressing declaration tokens and non-call self-refs', async () => {
+      const lore = openLore(await indexRecursiveFixture());
+      try {
+        // Multi-line recursive call edge is preserved; duplicate declaration occurrence is suppressed
+        const fact = lore.inspectSymbol({ name: 'factorial' });
+        expect(fact.counts.callers).toBe(1);
+        expect(fact.counts.callees).toBe(1);
+        expect(fact.preview.callers[0]?.sourceId).toBe(fact.symbol.id);
+        expect(fact.preview.callers[0]?.targetId).toBe(fact.symbol.id);
+        expect(fact.preview.callers[0]?.kind).toBe('call');
+        expect(fact.preview.callers[0]?.line).toBe(3);
+        expect(fact.preview.callers[0]?.col).toBe(14);
+
+        const factIn = lore.relations({ symbol: { name: 'factorial' }, direction: 'incoming', kinds: ['call'], depth: 5 });
+        expect(factIn.edges).toHaveLength(1);
+        expect(factIn.edges[0]?.hop).toBe(1);
+        expect(factIn.edges[0]?.sourceId).toBe(fact.symbol.id);
+        expect(factIn.edges[0]?.targetId).toBe(fact.symbol.id);
+
+        const factOut = lore.relations({ symbol: { name: 'factorial' }, direction: 'outgoing', kinds: ['call'], depth: 5 });
+        expect(factOut.edges).toHaveLength(1);
+        expect(factOut.edges[0]?.hop).toBe(1);
+
+        const factBoth = lore.relations({ symbol: { name: 'factorial' }, direction: 'both', kinds: ['call'], depth: 5 });
+        expect(factBoth.edges).toHaveLength(1);
+
+        // Single-line recursive call on same line as declaration is preserved; exact declaration token is suppressed
+        const countDown = lore.inspectSymbol({ name: 'countDown' });
+        expect(countDown.counts.callers).toBe(1);
+        expect(countDown.counts.callees).toBe(1);
+        expect(countDown.preview.callees[0]?.sourceId).toBe(countDown.symbol.id);
+        expect(countDown.preview.callees[0]?.targetId).toBe(countDown.symbol.id);
+        expect(countDown.preview.callees[0]?.line).toBe(5);
+        expect(countDown.preview.callees[0]?.col).toBe(62);
+
+        // Non-call self-references (class type_ref in field/method signature) remain suppressed
+        const node = lore.inspectSymbol({ name: 'Node' });
+        expect(node.counts.typeUsers).toBe(0);
+        expect(node.counts.typeDeps).toBe(0);
+      } finally {
+        lore.close();
+      }
+    });
+
+    it('preserves distinct same-line recursive calls in inspectSymbol and relations (incoming, outgoing, and both)', async () => {
+      const lore = openLore(await indexRecursiveFixture());
+      try {
+        const fib = lore.inspectSymbol({ name: 'fib' });
+        expect(fib.counts.callers).toBe(2);
+        expect(fib.counts.callees).toBe(2);
+
+        const expectedEdges = [
+          { sourceId: fib.symbol.id, targetId: fib.symbol.id, kind: 'call', line: 8, col: 10 },
+          { sourceId: fib.symbol.id, targetId: fib.symbol.id, kind: 'call', line: 8, col: 23 },
+        ];
+        const summarize = (edges: ReadonlyArray<{ sourceId: string | null; targetId: string; kind: string; line: number | null; col: number | null }>) =>
+          edges.map((e) => ({
+            sourceId: e.sourceId,
+            targetId: e.targetId,
+            kind: e.kind,
+            line: e.line,
+            col: e.col,
+          }));
+
+        for (const direction of ['incoming', 'outgoing', 'both'] as const) {
+          const res = lore.relations({ symbol: { name: 'fib' }, direction, kinds: ['call'] });
+          expect(res.edges).toHaveLength(2);
+          expect(summarize(res.edges)).toEqual(expectedEdges);
+        }
+      } finally {
+        lore.close();
+      }
+    });
+
+    it('terminates cleanly when tracing call trees and paths on self-recursive functions', async () => {
+      const lore = openLore(await indexRecursiveFixture());
+      try {
+        const factTree = lore.trace({ from: { name: 'factorial' }, maxDepth: 10, maxNodes: 20 });
+        expect(factTree.mode).toBe('call_tree');
+        expect(factTree.truncated).toBe(false);
+        expect(factTree.steps.map((s) => s.symbol.name)).toEqual(['factorial']);
+
+        const fibTree = lore.trace({ from: { name: 'fib' }, maxDepth: 10, maxNodes: 20 });
+        expect(fibTree.mode).toBe('call_tree');
+        expect(fibTree.truncated).toBe(false);
+        expect(fibTree.steps.map((s) => s.symbol.name)).toEqual(['fib']);
+
+        const selfTrace = lore.trace({ from: { name: 'factorial' }, to: { name: 'factorial' }, maxDepth: 10 });
+        expect(selfTrace.found).toBe(true);
+        expect(selfTrace.steps).toHaveLength(1);
+
+        const unreachableTrace = lore.trace({ from: { name: 'factorial' }, to: { name: 'fib' }, maxDepth: 10 });
+        expect(unreachableTrace.found).toBe(false);
+        expect(unreachableTrace.steps).toEqual([]);
+      } finally {
+        lore.close();
+      }
+    });
   });
 });
