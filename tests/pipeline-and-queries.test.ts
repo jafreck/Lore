@@ -264,6 +264,24 @@ describe('batch pipeline and LoreIndex queries', () => {
       expect(bothHit.files.map((f) => f.path)).toContain('src/auth.ts');
       expect(bothHit.symbols.length).toBeGreaterThan(0);
 
+      // unit filter on search() for both symbols and files
+      const unitSearchHit = lore.search({ query: 'auth', target: 'both', unit: 'js-ts:.' });
+      expect(unitSearchHit.symbols.map((s) => s.qualifiedName).sort()).toEqual([
+        'AuthProvider',
+        'AuthProvider.verify',
+        'JwtAuth',
+        'JwtAuth.verify',
+        'handleRequest',
+      ]);
+      expect(unitSearchHit.files.map((f) => ({ path: f.path, unitId: f.unitId }))).toEqual([
+        { path: 'src/auth.ts', unitId: 'js-ts:.' },
+      ]);
+      const unitSearchMiss = lore.search({ query: 'auth', target: 'both', unit: 'bash:.' });
+      expect(unitSearchMiss.symbols).toEqual([]);
+      expect(unitSearchMiss.files).toEqual([]);
+      const bashUnitFiles = lore.search({ query: '', target: 'files', unit: 'bash:.' });
+      expect(bashUnitFiles.files.map((f) => f.path)).toEqual(['scripts/check.sh']);
+
       // 4. inspectSymbol() — qualified name, parent/children, virtual dispatch, source
       const jwtDetail = lore.inspectSymbol({ name: 'JwtAuth' }, { includeSource: true });
       expect(jwtDetail.symbol.kind).toBe('class');
@@ -377,6 +395,51 @@ describe('batch pipeline and LoreIndex queries', () => {
         kinds: ['call'],
       });
       expect(fileBothSyms.edges.length).toBeGreaterThan(0);
+
+      // Multi-hop file-anchored non-import relations (entry.ts -> handler.ts -> auth.ts)
+      const fileOutMultiHop = lore.relations({
+        file: 'src/entry.ts',
+        direction: 'outgoing',
+        kinds: ['call'],
+        depth: 2,
+      });
+      expect(fileOutMultiHop.depthUsed).toBe(2);
+      expect(fileOutMultiHop.edges.map((e) => `${e.sourceName}->${e.targetName}@hop${e.hop}`)).toEqual([
+        'main->handleRequest@hop1',
+        'handleRequest->JwtAuth.verify@hop2',
+      ]);
+
+      const fileInMultiHop = lore.relations({
+        file: 'src/auth.ts',
+        direction: 'incoming',
+        kinds: ['call'],
+        depth: 2,
+      });
+      expect(fileInMultiHop.depthUsed).toBe(2);
+      expect(fileInMultiHop.edges.map((e) => `${e.sourceName}->${e.targetName}@hop${e.hop}`)).toEqual([
+        'JwtAuth.verify->validateFormat@hop1',
+        'handleRequest->JwtAuth.verify@hop1',
+        'main->handleRequest@hop2',
+      ]);
+
+      const fileBothMultiHop = lore.relations({
+        file: 'src/handler.ts',
+        direction: 'both',
+        kinds: ['call'],
+        depth: 2,
+      });
+      expect(fileBothMultiHop.depthUsed).toBe(2);
+      expect(fileBothMultiHop.edges.map((e) => `${e.sourceName}->${e.targetName}@hop${e.hop}`)).toEqual([
+        'main->handleRequest@hop1',
+        'handleRequest->JwtAuth.verify@hop1',
+        'JwtAuth.verify->validateFormat@hop2',
+      ]);
+
+      // File-anchored source via SymbolRef
+      const byRef = lore.source({ symbol: { name: 'JwtAuth' } });
+      expect(byRef.path).toBe('src/auth.ts');
+      expect(byRef.startLine).toBe(7);
+      expect(byRef.content).toContain('class JwtAuth implements AuthProvider');
 
       // Missing anchor in relations() and source()
       expect(() => lore.relations({})).toThrow(SymbolNotFoundError);
@@ -862,6 +925,69 @@ describe('batch pipeline and LoreIndex queries', () => {
       const trace = lore.trace({ from: { name: 'caller' }, to: { name: 'callee' } });
       expect(trace.found).toBe(true);
       expect(trace.steps.map((s) => s.symbol.name)).toEqual(['caller', 'callee']);
+    } finally {
+      lore.close();
+    }
+  });
+
+  it('auto-descends overview directory depth when a single top-level directory holds nested files and respects explicit depth', async () => {
+    const root = fs.realpathSync(makeTmpDir());
+    const write = (rel: string, content: string): void => {
+      const full = join(root, rel);
+      fs.mkdirSync(join(full, '..'), { recursive: true });
+      fs.writeFileSync(full, content);
+    };
+    write('tsconfig.json', '{}');
+    write('src/index.ts', 'export const rootVal = 1;\n');
+    write('src/query/a.ts', 'export const q = 1;\n');
+    write('src/server/b.ts', 'export const s = 1;\n');
+    write('src/server/http/c.ts', 'export const h = 1;\n');
+
+    const dbPath = join(root, '.lore', 'lore.db');
+    await indexCodebase({ rootDir: root, dbPath, runIndexers: false });
+
+    const lore = openLore(dbPath);
+    try {
+      const autoOv = lore.overview();
+      expect(autoOv.directories.map((d) => d.directory).sort()).toEqual(['src', 'src/query', 'src/server']);
+
+      const depth1 = lore.overview({ directoryDepth: 1 });
+      expect(depth1.directories).toEqual([{ directory: 'src', files: 4, symbols: 0 }]);
+
+      const depth3 = lore.overview({ directoryDepth: 3 });
+      expect(depth3.directories.map((d) => d.directory).sort()).toEqual([
+        'src',
+        'src/query',
+        'src/server',
+        'src/server/http',
+      ]);
+    } finally {
+      lore.close();
+    }
+  });
+
+  it('does not duplicate intra-file edges in bidirectional file-anchored relations', async () => {
+    const { root, scipPath, dbPath } = createFixtureWorkspace();
+    await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipPath], runIndexers: false });
+
+    const lore = openLore(dbPath);
+    try {
+      // src/auth.ts contains intra-file call JwtAuth.verify -> validateFormat,
+      // plus incoming cross-file calls handleRequest -> JwtAuth.verify -> (hop 2) main -> handleRequest.
+      const res = lore.relations({
+        file: 'src/auth.ts',
+        direction: 'both',
+        kinds: ['call'],
+        depth: 2,
+      });
+      expect(res.anchor).toEqual({ type: 'file', path: 'src/auth.ts' });
+      expect(res.depthUsed).toBe(2);
+      expect(res.truncated).toBe(false);
+      expect(res.edges.map((e) => [e.sourceName, e.targetName, e.sourceFile, e.hop])).toEqual([
+        ['JwtAuth.verify', 'validateFormat', 'src/auth.ts', 1],
+        ['handleRequest', 'JwtAuth.verify', 'src/handler.ts', 1],
+        ['main', 'handleRequest', 'src/entry.ts', 2],
+      ]);
     } finally {
       lore.close();
     }
