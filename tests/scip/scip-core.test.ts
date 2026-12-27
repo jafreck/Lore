@@ -99,10 +99,49 @@ describe('scip/positions', () => {
     const normalized = normalizeDocumentPositions(idx.documents[0]!, src, 'c');
     expect(normalized.positionEncoding).toBe(PositionEncoding.UTF16CodeUnitOffsetFromLineStart);
     expect(normalized.occurrences[0]!.range).toEqual([0, 14, 15]);
+    expect(normalizeDocumentPositions(idx.documents[0]!, src, 'c', conv)).toEqual(normalized);
 
     // ASCII fast path
     const asciiDoc = normalizeDocumentPositions(idx.documents[0]!, 'int x = 1;\n', 'c');
     expect(asciiDoc.positionEncoding).toBe(PositionEncoding.UTF16CodeUnitOffsetFromLineStart);
+  });
+
+  it('maps offsets to 0-based lines via lineOfOffset', () => {
+    const lf = new SourcePositionConverter('alpha\nbeta\ngamma');
+    expect(lf.lineOfOffset(-5)).toBe(0);
+    expect(lf.lineOfOffset(0)).toBe(0);
+    expect(lf.lineOfOffset(4)).toBe(0);
+    expect(lf.lineOfOffset(5)).toBe(0);
+    expect(lf.lineOfOffset(6)).toBe(1);
+    expect(lf.lineOfOffset(8)).toBe(1);
+    expect(lf.lineOfOffset(10)).toBe(1);
+    expect(lf.lineOfOffset(11)).toBe(2);
+    expect(lf.lineOfOffset(16)).toBe(2);
+    expect(lf.lineOfOffset(999)).toBe(2);
+
+    const trailingNl = new SourcePositionConverter('a\nb\n');
+    expect(trailingNl.lineOfOffset(0)).toBe(0);
+    expect(trailingNl.lineOfOffset(1)).toBe(0);
+    expect(trailingNl.lineOfOffset(2)).toBe(1);
+    expect(trailingNl.lineOfOffset(3)).toBe(1);
+    expect(trailingNl.lineOfOffset(4)).toBe(2);
+    expect(trailingNl.lineOfOffset(100)).toBe(2);
+
+    const crlf = new SourcePositionConverter('ab\r\ncd\r\nef');
+    expect(crlf.lineOfOffset(0)).toBe(0);
+    expect(crlf.lineOfOffset(2)).toBe(0);
+    expect(crlf.lineOfOffset(3)).toBe(0);
+    expect(crlf.lineOfOffset(4)).toBe(1);
+    expect(crlf.lineOfOffset(5)).toBe(1);
+    expect(crlf.lineOfOffset(7)).toBe(1);
+    expect(crlf.lineOfOffset(8)).toBe(2);
+    expect(crlf.lineOfOffset(10)).toBe(2);
+    expect(crlf.lineOfOffset(50)).toBe(2);
+
+    const empty = new SourcePositionConverter('');
+    expect(empty.lineOfOffset(-1)).toBe(0);
+    expect(empty.lineOfOffset(0)).toBe(0);
+    expect(empty.lineOfOffset(42)).toBe(0);
   });
 });
 
@@ -387,5 +426,69 @@ describe('scip/spans', () => {
       endLine: 4,
       endCharacter: 3,
     });
+  });
+
+  it('produces identical results with and without a shared SourcePositionConverter', () => {
+    const cSource = [
+      'int add(int a, int b) {',
+      '  return a + b;',
+      '}',
+      '#define SUM(a, b) \\',
+      '  ((a) + (b))',
+    ].join('\n');
+    const cPos = new SourcePositionConverter(cSource);
+    const cFn = recoverBraceSpan(cSource, 'c', 'function', 0, 4);
+    expect(cFn).toEqual({ startLine: 0, endLine: 2, endCharacter: 1 });
+    expect(recoverBraceSpan(cSource, 'c', 'function', 0, 4, cPos)).toEqual(cFn);
+    const cMacro = recoverBraceSpan(cSource, 'c', 'macro', 3, 8);
+    expect(cMacro).toEqual({ startLine: 3, endLine: 4, endCharacter: 13 });
+    expect(recoverBraceSpan(cSource, 'c', 'macro', 3, 8, cPos)).toEqual(cMacro);
+
+    const tsSource = [
+      'export const inc = (x: number) => {',
+      '  return x + 1;',
+      '};',
+      'export function dbl(x: number) {',
+      '  return x * 2;',
+      '}',
+    ].join('\n');
+    const tsPos = new SourcePositionConverter(tsSource);
+    const tsArrow = recoverBraceSpan(tsSource, 'typescript', 'constant', 0, 13);
+    expect(tsArrow).toEqual({ startLine: 0, endLine: 2, endCharacter: 1 });
+    expect(recoverBraceSpan(tsSource, 'typescript', 'constant', 0, 13, tsPos)).toEqual(tsArrow);
+    const tsFn = recoverBraceSpan(tsSource, 'typescript', 'function', 3, 16);
+    expect(tsFn).toEqual({ startLine: 3, endLine: 5, endCharacter: 1 });
+    expect(recoverBraceSpan(tsSource, 'typescript', 'function', 3, 16, tsPos)).toEqual(tsFn);
+
+    const pySource = [
+      'def helper(x):',
+      '    return x + 1',
+      '',
+      'class Box:',
+      '    def get(self):',
+      '        return 1',
+    ].join('\n');
+    const pyPos = new SourcePositionConverter(pySource);
+    const pyFn = recoverBraceSpan(pySource, 'python', 'function', 0, 4);
+    expect(pyFn).toEqual({ startLine: 0, endLine: 1, endCharacter: 16 });
+    expect(recoverBraceSpan(pySource, 'python', 'function', 0, 4, pyPos)).toEqual(pyFn);
+    const pyCls = recoverBraceSpan(pySource, 'python', 'class', 3, 6);
+    expect(pyCls).toEqual({ startLine: 3, endLine: 5, endCharacter: 16 });
+    expect(recoverBraceSpan(pySource, 'python', 'class', 3, 6, pyPos)).toEqual(pyCls);
+
+    const rubySource = [
+      'class Greeter',
+      '  def hi(name)',
+      '    puts name',
+      '  end',
+      'end',
+    ].join('\n');
+    const rbPos = new SourcePositionConverter(rubySource);
+    const rbCls = recoverBraceSpan(rubySource, 'ruby', 'class', 0, 6);
+    expect(rbCls).toEqual({ startLine: 0, endLine: 4, endCharacter: 3 });
+    expect(recoverBraceSpan(rubySource, 'ruby', 'class', 0, 6, rbPos)).toEqual(rbCls);
+    const rbMethod = recoverBraceSpan(rubySource, 'ruby', 'method', 1, 6);
+    expect(rbMethod).toEqual({ startLine: 1, endLine: 3, endCharacter: 5 });
+    expect(recoverBraceSpan(rubySource, 'ruby', 'method', 1, 6, rbPos)).toEqual(rbMethod);
   });
 });

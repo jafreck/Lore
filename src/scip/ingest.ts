@@ -18,7 +18,7 @@ import { resolveLanguage } from '../discovery/languages.js';
 import type { DiscoveredFile } from '../discovery/walker.js';
 import type { EdgeKind, SymbolKind } from '../types.js';
 import { mergeScipDocumentsWithUnits, mergeSymbolInfo, type ParsedScipInput } from './documents.js';
-import { normalizeDocumentPositions } from './positions.js';
+import { SourcePositionConverter, normalizeDocumentPositions } from './positions.js';
 import type { CollectedScipIndex } from './runner.js';
 import {
   IndexSchema,
@@ -127,7 +127,7 @@ export function ingestScipIndexes(
   `);
   const markScipIndexed = db.prepare('UPDATE files SET scip_indexed = 1 WHERE path = ?');
 
-  const docs: Array<{ doc: ScipDocument; language: string; source: string }> = [];
+  const docs: Array<{ doc: ScipDocument; language: string; source: string; positions: SourcePositionConverter }> = [];
   const scipIndexedPaths = new Set<string>();
 
   db.transaction(() => {
@@ -149,10 +149,12 @@ export function ingestScipIndexes(
         markScipIndexed.run(rawDoc.relativePath);
       }
       scipIndexedPaths.add(rawDoc.relativePath);
+      const positions = new SourcePositionConverter(source);
       docs.push({
-        doc: normalizeDocumentPositions(rawDoc, source, language),
+        doc: normalizeDocumentPositions(rawDoc, source, language, positions),
         language,
         source,
+        positions,
       });
     }
   })();
@@ -249,7 +251,7 @@ export function ingestScipIndexes(
 
     // Recover enclosing body span when SCIP indexer omitted enclosingRange
     if (endLine0 <= startLine0) {
-      const recovered = recoverBraceSpan(entry.source, entry.language, kind, def.line, def.character);
+      const recovered = recoverBraceSpan(entry.source, entry.language, kind, def.line, def.character, entry.positions);
       if (recovered && recovered.endLine > endLine0) {
         startLine0 = recovered.startLine;
         endLine0 = recovered.endLine;
@@ -310,7 +312,7 @@ export function ingestScipIndexes(
     const entry = sourceByPath.get(sym.filePath)!;
     // Prefer the declaration line (def.line) over enclosingRange start so decorators/attributes
     // or doc comments on startLine0 do not hide `export` / `pub` / `public`.
-    const sourceLine = getDeclarationContext(entry.source, sym.startLine - 1, sym.selectionLine - 1);
+    const sourceLine = getDeclarationContext(entry.positions, sym.startLine - 1, sym.selectionLine - 1);
     sym.isExported = inferIsExported({
       language: entry.language,
       name: sym.name,
@@ -622,26 +624,11 @@ function resolveParentSymbol(
   return null;
 }
 
-function getDeclarationContext(source: string, startLine0: number, defLine0: number): string {
-  const defLine = getLine(source, defLine0);
+function getDeclarationContext(positions: SourcePositionConverter, startLine0: number, defLine0: number): string {
+  const defLine = positions.lineText(defLine0);
   if (defLine && defLine.trim()) return defLine;
-  const startLine = getLine(source, startLine0);
+  const startLine = positions.lineText(startLine0);
   return startLine ?? '';
-}
-
-function getLine(source: string, line0: number): string | null {
-  if (line0 < 0) return null;
-  let cur = 0;
-  let start = 0;
-  while (cur < line0) {
-    const nl = source.indexOf('\n', start);
-    if (nl < 0) return null;
-    start = nl + 1;
-    cur++;
-  }
-  const end = source.indexOf('\n', start);
-  const raw = end < 0 ? source.slice(start) : source.slice(start, end);
-  return raw.endsWith('\r') ? raw.slice(0, -1) : raw;
 }
 
 /**
