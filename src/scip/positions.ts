@@ -13,6 +13,7 @@ export function normalizeDocumentPositions(
   doc: ScipDocument,
   source: string,
   language: string,
+  converter?: SourcePositionConverter,
 ): ScipDocument {
   // scip-clang emits UTF-8 byte offsets while leaving positionEncoding unspecified.
   const encoding = doc.positionEncoding === PositionEncoding.UnspecifiedPositionEncoding
@@ -32,14 +33,14 @@ export function normalizeDocumentPositions(
     return { ...doc, positionEncoding: PositionEncoding.UTF16CodeUnitOffsetFromLineStart };
   }
 
-  const converter = new SourcePositionConverter(source);
+  const conv = converter ?? new SourcePositionConverter(source);
   return {
     ...doc,
     positionEncoding: PositionEncoding.UTF16CodeUnitOffsetFromLineStart,
     occurrences: doc.occurrences.map((occ) => ({
       ...occ,
-      range: converter.rangeToUtf16(occ.range, encoding),
-      enclosingRange: converter.rangeToUtf16(occ.enclosingRange, encoding),
+      range: conv.rangeToUtf16(occ.range, encoding),
+      enclosingRange: conv.rangeToUtf16(occ.enclosingRange, encoding),
     })),
   };
 }
@@ -52,6 +53,20 @@ export class SourcePositionConverter {
   lineStart(line: number): number | null {
     if (!Number.isInteger(line) || line < 0) return null;
     return this.getLineStarts()[line] ?? null;
+  }
+
+  lineOfOffset(offset: number): number {
+    if (offset <= 0) return 0;
+    const starts = this.getLineStarts();
+    if (offset >= this.source.length) return starts.length - 1;
+    let low = 0;
+    let high = starts.length;
+    while (low + 1 < high) {
+      const mid = (low + high) >>> 1;
+      if (starts[mid]! <= offset) low = mid;
+      else high = mid;
+    }
+    return low;
   }
 
   lineEnd(line: number): number | null {

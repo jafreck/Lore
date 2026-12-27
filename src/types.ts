@@ -18,9 +18,7 @@ export type SymbolKind =
   | 'constant'
   | 'property'
   | 'variable'
-  | 'module'
-  | 'macro'
-  | 'parameter';
+  | 'macro';
 
 export type EdgeKind =
   | 'call'
@@ -60,7 +58,7 @@ export interface SymbolRecord {
   filePath: string;
   name: string;
   qualifiedName: string;
-  kind: string;
+  kind: SymbolKind;
   parentId: string | null;
   startLine: number;
   startCol: number;
@@ -106,7 +104,7 @@ export interface SymbolCandidate {
   id: string;
   name: string;
   qualifiedName: string;
-  kind: string;
+  kind: SymbolKind;
   filePath: string;
   line: number;
 }
@@ -114,8 +112,6 @@ export interface SymbolCandidate {
 export interface ScipIndexerSpec {
   readonly id: string;
   readonly languages: readonly string[];
-  readonly ecosystem: string;
-  readonly manifests: readonly string[];
   readonly command: string;
   readonly args: readonly string[];
   readonly requiresCompdb?: boolean;
@@ -144,6 +140,8 @@ export interface IndexOptions {
   timeoutMs?: number;
   /** Optional abort signal for cancelling batch indexing. */
   signal?: AbortSignal;
+  /** Optional callback receiving concise indexing milestone messages. */
+  onProgress?: (message: string) => void;
 }
 
 export interface IndexResult {

@@ -50,7 +50,7 @@ import {
   type DbSymbolRow,
   type DbUnitRow,
 } from './selector.js';
-import { expandCallTree, findShortestPath, walkFrontiers, type CallStepEdge } from './traversal.js';
+import { edgeDedupeKey, expandCallTree, findShortestPath, walkFrontiers, type CallStepEdge } from './traversal.js';
 
 const EDGE_SELECT = `
   SELECT e.kind, e.source_id, src.qualified_name AS source_name, e.source_file,
@@ -267,7 +267,7 @@ export class LoreIndex {
       const rows = this.db.prepare(`
         ${EDGE_SELECT}
         WHERE ${col} = ? AND e.kind IN (${placeholders})
-        ORDER BY e.source_file ASC, e.line ASC
+        ORDER BY e.source_file ASC, e.line ASC, e.col ASC
         LIMIT ?
       `).all(symbol.id, ...kinds, maxPreview) as DbEdgeJoinRow[];
       return rows.map((r) => mapEdge(r));
@@ -349,7 +349,7 @@ export class LoreIndex {
       const rows = this.db.prepare(`
         ${EDGE_SELECT}
         WHERE ${clauses.join(' AND ')}
-        ORDER BY e.source_file ASC, e.line ASC
+        ORDER BY e.source_file ASC, e.line ASC, e.col ASC
         LIMIT ?
       `).all(...params, remaining) as DbEdgeJoinRow[];
       return rows.map((r) => mapEdge(r));
@@ -617,8 +617,9 @@ export class LoreIndex {
         for (const row of rows) {
           if (seen.has(row.id)) continue;
           seen.add(row.id);
-          // Convert negative BM25 rank to positive relevance score in (0, 99)
-          const score = Math.round((1 / (1 + Math.abs(row.rank))) * 990) / 10;
+          // Convert negative BM25 rank (more negative = better) to positive relevance score in [0, 99]
+          const strength = Math.max(0, -row.rank);
+          const score = Math.round((strength / (1 + strength)) * 990) / 10;
           results.push({ ...mapSymbol(row), score });
           if (results.length >= opts.limit) break;
         }
@@ -731,7 +732,7 @@ export class LoreIndex {
       const rows = this.db.prepare(`
         ${EDGE_SELECT}
         WHERE ${clauses.join(' AND ')}
-        ORDER BY e.source_file ASC, e.line ASC
+        ORDER BY e.source_file ASC, e.line ASC, e.col ASC
         LIMIT ?
       `).all(...params, remaining) as DbEdgeJoinRow[];
       return rows.map((r) => mapEdge(r));
@@ -790,6 +791,18 @@ function bucketDirectory(filePath: string, depth: number): string {
   return parts.slice(0, -1).slice(0, depth).join('/');
 }
 
+function dedupeEdges(edges: readonly EdgeRecord[]): EdgeRecord[] {
+  const seen = new Set<string>();
+  const unique: EdgeRecord[] = [];
+  for (const edge of edges) {
+    const key = edgeDedupeKey(edge);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(edge);
+  }
+  return unique;
+}
+
 function addPathPrefixFilter(
   column: string,
   filter: { prefix: string; dirOnly: boolean },
@@ -804,18 +817,6 @@ function addPathPrefixFilter(
     clauses.push(`(${column} = ? OR ${column} LIKE ? ESCAPE '\\')`);
     params.push(filter.prefix, `${escaped}/%`);
   }
-}
-
-function dedupeEdges(edges: readonly EdgeRecord[]): EdgeRecord[] {
-  const seen = new Set<string>();
-  const result: EdgeRecord[] = [];
-  for (const edge of edges) {
-    const key = `${edge.kind}\0${edge.sourceId ?? ''}\0${edge.targetId}\0${edge.sourceFile}\0${edge.line ?? ''}\0${edge.col ?? ''}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    result.push(edge);
-  }
-  return result;
 }
 
 function clamp(value: number | undefined, fallback: number, min: number, max: number): number {

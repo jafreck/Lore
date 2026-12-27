@@ -16,6 +16,9 @@ import { createLoreMcpServer } from './mcp-server.js';
 
 const DEFAULT_MAX_REQUEST_BYTES = 4 * 1024 * 1024;
 const DEFAULT_MAX_SESSIONS = 32;
+const DEFAULT_IDLE_TIMEOUT_MS = 30 * 60 * 1000;
+const MIN_EVICTION_INTERVAL_MS = 10;
+const MAX_EVICTION_INTERVAL_MS = 60 * 1000;
 
 export interface LoreHttpServerOptions {
   /** TCP port on `127.0.0.1` (default `0` for OS-assigned ephemeral port). */
@@ -24,6 +27,8 @@ export interface LoreHttpServerOptions {
   maxRequestBytes?: number;
   /** Maximum concurrent MCP sessions (default 32). */
   maxSessions?: number;
+  /** Idle timeout in milliseconds before an inactive session is evicted (default 30 minutes). */
+  idleTimeoutMs?: number;
   /** Optional MCP server version label. */
   version?: string;
 }
@@ -31,6 +36,7 @@ export interface LoreHttpServerOptions {
 interface HttpSession {
   transport: StreamableHTTPServerTransport;
   close: () => Promise<void>;
+  lastActivityAt: number;
 }
 
 /**
@@ -40,10 +46,12 @@ interface HttpSession {
 export class LoreHttpServer {
   private server: http.Server | null = null;
   private boundPort: number | null = null;
+  private evictionTimer: ReturnType<typeof setInterval> | null = null;
   private readonly sessions = new Map<string, HttpSession>();
   private readonly portOpt: number;
   private readonly maxRequestBytes: number;
   private readonly maxSessions: number;
+  private readonly idleTimeoutMs: number;
   private readonly version: string;
 
   constructor(
@@ -53,6 +61,11 @@ export class LoreHttpServer {
     this.portOpt = options.port ?? 0;
     this.maxRequestBytes = options.maxRequestBytes ?? DEFAULT_MAX_REQUEST_BYTES;
     this.maxSessions = options.maxSessions ?? DEFAULT_MAX_SESSIONS;
+    const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
+    if (!Number.isFinite(idleTimeoutMs) || idleTimeoutMs <= 0) {
+      throw new RangeError('idleTimeoutMs must be a positive finite number');
+    }
+    this.idleTimeoutMs = Math.max(1, Math.floor(idleTimeoutMs));
     this.version = options.version ?? LORE_VERSION;
   }
 
@@ -94,9 +107,23 @@ export class LoreHttpServer {
 
     this.boundPort = (httpServer.address() as AddressInfo).port;
     this.server = httpServer;
+
+    const sweepIntervalMs = Math.min(
+      Math.max(Math.floor(this.idleTimeoutMs / 2), MIN_EVICTION_INTERVAL_MS),
+      MAX_EVICTION_INTERVAL_MS,
+    );
+    this.evictionTimer = setInterval(() => {
+      void this.evictIdleSessions();
+    }, sweepIntervalMs);
+    this.evictionTimer.unref();
   }
 
   async stop(): Promise<void> {
+    if (this.evictionTimer) {
+      clearInterval(this.evictionTimer);
+      this.evictionTimer = null;
+    }
+
     const srv = this.server;
     this.server = null;
     this.boundPort = null;
@@ -108,6 +135,19 @@ export class LoreHttpServer {
     if (srv) {
       await new Promise<void>((resolveClose) => srv.close(() => resolveClose()));
     }
+  }
+
+  /** Closes and removes all sessions idle for at least `idleTimeoutMs`. */
+  async evictIdleSessions(now = Date.now()): Promise<number> {
+    const expired: HttpSession[] = [];
+    for (const session of this.sessions.values()) {
+      if (now - session.lastActivityAt >= this.idleTimeoutMs) {
+        expired.push(session);
+      }
+    }
+    if (expired.length === 0) return 0;
+    await Promise.allSettled(expired.map((session) => session.close()));
+    return expired.length;
   }
 
   private async handleRequest(req: http.IncomingMessage, res: http.ServerResponse): Promise<void> {
@@ -137,11 +177,14 @@ export class LoreHttpServer {
         return;
       }
 
-      if (existing) {
-        await existing.transport.handleRequest(req, res, body);
+      const current = sessionId ? this.sessions.get(sessionId) : undefined;
+      if (current) {
+        current.lastActivityAt = Date.now();
+        await current.transport.handleRequest(req, res, body);
         return;
       }
       if (!sessionId && isInitializeRequest(body)) {
+        await this.evictIdleSessions();
         if (this.sessions.size >= this.maxSessions) {
           writeJsonError(res, 503, 'Maximum sessions reached');
           return;
@@ -155,6 +198,7 @@ export class LoreHttpServer {
 
     if (req.method === 'GET') {
       if (!existing) { res.writeHead(400).end(); return; }
+      existing.lastActivityAt = Date.now();
       await existing.transport.handleRequest(req, res);
       return;
     }
@@ -194,6 +238,7 @@ export class LoreHttpServer {
     let closing: Promise<void> | undefined;
     const session: HttpSession = {
       transport,
+      lastActivityAt: Date.now(),
       close: () => {
         if (closing) return closing;
         if (assignedId) this.sessions.delete(assignedId);

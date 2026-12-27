@@ -145,34 +145,35 @@ export function recoverBraceSpan(
   kind: string,
   defLine: number,
   defChar: number,
+  positions?: SourcePositionConverter,
 ): RecoveredSpan | null {
   if (language === 'python') {
-    return PYTHON_BLOCK_KINDS.has(kind) ? recoverPythonSpan(source, defLine) : null;
+    return PYTHON_BLOCK_KINDS.has(kind) ? recoverPythonSpan(source, defLine, positions) : null;
   }
   if (language === 'ruby') {
-    return RUBY_BLOCK_KINDS.has(kind) ? recoverRubySpan(source, defLine) : null;
+    return RUBY_BLOCK_KINDS.has(kind) ? recoverRubySpan(source, defLine, positions) : null;
   }
   if (!BRACE_LANGUAGES.has(language)) return null;
-  const positions = new SourcePositionConverter(source);
+  const pos = positions ?? new SourcePositionConverter(source);
 
   if ((language === 'c' || language === 'cpp') && kind === 'macro') {
     let endLine = Math.max(0, defLine);
     for (let i = 0; i < 1024; i++) {
-      const line = positions.lineText(endLine);
+      const line = pos.lineText(endLine);
       if (line === null || !/\\[ \t]*$/u.test(line)) break;
-      if (positions.lineStart(endLine + 1) === null) break;
+      if (pos.lineStart(endLine + 1) === null) break;
       endLine++;
     }
-    return { startLine: defLine, endLine, endCharacter: positions.lineText(endLine)?.length ?? 0 };
+    return { startLine: defLine, endLine, endCharacter: pos.lineText(endLine)?.length ?? 0 };
   }
 
   const isJsTsFunctionVar = (language === 'javascript' || language === 'typescript')
     && (kind === 'variable' || kind === 'constant');
   if (!BRACE_KINDS.has(kind) && !isJsTsFunctionVar) return null;
-  const startOffset = positions.toSourceOffset(defLine, defChar, PositionEncoding.UTF16CodeUnitOffsetFromLineStart);
+  const startOffset = pos.toSourceOffset(defLine, defChar, PositionEncoding.UTF16CodeUnitOffsetFromLineStart);
   if (startOffset === null) return null;
 
-  const lineLimit = positions.lineStart(defLine + MAX_SCAN_LINES) ?? source.length;
+  const lineLimit = pos.lineStart(defLine + MAX_SCAN_LINES) ?? source.length;
   const scanEnd = Math.min(source.length, startOffset + MAX_SCAN_CHARS, lineLimit);
 
   // For JS/TS variable/constant declarations, require passing the top-level `=`
@@ -255,15 +256,19 @@ export function recoverBraceSpan(
 
   const bodyEnd = findMatchingBrace(source, bodyStart, scanEnd, language);
   if (bodyEnd === null) return null;
-  const endLine = offsetToLine(positions, defLine, bodyEnd);
-  const endLineStart = positions.lineStart(endLine);
+  const endLine = pos.lineOfOffset(bodyEnd);
+  const endLineStart = pos.lineStart(endLine);
   if (endLineStart === null) return null;
   return { startLine: defLine, endLine, endCharacter: bodyEnd - endLineStart + 1 };
 }
 
-function recoverPythonSpan(source: string, defLine: number): RecoveredSpan | null {
-  const positions = new SourcePositionConverter(source);
-  const header = positions.lineText(defLine);
+function recoverPythonSpan(
+  source: string,
+  defLine: number,
+  positions?: SourcePositionConverter,
+): RecoveredSpan | null {
+  const pos = positions ?? new SourcePositionConverter(source);
+  const header = pos.lineText(defLine);
   if (header === null) return null;
   const baseIndent = leadingIndent(header);
   const maxLine = defLine + MAX_SCAN_LINES;
@@ -274,7 +279,7 @@ function recoverPythonSpan(source: string, defLine: number): RecoveredSpan | nul
   let foundColon = false;
   let inTripleQuote: '"""' | "'''" | null = null;
   for (let l = defLine; l <= maxLine; l++) {
-    const text = positions.lineText(l);
+    const text = pos.lineText(l);
     if (text === null) break;
     for (let i = 0; i < text.length;) {
       if (inTripleQuote) {
@@ -310,7 +315,7 @@ function recoverPythonSpan(source: string, defLine: number): RecoveredSpan | nul
 
   let endLine = headerEndLine;
   for (let l = headerEndLine + 1; l <= maxLine; l++) {
-    const text = positions.lineText(l);
+    const text = pos.lineText(l);
     if (text === null) break;
     if (inTripleQuote) {
       endLine = l;
@@ -324,7 +329,7 @@ function recoverPythonSpan(source: string, defLine: number): RecoveredSpan | nul
     inTripleQuote = advancePythonTripleQuote(text, null);
   }
   if (endLine <= defLine) return null;
-  return { startLine: defLine, endLine, endCharacter: positions.lineText(endLine)?.length ?? 0 };
+  return { startLine: defLine, endLine, endCharacter: pos.lineText(endLine)?.length ?? 0 };
 }
 
 function advancePythonTripleQuote(line: string, active: '"""' | "'''" | null): '"""' | "'''" | null {
@@ -364,9 +369,13 @@ function skipLineQuoted(line: string, start: number, quote: '"' | "'"): number {
   return line.length;
 }
 
-function recoverRubySpan(source: string, defLine: number): RecoveredSpan | null {
-  const positions = new SourcePositionConverter(source);
-  const header = positions.lineText(defLine);
+function recoverRubySpan(
+  source: string,
+  defLine: number,
+  positions?: SourcePositionConverter,
+): RecoveredSpan | null {
+  const pos = positions ?? new SourcePositionConverter(source);
+  const header = pos.lineText(defLine);
   if (header === null) return null;
   const maxLine = defLine + MAX_SCAN_LINES;
 
@@ -379,7 +388,7 @@ function recoverRubySpan(source: string, defLine: number): RecoveredSpan | null 
 
   let depth = 1;
   for (let l = defLine + 1; l <= maxLine; l++) {
-    const text = positions.lineText(l);
+    const text = pos.lineText(l);
     if (text === null) break;
     const code = stripRubyCommentsAndStrings(text);
     if (!code.trim()) continue;
@@ -537,20 +546,4 @@ function skipQuoted(source: string, start: number, quote: '"' | "'", limit: numb
     else if (ch === quote || ch === '\n') return i + 1;
   }
   return limit;
-}
-
-function offsetToLine(positions: SourcePositionConverter, minLine: number, offset: number): number {
-  let low = Math.max(0, minLine);
-  let high = low + 1;
-  while (positions.lineStart(high) !== null && positions.lineStart(high)! <= offset) {
-    low = high;
-    high *= 2;
-  }
-  while (low + 1 < high) {
-    const mid = (low + high) >>> 1;
-    const start = positions.lineStart(mid);
-    if (start !== null && start <= offset) low = mid;
-    else high = mid;
-  }
-  return low;
 }
