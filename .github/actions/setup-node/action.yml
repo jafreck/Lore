@@ -1,0 +1,61 @@
+name: Set up Node.js and dependencies
+description: Set up Node.js with npm caching, optionally update npm, install dependencies, and build.
+
+inputs:
+  node-version:
+    description: Node.js version to install
+    required: false
+    default: '22'
+  registry-url:
+    description: Optional npm registry URL (e.g. https://registry.npmjs.org)
+    required: false
+    default: ''
+  update-npm:
+    description: "When to update npm to latest: 'windows', 'always', or 'never'"
+    required: false
+    default: 'windows'
+  build:
+    description: "When 'true', run `npm run build` after installing dependencies"
+    required: false
+    default: 'false'
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Node.js
+      if: inputs.registry-url == ''
+      uses: actions/setup-node@v7.2.0
+      with:
+        node-version: ${{ inputs.node-version }}
+        cache: 'npm'
+
+    - name: Set up Node.js
+      if: inputs.registry-url != ''
+      uses: actions/setup-node@v7.2.0
+      with:
+        node-version: ${{ inputs.node-version }}
+        cache: 'npm'
+        registry-url: ${{ inputs.registry-url }}
+
+    - name: Update npm on Windows
+      if: runner.os == 'Windows' && (inputs.update-npm == 'windows' || inputs.update-npm == 'always')
+      shell: pwsh
+      run: |
+        npm install -g npm@latest
+        $prefix = (npm prefix -g).Trim()
+        Add-Content -Path $env:GITHUB_PATH -Value $prefix
+        & "$prefix\npm.cmd" --version
+
+    - name: Install latest npm
+      if: runner.os != 'Windows' && inputs.update-npm == 'always'
+      shell: bash
+      run: npm install -g npm@latest
+
+    - name: Install dependencies
+      shell: bash
+      run: npm ci
+
+    - name: Build
+      if: inputs.build == 'true'
+      shell: bash
+      run: npm run build
