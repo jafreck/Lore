@@ -248,20 +248,18 @@ describe('LoreHttpServer (minimal loopback Streamable HTTP)', () => {
 
       // Bad Host header -> 403 (via raw node:http so Host isn't overwritten by fetch)
       const forbiddenStatus = await new Promise<number>((resolveStatus, rejectStatus) => {
-        import('node:http').then(({ default: httpMod }) => {
-          const req = httpMod.request({
-            host: '127.0.0.1',
-            port: httpServer.port!,
-            path: '/mcp',
-            method: 'POST',
-            headers: { Host: 'evil.example:9999' },
-          }, (res) => {
-            res.resume();
-            resolveStatus(res.statusCode ?? 0);
-          });
-          req.on('error', rejectStatus);
-          req.end('{}');
-        }).catch(rejectStatus);
+        const req = http.request({
+          host: '127.0.0.1',
+          port: httpServer.port!,
+          path: '/mcp',
+          method: 'POST',
+          headers: { Host: 'evil.example:9999' },
+        }, (res) => {
+          res.resume();
+          resolveStatus(res.statusCode ?? 0);
+        });
+        req.on('error', rejectStatus);
+        req.end('{}');
       });
       expect(forbiddenStatus).toBe(403);
 
