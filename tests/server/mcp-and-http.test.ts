@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { indexCodebase, openLore } from '../../src/index.js';
 import { LoreHttpServer, createLoreMcpServer, startLoreHttpServer } from '../../src/mcp.js';
 import { SymbolRole, buildScipBuffer } from '../helpers/scip-fixture.js';
@@ -376,6 +376,205 @@ describe('LoreHttpServer (minimal loopback Streamable HTTP)', () => {
       }
     } finally {
       await tightServer.stop();
+      lore.close();
+    }
+  });
+
+  it('rejects non-positive or non-finite idleTimeoutMs values', async () => {
+    const { dbPath } = await buildSampleDb();
+    const lore = openLore(dbPath);
+    try {
+      expect(() => new LoreHttpServer(lore, { idleTimeoutMs: 0 })).toThrow(RangeError);
+      expect(() => new LoreHttpServer(lore, { idleTimeoutMs: -100 })).toThrow(RangeError);
+      expect(() => new LoreHttpServer(lore, { idleTimeoutMs: Number.NaN })).toThrow(RangeError);
+      expect(() => new LoreHttpServer(lore, { idleTimeoutMs: Number.POSITIVE_INFINITY })).toThrow(RangeError);
+    } finally {
+      lore.close();
+    }
+  });
+
+  it('evicts idle sessions on initialize at maxSessions capacity instead of returning 503', async () => {
+    const { dbPath } = await buildSampleDb();
+    const lore = openLore(dbPath);
+    let now = 1_700_000_000_000;
+    const dateNowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const httpServer = await startLoreHttpServer(lore, { port: 0, maxSessions: 1, idleTimeoutMs: 5_000 });
+
+    const initBody = JSON.stringify({
+      jsonrpc: '2.0',
+      id: 1,
+      method: 'initialize',
+      params: {
+        protocolVersion: '2025-03-26',
+        capabilities: {},
+        clientInfo: { name: 'evict-test', version: '1.0.0' },
+      },
+    });
+    const initHeaders = { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' };
+
+    try {
+      const first = await fetch(httpServer.url, { method: 'POST', headers: initHeaders, body: initBody });
+      expect(first.status).toBe(200);
+      const firstSessionId = first.headers.get('mcp-session-id')!;
+      expect(httpServer.sessionCount).toBe(1);
+
+      // Still before idleTimeoutMs -> rejected with 503
+      now += 4_999;
+      const beforeTimeout = await fetch(httpServer.url, { method: 'POST', headers: initHeaders, body: initBody });
+      expect(beforeTimeout.status).toBe(503);
+      expect(httpServer.sessionCount).toBe(1);
+
+      // At idleTimeoutMs -> expired session is evicted and new initialize succeeds
+      now += 1;
+      const afterTimeout = await fetch(httpServer.url, { method: 'POST', headers: initHeaders, body: initBody });
+      expect(afterTimeout.status).toBe(200);
+      const secondSessionId = afterTimeout.headers.get('mcp-session-id')!;
+      expect(secondSessionId).not.toBe(firstSessionId);
+      expect(httpServer.sessionCount).toBe(1);
+
+      // Old evicted session is gone
+      const oldDelete = await fetch(httpServer.url, {
+        method: 'DELETE',
+        headers: { 'mcp-session-id': firstSessionId },
+      });
+      expect(oldDelete.status).toBe(404);
+    } finally {
+      await httpServer.stop();
+      dateNowSpy.mockRestore();
+      lore.close();
+    }
+  });
+
+  it('keeps active sessions refreshed by POST and GET while evicting idle sessions', async () => {
+    const { dbPath } = await buildSampleDb();
+    const lore = openLore(dbPath);
+    let now = 1_700_000_000_000;
+    const dateNowSpy = vi.spyOn(Date, 'now').mockImplementation(() => now);
+    const httpServer = await startLoreHttpServer(lore, { port: 0, maxSessions: 4, idleTimeoutMs: 5_000 });
+
+    const initSession = async (): Promise<string> => {
+      const res = await fetch(httpServer.url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2025-03-26',
+            capabilities: {},
+            clientInfo: { name: 'activity-test', version: '1.0.0' },
+          },
+        }),
+      });
+      expect(res.status).toBe(200);
+      return res.headers.get('mcp-session-id')!;
+    };
+
+    try {
+      const idleSid = await initSession();
+      const activeSid = await initSession();
+      expect(httpServer.sessionCount).toBe(2);
+
+      // Refresh active session via POST
+      now += 3_000;
+      const notifyRes = await fetch(httpServer.url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+          'mcp-session-id': activeSid,
+        },
+        body: JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+      });
+      expect([200, 202]).toContain(notifyRes.status);
+
+      // At +5_500ms only idleSid has expired; activeSid was refreshed at +3_000ms
+      now += 2_500;
+      expect(await httpServer.evictIdleSessions()).toBe(1);
+      expect(httpServer.sessionCount).toBe(1);
+      expect((await fetch(httpServer.url, { method: 'DELETE', headers: { 'mcp-session-id': idleSid } })).status).toBe(404);
+
+      // Refresh active session via GET SSE stream
+      now += 1_500;
+      const controller = new AbortController();
+      const getRes = await fetch(httpServer.url, {
+        method: 'GET',
+        headers: { Accept: 'text/event-stream', 'mcp-session-id': activeSid },
+        signal: controller.signal,
+      });
+      expect(getRes.status).toBe(200);
+      controller.abort();
+      await getRes.body?.cancel().catch(() => undefined);
+
+      // At +9_000ms activeSid would have expired from its POST (+3_000ms) but is alive due to GET (+7_000ms)
+      now += 2_000;
+      expect(await httpServer.evictIdleSessions()).toBe(0);
+      expect(httpServer.sessionCount).toBe(1);
+
+      // At +12_000ms activeSid has been idle for 5_000ms since GET (+7_000ms) and is evicted
+      now += 3_000;
+      expect(await httpServer.evictIdleSessions()).toBe(1);
+      expect(httpServer.sessionCount).toBe(0);
+    } finally {
+      await httpServer.stop();
+      dateNowSpy.mockRestore();
+      lore.close();
+    }
+  });
+
+  it('evicts idle sessions via an unref\'d timer and clears it on stop()', async () => {
+    const { dbPath } = await buildSampleDb();
+    const lore = openLore(dbPath);
+    const setIntervalSpy = vi.spyOn(globalThis, 'setInterval');
+    const clearIntervalSpy = vi.spyOn(globalThis, 'clearInterval');
+    const callIndex = setIntervalSpy.mock.calls.length;
+    const httpServer = await startLoreHttpServer(lore, { port: 0, idleTimeoutMs: 200 });
+
+    try {
+      expect(setIntervalSpy.mock.calls.length).toBeGreaterThan(callIndex);
+      const timer = setIntervalSpy.mock.results[callIndex]?.value as ReturnType<typeof setInterval>;
+      expect(timer.hasRef()).toBe(false);
+
+      const res = await fetch(httpServer.url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2025-03-26',
+            capabilities: {},
+            clientInfo: { name: 'timer-test', version: '1.0.0' },
+          },
+        }),
+      });
+      expect(res.status).toBe(200);
+      const sid = res.headers.get('mcp-session-id')!;
+      expect(httpServer.sessionCount).toBe(1);
+
+      const deadline = Date.now() + 2_000;
+      while (httpServer.sessionCount > 0 && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+      expect(httpServer.sessionCount).toBe(0);
+
+      const delRes = await fetch(httpServer.url, { method: 'DELETE', headers: { 'mcp-session-id': sid } });
+      expect(delRes.status).toBe(404);
+
+      const clearCallsBeforeStop = clearIntervalSpy.mock.calls.length;
+      await httpServer.stop();
+      expect(clearIntervalSpy).toHaveBeenCalledWith(timer);
+      expect(clearIntervalSpy.mock.calls.length).toBe(clearCallsBeforeStop + 1);
+
+      // Repeated stop() is idempotent and does not clear again
+      await httpServer.stop();
+      expect(clearIntervalSpy.mock.calls.length).toBe(clearCallsBeforeStop + 1);
+    } finally {
+      await httpServer.stop();
+      setIntervalSpy.mockRestore();
+      clearIntervalSpy.mockRestore();
       lore.close();
     }
   });
