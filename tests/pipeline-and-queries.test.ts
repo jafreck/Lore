@@ -2,6 +2,8 @@ import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { create, toBinary } from '@bufbuild/protobuf';
+import { BinaryWriter, WireType } from '@bufbuild/protobuf/wire';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   AmbiguousSymbolError,
@@ -10,6 +12,7 @@ import {
   indexCodebase,
   openLore,
 } from '../src/index.js';
+import { DocumentSchema, IndexSchema, MetadataSchema, OccurrenceSchema, SymbolInformationSchema } from '../src/scip/scip_pb.js';
 import { SymbolRole, buildScipBuffer } from './helpers/scip-fixture.js';
 
 const tempDirs: string[] = [];
@@ -745,14 +748,88 @@ describe('batch pipeline and LoreIndex queries', () => {
       expect(bothD.edges).toHaveLength(2);
       expect(bothD.truncated).toBe(false);
 
-      // `::` qualified lookup resolves dot-joined `Svc.ping`
+      // `::` qualified lookup resolves dot-joined `Svc.ping` in both inspectSymbol() and search()
       const viaColons = lore.inspectSymbol({ name: 'Svc::ping' });
       expect(viaColons.symbol.qualifiedName).toBe('Svc.ping');
+      const searchColons = lore.search({ query: 'Svc::ping' });
+      expect(searchColons.symbols[0]?.qualifiedName).toBe('Svc.ping');
+      expect(searchColons.symbols[0]?.score).toBe(100);
 
       // Adversarial FTS5 queries never throw
       for (const q of ['"Svc"', 'a OR b', 'NOT iso', 'NEAR(a, b)', 'foo-bar:baz*', '((( )))', '']) {
         expect(() => lore.search({ query: q })).not.toThrow();
       }
+    } finally {
+      lore.close();
+    }
+  });
+
+  it('decodes SCIP typed range fields (SingleLineRange / MultiLineRange fields 8-11)', async () => {
+    const root = fs.realpathSync(makeTmpDir());
+    fs.writeFileSync(join(root, 'go.mod'), 'module example.com/typed\n\ngo 1.22\n');
+    fs.writeFileSync(join(root, 'app.go'), [
+      'package typed',
+      'func caller() {',
+      '  callee()',
+      '}',
+      'func callee() {}',
+      '',
+    ].join('\n'));
+
+    const encodeLenDelim = (fields: Array<[number, number]>): Uint8Array => {
+      const inner = new BinaryWriter();
+      for (const [no, val] of fields) inner.tag(no, WireType.Varint).int32(val);
+      return new BinaryWriter().bytes(inner.finish()).finish();
+    };
+
+    const callerSym = 'scip-go gomod example.com/typed . `example.com/typed`/caller().';
+    const calleeSym = 'scip-go gomod example.com/typed . `example.com/typed`/callee().';
+
+    const occCallerDef = create(OccurrenceSchema, { symbol: callerSym, symbolRoles: SymbolRole.Definition });
+    occCallerDef.$unknown = [
+      { no: 8, wireType: WireType.LengthDelimited, data: encodeLenDelim([[1, 1], [2, 5], [3, 11]]) },
+      { no: 11, wireType: WireType.LengthDelimited, data: encodeLenDelim([[1, 1], [2, 0], [3, 3], [4, 1]]) },
+    ];
+    const occCalleeCall = create(OccurrenceSchema, { symbol: calleeSym, symbolRoles: 8 });
+    occCalleeCall.$unknown = [
+      { no: 9, wireType: WireType.LengthDelimited, data: encodeLenDelim([[1, 2], [2, 2], [3, 2], [4, 8]]) },
+    ];
+    const occCalleeDef = create(OccurrenceSchema, { symbol: calleeSym, symbolRoles: SymbolRole.Definition });
+    occCalleeDef.$unknown = [
+      { no: 8, wireType: WireType.LengthDelimited, data: encodeLenDelim([[1, 4], [2, 5], [3, 11]]) },
+      { no: 10, wireType: WireType.LengthDelimited, data: encodeLenDelim([[1, 4], [2, 0], [3, 16]]) },
+    ];
+
+    const idx = create(IndexSchema, {
+      metadata: create(MetadataSchema, { projectRoot: pathToFileURL(root).toString() }),
+      documents: [create(DocumentSchema, {
+        relativePath: 'app.go',
+        language: 'go',
+        symbols: [
+          create(SymbolInformationSchema, { symbol: callerSym, displayName: 'caller', kind: 17 }),
+          create(SymbolInformationSchema, { symbol: calleeSym, displayName: 'callee', kind: 17 }),
+        ],
+        occurrences: [occCallerDef, occCalleeCall, occCalleeDef],
+      })],
+    });
+    const scipPath = join(root, 'typed.scip');
+    fs.writeFileSync(scipPath, toBinary(IndexSchema, idx));
+
+    const dbPath = join(root, '.lore', 'lore.db');
+    await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipPath], runIndexers: false });
+
+    const lore = openLore(dbPath);
+    try {
+      const caller = lore.inspectSymbol({ name: 'caller' });
+      expect(caller.symbol.startLine).toBe(2);
+      expect(caller.symbol.endLine).toBe(4);
+      const callee = lore.inspectSymbol({ name: 'callee' });
+      expect(callee.symbol.startLine).toBe(5);
+      expect(callee.symbol.endLine).toBe(5);
+
+      const trace = lore.trace({ from: { name: 'caller' }, to: { name: 'callee' } });
+      expect(trace.found).toBe(true);
+      expect(trace.steps.map((s) => s.symbol.name)).toEqual(['caller', 'callee']);
     } finally {
       lore.close();
     }

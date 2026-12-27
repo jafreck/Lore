@@ -86,7 +86,7 @@ When the user asks to draft, prepare, cut, or publish a release:
     - The release body must contain a clear changelog derived from the delta since the last release.
 
 11. **Confirm publish automation**
-    - Note that publishing the GitHub release triggers `.github/workflows/publish.yml`, which gates `npm publish` on `verify` (cross-platform), `package-smoke`, and the full 8-toolchain `toolchain-matrix` release gate.
+    - Note that publishing the GitHub release triggers `.github/workflows/publish.yml`, which gates `npm publish` on deterministic cross-platform `verify` and `package-smoke` (while the 8-toolchain `release-toolchain-gate` is enforced pre-merge on `release/*` PRs).
     - Confirm that the release event is the mechanism used to publish to npm.
 
 ## Changelog requirements

@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -157,6 +157,144 @@ describe('compiled CLI binary & real stdio MCP server', () => {
       expect(src.content).toContain('function validateFormat');
     } finally {
       await client.close();
+    }
+
+    // Verify clean exit code 0 (no signal kill) when stdin hits EOF
+    const child = spawn(process.execPath, [DIST_CLI, 'mcp', '--db', dbPath], {
+      stdio: ['pipe', 'pipe', 'pipe'],
+    });
+    const initResp = await new Promise<string>((resolveLine, rejectLine) => {
+      let buf = '';
+      const timer = setTimeout(() => rejectLine(new Error('Timed out waiting for stdio initialize response')), 10_000);
+      child.stdout.on('data', (chunk: Buffer) => {
+        buf += chunk.toString('utf8');
+        const nl = buf.indexOf('\n');
+        if (nl >= 0) {
+          clearTimeout(timer);
+          resolveLine(buf.slice(0, nl));
+        }
+      });
+      child.once('error', (err) => { clearTimeout(timer); rejectLine(err); });
+      child.stdin.write(`${JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          capabilities: {},
+          clientInfo: { name: 'eof-test', version: '1.0.0' },
+        },
+      })}\n`);
+    });
+    expect(JSON.parse(initResp)).toHaveProperty('result.serverInfo.name', 'lore');
+
+    const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolveExit) => {
+      child.once('exit', (code, signal) => resolveExit({ code, signal }));
+    });
+    child.stdin.end();
+    const eofExit = await exitPromise;
+    expect(eofExit.code).toBe(0);
+    expect(eofExit.signal).toBeNull();
+  }, 20_000);
+
+  it('serves MCP over HTTP via spawned `lore mcp --http` and shuts down cleanly', async () => {
+    const dbPath = join(makeTmpDir(), 'http-e2e.db');
+    await execFileAsync(process.execPath, [
+      DIST_CLI,
+      'index',
+      GOLDEN_TS_DIR,
+      '--db',
+      dbPath,
+      '--scip',
+      GOLDEN_TS_SCIP,
+      '--no-run-indexers',
+    ]);
+
+    const child = spawn(process.execPath, [DIST_CLI, 'mcp', '--db', dbPath, '--http', '--port', '0'], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    try {
+      const url = await new Promise<string>((resolveUrl, rejectUrl) => {
+        let buf = '';
+        const timer = setTimeout(() => rejectUrl(new Error('Timed out waiting for HTTP server URL')), 10_000);
+        child.stdout.on('data', (chunk: Buffer) => {
+          buf += chunk.toString('utf8');
+          const nl = buf.indexOf('\n');
+          if (nl >= 0) {
+            clearTimeout(timer);
+            try {
+              const parsed = JSON.parse(buf.slice(0, nl)) as { url?: string };
+              if (parsed.url) resolveUrl(parsed.url);
+              else rejectUrl(new Error(`Missing url in stdout: ${buf}`));
+            } catch (err) {
+              rejectUrl(err);
+            }
+          }
+        });
+        child.once('error', (err) => { clearTimeout(timer); rejectUrl(err); });
+        child.once('exit', (code) => {
+          clearTimeout(timer);
+          rejectUrl(new Error(`HTTP server exited prematurely with code ${code}`));
+        });
+      });
+
+      expect(url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/mcp$/u);
+
+      const initRes = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json, text/event-stream' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'initialize',
+          params: {
+            protocolVersion: '2025-03-26',
+            capabilities: {},
+            clientInfo: { name: 'cli-http-e2e', version: '1.0.0' },
+          },
+        }),
+      });
+      expect(initRes.status).toBe(200);
+      const sessionId = initRes.headers.get('mcp-session-id');
+      expect(sessionId).toBeTruthy();
+
+      const ovRes = await fetch(url, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json, text/event-stream',
+          'mcp-session-id': sessionId!,
+        },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 2,
+          method: 'tools/call',
+          params: { name: 'lore_overview', arguments: {} },
+        }),
+      });
+      expect(ovRes.status).toBe(200);
+      const ovBody = await ovRes.text();
+      const dataLine = ovBody.split(/\r?\n/u).find((line) => line.startsWith('data:'));
+      expect(dataLine).toBeTruthy();
+      const rpc = JSON.parse(dataLine!.slice('data:'.length).trim()) as {
+        result: { content: Array<{ text: string }> };
+      };
+      const ovData = JSON.parse(rpc.result.content[0]!.text) as { files: number; coveragePercent: number };
+      expect(ovData.files).toBe(2);
+      expect(ovData.coveragePercent).toBe(100);
+
+      const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolveExit) => {
+        child.once('exit', (code, signal) => resolveExit({ code, signal }));
+      });
+      child.kill('SIGTERM');
+      const exit = await exitPromise;
+      if (process.platform !== 'win32') {
+        expect(exit.code).toBe(0);
+      }
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill('SIGKILL');
+      }
     }
   }, 15_000);
 });

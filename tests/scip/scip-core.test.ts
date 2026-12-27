@@ -64,15 +64,16 @@ describe('scip/registry', () => {
     const dir = makeTmpDir();
     const binDir = join(dir, 'node_modules', '.bin');
     fs.mkdirSync(binDir, { recursive: true });
-    const fakeBin = join(binDir, 'fake-scip');
-    fs.writeFileSync(fakeBin, '#!/bin/sh\necho ok\n', { mode: 0o755 });
+    const fakeBin = join(binDir, process.platform === 'win32' ? 'fake-scip.cmd' : 'fake-scip');
+    fs.writeFileSync(fakeBin, process.platform === 'win32' ? '@echo ok\r\n' : '#!/bin/sh\necho ok\n', { mode: 0o755 });
 
     expect(collectHoistedBinDirs([join(dir, 'sub')])).toContain(binDir);
     // Security invariant: passing a target repo `cwd` must NOT auto-execute its node_modules/.bin
     expect(resolveExecutable('fake-scip', { cwd: dir, env: { PATH: '' } })).toBeNull();
     // Explicit extraDirs or PATH resolves cleanly
-    expect(resolveExecutable('fake-scip', { extraDirs: [binDir], env: { PATH: '' } })).toBe(fakeBin);
-    expect(resolveExecutable('fake-scip', { env: { PATH: binDir } })).toBe(fakeBin);
+    const normWin = (p: string | null): string | null => (process.platform === 'win32' && p ? p.toLowerCase() : p);
+    expect(normWin(resolveExecutable('fake-scip', { extraDirs: [binDir], env: { PATH: '' } }))).toBe(normWin(fakeBin));
+    expect(normWin(resolveExecutable('fake-scip', { env: { PATH: binDir } }))).toBe(normWin(fakeBin));
     expect(resolveExecutable(fakeBin)).toBe(fakeBin);
     expect(resolveExecutable('   ')).toBeNull();
     expect(resolveExecutable('nonexistent-lore-bin-xyz', { env: { PATH: '' } })).toBeNull();
@@ -292,6 +293,18 @@ describe('scip/spans', () => {
       'export const plainObj = {',
       '  a: 1,',
       '};',
+      'export const myfunction = {',
+      '  a: 1,',
+      '};',
+      'export const typedArrow: (x: number) => { ok: boolean } = (x) => {',
+      '  return { ok: x > 0 };',
+      '};',
+      'export const retArrow = (x: number): { ok: boolean } => {',
+      '  return { ok: x > 0 };',
+      '};',
+      'export const fnExpr = function (x: number) {',
+      '  return x * 2;',
+      '};',
     ].join('\n');
     expect(recoverBraceSpan(tsSource, 'typescript', 'function', 0, 16)).toEqual({
       startLine: 0,
@@ -304,24 +317,81 @@ describe('scip/spans', () => {
       endCharacter: 1,
     });
     expect(recoverBraceSpan(tsSource, 'typescript', 'constant', 7, 13)).toBeNull();
+    expect(recoverBraceSpan(tsSource, 'typescript', 'constant', 10, 13)).toBeNull();
+    expect(recoverBraceSpan(tsSource, 'typescript', 'constant', 13, 13)).toEqual({
+      startLine: 13,
+      endLine: 15,
+      endCharacter: 1,
+    });
+    expect(recoverBraceSpan(tsSource, 'typescript', 'constant', 16, 13)).toEqual({
+      startLine: 16,
+      endLine: 18,
+      endCharacter: 1,
+    });
+    expect(recoverBraceSpan(tsSource, 'typescript', 'constant', 19, 13)).toEqual({
+      startLine: 19,
+      endLine: 21,
+      endCharacter: 1,
+    });
 
     const pySource = [
       'def compute(',
       '    x: int,',
-      '    y: int,',
-      ') -> int:',
+      '    sep: str = "#:",',
+      ') -> str:',
       '    # comment inside body',
-      '    total = x + y',
-      '    return total',
+      '    sql = """',
+      'SELECT *',
+      'FROM users',
+      '"""',
+      '    return f"{x}{sep}{sql}"',
       '',
       'def next_fn():',
       '    return 0',
     ].join('\n');
     expect(recoverBraceSpan(pySource, 'python', 'function', 0, 4)).toEqual({
       startLine: 0,
-      endLine: 6,
-      endCharacter: 16,
+      endLine: 9,
+      endCharacter: 27,
     });
     expect(recoverBraceSpan(pySource, 'python', 'variable', 0, 4)).toBeNull();
+
+    const rubySource = [
+      'class Auth',
+      '  def self.verify(token)',
+      '    return false if token.nil?',
+      '    items.each do |i|',
+      '      puts i',
+      '    end',
+      '    validate(token)',
+      '  end',
+      '  def self.endless(x) = x + 1',
+      'end',
+    ].join('\n');
+    expect(recoverBraceSpan(rubySource, 'ruby', 'class', 0, 6)).toEqual({
+      startLine: 0,
+      endLine: 9,
+      endCharacter: 3,
+    });
+    expect(recoverBraceSpan(rubySource, 'ruby', 'method', 1, 11)).toEqual({
+      startLine: 1,
+      endLine: 7,
+      endCharacter: 5,
+    });
+    expect(recoverBraceSpan(rubySource, 'ruby', 'method', 8, 11)).toBeNull();
+
+    const phpSource = [
+      '<?php',
+      'class Auth {',
+      '  public static function verify(string $token): bool {',
+      '    return strlen($token) > 0;',
+      '  }',
+      '}',
+    ].join('\n');
+    expect(recoverBraceSpan(phpSource, 'php', 'method', 2, 25)).toEqual({
+      startLine: 2,
+      endLine: 4,
+      endCharacter: 3,
+    });
   });
 });

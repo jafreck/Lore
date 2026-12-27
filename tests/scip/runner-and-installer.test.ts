@@ -99,8 +99,8 @@ describe('scip/runner', () => {
         languages: ['zig'],
         ecosystem: 'zig',
         manifests: ['build.zig'],
-        command: scriptPath,
-        args: ['--output', '{output}'],
+        command: process.execPath,
+        args: [scriptPath, '--output', '{output}'],
       }],
     });
     expect(res.unitRecords[0]!.status).toBe('indexed');
@@ -128,6 +128,56 @@ describe('scip/runner', () => {
     expect(cwdRes.unitRecords[0]!.status).toBe('indexed');
     expect(cwdRes.indexes).toHaveLength(1);
     expect(fs.existsSync(join(cwdDir, 'index.scip'))).toBe(false);
+
+    // Pre-existing `index.scip` is backed up & restored (never clobbered or mis-ingested as fresh output)
+    const preexistingBytes = Buffer.from('PREEXISTING_SENTINEL');
+    const freshBytes = Buffer.from(buildScipBuffer([{
+      relativePath: 'src/App.php',
+      language: 'php',
+      occurrences: [{ range: [0, 0, 3], symbol: 'scip-php composer p 1 App#', symbolRoles: SymbolRole.Definition }],
+    }]));
+    fs.writeFileSync(join(cwdDir, 'index.scip'), preexistingBytes);
+
+    const cwdWithPreexisting = await collectScipIndexes({
+      canonicalRoot: cwdDir,
+      units: [{
+        id: 'php:.',
+        rootPath: '.',
+        absRootPath: cwdDir,
+        ecosystem: 'php',
+        languages: ['php'],
+        manifestPath: 'composer.json',
+        manifestHash: null,
+        files: ['src/App.php'],
+      }],
+      resolveCommand: () => '/bin/scip-php',
+      exec: async (_cmd, _args, opts) => {
+        expect(fs.existsSync(join(opts.cwd, 'index.scip'))).toBe(false);
+        fs.writeFileSync(join(opts.cwd, 'index.scip'), freshBytes);
+      },
+    });
+    expect(cwdWithPreexisting.unitRecords[0]!.status).toBe('indexed');
+    expect(Buffer.from(cwdWithPreexisting.indexes[0]!.buffer).equals(freshBytes)).toBe(true);
+    expect(fs.readFileSync(join(cwdDir, 'index.scip')).equals(preexistingBytes)).toBe(true);
+
+    const cwdSilentNoOutput = await collectScipIndexes({
+      canonicalRoot: cwdDir,
+      units: [{
+        id: 'php:.',
+        rootPath: '.',
+        absRootPath: cwdDir,
+        ecosystem: 'php',
+        languages: ['php'],
+        manifestPath: 'composer.json',
+        manifestHash: null,
+        files: ['src/App.php'],
+      }],
+      resolveCommand: () => '/bin/scip-php',
+      exec: async () => { /* exits cleanly without writing index.scip */ },
+    });
+    expect(cwdSilentNoOutput.unitRecords[0]!.status).toBe('failed');
+    expect(cwdSilentNoOutput.unitRecords[0]!.error).toContain('without writing');
+    expect(fs.readFileSync(join(cwdDir, 'index.scip')).equals(preexistingBytes)).toBe(true);
   });
 
   it('enforces per-indexer timeoutMs on hung subprocesses and preserves unit ordering under bounded concurrency', async () => {
@@ -204,7 +254,10 @@ describe('scip/runner', () => {
     fs.mkdirSync(spacedDir, { recursive: true });
     const shimPath = join(spacedDir, 'fake-indexer.cmd');
     const outFile = join(spacedDir, 'out & result.txt');
-    fs.writeFileSync(shimPath, '@echo off\r\necho %~1 > "%~2"\r\n');
+    fs.writeFileSync(
+      shimPath,
+      '@echo off\r\nsetlocal EnableDelayedExpansion\r\nset "ARG1=%~1"\r\necho !ARG1! > "%~2"\r\n',
+    );
 
     await execFileCrossPlatform(shimPath, ['hello & world', outFile], { cwd: spacedDir, timeoutMs: 10_000 });
     expect(fs.existsSync(outFile)).toBe(true);
@@ -317,31 +370,25 @@ describe('scip/installer', () => {
     expect(byCmd.get('rust-analyzer')?.installed).toBe(false);
     expect(byCmd.get('rust-analyzer')?.error).toContain('Manual install required');
 
-    // Linux x64 & Windows x64 asset naming coverage
+    // Linux x64, Linux arm64, and unsupported Windows x64 asset naming coverage
     const linuxRes = await installScipIndexers({
       languages: ['c', 'ruby', 'go'],
       io: makeMockIO({ getPlatformArch: () => ({ os: 'linux', cpu: 'x64' }) }),
     });
     expect(linuxRes.every((r) => r.installed)).toBe(true);
 
-    const winFiles = new Set<string>();
-    const winRes = await installScipIndexers({
+    const linuxArmRes = await installScipIndexers({
       languages: ['go'],
-      io: makeMockIO({
-        getPlatformArch: () => ({ os: 'win32', cpu: 'x64' }),
-        existsSync: (p) => winFiles.has(p),
-        downloadFile: async (_u, dest) => { winFiles.add(dest); },
-        unlinkSync: (p) => { winFiles.delete(p); },
-        execFile: async (cmd, args) => {
-          if (cmd === 'tar') {
-            const destIdx = args.indexOf('-C');
-            if (destIdx >= 0) winFiles.add(join(args[destIdx + 1]!, 'scip-go.exe'));
-          }
-        },
-      }),
+      io: makeMockIO({ getPlatformArch: () => ({ os: 'linux', cpu: 'arm64' }) }),
     });
-    expect(winRes[0]!.installed).toBe(true);
-    expect(winRes[0]!.path).toContain('scip-go.exe');
+    expect(linuxArmRes[0]!.installed).toBe(true);
+
+    const winUnsupportedGo = await installScipIndexers({
+      languages: ['go'],
+      io: makeMockIO({ getPlatformArch: () => ({ os: 'win32', cpu: 'x64' }) }),
+    });
+    expect(winUnsupportedGo[0]!.installed).toBe(false);
+    expect(winUnsupportedGo[0]!.error).toContain('go install');
 
     // Already-available & language filter
     const filtered = await installScipIndexers({
@@ -388,7 +435,7 @@ describe('scip/installer', () => {
     const binDir = join(dir, 'bin');
     const srcTarDir = join(dir, 'tar-src');
     fs.mkdirSync(srcTarDir, { recursive: true });
-    const binName = process.platform === 'win32' ? 'scip-go.exe' : 'scip-go';
+    const binName = 'scip-go';
     fs.writeFileSync(join(srcTarDir, binName), '#!/bin/sh\necho scip-go\n', { mode: 0o755 });
     fs.writeFileSync(join(srcTarDir, 'README.md'), 'should not pollute binDir\n');
     const archivePath = join(dir, 'scip-go.tar.gz');
@@ -433,6 +480,7 @@ describe('scip/installer', () => {
         languages: ['go'],
         io: {
           ...defaultIO,
+          getPlatformArch: () => ({ os: 'linux', cpu: 'x64' }),
           resolveExecutable: () => null,
           getLoreBinDir: () => binDir,
           getLatestReleaseTag: async () => 'v0.9.0',

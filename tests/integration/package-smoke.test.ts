@@ -7,7 +7,6 @@ import { promisify } from 'node:util';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { afterEach, describe, expect, it } from 'vitest';
-import { execFileCrossPlatform } from '../../src/scip/runner.js';
 
 const execFileAsync = promisify(execFile);
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
@@ -45,12 +44,12 @@ describe('packaged npm tarball smoke test', () => {
   it('packs a clean tarball and verifies @jafreck/lore, @jafreck/lore/mcp, and the lore bin in an external consumer', async () => {
     const packDir = makeTmpDir('lore-pack-');
     const packJsonRaw = await runNpm(['pack', '--json', '--pack-destination', packDir], REPO_ROOT);
-    const packInfo = JSON.parse(packJsonRaw) as Array<{
-      filename: string;
-      files: Array<{ path: string }>;
-    }>;
-    const tarballName = packInfo[0]!.filename;
-    const packedFiles = new Set(packInfo[0]!.files.map((f) => f.path));
+    const packParsed = JSON.parse(packJsonRaw) as
+      | Array<{ filename: string; files: Array<{ path: string }> }>
+      | Record<string, { filename: string; files: Array<{ path: string }> }>;
+    const packEntry = Array.isArray(packParsed) ? packParsed[0]! : Object.values(packParsed)[0]!;
+    const tarballName = packEntry.filename;
+    const packedFiles = new Set(packEntry.files.map((f) => f.path));
 
     // Verify public build artifacts are included and dev/test files do not leak
     expect(packedFiles.has('dist/index.js')).toBe(true);
@@ -105,16 +104,36 @@ describe('packaged npm tarball smoke test', () => {
     const binName = process.platform === 'win32' ? 'lore.cmd' : 'lore';
     const loreBin = join(consumerDir, 'node_modules', '.bin', binName);
     expect(fs.existsSync(loreBin)).toBe(true);
-    await execFileCrossPlatform(loreBin, ['status', '--db', dbPath, '--json'], { cwd: consumerDir });
+    const statusJsonRaw = process.platform === 'win32'
+      ? (await execFileAsync(
+          process.env.ComSpec || 'cmd.exe',
+          ['/d', '/s', '/c', `""${loreBin}" status --db "${dbPath}" --json"`],
+          { cwd: consumerDir, windowsVerbatimArguments: true },
+        )).stdout
+      : (await execFileAsync(loreBin, ['status', '--db', dbPath, '--json'], { cwd: consumerDir })).stdout;
+    const statusJson = JSON.parse(statusJsonRaw) as { files: number; coveragePercent: number; loreVersion: string };
+    expect(statusJson.files).toBe(2);
+    expect(statusJson.coveragePercent).toBe(100);
+    expect(statusJson.loreVersion).not.toBe('0.0.0');
 
     // 3. Verify installed `lore mcp` bin over real stdio JSON-RPC
+    //    On POSIX, spawn `node_modules/.bin/lore` directly to verify the shebang & executable mode.
     const cliEntry = join(consumerDir, 'node_modules', '@jafreck', 'lore', 'dist', 'cli.js');
-    const transport = new StdioClientTransport({
-      command: process.execPath,
-      args: [cliEntry, 'mcp', '--db', dbPath],
-      cwd: consumerDir,
-      stderr: 'pipe',
-    });
+    const transport = new StdioClientTransport(
+      process.platform === 'win32'
+        ? {
+            command: process.execPath,
+            args: [cliEntry, 'mcp', '--db', dbPath],
+            cwd: consumerDir,
+            stderr: 'pipe',
+          }
+        : {
+            command: loreBin,
+            args: ['mcp', '--db', dbPath],
+            cwd: consumerDir,
+            stderr: 'pipe',
+          },
+    );
     const client = new Client({ name: 'pack-smoke-client', version: '1.0.0' });
     await client.connect(transport);
     try {

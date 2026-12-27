@@ -148,6 +148,7 @@ async function handleMcp(args: string[]): Promise<number> {
 
   if (values.help) { printUsage(); return 0; }
 
+  const httpPort = values.http && values.port !== undefined ? parsePort(values.port) : 0;
   const rootDir = values.root ? resolve(values.root) : undefined;
   const dbPath = values.db
     ? resolve(values.db)
@@ -168,39 +169,42 @@ async function handleMcp(args: string[]): Promise<number> {
   }
 
   const lore = openLore(dbPath);
+  try {
+    if (values.http) {
+      const httpServer = await startLoreHttpServer(lore, { port: httpPort, version: LORE_VERSION });
+      console.log(JSON.stringify({ url: httpServer.url }));
+      await waitForSignal(async () => {
+        await httpServer.stop();
+        lore.close();
+      });
+      return 0;
+    }
 
-  if (values.http) {
-    const port = values.port !== undefined ? parsePort(values.port) : 0;
-    const httpServer = await startLoreHttpServer(lore, { port, version: LORE_VERSION });
-    console.log(JSON.stringify({ url: httpServer.url }));
-    await waitForSignal(async () => {
-      await httpServer.stop();
-      lore.close();
-    });
+    const mcpServer = createLoreMcpServer(lore, LORE_VERSION);
+    const transport = new StdioServerTransport();
+    await mcpServer.connect(transport);
+    await waitForSignal(
+      async () => {
+        await mcpServer.close();
+        lore.close();
+      },
+      (trigger) => {
+        const prevOnClose = transport.onclose;
+        transport.onclose = () => {
+          prevOnClose?.();
+          trigger();
+        };
+        process.stdin.once('end', trigger);
+        return () => {
+          process.stdin.off('end', trigger);
+        };
+      },
+    );
     return 0;
+  } catch (error) {
+    lore.close();
+    throw error;
   }
-
-  const mcpServer = createLoreMcpServer(lore, LORE_VERSION);
-  const transport = new StdioServerTransport();
-  await mcpServer.connect(transport);
-  await waitForSignal(
-    async () => {
-      await mcpServer.close();
-      lore.close();
-    },
-    (trigger) => {
-      const prevOnClose = transport.onclose;
-      transport.onclose = () => {
-        prevOnClose?.();
-        trigger();
-      };
-      process.stdin.once('end', trigger);
-      return () => {
-        process.stdin.off('end', trigger);
-      };
-    },
-  );
-  return 0;
 }
 
 function handleStatus(args: string[]): number {
@@ -271,7 +275,7 @@ async function handleInstallScip(args: string[]): Promise<number> {
       console.log(`  [--] ${r.command}: ${r.error ?? 'failed'}`);
     }
   }
-  return failures > 0 && results.every((r) => !r.installed) ? 1 : 0;
+  return failures > 0 && (positionals.length > 0 || results.every((r) => !r.installed)) ? 1 : 0;
 }
 
 function parseOptionalPositiveInt(raw: string | undefined, flag: string): number | undefined {
