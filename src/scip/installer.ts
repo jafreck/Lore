@@ -169,14 +169,13 @@ export function createDefaultInstallerIO(): InstallerIO {
       mkdirSync(dirname(destPath), { recursive: true });
       const tmpDest = `${destPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
       try {
-        await pipeline(Readable.fromWeb(response.body as WebReadableStream), createWriteStream(tmpDest));
+        await pipeline(
+          Readable.fromWeb(response.body as WebReadableStream),
+          createWriteStream(tmpDest),
+        );
         renameSync(tmpDest, destPath);
       } catch (error) {
-        try {
-          unlinkSync(tmpDest);
-        } catch {
-          /* ignore */
-        }
+        try { unlinkSync(tmpDest); } catch { /* ignore */ }
         throw error;
       }
     },
@@ -206,14 +205,9 @@ export function createDefaultInstallerIO(): InstallerIO {
 }
 
 /** Check availability of all built-in SCIP indexers. */
-export function listScipInstallStatus(io: Pick<InstallerIO, 'resolveExecutable'> = createDefaultInstallerIO()): Array<{
-  command: string;
-  languages: readonly string[];
-  available: boolean;
-  path: string | null;
-  method: string;
-  manualInstructions?: string;
-}> {
+export function listScipInstallStatus(
+  io: Pick<InstallerIO, 'resolveExecutable'> = createDefaultInstallerIO(),
+): Array<{ command: string; languages: readonly string[]; available: boolean; path: string | null; method: string; manualInstructions?: string }> {
   return SCIP_INSTALL_SPECS.map((spec) => {
     const resolved = io.resolveExecutable(spec.command);
     return {
@@ -228,11 +222,14 @@ export function listScipInstallStatus(io: Pick<InstallerIO, 'resolveExecutable'>
 }
 
 /** Install missing SCIP indexers (optionally filtered to specific languages or commands). */
-export async function installScipIndexers(
-  options: { languages?: readonly string[]; io?: InstallerIO } = {},
-): Promise<ScipInstallResult[]> {
+export async function installScipIndexers(options: {
+  languages?: readonly string[];
+  io?: InstallerIO;
+} = {}): Promise<ScipInstallResult[]> {
   const io = options.io ?? createDefaultInstallerIO();
-  const filter = options.languages?.length ? new Set(options.languages.map((l) => l.toLowerCase())) : null;
+  const filter = options.languages?.length
+    ? new Set(options.languages.map((l) => l.toLowerCase()))
+    : null;
   const results: ScipInstallResult[] = [];
 
   for (const spec of SCIP_INSTALL_SPECS) {
@@ -272,7 +269,8 @@ async function installOne(spec: ScipInstallSpec, io: InstallerIO): Promise<ScipI
         const npmDir = io.getLoreNpmDir();
         io.mkdirSync(npmDir, { recursive: true });
         await io.execFile(npmBin, ['install', '--prefix', npmDir, '--no-audit', '--no-fund', spec.packageName!]);
-        const installedPath = io.resolveExecutable(spec.command) ?? join(npmDir, 'node_modules', '.bin', spec.command);
+        const installedPath = io.resolveExecutable(spec.command)
+          ?? join(npmDir, 'node_modules', '.bin', spec.command);
         return { command: spec.command, languages: spec.languages, installed: true, path: installedPath };
       }
 
@@ -304,17 +302,9 @@ async function installOne(spec: ScipInstallSpec, io: InstallerIO): Promise<ScipI
             }
           } finally {
             if (useIsolatedExtract) {
-              try {
-                io.rmSync!(extractDir, { recursive: true, force: true });
-              } catch {
-                /* ignore */
-              }
+              try { io.rmSync!(extractDir, { recursive: true, force: true }); } catch { /* ignore */ }
             } else {
-              try {
-                io.unlinkSync(tarPath);
-              } catch {
-                /* ignore */
-              }
+              try { io.unlinkSync(tarPath); } catch { /* ignore */ }
             }
           }
           if (os !== 'win32') io.chmodSync(destPath, 0o755);

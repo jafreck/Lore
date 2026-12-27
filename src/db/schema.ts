@@ -127,7 +127,15 @@ CREATE TRIGGER symbols_au AFTER UPDATE ON symbols BEGIN
 END;
 `;
 
-const REQUIRED_TABLES = ['meta', 'units', 'files', 'symbols', 'edges', 'file_imports', 'symbols_fts'] as const;
+const REQUIRED_TABLES = [
+  'meta',
+  'units',
+  'files',
+  'symbols',
+  'edges',
+  'file_imports',
+  'symbols_fts',
+] as const;
 
 /**
  * Create a brand-new SQLite database at `dbPath` with the Lore schema.
@@ -174,11 +182,7 @@ export function finalizeAtomicDb(db: Database.Database, tempPath: string, target
   fs.renameSync(tempPath, targetPath);
   // Best-effort cleanup of any stale WAL/SHM sidecars left by an older DB at targetPath.
   for (const suffix of ['-wal', '-shm']) {
-    try {
-      fs.unlinkSync(`${targetPath}${suffix}`);
-    } catch {
-      /* ignore */
-    }
+    try { fs.unlinkSync(`${targetPath}${suffix}`); } catch { /* ignore */ }
   }
 }
 
@@ -192,11 +196,7 @@ export function makeStagingDbPath(targetPath: string): string {
 /** Best-effort removal of a SQLite file and its WAL/SHM sidecars. */
 export function removeDbFiles(dbPath: string): void {
   for (const suffix of ['', '-wal', '-shm', '-journal']) {
-    try {
-      fs.unlinkSync(`${dbPath}${suffix}`);
-    } catch {
-      /* ignore */
-    }
+    try { fs.unlinkSync(`${dbPath}${suffix}`); } catch { /* ignore */ }
   }
 }
 
@@ -220,9 +220,8 @@ export function openReadOnlyDb(dbPath: string): Database.Database {
 
 export function assertSchemaCompatible(db: Database.Database, label = 'database'): void {
   const tables = new Set(
-    (db.prepare("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')").all() as Array<{ name: string }>).map(
-      (row) => row.name,
-    ),
+    (db.prepare("SELECT name FROM sqlite_master WHERE type IN ('table', 'view')").all() as Array<{ name: string }>)
+      .map((row) => row.name),
   );
   for (const required of REQUIRED_TABLES) {
     if (!tables.has(required)) {
@@ -235,9 +234,9 @@ export function assertSchemaCompatible(db: Database.Database, label = 'database'
   const metaVersion = getMeta(db, 'schema_version');
   const metaFormat = getMeta(db, 'schema_format');
   if (
-    userVersion !== LORE_SCHEMA_VERSION ||
-    metaVersion !== String(LORE_SCHEMA_VERSION) ||
-    metaFormat !== LORE_SCHEMA_FORMAT
+    userVersion !== LORE_SCHEMA_VERSION
+    || metaVersion !== String(LORE_SCHEMA_VERSION)
+    || metaFormat !== LORE_SCHEMA_FORMAT
   ) {
     throw new LoreSchemaError(
       `Incompatible Lore schema (${label}): expected ${LORE_SCHEMA_FORMAT} v${LORE_SCHEMA_VERSION}, found format=${metaFormat ?? 'none'} user_version=${userVersion} meta_version=${metaVersion ?? 'none'}. Rebuild with \`lore index\`.`,

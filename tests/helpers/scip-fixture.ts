@@ -1,19 +1,19 @@
 import { create, toBinary } from '@bufbuild/protobuf';
 import {
-  type Document,
   DocumentSchema,
-  type Index,
   IndexSchema,
   MetadataSchema,
-  type Occurrence,
   OccurrenceSchema,
   PositionEncoding,
-  type Relationship,
   RelationshipSchema,
-  type SymbolInformation,
   SymbolInformationSchema,
   SymbolRole,
   ToolInfoSchema,
+  type Document,
+  type Index,
+  type Occurrence,
+  type Relationship,
+  type SymbolInformation,
 } from '../../src/scip/scip_pb.js';
 
 export { PositionEncoding, SymbolRole };

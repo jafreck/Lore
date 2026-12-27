@@ -12,8 +12,8 @@
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { getEcosystem, LANGUAGES } from './languages.js';
-import { type DiscoveredFile, isPathInside, toPosixRelative } from './walker.js';
+import { LANGUAGES, getEcosystem } from './languages.js';
+import { isPathInside, toPosixRelative, type DiscoveredFile } from './walker.js';
 
 export interface DiscoveredUnit {
   /** Stable identifier: `${ecosystem}:${rootPath}` (e.g. `js-ts:.`, `rust:crates/core`). */
@@ -80,30 +80,23 @@ export function discoverUnits(
     fileMatch: new Map(),
   };
 
-  const accById = new Map<
-    string,
-    {
-      id: string;
-      rootPath: string;
-      absRootPath: string;
-      ecosystem: string;
-      manifestPath: string | null;
-      manifestAbsPath: string | null;
-      languages: Set<string>;
-      files: string[];
-    }
-  >();
+  const accById = new Map<string, {
+    id: string;
+    rootPath: string;
+    absRootPath: string;
+    ecosystem: string;
+    manifestPath: string | null;
+    manifestAbsPath: string | null;
+    languages: Set<string>;
+    files: string[];
+  }>();
   const fileToUnitId = new Map<string, string>();
 
   for (const file of files) {
     const ecosystem = getEcosystem(file.language);
     const owner = findOwningUnit(file.absolutePath, ecosystem, canonicalRoot, cache);
     let unitAbsRoot = owner.absRootPath;
-    try {
-      unitAbsRoot = fs.realpathSync(unitAbsRoot);
-    } catch {
-      /* keep resolved */
-    }
+    try { unitAbsRoot = fs.realpathSync(unitAbsRoot); } catch { /* keep resolved */ }
     if (!isPathInside(canonicalRoot, unitAbsRoot)) continue;
 
     const rootPath = toPosixRelative(canonicalRoot, unitAbsRoot) || '.';
@@ -240,11 +233,7 @@ function findManifest(dir: string, pattern: string, cache: Cache): string | null
   if (pattern.startsWith('.')) {
     let entries = cache.dirEntries.get(dir);
     if (entries === undefined) {
-      try {
-        entries = fs.readdirSync(dir);
-      } catch {
-        entries = null;
-      }
+      try { entries = fs.readdirSync(dir); } catch { entries = null; }
       cache.dirEntries.set(dir, entries);
     }
     const match = entries?.find((name) => name.endsWith(pattern));
@@ -253,11 +242,7 @@ function findManifest(dir: string, pattern: string, cache: Cache): string | null
   const full = join(dir, pattern);
   let ok = cache.isFile.get(full);
   if (ok === undefined) {
-    try {
-      ok = fs.statSync(full).isFile();
-    } catch {
-      ok = false;
-    }
+    try { ok = fs.statSync(full).isFile(); } catch { ok = false; }
     cache.isFile.set(full, ok);
   }
   return ok ? full : null;

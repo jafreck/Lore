@@ -5,15 +5,15 @@ import { pathToFileURL } from 'node:url';
 import { create, toBinary } from '@bufbuild/protobuf';
 import { BinaryWriter, WireType } from '@bufbuild/protobuf/wire';
 import { afterEach, describe, expect, it } from 'vitest';
-import { AmbiguousSymbolError, FileNotFoundError, indexCodebase, openLore, SymbolNotFoundError } from '../src/index.js';
 import {
-  DocumentSchema,
-  IndexSchema,
-  MetadataSchema,
-  OccurrenceSchema,
-  SymbolInformationSchema,
-} from '../src/scip/scip_pb.js';
-import { buildScipBuffer, SymbolRole } from './helpers/scip-fixture.js';
+  AmbiguousSymbolError,
+  FileNotFoundError,
+  SymbolNotFoundError,
+  indexCodebase,
+  openLore,
+} from '../src/index.js';
+import { DocumentSchema, IndexSchema, MetadataSchema, OccurrenceSchema, SymbolInformationSchema } from '../src/scip/scip_pb.js';
+import { SymbolRole, buildScipBuffer } from './helpers/scip-fixture.js';
 
 const tempDirs: string[] = [];
 function makeTmpDir(): string {
@@ -43,58 +43,49 @@ function createFixtureWorkspace() {
   };
 
   write('tsconfig.json', '{}');
-  write(
-    'src/auth.ts',
-    [
-      'export interface AuthProvider {',
-      '  verify(token: string): boolean;',
-      '}',
-      '',
-      'export const MAX_RETRIES = 3;',
-      '',
-      'export class JwtAuth implements AuthProvider {',
-      '  verify(token: string): boolean {',
-      '    return validateFormat(token) && MAX_RETRIES > 0;',
-      '  }',
-      '}',
-      '',
-      'function validateFormat(token: string): boolean {',
-      '  return token.length > 0;',
-      '}',
-      '',
-    ].join('\n'),
-  );
+  write('src/auth.ts', [
+    'export interface AuthProvider {',
+    '  verify(token: string): boolean;',
+    '}',
+    '',
+    'export const MAX_RETRIES = 3;',
+    '',
+    'export class JwtAuth implements AuthProvider {',
+    '  verify(token: string): boolean {',
+    '    return validateFormat(token) && MAX_RETRIES > 0;',
+    '  }',
+    '}',
+    '',
+    'function validateFormat(token: string): boolean {',
+    '  return token.length > 0;',
+    '}',
+    '',
+  ].join('\n'));
 
-  write(
-    'src/handler.ts',
-    [
-      'import { JwtAuth, MAX_RETRIES } from "./auth";',
-      '',
-      'export function handleRequest(auth: JwtAuth, token: string): boolean {',
-      '  if (MAX_RETRIES === 0) return false;',
-      '  return auth.verify(token);',
-      '}',
-      '',
-      'export function verify(): boolean {',
-      '  return true;',
-      '}',
-      '',
-    ].join('\n'),
-  );
+  write('src/handler.ts', [
+    'import { JwtAuth, MAX_RETRIES } from "./auth";',
+    '',
+    'export function handleRequest(auth: JwtAuth, token: string): boolean {',
+    '  if (MAX_RETRIES === 0) return false;',
+    '  return auth.verify(token);',
+    '}',
+    '',
+    'export function verify(): boolean {',
+    '  return true;',
+    '}',
+    '',
+  ].join('\n'));
 
-  write(
-    'src/entry.ts',
-    [
-      'import { handleRequest } from "./handler";',
-      'import { JwtAuth } from "./auth";',
-      '',
-      'export function main(token: string): boolean {',
-      '  const auth = new JwtAuth();',
-      '  return handleRequest(auth, token);',
-      '}',
-      '',
-    ].join('\n'),
-  );
+  write('src/entry.ts', [
+    'import { handleRequest } from "./handler";',
+    'import { JwtAuth } from "./auth";',
+    '',
+    'export function main(token: string): boolean {',
+    '  const auth = new JwtAuth();',
+    '  return handleRequest(auth, token);',
+    '}',
+    '',
+  ].join('\n'));
 
   write('native/math.h', 'int sum_values(int a, int b);\n');
   write('native/math.c', 'int sum_values(int a, int b) {\n  return a + b;\n}\n');
@@ -115,175 +106,85 @@ function createFixtureWorkspace() {
     cSum: 'scip-clang . . . $ sum_values(deadbeef1234).',
   };
 
-  const scipBuf = buildScipBuffer(
-    [
-      {
-        relativePath: 'src/auth.ts',
-        language: 'typescript',
-        symbols: [
-          {
-            symbol: SYM.AuthProvider,
-            displayName: 'AuthProvider',
-            kind: 21,
-            documentation: ['```ts\ninterface AuthProvider\n```', 'Auth contract'],
-          },
-          {
-            symbol: SYM.AuthProviderVerify,
-            displayName: 'verify',
-            kind: 26,
-            documentation: ['```ts\nverify(token: string): boolean\n```'],
-          },
-          {
-            symbol: SYM.MAX_RETRIES,
-            displayName: 'MAX_RETRIES',
-            kind: 8,
-            documentation: ['```ts\nconst MAX_RETRIES: 3\n```'],
-          },
-          {
-            symbol: SYM.JwtAuth,
-            displayName: 'JwtAuth',
-            kind: 7,
-            documentation: ['```ts\nclass JwtAuth\n```', 'JWT implementation'],
-            relationships: [{ symbol: SYM.AuthProvider, isImplementation: true }],
-          },
-          {
-            symbol: SYM.JwtAuthVerify,
-            displayName: 'verify',
-            kind: 26,
-            documentation: ['```ts\nverify(token: string): boolean\n```', 'Verifies JWT'],
-          },
-          {
-            symbol: SYM.validateFormat,
-            displayName: 'validateFormat',
-            kind: 17,
-            documentation: ['```ts\nfunction validateFormat(token: string): boolean\n```'],
-          },
-        ],
-        occurrences: [
-          {
-            range: [0, 17, 29],
-            enclosingRange: [0, 0, 2, 1],
-            symbol: SYM.AuthProvider,
-            symbolRoles: SymbolRole.Definition,
-          },
-          {
-            range: [1, 2, 8],
-            enclosingRange: [1, 2, 1, 33],
-            symbol: SYM.AuthProviderVerify,
-            symbolRoles: SymbolRole.Definition,
-          },
-          {
-            range: [4, 13, 24],
-            enclosingRange: [4, 0, 4, 29],
-            symbol: SYM.MAX_RETRIES,
-            symbolRoles: SymbolRole.Definition,
-          },
-          {
-            range: [6, 13, 20],
-            enclosingRange: [6, 0, 10, 1],
-            symbol: SYM.JwtAuth,
-            symbolRoles: SymbolRole.Definition,
-          },
-          {
-            range: [7, 2, 8],
-            enclosingRange: [7, 2, 9, 3],
-            symbol: SYM.JwtAuthVerify,
-            symbolRoles: SymbolRole.Definition,
-          },
-          { range: [8, 11, 25], symbol: SYM.validateFormat, symbolRoles: 0 },
-          { range: [8, 36, 47], symbol: SYM.MAX_RETRIES, symbolRoles: SymbolRole.ReadAccess },
-          {
-            range: [12, 9, 23],
-            enclosingRange: [12, 0, 14, 1],
-            symbol: SYM.validateFormat,
-            symbolRoles: SymbolRole.Definition,
-          },
-        ],
-      },
-      {
-        relativePath: 'src/handler.ts',
-        language: 'typescript',
-        symbols: [
-          {
-            symbol: SYM.handleRequest,
-            displayName: 'handleRequest',
-            kind: 17,
-            documentation: ['```ts\nfunction handleRequest(auth: JwtAuth, token: string): boolean\n```'],
-          },
-          {
-            symbol: SYM.handlerVerify,
-            displayName: 'verify',
-            kind: 17,
-            documentation: ['```ts\nfunction verify(): boolean\n```'],
-          },
-        ],
-        occurrences: [
-          { range: [0, 9, 16], symbol: SYM.JwtAuth, symbolRoles: SymbolRole.Import },
-          { range: [0, 18, 29], symbol: SYM.MAX_RETRIES, symbolRoles: SymbolRole.Import },
-          {
-            range: [2, 16, 29],
-            enclosingRange: [2, 0, 5, 1],
-            symbol: SYM.handleRequest,
-            symbolRoles: SymbolRole.Definition,
-          },
-          { range: [2, 36, 43], symbol: SYM.JwtAuth, symbolRoles: 0 },
-          { range: [3, 6, 17], symbol: SYM.MAX_RETRIES, symbolRoles: SymbolRole.ReadAccess },
-          { range: [4, 14, 20], symbol: SYM.JwtAuthVerify, symbolRoles: 0 },
-          { range: [4, 20, 23], symbol: SYM.extConsoleLog, symbolRoles: 0 },
-          {
-            range: [7, 16, 22],
-            enclosingRange: [7, 0, 9, 1],
-            symbol: SYM.handlerVerify,
-            symbolRoles: SymbolRole.Definition,
-          },
-        ],
-      },
-      {
-        relativePath: 'src/entry.ts',
-        language: 'typescript',
-        symbols: [
-          {
-            symbol: SYM.main,
-            displayName: 'main',
-            kind: 17,
-            documentation: ['```ts\nfunction main(token: string): boolean\n```'],
-          },
-        ],
-        occurrences: [
-          { range: [0, 9, 22], symbol: SYM.handleRequest, symbolRoles: SymbolRole.Import },
-          { range: [1, 9, 16], symbol: SYM.JwtAuth, symbolRoles: SymbolRole.Import },
-          { range: [3, 16, 20], enclosingRange: [3, 0, 6, 1], symbol: SYM.main, symbolRoles: SymbolRole.Definition },
-          { range: [4, 19, 26], symbol: SYM.JwtAuth, symbolRoles: 0 },
-          { range: [5, 9, 22], symbol: SYM.handleRequest, symbolRoles: 0 },
-        ],
-      },
-      {
-        relativePath: 'native/math.h',
-        language: 'c',
-        symbols: [
-          {
-            symbol: SYM.cSum,
-            displayName: 'sum_values',
-            kind: 17,
-            documentation: ['```c\nint sum_values(int a, int b)\n```', 'Header doc comment'],
-          },
-        ],
-        occurrences: [
-          { range: [0, 4, 14], symbol: SYM.cSum, symbolRoles: SymbolRole.Definition | SymbolRole.ForwardDefinition },
-        ],
-      },
-      {
-        relativePath: 'native/math.c',
-        language: 'c',
-        symbols: [{ symbol: SYM.cSum, displayName: 'sum_values', kind: 17 }],
-        occurrences: [
-          // Omit enclosingRange intentionally to verify brace-block span recovery
-          { range: [0, 4, 14], symbol: SYM.cSum, symbolRoles: SymbolRole.Definition },
-        ],
-      },
-    ],
-    { projectRoot: pathToFileURL(root).toString() },
-  );
+  const scipBuf = buildScipBuffer([
+    {
+      relativePath: 'src/auth.ts',
+      language: 'typescript',
+      symbols: [
+        { symbol: SYM.AuthProvider, displayName: 'AuthProvider', kind: 21, documentation: ['```ts\ninterface AuthProvider\n```', 'Auth contract'] },
+        { symbol: SYM.AuthProviderVerify, displayName: 'verify', kind: 26, documentation: ['```ts\nverify(token: string): boolean\n```'] },
+        { symbol: SYM.MAX_RETRIES, displayName: 'MAX_RETRIES', kind: 8, documentation: ['```ts\nconst MAX_RETRIES: 3\n```'] },
+        {
+          symbol: SYM.JwtAuth,
+          displayName: 'JwtAuth',
+          kind: 7,
+          documentation: ['```ts\nclass JwtAuth\n```', 'JWT implementation'],
+          relationships: [{ symbol: SYM.AuthProvider, isImplementation: true }],
+        },
+        { symbol: SYM.JwtAuthVerify, displayName: 'verify', kind: 26, documentation: ['```ts\nverify(token: string): boolean\n```', 'Verifies JWT'] },
+        { symbol: SYM.validateFormat, displayName: 'validateFormat', kind: 17, documentation: ['```ts\nfunction validateFormat(token: string): boolean\n```'] },
+      ],
+      occurrences: [
+        { range: [0, 17, 29], enclosingRange: [0, 0, 2, 1], symbol: SYM.AuthProvider, symbolRoles: SymbolRole.Definition },
+        { range: [1, 2, 8], enclosingRange: [1, 2, 1, 33], symbol: SYM.AuthProviderVerify, symbolRoles: SymbolRole.Definition },
+        { range: [4, 13, 24], enclosingRange: [4, 0, 4, 29], symbol: SYM.MAX_RETRIES, symbolRoles: SymbolRole.Definition },
+        { range: [6, 13, 20], enclosingRange: [6, 0, 10, 1], symbol: SYM.JwtAuth, symbolRoles: SymbolRole.Definition },
+        { range: [7, 2, 8], enclosingRange: [7, 2, 9, 3], symbol: SYM.JwtAuthVerify, symbolRoles: SymbolRole.Definition },
+        { range: [8, 11, 25], symbol: SYM.validateFormat, symbolRoles: 0 },
+        { range: [8, 36, 47], symbol: SYM.MAX_RETRIES, symbolRoles: SymbolRole.ReadAccess },
+        { range: [12, 9, 23], enclosingRange: [12, 0, 14, 1], symbol: SYM.validateFormat, symbolRoles: SymbolRole.Definition },
+      ],
+    },
+    {
+      relativePath: 'src/handler.ts',
+      language: 'typescript',
+      symbols: [
+        { symbol: SYM.handleRequest, displayName: 'handleRequest', kind: 17, documentation: ['```ts\nfunction handleRequest(auth: JwtAuth, token: string): boolean\n```'] },
+        { symbol: SYM.handlerVerify, displayName: 'verify', kind: 17, documentation: ['```ts\nfunction verify(): boolean\n```'] },
+      ],
+      occurrences: [
+        { range: [0, 9, 16], symbol: SYM.JwtAuth, symbolRoles: SymbolRole.Import },
+        { range: [0, 18, 29], symbol: SYM.MAX_RETRIES, symbolRoles: SymbolRole.Import },
+        { range: [2, 16, 29], enclosingRange: [2, 0, 5, 1], symbol: SYM.handleRequest, symbolRoles: SymbolRole.Definition },
+        { range: [2, 36, 43], symbol: SYM.JwtAuth, symbolRoles: 0 },
+        { range: [3, 6, 17], symbol: SYM.MAX_RETRIES, symbolRoles: SymbolRole.ReadAccess },
+        { range: [4, 14, 20], symbol: SYM.JwtAuthVerify, symbolRoles: 0 },
+        { range: [4, 20, 23], symbol: SYM.extConsoleLog, symbolRoles: 0 },
+        { range: [7, 16, 22], enclosingRange: [7, 0, 9, 1], symbol: SYM.handlerVerify, symbolRoles: SymbolRole.Definition },
+      ],
+    },
+    {
+      relativePath: 'src/entry.ts',
+      language: 'typescript',
+      symbols: [
+        { symbol: SYM.main, displayName: 'main', kind: 17, documentation: ['```ts\nfunction main(token: string): boolean\n```'] },
+      ],
+      occurrences: [
+        { range: [0, 9, 22], symbol: SYM.handleRequest, symbolRoles: SymbolRole.Import },
+        { range: [1, 9, 16], symbol: SYM.JwtAuth, symbolRoles: SymbolRole.Import },
+        { range: [3, 16, 20], enclosingRange: [3, 0, 6, 1], symbol: SYM.main, symbolRoles: SymbolRole.Definition },
+        { range: [4, 19, 26], symbol: SYM.JwtAuth, symbolRoles: 0 },
+        { range: [5, 9, 22], symbol: SYM.handleRequest, symbolRoles: 0 },
+      ],
+    },
+    {
+      relativePath: 'native/math.h',
+      language: 'c',
+      symbols: [{ symbol: SYM.cSum, displayName: 'sum_values', kind: 17, documentation: ['```c\nint sum_values(int a, int b)\n```', 'Header doc comment'] }],
+      occurrences: [
+        { range: [0, 4, 14], symbol: SYM.cSum, symbolRoles: SymbolRole.Definition | SymbolRole.ForwardDefinition },
+      ],
+    },
+    {
+      relativePath: 'native/math.c',
+      language: 'c',
+      symbols: [{ symbol: SYM.cSum, displayName: 'sum_values', kind: 17 }],
+      occurrences: [
+        // Omit enclosingRange intentionally to verify brace-block span recovery
+        { range: [0, 4, 14], symbol: SYM.cSum, symbolRoles: SymbolRole.Definition },
+      ],
+    },
+  ], { projectRoot: pathToFileURL(root).toString() });
 
   const scipPath = join(root, 'precomputed.scip');
   fs.writeFileSync(scipPath, scipBuf);
@@ -540,63 +441,41 @@ describe('batch pipeline and LoreIndex queries', () => {
     const root = fs.realpathSync(makeTmpDir());
     const P = 'scip-typescript npm extdemo 1.0.0';
     const scipPath = join(root, 'embedded.scip');
-    fs.writeFileSync(
-      scipPath,
-      buildScipBuffer(
-        [
-          {
-            relativePath: 'src/virtual.ts',
-            language: 'typescript',
-            text: 'class Base { run() {} }\nclass Sub extends Base { run() {} }\nconst x: Base = new Sub();\n',
-            symbols: [
-              { symbol: `${P} src/\`virtual.ts\`/Base#`, displayName: 'Base', kind: 7 },
-              { symbol: `${P} src/\`virtual.ts\`/Base#run().`, displayName: 'run', kind: 26 },
-              {
-                symbol: `${P} src/\`virtual.ts\`/Sub#`,
-                displayName: 'Sub',
-                kind: 7,
-                relationships: [{ symbol: `${P} src/\`virtual.ts\`/Base#`, isImplementation: true }],
-              },
-              {
-                symbol: `${P} src/\`virtual.ts\`/Sub#run().`,
-                displayName: 'run',
-                kind: 26,
-                relationships: [{ symbol: `${P} src/\`virtual.ts\`/Base#run().`, isImplementation: true }],
-              },
-              {
-                symbol: `${P} src/\`virtual.ts\`/x.`,
-                displayName: 'x',
-                kind: 8,
-                relationships: [{ symbol: `${P} src/\`virtual.ts\`/Base#`, isTypeDefinition: true }],
-              },
-            ],
-            occurrences: [
-              {
-                range: [0, 6, 10],
-                enclosingRange: [0, 0, 23],
-                symbol: `${P} src/\`virtual.ts\`/Base#`,
-                symbolRoles: SymbolRole.Definition,
-              },
-              { range: [0, 13, 16], symbol: `${P} src/\`virtual.ts\`/Base#run().`, symbolRoles: SymbolRole.Definition },
-              {
-                range: [1, 6, 9],
-                enclosingRange: [1, 0, 1, 35],
-                symbol: `${P} src/\`virtual.ts\`/Sub#`,
-                symbolRoles: SymbolRole.Definition,
-              },
-              { range: [1, 25, 28], symbol: `${P} src/\`virtual.ts\`/Sub#run().`, symbolRoles: SymbolRole.Definition },
-              { range: [2, 6, 7], symbol: `${P} src/\`virtual.ts\`/x.`, symbolRoles: SymbolRole.Definition },
-              {
-                range: [0, 0, 1],
-                symbol: 'scip-typescript npm lodash 4.0 index/map().',
-                symbolRoles: SymbolRole.Import,
-              },
-            ],
-          },
-        ],
-        { projectRoot: pathToFileURL(root).toString() },
-      ),
-    );
+    fs.writeFileSync(scipPath, buildScipBuffer([{
+      relativePath: 'src/virtual.ts',
+      language: 'typescript',
+      text: 'class Base { run() {} }\nclass Sub extends Base { run() {} }\nconst x: Base = new Sub();\n',
+      symbols: [
+        { symbol: `${P} src/\`virtual.ts\`/Base#`, displayName: 'Base', kind: 7 },
+        { symbol: `${P} src/\`virtual.ts\`/Base#run().`, displayName: 'run', kind: 26 },
+        {
+          symbol: `${P} src/\`virtual.ts\`/Sub#`,
+          displayName: 'Sub',
+          kind: 7,
+          relationships: [{ symbol: `${P} src/\`virtual.ts\`/Base#`, isImplementation: true }],
+        },
+        {
+          symbol: `${P} src/\`virtual.ts\`/Sub#run().`,
+          displayName: 'run',
+          kind: 26,
+          relationships: [{ symbol: `${P} src/\`virtual.ts\`/Base#run().`, isImplementation: true }],
+        },
+        {
+          symbol: `${P} src/\`virtual.ts\`/x.`,
+          displayName: 'x',
+          kind: 8,
+          relationships: [{ symbol: `${P} src/\`virtual.ts\`/Base#`, isTypeDefinition: true }],
+        },
+      ],
+      occurrences: [
+        { range: [0, 6, 10], enclosingRange: [0, 0, 23], symbol: `${P} src/\`virtual.ts\`/Base#`, symbolRoles: SymbolRole.Definition },
+        { range: [0, 13, 16], symbol: `${P} src/\`virtual.ts\`/Base#run().`, symbolRoles: SymbolRole.Definition },
+        { range: [1, 6, 9], enclosingRange: [1, 0, 1, 35], symbol: `${P} src/\`virtual.ts\`/Sub#`, symbolRoles: SymbolRole.Definition },
+        { range: [1, 25, 28], symbol: `${P} src/\`virtual.ts\`/Sub#run().`, symbolRoles: SymbolRole.Definition },
+        { range: [2, 6, 7], symbol: `${P} src/\`virtual.ts\`/x.`, symbolRoles: SymbolRole.Definition },
+        { range: [0, 0, 1], symbol: 'scip-typescript npm lodash 4.0 index/map().', symbolRoles: SymbolRole.Import },
+      ],
+    }], { projectRoot: pathToFileURL(root).toString() }));
 
     const dbPath = join(root, 'lore.db');
     const summary = await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipPath], runIndexers: false });
@@ -634,65 +513,41 @@ describe('batch pipeline and LoreIndex queries', () => {
     const P = 'scip-typescript npm demo 1.0.0';
     const extFn = 'scip-typescript npm extlib 2.0.0 index/extCall().';
     const scipPath = join(root, 'index.scip');
-    fs.writeFileSync(
-      scipPath,
-      buildScipBuffer(
-        [
-          {
-            relativePath: 'src/my_pkg/svc.ts',
-            language: 'typescript',
-            symbols: [
-              { symbol: `${P} src/my_pkg/\`svc.ts\`/AuthSvc#`, displayName: 'AuthSvc', kind: 7 },
-              { symbol: `${P} src/my_pkg/\`svc.ts\`/AuthSvc#run().`, displayName: 'run', kind: 26 },
-            ],
-            occurrences: [
-              // enclosingRange starts on decorator line 0 while definition is on line 1
-              {
-                range: [1, 13, 20],
-                enclosingRange: [0, 0, 3, 1],
-                symbol: `${P} src/my_pkg/\`svc.ts\`/AuthSvc#`,
-                symbolRoles: SymbolRole.Definition,
-              },
-              {
-                range: [2, 2, 5],
-                enclosingRange: [2, 2, 2, 27],
-                symbol: `${P} src/my_pkg/\`svc.ts\`/AuthSvc#run().`,
-                symbolRoles: SymbolRole.Definition,
-              },
-              { range: [2, 17, 24], symbol: extFn, symbolRoles: 0 },
-            ],
-          },
-          {
-            relativePath: 'src_other/myXpkg/decoy.ts',
-            language: 'typescript',
-            symbols: [{ symbol: `${P} src_other/myXpkg/\`decoy.ts\`/Decoy#`, displayName: 'Decoy', kind: 7 }],
-            occurrences: [
-              {
-                range: [0, 13, 18],
-                enclosingRange: [0, 0, 0, 21],
-                symbol: `${P} src_other/myXpkg/\`decoy.ts\`/Decoy#`,
-                symbolRoles: SymbolRole.Definition,
-              },
-            ],
-          },
-          {
-            // Excluded by `--exclude` and carries no embedded text -> must NOT be inserted as an empty ghost file
-            relativePath: 'generated/ignored.ts',
-            language: 'typescript',
-            symbols: [{ symbol: `${P} generated/\`ignored.ts\`/skipped().`, displayName: 'skipped', kind: 17 }],
-            occurrences: [
-              {
-                range: [0, 16, 23],
-                symbol: `${P} generated/\`ignored.ts\`/skipped().`,
-                symbolRoles: SymbolRole.Definition,
-              },
-            ],
-          },
+    fs.writeFileSync(scipPath, buildScipBuffer([
+      {
+        relativePath: 'src/my_pkg/svc.ts',
+        language: 'typescript',
+        symbols: [
+          { symbol: `${P} src/my_pkg/\`svc.ts\`/AuthSvc#`, displayName: 'AuthSvc', kind: 7 },
+          { symbol: `${P} src/my_pkg/\`svc.ts\`/AuthSvc#run().`, displayName: 'run', kind: 26 },
         ],
-        { projectRoot: pathToFileURL(root).toString() },
-        [{ symbol: extFn, displayName: 'ExternalCallAlias', kind: 17 }],
-      ),
-    );
+        occurrences: [
+          // enclosingRange starts on decorator line 0 while definition is on line 1
+          { range: [1, 13, 20], enclosingRange: [0, 0, 3, 1], symbol: `${P} src/my_pkg/\`svc.ts\`/AuthSvc#`, symbolRoles: SymbolRole.Definition },
+          { range: [2, 2, 5], enclosingRange: [2, 2, 2, 27], symbol: `${P} src/my_pkg/\`svc.ts\`/AuthSvc#run().`, symbolRoles: SymbolRole.Definition },
+          { range: [2, 17, 24], symbol: extFn, symbolRoles: 0 },
+        ],
+      },
+      {
+        relativePath: 'src_other/myXpkg/decoy.ts',
+        language: 'typescript',
+        symbols: [{ symbol: `${P} src_other/myXpkg/\`decoy.ts\`/Decoy#`, displayName: 'Decoy', kind: 7 }],
+        occurrences: [
+          { range: [0, 13, 18], enclosingRange: [0, 0, 0, 21], symbol: `${P} src_other/myXpkg/\`decoy.ts\`/Decoy#`, symbolRoles: SymbolRole.Definition },
+        ],
+      },
+      {
+        // Excluded by `--exclude` and carries no embedded text -> must NOT be inserted as an empty ghost file
+        relativePath: 'generated/ignored.ts',
+        language: 'typescript',
+        symbols: [{ symbol: `${P} generated/\`ignored.ts\`/skipped().`, displayName: 'skipped', kind: 17 }],
+        occurrences: [
+          { range: [0, 16, 23], symbol: `${P} generated/\`ignored.ts\`/skipped().`, symbolRoles: SymbolRole.Definition },
+        ],
+      },
+    ], { projectRoot: pathToFileURL(root).toString() }, [
+      { symbol: extFn, displayName: 'ExternalCallAlias', kind: 17 },
+    ]));
 
     const dbPath = join(root, '.lore', 'lore.db');
     const summary = await indexCodebase({
@@ -720,11 +575,7 @@ describe('batch pipeline and LoreIndex queries', () => {
       expect(underscoreFiles.files.map((f) => f.path)).toEqual(['src/my_pkg/svc.ts']);
 
       // External symbol metadata comes from index.externalSymbols and retains targetScipId
-      const extEdges = lore.relations({
-        symbol: { name: 'AuthSvc.run' },
-        direction: 'outgoing',
-        includeExternal: true,
-      });
+      const extEdges = lore.relations({ symbol: { name: 'AuthSvc.run' }, direction: 'outgoing', includeExternal: true });
       expect(extEdges.edges[0]?.targetName).toBe('ExternalCallAlias');
       expect(extEdges.edges[0]?.kind).toBe('call');
       expect(extEdges.edges[0]?.targetIsExternal).toBe(true);
@@ -756,14 +607,12 @@ describe('batch pipeline and LoreIndex queries', () => {
     // Corrupt SCIP buffer fails ingestion -> prior DB stays readable & no staging files remain
     const badScip = join(root, 'corrupt.scip');
     fs.writeFileSync(badScip, Buffer.from([0xff, 0xff, 0xff, 0xff, 0x00, 0x7f]));
-    await expect(
-      indexCodebase({
-        rootDir: root,
-        dbPath,
-        scipFiles: [badScip],
-        runIndexers: false,
-      }),
-    ).rejects.toThrow();
+    await expect(indexCodebase({
+      rootDir: root,
+      dbPath,
+      scipFiles: [badScip],
+      runIndexers: false,
+    })).rejects.toThrow();
 
     const loreDirEntries = fs.readdirSync(join(root, '.lore'));
     expect(loreDirEntries.filter((f) => f.includes('.lore-staging-'))).toEqual([]);
@@ -778,33 +627,29 @@ describe('batch pipeline and LoreIndex queries', () => {
     // Pre-aborted signal rejects immediately
     const preAborted = new AbortController();
     preAborted.abort(new Error('cancelled-before-start'));
-    await expect(
-      indexCodebase({
-        rootDir: root,
-        dbPath,
-        scipFiles: [scipPath],
-        runIndexers: false,
-        signal: preAborted.signal,
-      }),
-    ).rejects.toThrow('cancelled-before-start');
+    await expect(indexCodebase({
+      rootDir: root,
+      dbPath,
+      scipFiles: [scipPath],
+      runIndexers: false,
+      signal: preAborted.signal,
+    })).rejects.toThrow('cancelled-before-start');
 
     // Mid-run abort during SCIP collection cleans up cleanly
     const midAbort = new AbortController();
-    await expect(
-      indexCodebase({
-        rootDir: root,
-        dbPath,
-        runIndexers: true,
-        signal: midAbort.signal,
-        _runnerSeams: {
-          resolveCommand: () => '/bin/fake',
-          exec: async () => {
-            midAbort.abort(new Error('mid-run-abort'));
-            throw new Error('aborted');
-          },
+    await expect(indexCodebase({
+      rootDir: root,
+      dbPath,
+      runIndexers: true,
+      signal: midAbort.signal,
+      _runnerSeams: {
+        resolveCommand: () => '/bin/fake',
+        exec: async () => {
+          midAbort.abort(new Error('mid-run-abort'));
+          throw new Error('aborted');
         },
-      }),
-    ).rejects.toThrow();
+      },
+    })).rejects.toThrow();
 
     // Atomic re-index overwrite updates existing DB cleanly
     fs.writeFileSync(join(root, 'src/extra.ts'), 'export const extra = 1;\n');
@@ -833,19 +678,16 @@ describe('batch pipeline and LoreIndex queries', () => {
     const root = fs.realpathSync(makeTmpDir());
     fs.mkdirSync(join(root, 'src'), { recursive: true });
     fs.writeFileSync(join(root, 'tsconfig.json'), '{}');
-    fs.writeFileSync(
-      join(root, 'src/graph.ts'),
-      [
-        'export function a() { b(); x(); }',
-        'export function b() { c(); a(); }',
-        'export function c() { d(); }',
-        'export function x() { d(); }',
-        'export function d() { d(); }',
-        'export function iso() {}',
-        'export class Svc { ping() { return 1; } }',
-        '',
-      ].join('\n'),
-    );
+    fs.writeFileSync(join(root, 'src/graph.ts'), [
+      'export function a() { b(); x(); }',
+      'export function b() { c(); a(); }',
+      'export function c() { d(); }',
+      'export function x() { d(); }',
+      'export function d() { d(); }',
+      'export function iso() {}',
+      'export class Svc { ping() { return 1; } }',
+      '',
+    ].join('\n'));
 
     const P = 'scip-typescript npm graph 1.0.0';
     const fn = (n: string) => `${P} src/\`graph.ts\`/${n}().`;
@@ -853,72 +695,34 @@ describe('batch pipeline and LoreIndex queries', () => {
     const ping = `${P} src/\`graph.ts\`/Svc#ping().`;
 
     const scipPath = join(root, 'graph.scip');
-    fs.writeFileSync(
-      scipPath,
-      buildScipBuffer(
-        [
-          {
-            relativePath: 'src/graph.ts',
-            language: 'typescript',
-            symbols: [
-              ...['a', 'b', 'c', 'x', 'd', 'iso'].map((n) => ({ symbol: fn(n), displayName: n, kind: 17 })),
-              { symbol: svc, displayName: 'Svc', kind: 7 },
-              { symbol: ping, displayName: 'ping', kind: 26 },
-            ],
-            occurrences: [
-              // Definitions
-              {
-                range: [0, 16, 17],
-                enclosingRange: [0, 0, 0, 33],
-                symbol: fn('a'),
-                symbolRoles: SymbolRole.Definition,
-              },
-              {
-                range: [1, 16, 17],
-                enclosingRange: [1, 0, 1, 33],
-                symbol: fn('b'),
-                symbolRoles: SymbolRole.Definition,
-              },
-              {
-                range: [2, 16, 17],
-                enclosingRange: [2, 0, 2, 28],
-                symbol: fn('c'),
-                symbolRoles: SymbolRole.Definition,
-              },
-              {
-                range: [3, 16, 17],
-                enclosingRange: [3, 0, 3, 28],
-                symbol: fn('x'),
-                symbolRoles: SymbolRole.Definition,
-              },
-              {
-                range: [4, 16, 17],
-                enclosingRange: [4, 0, 4, 28],
-                symbol: fn('d'),
-                symbolRoles: SymbolRole.Definition,
-              },
-              {
-                range: [5, 16, 19],
-                enclosingRange: [5, 0, 5, 24],
-                symbol: fn('iso'),
-                symbolRoles: SymbolRole.Definition,
-              },
-              { range: [6, 13, 16], enclosingRange: [6, 0, 6, 41], symbol: svc, symbolRoles: SymbolRole.Definition },
-              { range: [6, 19, 23], enclosingRange: [6, 19, 6, 39], symbol: ping, symbolRoles: SymbolRole.Definition },
-              // Calls: a -> b, a -> x; b -> c, b -> a (cycle!); c -> d; x -> d; d -> d (self-recursion)
-              { range: [0, 22, 23], symbol: fn('b'), symbolRoles: 0 },
-              { range: [0, 27, 28], symbol: fn('x'), symbolRoles: 0 },
-              { range: [1, 22, 23], symbol: fn('c'), symbolRoles: 0 },
-              { range: [1, 27, 28], symbol: fn('a'), symbolRoles: 0 },
-              { range: [2, 22, 23], symbol: fn('d'), symbolRoles: 0 },
-              { range: [3, 22, 23], symbol: fn('d'), symbolRoles: 0 },
-              { range: [4, 22, 23], symbol: fn('d'), symbolRoles: 0 },
-            ],
-          },
-        ],
-        { projectRoot: pathToFileURL(root).toString() },
-      ),
-    );
+    fs.writeFileSync(scipPath, buildScipBuffer([{
+      relativePath: 'src/graph.ts',
+      language: 'typescript',
+      symbols: [
+        ...['a', 'b', 'c', 'x', 'd', 'iso'].map((n) => ({ symbol: fn(n), displayName: n, kind: 17 })),
+        { symbol: svc, displayName: 'Svc', kind: 7 },
+        { symbol: ping, displayName: 'ping', kind: 26 },
+      ],
+      occurrences: [
+        // Definitions
+        { range: [0, 16, 17], enclosingRange: [0, 0, 0, 33], symbol: fn('a'), symbolRoles: SymbolRole.Definition },
+        { range: [1, 16, 17], enclosingRange: [1, 0, 1, 33], symbol: fn('b'), symbolRoles: SymbolRole.Definition },
+        { range: [2, 16, 17], enclosingRange: [2, 0, 2, 28], symbol: fn('c'), symbolRoles: SymbolRole.Definition },
+        { range: [3, 16, 17], enclosingRange: [3, 0, 3, 28], symbol: fn('x'), symbolRoles: SymbolRole.Definition },
+        { range: [4, 16, 17], enclosingRange: [4, 0, 4, 28], symbol: fn('d'), symbolRoles: SymbolRole.Definition },
+        { range: [5, 16, 19], enclosingRange: [5, 0, 5, 24], symbol: fn('iso'), symbolRoles: SymbolRole.Definition },
+        { range: [6, 13, 16], enclosingRange: [6, 0, 6, 41], symbol: svc, symbolRoles: SymbolRole.Definition },
+        { range: [6, 19, 23], enclosingRange: [6, 19, 6, 39], symbol: ping, symbolRoles: SymbolRole.Definition },
+        // Calls: a -> b, a -> x; b -> c, b -> a (cycle!); c -> d; x -> d; d -> d (self-recursion)
+        { range: [0, 22, 23], symbol: fn('b'), symbolRoles: 0 },
+        { range: [0, 27, 28], symbol: fn('x'), symbolRoles: 0 },
+        { range: [1, 22, 23], symbol: fn('c'), symbolRoles: 0 },
+        { range: [1, 27, 28], symbol: fn('a'), symbolRoles: 0 },
+        { range: [2, 22, 23], symbol: fn('d'), symbolRoles: 0 },
+        { range: [3, 22, 23], symbol: fn('d'), symbolRoles: 0 },
+        { range: [4, 22, 23], symbol: fn('d'), symbolRoles: 0 },
+      ],
+    }], { projectRoot: pathToFileURL(root).toString() }));
 
     const dbPath = join(root, '.lore', 'lore.db');
     await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipPath], runIndexers: false });
@@ -963,10 +767,14 @@ describe('batch pipeline and LoreIndex queries', () => {
   it('decodes SCIP typed range fields (SingleLineRange / MultiLineRange fields 8-11)', async () => {
     const root = fs.realpathSync(makeTmpDir());
     fs.writeFileSync(join(root, 'go.mod'), 'module example.com/typed\n\ngo 1.22\n');
-    fs.writeFileSync(
-      join(root, 'app.go'),
-      ['package typed', 'func caller() {', '  callee()', '}', 'func callee() {}', ''].join('\n'),
-    );
+    fs.writeFileSync(join(root, 'app.go'), [
+      'package typed',
+      'func caller() {',
+      '  callee()',
+      '}',
+      'func callee() {}',
+      '',
+    ].join('\n'));
 
     const encodeLenDelim = (fields: Array<[number, number]>): Uint8Array => {
       const inner = new BinaryWriter();
@@ -979,74 +787,30 @@ describe('batch pipeline and LoreIndex queries', () => {
 
     const occCallerDef = create(OccurrenceSchema, { symbol: callerSym, symbolRoles: SymbolRole.Definition });
     occCallerDef.$unknown = [
-      {
-        no: 8,
-        wireType: WireType.LengthDelimited,
-        data: encodeLenDelim([
-          [1, 1],
-          [2, 5],
-          [3, 11],
-        ]),
-      },
-      {
-        no: 11,
-        wireType: WireType.LengthDelimited,
-        data: encodeLenDelim([
-          [1, 1],
-          [2, 0],
-          [3, 3],
-          [4, 1],
-        ]),
-      },
+      { no: 8, wireType: WireType.LengthDelimited, data: encodeLenDelim([[1, 1], [2, 5], [3, 11]]) },
+      { no: 11, wireType: WireType.LengthDelimited, data: encodeLenDelim([[1, 1], [2, 0], [3, 3], [4, 1]]) },
     ];
     const occCalleeCall = create(OccurrenceSchema, { symbol: calleeSym, symbolRoles: 8 });
     occCalleeCall.$unknown = [
-      {
-        no: 9,
-        wireType: WireType.LengthDelimited,
-        data: encodeLenDelim([
-          [1, 2],
-          [2, 2],
-          [3, 2],
-          [4, 8],
-        ]),
-      },
+      { no: 9, wireType: WireType.LengthDelimited, data: encodeLenDelim([[1, 2], [2, 2], [3, 2], [4, 8]]) },
     ];
     const occCalleeDef = create(OccurrenceSchema, { symbol: calleeSym, symbolRoles: SymbolRole.Definition });
     occCalleeDef.$unknown = [
-      {
-        no: 8,
-        wireType: WireType.LengthDelimited,
-        data: encodeLenDelim([
-          [1, 4],
-          [2, 5],
-          [3, 11],
-        ]),
-      },
-      {
-        no: 10,
-        wireType: WireType.LengthDelimited,
-        data: encodeLenDelim([
-          [1, 4],
-          [2, 0],
-          [3, 16],
-        ]),
-      },
+      { no: 8, wireType: WireType.LengthDelimited, data: encodeLenDelim([[1, 4], [2, 5], [3, 11]]) },
+      { no: 10, wireType: WireType.LengthDelimited, data: encodeLenDelim([[1, 4], [2, 0], [3, 16]]) },
     ];
 
     const idx = create(IndexSchema, {
       metadata: create(MetadataSchema, { projectRoot: pathToFileURL(root).toString() }),
-      documents: [
-        create(DocumentSchema, {
-          relativePath: 'app.go',
-          language: 'go',
-          symbols: [
-            create(SymbolInformationSchema, { symbol: callerSym, displayName: 'caller', kind: 17 }),
-            create(SymbolInformationSchema, { symbol: calleeSym, displayName: 'callee', kind: 17 }),
-          ],
-          occurrences: [occCallerDef, occCalleeCall, occCalleeDef],
-        }),
-      ],
+      documents: [create(DocumentSchema, {
+        relativePath: 'app.go',
+        language: 'go',
+        symbols: [
+          create(SymbolInformationSchema, { symbol: callerSym, displayName: 'caller', kind: 17 }),
+          create(SymbolInformationSchema, { symbol: calleeSym, displayName: 'callee', kind: 17 }),
+        ],
+        occurrences: [occCallerDef, occCalleeCall, occCalleeDef],
+      })],
     });
     const scipPath = join(root, 'typed.scip');
     fs.writeFileSync(scipPath, toBinary(IndexSchema, idx));

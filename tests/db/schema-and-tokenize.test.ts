@@ -4,12 +4,12 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  LORE_SCHEMA_FORMAT,
+  LORE_SCHEMA_VERSION,
   assertSchemaCompatible,
   createFreshDb,
   finalizeAtomicDb,
   getMeta,
-  LORE_SCHEMA_FORMAT,
-  LORE_SCHEMA_VERSION,
   makeStagingDbPath,
   openReadOnlyDb,
   removeDbFiles,
@@ -94,69 +94,43 @@ describe('db/schema', () => {
   it('maintains symbols_fts automatically via triggers on insert, update, and cascaded file delete', () => {
     const db = createFreshDb(':memory:');
     try {
-      db.prepare(
-        'INSERT INTO files (path, language, hash, mtime_ms, size_bytes, line_count, source, scip_indexed) VALUES (?, ?, ?, ?, ?, ?, ?, 1)',
-      ).run('src/a.ts', 'typescript', 'h1', 1000, 10, 1, 'export function alpha() {}');
-      db.prepare(
-        'INSERT INTO files (path, language, hash, mtime_ms, size_bytes, line_count, source, scip_indexed) VALUES (?, ?, ?, ?, ?, ?, ?, 1)',
-      ).run('src/b.ts', 'typescript', 'h2', 1000, 10, 1, 'export function beta() {}');
+      db.prepare('INSERT INTO files (path, language, hash, mtime_ms, size_bytes, line_count, source, scip_indexed) VALUES (?, ?, ?, ?, ?, ?, ?, 1)')
+        .run('src/a.ts', 'typescript', 'h1', 1000, 10, 1, 'export function alpha() {}');
+      db.prepare('INSERT INTO files (path, language, hash, mtime_ms, size_bytes, line_count, source, scip_indexed) VALUES (?, ?, ?, ?, ?, ?, ?, 1)')
+        .run('src/b.ts', 'typescript', 'h2', 1000, 10, 1, 'export function beta() {}');
 
       const insertSym = db.prepare(`
         INSERT INTO symbols (id, scip_id, file_path, name, qualified_name, tokens, kind, parent_id,
           start_line, start_col, end_line, end_col, selection_line, selection_col, signature, documentation, is_exported)
         VALUES (?, ?, ?, ?, ?, ?, 'function', NULL, 1, 1, 1, 10, 1, 1, ?, ?, 1)
       `);
-      insertSym.run(
-        'id-a',
-        'scip-a',
-        'src/a.ts',
-        'alphaToken',
-        'alphaToken',
-        'alpha token',
-        'function alphaToken()',
-        'doc text',
-      );
-      insertSym.run(
-        'id-b',
-        'scip-b',
-        'src/b.ts',
-        'helper',
-        'helper',
-        'helper',
-        'function helper()',
-        'mentions alphaToken in docs',
-      );
+      insertSym.run('id-a', 'scip-a', 'src/a.ts', 'alphaToken', 'alphaToken', 'alpha token', 'function alphaToken()', 'doc text');
+      insertSym.run('id-b', 'scip-b', 'src/b.ts', 'helper', 'helper', 'helper', 'function helper()', 'mentions alphaToken in docs');
 
       // Name column (weight 10.0) must rank strictly higher (more negative bm25) than documentation-only match (weight 1.0)
-      const ranked = db
-        .prepare(`
+      const ranked = db.prepare(`
         SELECT s.id, bm25(symbols_fts, 10.0, 8.0, 5.0, 2.0, 1.0) AS rank
         FROM symbols_fts
         JOIN symbols s ON s.rowid = symbols_fts.rowid
         WHERE symbols_fts MATCH '"alphaToken"*'
         ORDER BY rank ASC
-      `)
-        .all() as Array<{ id: string; rank: number }>;
+      `).all() as Array<{ id: string; rank: number }>;
       expect(ranked.map((r) => r.id)).toEqual(['id-a', 'id-b']);
 
       // Updating a symbol updates FTS5
       db.prepare('UPDATE symbols SET name = ?, tokens = ? WHERE id = ?').run('gammaToken', 'gamma token', 'id-a');
-      const afterUpdate = db
-        .prepare(`
+      const afterUpdate = db.prepare(`
         SELECT s.id FROM symbols_fts JOIN symbols s ON s.rowid = symbols_fts.rowid
         WHERE symbols_fts MATCH '"gamma"*'
-      `)
-        .all() as Array<{ id: string }>;
+      `).all() as Array<{ id: string }>;
       expect(afterUpdate.map((r) => r.id)).toEqual(['id-a']);
 
       // Deleting a file cascades to symbols AND automatically purges symbols_fts
       db.prepare('DELETE FROM files WHERE path = ?').run('src/a.ts');
-      const afterCascade = db
-        .prepare(`
+      const afterCascade = db.prepare(`
         SELECT s.id FROM symbols_fts JOIN symbols s ON s.rowid = symbols_fts.rowid
         WHERE symbols_fts MATCH '"gamma"*'
-      `)
-        .all();
+      `).all();
       expect(afterCascade).toEqual([]);
 
       // SQLite FTS5 internal integrity check verifies content='symbols' is 100% consistent

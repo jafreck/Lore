@@ -154,19 +154,13 @@ export class LoreHttpServer {
     }
 
     if (req.method === 'GET') {
-      if (!existing) {
-        res.writeHead(400).end();
-        return;
-      }
+      if (!existing) { res.writeHead(400).end(); return; }
       await existing.transport.handleRequest(req, res);
       return;
     }
 
     if (req.method === 'DELETE') {
-      if (!existing) {
-        res.writeHead(404).end();
-        return;
-      }
+      if (!existing) { res.writeHead(404).end(); return; }
       await existing.transport.handleRequest(req, res);
       await existing.close();
       return;
@@ -219,16 +213,19 @@ export class LoreHttpServer {
 }
 
 /** Convenience helper to create and start a loopback `LoreHttpServer`. */
-export async function startLoreHttpServer(lore: LoreIndex, options?: LoreHttpServerOptions): Promise<LoreHttpServer> {
+export async function startLoreHttpServer(
+  lore: LoreIndex,
+  options?: LoreHttpServerOptions,
+): Promise<LoreHttpServer> {
   const server = new LoreHttpServer(lore, options);
   await server.start();
   return server;
 }
 
 function writeJsonError(res: http.ServerResponse, status: number, message: string): void {
-  res
-    .writeHead(status, { 'Content-Type': 'application/json' })
-    .end(JSON.stringify({ jsonrpc: '2.0', error: { code: -32000, message }, id: null }));
+  res.writeHead(status, { 'Content-Type': 'application/json' }).end(
+    JSON.stringify({ jsonrpc: '2.0', error: { code: -32000, message }, id: null }),
+  );
 }
 
 function readBody(req: http.IncomingMessage, maxBytes: number): Promise<string> {

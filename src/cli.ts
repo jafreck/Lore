@@ -98,10 +98,7 @@ async function handleIndex(args: string[]): Promise<number> {
     },
   });
 
-  if (values.help) {
-    printUsage();
-    return 0;
-  }
+  if (values.help) { printUsage(); return 0; }
   const rootDir = resolve(values.root ?? positionals[0] ?? '.');
   const dbPath = values.db ? resolve(values.db) : join(rootDir, '.lore', 'lore.db');
   const concurrency = parseOptionalPositiveInt(values.concurrency, '--concurrency');
@@ -149,20 +146,17 @@ async function handleMcp(args: string[]): Promise<number> {
     },
   });
 
-  if (values.help) {
-    printUsage();
-    return 0;
-  }
+  if (values.help) { printUsage(); return 0; }
 
   const httpPort = values.http && values.port !== undefined ? parsePort(values.port) : 0;
   const rootDir = values.root ? resolve(values.root) : undefined;
-  const dbPath = values.db ? resolve(values.db) : join(rootDir ?? process.cwd(), '.lore', 'lore.db');
+  const dbPath = values.db
+    ? resolve(values.db)
+    : join(rootDir ?? process.cwd(), '.lore', 'lore.db');
 
   if (!fs.existsSync(dbPath)) {
     if (!rootDir) {
-      console.error(
-        `Lore database not found at ${dbPath}. Pass --root <dir> to auto-index or run \`lore index\` first.`,
-      );
+      console.error(`Lore database not found at ${dbPath}. Pass --root <dir> to auto-index or run \`lore index\` first.`);
       return 1;
     }
     await indexCodebase({
@@ -224,10 +218,7 @@ function handleStatus(args: string[]): number {
     },
   });
 
-  if (values.help) {
-    printUsage();
-    return 0;
-  }
+  if (values.help) { printUsage(); return 0; }
   const dbPath = resolve(values.db ?? join(process.cwd(), '.lore', 'lore.db'));
   const lore = openLore(dbPath);
   try {
@@ -238,9 +229,7 @@ function handleStatus(args: string[]): number {
       console.log(`Lore Index: ${dbPath}`);
       console.log(`  Root:       ${status.rootDir}`);
       console.log(`  Indexed at: ${status.indexedAt}${status.gitHead ? ` (HEAD ${status.gitHead.slice(0, 8)})` : ''}`);
-      console.log(
-        `  Files:      ${status.files} (${status.scipIndexedFiles} SCIP-indexed, ${status.coveragePercent}%)`,
-      );
+      console.log(`  Files:      ${status.files} (${status.scipIndexedFiles} SCIP-indexed, ${status.coveragePercent}%)`);
       console.log(`  Symbols:    ${status.symbols}  Edges: ${status.edges}  Imports: ${status.imports}`);
       for (const unit of status.units) {
         const note = unit.error ? ` — ${unit.error}` : '';
@@ -263,10 +252,7 @@ async function handleInstallScip(args: string[]): Promise<number> {
     },
   });
 
-  if (values.help) {
-    printUsage();
-    return 0;
-  }
+  if (values.help) { printUsage(); return 0; }
 
   if (values.list) {
     for (const item of listScipInstallStatus()) {
@@ -336,12 +322,7 @@ function isDirectCliInvocation(): boolean {
   try {
     return fs.realpathSync(invoked) === fs.realpathSync(fileURLToPath(import.meta.url));
   } catch {
-    return (
-      invoked.endsWith('/cli.js') ||
-      invoked.endsWith('\\cli.js') ||
-      invoked.endsWith('/lore') ||
-      invoked.endsWith('\\lore')
-    );
+    return invoked.endsWith('/cli.js') || invoked.endsWith('\\cli.js') || invoked.endsWith('/lore') || invoked.endsWith('\\lore');
   }
 }
 

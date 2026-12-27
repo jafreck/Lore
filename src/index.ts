@@ -5,56 +5,56 @@
  * Imports no MCP server or CLI code.
  */
 
-export { LORE_SCHEMA_FORMAT, LORE_SCHEMA_VERSION } from './db/schema.js';
 export { indexCodebase, LORE_VERSION } from './indexer/pipeline.js';
-export { LoreIndex, openLore } from './query/lore-index.js';
-export type { ScipInstallResult, ScipInstallSpec } from './scip/installer.js';
+export { openLore, LoreIndex } from './query/lore-index.js';
 export {
-  installScipIndexers,
-  listScipInstallStatus,
-  SCIP_INSTALL_SPECS,
-} from './scip/installer.js';
-export {
-  buildIndexerRegistry,
   DEFAULT_SCIP_INDEXERS,
+  buildIndexerRegistry,
+  resolveExecutable,
   getLoreBinDir,
   getLoreNpmDir,
-  resolveExecutable,
 } from './scip/registry.js';
+export {
+  SCIP_INSTALL_SPECS,
+  installScipIndexers,
+  listScipInstallStatus,
+} from './scip/installer.js';
+export type { ScipInstallSpec, ScipInstallResult } from './scip/installer.js';
+export { LORE_SCHEMA_VERSION, LORE_SCHEMA_FORMAT } from './db/schema.js';
+export {
+  LoreError,
+  SymbolNotFoundError,
+  AmbiguousSymbolError,
+  FileNotFoundError,
+  LoreSchemaError,
+} from './types.js';
 export type {
+  SymbolKind,
   EdgeKind,
+  UnitStatus,
+  UnitRecord,
+  FileRecord,
+  SymbolRecord,
   EdgeRecord,
   FileImportRecord,
-  FileInspection,
-  FileRecord,
+  SymbolRef,
+  SymbolCandidate,
+  ScipIndexerSpec,
   IndexOptions,
   IndexResult,
-  InspectSymbolOptions,
   OverviewOptions,
   OverviewResult,
-  RelationsOptions,
-  RelationsResult,
-  ScipIndexerSpec,
   SearchOptions,
   SearchResult,
+  InspectSymbolOptions,
+  SymbolInspection,
+  FileInspection,
+  RelationsOptions,
+  RelationsResult,
+  TraceOptions,
+  TraceStep,
+  TraceResult,
   SourceOptions,
   SourceResult,
   StatusResult,
-  SymbolCandidate,
-  SymbolInspection,
-  SymbolKind,
-  SymbolRecord,
-  SymbolRef,
-  TraceOptions,
-  TraceResult,
-  TraceStep,
-  UnitRecord,
-  UnitStatus,
-} from './types.js';
-export {
-  AmbiguousSymbolError,
-  FileNotFoundError,
-  LoreError,
-  LoreSchemaError,
-  SymbolNotFoundError,
 } from './types.js';

@@ -72,7 +72,13 @@ describe('compiled CLI binary & real stdio MCP server', () => {
     expect(indexed.symbols).toBeGreaterThanOrEqual(7);
 
     // Inspect status via compiled CLI
-    const { stdout: statusOut } = await execFileAsync(process.execPath, [DIST_CLI, 'status', '--db', dbPath, '--json']);
+    const { stdout: statusOut } = await execFileAsync(process.execPath, [
+      DIST_CLI,
+      'status',
+      '--db',
+      dbPath,
+      '--json',
+    ]);
     const status = JSON.parse(statusOut) as { files: number; coveragePercent: number; loreVersion: string };
     expect(status.files).toBe(2);
     expect(status.coveragePercent).toBe(100);
@@ -83,7 +89,17 @@ describe('compiled CLI binary & real stdio MCP server', () => {
     const dbPath = join(makeTmpDir(), 'stdio-auto.db');
     const transport = new StdioClientTransport({
       command: process.execPath,
-      args: [DIST_CLI, 'mcp', '--root', GOLDEN_TS_DIR, '--db', dbPath, '--scip', GOLDEN_TS_SCIP, '--no-run-indexers'],
+      args: [
+        DIST_CLI,
+        'mcp',
+        '--root',
+        GOLDEN_TS_DIR,
+        '--db',
+        dbPath,
+        '--scip',
+        GOLDEN_TS_SCIP,
+        '--no-run-indexers',
+      ],
       stderr: 'pipe',
     });
     const client = new Client({ name: 'stdio-e2e-client', version: '1.0.0' });
@@ -106,47 +122,37 @@ describe('compiled CLI binary & real stdio MCP server', () => {
       expect(ov.files).toBe(2);
       expect(ov.coveragePercent).toBe(100);
 
-      const search = parseToolJson(
-        await client.callTool({
-          name: 'lore_search',
-          arguments: { query: 'validateFormat' },
-        }),
-      );
+      const search = parseToolJson(await client.callTool({
+        name: 'lore_search',
+        arguments: { query: 'validateFormat' },
+      }));
       const hits = search.symbols as Array<{ id: string; name: string }>;
       expect(hits[0]?.name).toBe('validateFormat');
 
-      const inspect = parseToolJson(
-        await client.callTool({
-          name: 'lore_inspect',
-          arguments: { name: 'JwtAuth.verify', include_source: true },
-        }),
-      );
+      const inspect = parseToolJson(await client.callTool({
+        name: 'lore_inspect',
+        arguments: { name: 'JwtAuth.verify', include_source: true },
+      }));
       expect((inspect.symbol as { qualifiedName: string }).qualifiedName).toBe('JwtAuth.verify');
       expect((inspect.source as { content: string }).content).toContain('validateFormat(token)');
 
-      const rels = parseToolJson(
-        await client.callTool({
-          name: 'lore_relations',
-          arguments: { name: 'validateFormat', direction: 'incoming', kinds: ['call'], depth: 3 },
-        }),
-      );
+      const rels = parseToolJson(await client.callTool({
+        name: 'lore_relations',
+        arguments: { name: 'validateFormat', direction: 'incoming', kinds: ['call'], depth: 3 },
+      }));
       expect((rels.edges as Array<{ sourceName: string }>).map((e) => e.sourceName)).toContain('run');
 
-      const trace = parseToolJson(
-        await client.callTool({
-          name: 'lore_trace',
-          arguments: { from_name: 'run', to_name: 'validateFormat' },
-        }),
-      );
+      const trace = parseToolJson(await client.callTool({
+        name: 'lore_trace',
+        arguments: { from_name: 'run', to_name: 'validateFormat' },
+      }));
       expect(trace.found).toBe(true);
       expect((trace.steps as unknown[]).length).toBe(4);
 
-      const src = parseToolJson(
-        await client.callTool({
-          name: 'lore_source',
-          arguments: { symbol_id: hits[0]!.id },
-        }),
-      );
+      const src = parseToolJson(await client.callTool({
+        name: 'lore_source',
+        arguments: { symbol_id: hits[0]!.id },
+      }));
       expect(src.path).toBe('src/auth.ts');
       expect(src.content).toContain('function validateFormat');
     } finally {
@@ -168,22 +174,17 @@ describe('compiled CLI binary & real stdio MCP server', () => {
           resolveLine(buf.slice(0, nl));
         }
       });
-      child.once('error', (err) => {
-        clearTimeout(timer);
-        rejectLine(err);
-      });
-      child.stdin.write(
-        `${JSON.stringify({
-          jsonrpc: '2.0',
-          id: 1,
-          method: 'initialize',
-          params: {
-            protocolVersion: '2025-03-26',
-            capabilities: {},
-            clientInfo: { name: 'eof-test', version: '1.0.0' },
-          },
-        })}\n`,
-      );
+      child.once('error', (err) => { clearTimeout(timer); rejectLine(err); });
+      child.stdin.write(`${JSON.stringify({
+        jsonrpc: '2.0',
+        id: 1,
+        method: 'initialize',
+        params: {
+          protocolVersion: '2025-03-26',
+          capabilities: {},
+          clientInfo: { name: 'eof-test', version: '1.0.0' },
+        },
+      })}\n`);
     });
     expect(JSON.parse(initResp)).toHaveProperty('result.serverInfo.name', 'lore');
 
@@ -230,10 +231,7 @@ describe('compiled CLI binary & real stdio MCP server', () => {
             }
           }
         });
-        child.once('error', (err) => {
-          clearTimeout(timer);
-          rejectUrl(err);
-        });
+        child.once('error', (err) => { clearTimeout(timer); rejectUrl(err); });
         child.once('exit', (code) => {
           clearTimeout(timer);
           rejectUrl(new Error(`HTTP server exited prematurely with code ${code}`));

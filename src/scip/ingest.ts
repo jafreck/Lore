@@ -21,8 +21,13 @@ import type { EdgeKind } from '../types.js';
 import { mergeScipDocumentsWithUnits, mergeSymbolInfo, type ParsedScipInput } from './documents.js';
 import { normalizeDocumentPositions } from './positions.js';
 import type { CollectedScipIndex } from './runner.js';
-import { IndexSchema, type Document as ScipDocument, type SymbolInformation, SymbolRole } from './scip_pb.js';
-import { recoverBraceSpan, type SymbolSpan, SymbolSpanIndex } from './spans.js';
+import {
+  IndexSchema,
+  SymbolRole,
+  type Document as ScipDocument,
+  type SymbolInformation,
+} from './scip_pb.js';
+import { SymbolSpanIndex, recoverBraceSpan, type SymbolSpan } from './spans.js';
 import {
   classifyOccurrenceEdgeKind,
   collectExplicitExports,
@@ -47,7 +52,7 @@ export interface IngestStats {
 
 interface CanonicalDefinition {
   filePath: string;
-  line: number; // 0-based during ingestion
+  line: number;          // 0-based during ingestion
   character: number;
   endCharacter: number;
   startLine: number;
@@ -66,7 +71,7 @@ interface IngestedSymbol {
   qualifiedName: string;
   kind: string;
   parentId: string | null;
-  startLine: number; // 1-based
+  startLine: number;     // 1-based
   startCol: number;
   endLine: number;
   endCol: number;
@@ -216,8 +221,8 @@ export function ingestScipIndexes(
     return set;
   };
 
-  const orderedScipIds = [...canonicalDefs.keys()].sort(
-    (a, b) => descriptorDepth(a) - descriptorDepth(b) || (a < b ? -1 : a > b ? 1 : 0),
+  const orderedScipIds = [...canonicalDefs.keys()].sort((a, b) =>
+    descriptorDepth(a) - descriptorDepth(b) || (a < b ? -1 : a > b ? 1 : 0),
   );
 
   const symbolsByScip = new Map<string, IngestedSymbol>();
@@ -325,23 +330,9 @@ export function ingestScipIndexes(
     for (const sym of symbolsByScip.values()) {
       const tokens = splitIdentifierTokens(`${sym.name} ${sym.qualifiedName}`);
       insertSymbol.run(
-        sym.id,
-        sym.scipId,
-        sym.filePath,
-        sym.name,
-        sym.qualifiedName,
-        tokens,
-        sym.kind,
-        sym.parentId,
-        sym.startLine,
-        sym.startCol,
-        sym.endLine,
-        sym.endCol,
-        sym.selectionLine,
-        sym.selectionCol,
-        sym.signature,
-        sym.documentation,
-        sym.isExported ? 1 : 0,
+        sym.id, sym.scipId, sym.filePath, sym.name, sym.qualifiedName, tokens, sym.kind, sym.parentId,
+        sym.startLine, sym.startCol, sym.endLine, sym.endCol, sym.selectionLine, sym.selectionCol,
+        sym.signature, sym.documentation, sym.isExported ? 1 : 0,
       );
     }
 
@@ -364,9 +355,7 @@ export function ingestScipIndexes(
     const resolveExternalTargetInfo = (scipSymbol: string): { name: string; kind?: string } => {
       const extInfo = symbolInfoMap.get(scipSymbol);
       const name = extInfo?.displayName || extractSymbolName(scipSymbol);
-      const kind = extInfo?.kind
-        ? inferSymbolKind(scipSymbol, (extInfo.documentation[0] ?? '').toLowerCase(), extInfo.kind)
-        : undefined;
+      const kind = extInfo?.kind ? inferSymbolKind(scipSymbol, (extInfo.documentation[0] ?? '').toLowerCase(), extInfo.kind) : undefined;
       return { name, kind };
     };
 
@@ -473,7 +462,18 @@ export function ingestScipIndexes(
     for (const fwd of forwardDecls) {
       const target = symbolsByScip.get(fwd.scipId);
       if (!target) continue;
-      insertEdge.run('reference', null, fwd.filePath, target.id, target.name, null, 0, fwd.line, fwd.col, fwd.roles);
+      insertEdge.run(
+        'reference',
+        null,
+        fwd.filePath,
+        target.id,
+        target.name,
+        null,
+        0,
+        fwd.line,
+        fwd.col,
+        fwd.roles,
+      );
       edgeCount++;
     }
 
