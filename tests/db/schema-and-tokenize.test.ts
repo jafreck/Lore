@@ -12,6 +12,7 @@ import {
   getMeta,
   makeStagingDbPath,
   openReadOnlyDb,
+  rebuildAndEnableFts,
   removeDbFiles,
   setMeta,
 } from '../../src/db/schema.js';
@@ -133,6 +134,78 @@ describe('db/schema', () => {
       expect(afterCascade).toEqual([]);
 
       // SQLite FTS5 internal integrity check verifies content='symbols' is 100% consistent
+      expect(() => db.prepare("INSERT INTO symbols_fts(symbols_fts) VALUES('integrity-check')").run()).not.toThrow();
+    } finally {
+      db.close();
+    }
+  });
+
+  it('supports deferred FTS5 triggers with bulk rebuild and leaves active triggers installed', () => {
+    const db = createFreshDb(':memory:', { deferFtsTriggers: true });
+    try {
+      const triggerNames = (): string[] => (
+        db.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name").all() as Array<{ name: string }>
+      ).map((r) => r.name);
+
+      expect(triggerNames()).toEqual([]);
+
+      db.prepare('INSERT INTO files (path, language, hash, mtime_ms, size_bytes, line_count, source, scip_indexed) VALUES (?, ?, ?, ?, ?, ?, ?, 1)')
+        .run('src/a.ts', 'typescript', 'h1', 1000, 10, 1, 'export function alpha() {}');
+      db.prepare('INSERT INTO files (path, language, hash, mtime_ms, size_bytes, line_count, source, scip_indexed) VALUES (?, ?, ?, ?, ?, ?, ?, 1)')
+        .run('src/b.ts', 'typescript', 'h2', 1000, 10, 1, 'export function beta() {}');
+
+      const insertSym = db.prepare(`
+        INSERT INTO symbols (id, scip_id, file_path, name, qualified_name, tokens, kind, parent_id,
+          start_line, start_col, end_line, end_col, selection_line, selection_col, signature, documentation, is_exported)
+        VALUES (?, ?, ?, ?, ?, ?, 'function', NULL, 1, 1, 1, 10, 1, 1, ?, ?, 1)
+      `);
+      insertSym.run('id-a', 'scip-a', 'src/a.ts', 'alphaToken', 'alphaToken', 'alpha token', 'function alphaToken()', 'doc text');
+      insertSym.run('id-b', 'scip-b', 'src/b.ts', 'helper', 'helper', 'helper', 'function helper()', 'mentions alphaToken in docs');
+
+      // Before rebuildAndEnableFts(), FTS5 index is empty
+      const beforeRebuild = db.prepare(`
+        SELECT s.id FROM symbols_fts
+        JOIN symbols s ON s.rowid = symbols_fts.rowid
+        WHERE symbols_fts MATCH '"alphaToken"*'
+      `).all();
+      expect(beforeRebuild).toEqual([]);
+
+      // Bulk-rebuild and install triggers; calling twice must be safe/idempotent
+      rebuildAndEnableFts(db);
+      rebuildAndEnableFts(db);
+      expect(triggerNames()).toEqual(['symbols_ad', 'symbols_ai', 'symbols_au']);
+
+      const ranked = db.prepare(`
+        SELECT s.id, bm25(symbols_fts, 10.0, 8.0, 5.0, 2.0, 1.0) AS rank
+        FROM symbols_fts
+        JOIN symbols s ON s.rowid = symbols_fts.rowid
+        WHERE symbols_fts MATCH '"alphaToken"*'
+        ORDER BY rank ASC
+      `).all() as Array<{ id: string; rank: number }>;
+      expect(ranked.map((r) => r.id)).toEqual(['id-a', 'id-b']);
+
+      // Subsequent insert, update, and cascaded delete stay synchronized via installed triggers
+      insertSym.run('id-c', 'scip-c', 'src/b.ts', 'deltaToken', 'deltaToken', 'delta token', 'function deltaToken()', null);
+      const afterInsert = db.prepare(`
+        SELECT s.id FROM symbols_fts JOIN symbols s ON s.rowid = symbols_fts.rowid
+        WHERE symbols_fts MATCH '"deltaToken"*'
+      `).all() as Array<{ id: string }>;
+      expect(afterInsert.map((r) => r.id)).toEqual(['id-c']);
+
+      db.prepare('UPDATE symbols SET name = ?, tokens = ? WHERE id = ?').run('omegaToken', 'omega token', 'id-a');
+      const afterUpdate = db.prepare(`
+        SELECT s.id FROM symbols_fts JOIN symbols s ON s.rowid = symbols_fts.rowid
+        WHERE symbols_fts MATCH '"omega"*'
+      `).all() as Array<{ id: string }>;
+      expect(afterUpdate.map((r) => r.id)).toEqual(['id-a']);
+
+      db.prepare('DELETE FROM files WHERE path = ?').run('src/a.ts');
+      const afterCascade = db.prepare(`
+        SELECT s.id FROM symbols_fts JOIN symbols s ON s.rowid = symbols_fts.rowid
+        WHERE symbols_fts MATCH '"omega"*'
+      `).all();
+      expect(afterCascade).toEqual([]);
+
       expect(() => db.prepare("INSERT INTO symbols_fts(symbols_fts) VALUES('integrity-check')").run()).not.toThrow();
     } finally {
       db.close();

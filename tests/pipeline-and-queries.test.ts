@@ -3,7 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { create, toBinary } from '@bufbuild/protobuf';
-import { afterEach, describe, expect, it } from 'vitest';
+import Database from 'better-sqlite3';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createFreshDb } from '../src/db/schema.js';
 import { splitIdentifierTokens } from '../src/db/tokenize.js';
 import {
@@ -930,6 +931,75 @@ describe('batch pipeline and LoreIndex queries', () => {
     }
   });
 
+  it('finalizes batch DBs with FTS5 triggers installed and answers filtered overview() queries accurately', async () => {
+    const { root, scipPath, dbPath } = createFixtureWorkspace();
+    // Add a root-level source file to verify '.' directory grouping alongside 'src', 'native', 'scripts'
+    fs.writeFileSync(join(root, 'root_helper.sh'), '#!/bin/sh\necho root\n');
+
+    await indexCodebase({
+      rootDir: root,
+      dbPath,
+      scipFiles: [scipPath],
+      runIndexers: false,
+    });
+
+    // Finalized DB has all 3 FTS5 triggers installed and passes FTS5 integrity check
+    const rawDb = new Database(dbPath);
+    try {
+      const triggers = (
+        rawDb.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' ORDER BY name").all() as Array<{ name: string }>
+      ).map((r) => r.name);
+      expect(triggers).toEqual(['symbols_ad', 'symbols_ai', 'symbols_au']);
+      expect(() => rawDb.prepare("INSERT INTO symbols_fts(symbols_fts) VALUES('integrity-check')").run()).not.toThrow();
+    } finally {
+      rawDb.close();
+    }
+
+    const lore = openLore(dbPath);
+    try {
+      const all = lore.overview();
+      expect(all.files).toBe(7); // 3 ts + 1 c + 1 cpp + 2 sh
+      expect(all.scipIndexedFiles).toBe(5);
+      expect(all.symbols).toBe(10);
+      expect(all.languages.map((l) => [l.language, l.files, l.scipIndexedFiles, l.symbols])).toEqual([
+        ['typescript', 3, 3, 9],
+        ['bash', 2, 0, 0],
+        ['c', 1, 1, 0],
+        ['cpp', 1, 1, 1],
+      ]);
+      expect(all.directories).toEqual([
+        { directory: 'src', files: 3, symbols: 9 },
+        { directory: 'native', files: 2, symbols: 1 },
+        { directory: '.', files: 1, symbols: 0 },
+        { directory: 'scripts', files: 1, symbols: 0 },
+      ]);
+      expect(lore.overview({ maxDirectories: 2 }).directories).toEqual([
+        { directory: 'src', files: 3, symbols: 9 },
+        { directory: 'native', files: 2, symbols: 1 },
+      ]);
+
+      const unitFiltered = lore.overview({ unit: 'bash:.' });
+      expect(unitFiltered.files).toBe(2);
+      expect(unitFiltered.scipIndexedFiles).toBe(0);
+      expect(unitFiltered.symbols).toBe(0);
+      expect(unitFiltered.directories).toEqual([
+        { directory: '.', files: 1, symbols: 0 },
+        { directory: 'scripts', files: 1, symbols: 0 },
+      ]);
+
+      // Combined filters matching zero files produce clean zeroed metrics
+      const emptyFiltered = lore.overview({ language: 'c', unit: 'js-ts:.' });
+      expect(emptyFiltered.files).toBe(0);
+      expect(emptyFiltered.scipIndexedFiles).toBe(0);
+      expect(emptyFiltered.symbols).toBe(0);
+      expect(emptyFiltered.coveragePercent).toBe(0);
+      expect(emptyFiltered.languages).toEqual([]);
+      expect(emptyFiltered.directories).toEqual([]);
+    } finally {
+      lore.close();
+    }
+  });
+
   it('auto-descends overview directory depth when a single top-level directory holds nested files and respects explicit depth', async () => {
     const root = fs.realpathSync(makeTmpDir());
     const write = (rel: string, content: string): void => {
@@ -963,6 +1033,81 @@ describe('batch pipeline and LoreIndex queries', () => {
       ]);
     } finally {
       lore.close();
+    }
+  });
+
+  it('caches per-file source lines across multi-step same-file trace({ includeSource: true })', async () => {
+    const graphRoot = fs.realpathSync(makeTmpDir());
+    fs.mkdirSync(join(graphRoot, 'src'), { recursive: true });
+    fs.writeFileSync(join(graphRoot, 'tsconfig.json'), '{}');
+    fs.writeFileSync(join(graphRoot, 'src/chain.ts'), [
+      'export function step1() {',
+      '  step2();',
+      '}',
+      'export function step2() {',
+      '  step3();',
+      '}',
+      'export function step3() {',
+      '  return 42;',
+      '}',
+      '',
+    ].join('\n'));
+
+    const P = 'scip-typescript npm chain 1.0.0';
+    const fnSym = (n: string) => `${P} src/\`chain.ts\`/${n}().`;
+    const chainScip = join(graphRoot, 'chain.scip');
+    fs.writeFileSync(chainScip, buildScipBuffer([{
+      relativePath: 'src/chain.ts',
+      language: 'typescript',
+      symbols: ['step1', 'step2', 'step3'].map((n) => ({ symbol: fnSym(n), displayName: n, kind: 17 })),
+      occurrences: [
+        { range: [0, 16, 21], enclosingRange: [0, 0, 2, 1], symbol: fnSym('step1'), symbolRoles: SymbolRole.Definition },
+        { range: [1, 2, 7], symbol: fnSym('step2'), symbolRoles: 0 },
+        { range: [3, 16, 21], enclosingRange: [3, 0, 5, 1], symbol: fnSym('step2'), symbolRoles: SymbolRole.Definition },
+        { range: [4, 2, 7], symbol: fnSym('step3'), symbolRoles: 0 },
+        { range: [6, 16, 21], enclosingRange: [6, 0, 8, 1], symbol: fnSym('step3'), symbolRoles: SymbolRole.Definition },
+      ],
+    }], { projectRoot: pathToFileURL(graphRoot).toString() }));
+
+    const chainDb = join(graphRoot, '.lore', 'lore.db');
+    await indexCodebase({ rootDir: graphRoot, dbPath: chainDb, scipFiles: [chainScip], runIndexers: false });
+
+    const rawDb = new Database(chainDb, { readonly: true });
+    const prepareSpy = vi.spyOn(rawDb, 'prepare');
+    const chainLore = new LoreIndex(rawDb);
+    try {
+      prepareSpy.mockClear();
+      const traced = chainLore.trace({
+        from: { name: 'step1' },
+        to: { name: 'step3' },
+        includeSource: true,
+      });
+      expect(traced.found).toBe(true);
+      expect(traced.steps.map((s) => s.symbol.name)).toEqual(['step1', 'step2', 'step3']);
+      expect(traced.steps[0]?.source).toBe('export function step1() {\n  step2();\n}');
+      expect(traced.steps[1]?.source).toBe('export function step2() {\n  step3();\n}');
+      expect(traced.steps[2]?.source).toBe('export function step3() {\n  return 42;\n}');
+
+      // All 3 steps live in src/chain.ts — files table should only be queried once
+      const fileQueries = prepareSpy.mock.calls.filter(([sql]) => /FROM\s+files\b/i.test(sql));
+      expect(fileQueries).toHaveLength(1);
+
+      // maxSourceLines truncation works accurately on cached lines
+      prepareSpy.mockClear();
+      const capped = chainLore.trace({
+        from: { name: 'step1' },
+        includeSource: true,
+        maxSourceLines: 2,
+      });
+      expect(capped.steps.map((s) => s.source)).toEqual([
+        'export function step1() {\n  step2();',
+        'export function step2() {\n  step3();',
+        'export function step3() {\n  return 42;',
+      ]);
+      const cappedFileQueries = prepareSpy.mock.calls.filter(([sql]) => /FROM\s+files\b/i.test(sql));
+      expect(cappedFileQueries).toHaveLength(1);
+    } finally {
+      chainLore.close();
     }
   });
 
