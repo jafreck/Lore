@@ -256,10 +256,11 @@ export function resolveSymbol(db: Database.Database, ref: SymbolRef, rootDir: st
   const extraWhere = filters.length > 0 ? ` AND ${filters.join(' AND ')}` : '';
 
   const hasQualifier = name.includes('.') || name.includes('::');
+  const qualifiedLookup = name.includes('::') ? name.replaceAll('::', '.') : name;
   let rows = hasQualifier
     ? (db.prepare(
-        `SELECT * FROM symbols WHERE qualified_name = ?${extraWhere} ORDER BY file_path, selection_line`,
-      ).all(name, ...params) as DbSymbolRow[])
+        `SELECT * FROM symbols WHERE (qualified_name = ? OR qualified_name = ?)${extraWhere} ORDER BY file_path, selection_line`,
+      ).all(name, qualifiedLookup, ...params) as DbSymbolRow[])
     : (db.prepare(
         `SELECT * FROM symbols WHERE name = ?${extraWhere} ORDER BY file_path, selection_line`,
       ).all(name, ...params) as DbSymbolRow[]);

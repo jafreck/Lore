@@ -30,7 +30,9 @@
     "typecheck:tests": "tsc -p tsconfig.tests.json",
     "prepare": "npm run build",
     "prepublishOnly": "npm run clean && npm run build",
-    "test": "vitest run",
+    "test": "npm run build && vitest run",
+    "test:scip-smoke": "vitest run --config vitest.integration.config.ts tests/integration/scip-toolchains.test.ts",
+    "test:package-smoke": "vitest run --config vitest.integration.config.ts tests/integration/package-smoke.test.ts",
     "coverage": "vitest run --coverage"
   },
   "repository": {

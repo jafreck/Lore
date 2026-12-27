@@ -9,10 +9,21 @@
  * applicable.
  */
 
-import { chmodSync, createWriteStream, existsSync, mkdirSync, unlinkSync } from 'node:fs';
+import {
+  chmodSync,
+  createWriteStream,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  renameSync,
+  rmSync,
+  unlinkSync,
+} from 'node:fs';
 import { arch, platform } from 'node:os';
 import { dirname, join } from 'node:path';
+import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import type { ReadableStream as WebReadableStream } from 'node:stream/web';
 import { getLoreBinDir, getLoreNpmDir, resolveExecutable } from './registry.js';
 import { execFileCrossPlatform } from './runner.js';
 
@@ -40,6 +51,9 @@ export interface InstallerIO {
   mkdirSync(p: string, opts?: { recursive: boolean }): void;
   chmodSync(p: string, mode: number): void;
   unlinkSync(p: string): void;
+  renameSync?(src: string, dest: string): void;
+  mkdtempSync?(prefix: string): string;
+  rmSync?(p: string, opts?: { recursive?: boolean; force?: boolean }): void;
   downloadFile(url: string, destPath: string): Promise<void>;
   getLatestReleaseTag(repo: string): Promise<string | null>;
   execFile(cmd: string, args: string[], opts?: { timeout?: number }): Promise<void>;
@@ -69,13 +83,11 @@ export const SCIP_INSTALL_SPECS: readonly ScipInstallSpec[] = Object.freeze([
     languages: ['go'],
     method: 'github-tarball',
     repo: 'sourcegraph/scip-go',
-    assetName: (tag, os, cpu) => {
-      const version = tag.replace(/^v/u, '');
-      const osMap: Record<string, string> = { darwin: 'darwin', linux: 'linux', win32: 'windows' };
-      const cpuMap: Record<string, string> = { arm64: 'arm64', x64: 'amd64' };
-      const osName = osMap[os];
-      const cpuName = cpuMap[cpu];
-      return osName && cpuName ? `scip-go_${version}_${osName}_${cpuName}.tar.gz` : null;
+    assetName: (_tag, os, cpu) => {
+      if (os === 'darwin' && cpu === 'arm64') return 'scip-go-darwin-arm64.tar.gz';
+      if (os === 'linux' && cpu === 'x64') return 'scip-go-linux-amd64.tar.gz';
+      if (os === 'linux' && cpu === 'arm64') return 'scip-go-linux-arm64.tar.gz';
+      return null;
     },
     manualInstructions: 'go install github.com/sourcegraph/scip-go/cmd/scip-go@latest',
   },
@@ -142,6 +154,9 @@ export function createDefaultInstallerIO(): InstallerIO {
     mkdirSync: (p, opts) => mkdirSync(p, opts),
     chmodSync,
     unlinkSync,
+    renameSync,
+    mkdtempSync,
+    rmSync,
     downloadFile: async (url, destPath) => {
       const response = await fetch(url, {
         headers: { 'User-Agent': 'lore-scip-installer' },
@@ -152,11 +167,27 @@ export function createDefaultInstallerIO(): InstallerIO {
         throw new Error(`Failed to download ${url}: HTTP ${response.status}`);
       }
       mkdirSync(dirname(destPath), { recursive: true });
-      await pipeline(response.body as unknown as NodeJS.ReadableStream, createWriteStream(destPath));
+      const tmpDest = `${destPath}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
+      try {
+        await pipeline(
+          Readable.fromWeb(response.body as WebReadableStream),
+          createWriteStream(tmpDest),
+        );
+        renameSync(tmpDest, destPath);
+      } catch (error) {
+        try { unlinkSync(tmpDest); } catch { /* ignore */ }
+        throw error;
+      }
     },
     getLatestReleaseTag: async (repo) => {
+      const token = process.env.GITHUB_TOKEN || process.env.GH_TOKEN;
+      const headers: Record<string, string> = {
+        Accept: 'application/vnd.github.v3+json',
+        'User-Agent': 'lore-scip-installer',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      };
       const response = await fetch(`https://api.github.com/repos/${repo}/releases/latest`, {
-        headers: { Accept: 'application/vnd.github.v3+json', 'User-Agent': 'lore-scip-installer' },
+        headers,
         signal: AbortSignal.timeout(30_000),
       });
       if (!response.ok) return null;
@@ -258,14 +289,24 @@ async function installOne(spec: ScipInstallSpec, io: InstallerIO): Promise<ScipI
         io.mkdirSync(binDir, { recursive: true });
 
         if (spec.method === 'github-tarball') {
-          const tarPath = join(binDir, `${spec.command}.tar.gz`);
+          const useIsolatedExtract = Boolean(io.mkdtempSync && io.renameSync && io.rmSync);
+          const extractDir = useIsolatedExtract ? io.mkdtempSync!(join(binDir, '.lore-scip-extract-')) : binDir;
+          const tarPath = join(extractDir, `${spec.command}.tar.gz`);
+          const extractedBin = join(extractDir, binName);
           try {
             await io.downloadFile(url, tarPath);
-            await io.execFile('tar', ['xzf', tarPath, '-C', binDir]);
+            await io.execFile('tar', ['xzf', tarPath, '-C', extractDir]);
+            if (!io.existsSync(extractedBin)) return fail(`Archive did not extract ${binName}`);
+            if (useIsolatedExtract) {
+              io.renameSync!(extractedBin, destPath);
+            }
           } finally {
-            try { io.unlinkSync(tarPath); } catch { /* ignore */ }
+            if (useIsolatedExtract) {
+              try { io.rmSync!(extractDir, { recursive: true, force: true }); } catch { /* ignore */ }
+            } else {
+              try { io.unlinkSync(tarPath); } catch { /* ignore */ }
+            }
           }
-          if (!io.existsSync(destPath)) return fail(`Archive did not extract ${binName}`);
           if (os !== 'win32') io.chmodSync(destPath, 0o755);
           return { command: spec.command, languages: spec.languages, installed: true, path: destPath };
         }
@@ -278,8 +319,12 @@ async function installOne(spec: ScipInstallSpec, io: InstallerIO): Promise<ScipI
       case 'dotnet-tool': {
         const dotnet = io.resolveExecutable('dotnet');
         if (!dotnet) return fail(`dotnet not found on PATH (${spec.manualInstructions})`);
-        await io.execFile(dotnet, ['tool', 'install', '--global', spec.packageName!]);
-        return { command: spec.command, languages: spec.languages, installed: true, path: spec.command };
+        const binDir = io.getLoreBinDir();
+        io.mkdirSync(binDir, { recursive: true });
+        await io.execFile(dotnet, ['tool', 'install', '--tool-path', binDir, spec.packageName!]);
+        const binName = io.getPlatformArch().os === 'win32' ? `${spec.command}.exe` : spec.command;
+        const installedPath = io.resolveExecutable(spec.command) ?? join(binDir, binName);
+        return { command: spec.command, languages: spec.languages, installed: true, path: installedPath };
       }
 
       case 'coursier': {

@@ -129,12 +129,15 @@ export interface RecoveredSpan {
 const MAX_SCAN_CHARS = 512 * 1024;
 const MAX_SCAN_LINES = 10_000;
 
-const BRACE_LANGUAGES = new Set(['c', 'cpp', 'go', 'java', 'csharp', 'rust', 'javascript', 'typescript']);
+const BRACE_LANGUAGES = new Set(['c', 'cpp', 'go', 'java', 'csharp', 'rust', 'javascript', 'typescript', 'php']);
 const BRACE_KINDS = new Set(['function', 'method', 'constructor', 'class', 'interface', 'struct', 'enum', 'type_alias']);
+const PYTHON_BLOCK_KINDS = new Set(['function', 'method', 'class']);
+const RUBY_BLOCK_KINDS = new Set(['function', 'method', 'class']);
 
 /**
- * Recover the closing-brace line/column when a SCIP indexer omits `enclosingRange`.
- * Coordinates are 0-based (matching normalized SCIP occurrences).
+ * Recover the closing-brace (or Python indentation / Ruby `end` block) line/column
+ * when a SCIP indexer omits `enclosingRange`. Coordinates are 0-based (matching
+ * normalized SCIP occurrences).
  */
 export function recoverBraceSpan(
   source: string,
@@ -143,6 +146,12 @@ export function recoverBraceSpan(
   defLine: number,
   defChar: number,
 ): RecoveredSpan | null {
+  if (language === 'python') {
+    return PYTHON_BLOCK_KINDS.has(kind) ? recoverPythonSpan(source, defLine) : null;
+  }
+  if (language === 'ruby') {
+    return RUBY_BLOCK_KINDS.has(kind) ? recoverRubySpan(source, defLine) : null;
+  }
   if (!BRACE_LANGUAGES.has(language)) return null;
   const positions = new SourcePositionConverter(source);
 
@@ -157,12 +166,22 @@ export function recoverBraceSpan(
     return { startLine: defLine, endLine, endCharacter: positions.lineText(endLine)?.length ?? 0 };
   }
 
-  if (!BRACE_KINDS.has(kind)) return null;
+  const isJsTsFunctionVar = (language === 'javascript' || language === 'typescript')
+    && (kind === 'variable' || kind === 'constant');
+  if (!BRACE_KINDS.has(kind) && !isJsTsFunctionVar) return null;
   const startOffset = positions.toSourceOffset(defLine, defChar, PositionEncoding.UTF16CodeUnitOffsetFromLineStart);
   if (startOffset === null) return null;
 
   const lineLimit = positions.lineStart(defLine + MAX_SCAN_LINES) ?? source.length;
   const scanEnd = Math.min(source.length, startOffset + MAX_SCAN_CHARS, lineLimit);
+
+  // For JS/TS variable/constant declarations, require passing the top-level `=`
+  // initializer (ignoring any TS type annotation before `=`) and then seeing a
+  // function/arrow token (`=>` or whole-word `function`) before `{`.
+  let sawInitializerAssign = !isJsTsFunctionVar;
+  let sawFunctionToken = !isJsTsFunctionVar;
+  let sawParamsAfterAssign = false;
+  let sawReturnColonAfterParams = false;
 
   // Locate opening `{` of the body while skipping comments, strings, parens, and brackets.
   let parenDepth = 0;
@@ -174,11 +193,62 @@ export function recoverBraceSpan(
     const ch = source[i]!;
     const top = parenDepth === 0 && bracketDepth === 0;
     if (ch === '(') parenDepth++;
-    else if (ch === ')' && parenDepth > 0) parenDepth--;
-    else if (ch === '[') bracketDepth++;
+    else if (ch === ')' && parenDepth > 0) {
+      parenDepth--;
+      if (parenDepth === 0 && bracketDepth === 0 && sawInitializerAssign && !sawFunctionToken) {
+        sawParamsAfterAssign = true;
+      }
+    } else if (ch === '[') bracketDepth++;
     else if (ch === ']' && bracketDepth > 0) bracketDepth--;
     else if (top && (ch === ';' || ch === '}')) return null; // prototype / declaration
-    else if (top && ch === '{') { bodyStart = i; break; }
+    else if (top && !sawInitializerAssign) {
+      if (ch === '{') {
+        // Inline object type inside TS variable type annotation (e.g. `const fn: () => { ok: boolean } = ...`)
+        const close = findMatchingBrace(source, i, scanEnd, language);
+        if (close === null) return null;
+        i = close + 1;
+        continue;
+      }
+      if (
+        ch === '='
+        && source[i + 1] !== '>'
+        && source[i + 1] !== '='
+        && source[i - 1] !== '!'
+        && source[i - 1] !== '<'
+        && source[i - 1] !== '>'
+      ) {
+        sawInitializerAssign = true;
+      }
+    } else if (top && !sawFunctionToken && ch === ':' && sawParamsAfterAssign) {
+      sawReturnColonAfterParams = true;
+    } else if (top && !sawFunctionToken && ch === '=' && source[i + 1] === '>') {
+      sawFunctionToken = true;
+      i += 2;
+      continue;
+    } else if (
+      top
+      && !sawFunctionToken
+      && source.startsWith('function', i)
+      && !/[\w$]/u.test(source[i - 1] ?? '')
+      && !/[\w$]/u.test(source[i + 8] ?? '')
+    ) {
+      sawFunctionToken = true;
+      i += 8;
+      continue;
+    } else if (top && ch === '{') {
+      if (!sawFunctionToken) {
+        if (sawReturnColonAfterParams) {
+          // Inline object return type on an arrow function (e.g. `= (x): { ok: boolean } => { ... }`)
+          const close = findMatchingBrace(source, i, scanEnd, language);
+          if (close === null) return null;
+          i = close + 1;
+          continue;
+        }
+        return null;
+      }
+      bodyStart = i;
+      break;
+    }
     i++;
   }
   if (bodyStart === null) return null;
@@ -189,6 +259,188 @@ export function recoverBraceSpan(
   const endLineStart = positions.lineStart(endLine);
   if (endLineStart === null) return null;
   return { startLine: defLine, endLine, endCharacter: bodyEnd - endLineStart + 1 };
+}
+
+function recoverPythonSpan(source: string, defLine: number): RecoveredSpan | null {
+  const positions = new SourcePositionConverter(source);
+  const header = positions.lineText(defLine);
+  if (header === null) return null;
+  const baseIndent = leadingIndent(header);
+  const maxLine = defLine + MAX_SCAN_LINES;
+
+  // Advance past multi-line parameter signatures until we see the block-introducing `:`
+  let headerEndLine = defLine;
+  let parenDepth = 0;
+  let foundColon = false;
+  let inTripleQuote: '"""' | "'''" | null = null;
+  for (let l = defLine; l <= maxLine; l++) {
+    const text = positions.lineText(l);
+    if (text === null) break;
+    for (let i = 0; i < text.length;) {
+      if (inTripleQuote) {
+        if (text[i] === '\\') { i += 2; continue; }
+        if (text.startsWith(inTripleQuote, i)) {
+          inTripleQuote = null;
+          i += 3;
+          continue;
+        }
+        i++;
+        continue;
+      }
+      const ch = text[i]!;
+      if (ch === '#') break;
+      if (text.startsWith('"""', i) || text.startsWith("'''", i)) {
+        inTripleQuote = text.slice(i, i + 3) as '"""' | "'''";
+        i += 3;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        i = skipLineQuoted(text, i + 1, ch);
+        continue;
+      }
+      if (ch === '(' || ch === '[' || ch === '{') parenDepth++;
+      else if ((ch === ')' || ch === ']' || ch === '}') && parenDepth > 0) parenDepth--;
+      else if (ch === ':' && parenDepth === 0) foundColon = true;
+      i++;
+    }
+    headerEndLine = l;
+    if (foundColon && !inTripleQuote) break;
+  }
+  if (!foundColon) return null;
+
+  let endLine = headerEndLine;
+  for (let l = headerEndLine + 1; l <= maxLine; l++) {
+    const text = positions.lineText(l);
+    if (text === null) break;
+    if (inTripleQuote) {
+      endLine = l;
+      inTripleQuote = advancePythonTripleQuote(text, inTripleQuote);
+      continue;
+    }
+    const trimmed = text.trim();
+    if (!trimmed || trimmed.startsWith('#')) continue;
+    if (leadingIndent(text) <= baseIndent) break;
+    endLine = l;
+    inTripleQuote = advancePythonTripleQuote(text, null);
+  }
+  if (endLine <= defLine) return null;
+  return { startLine: defLine, endLine, endCharacter: positions.lineText(endLine)?.length ?? 0 };
+}
+
+function advancePythonTripleQuote(line: string, active: '"""' | "'''" | null): '"""' | "'''" | null {
+  let state = active;
+  for (let i = 0; i < line.length;) {
+    if (state) {
+      if (line[i] === '\\') { i += 2; continue; }
+      if (line.startsWith(state, i)) {
+        state = null;
+        i += 3;
+        continue;
+      }
+      i++;
+      continue;
+    }
+    const ch = line[i]!;
+    if (ch === '#') break;
+    if (line.startsWith('"""', i) || line.startsWith("'''", i)) {
+      state = line.slice(i, i + 3) as '"""' | "'''";
+      i += 3;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      i = skipLineQuoted(line, i + 1, ch);
+      continue;
+    }
+    i++;
+  }
+  return state;
+}
+
+function skipLineQuoted(line: string, start: number, quote: '"' | "'"): number {
+  for (let i = start; i < line.length; i++) {
+    if (line[i] === '\\') i++;
+    else if (line[i] === quote) return i + 1;
+  }
+  return line.length;
+}
+
+function recoverRubySpan(source: string, defLine: number): RecoveredSpan | null {
+  const positions = new SourcePositionConverter(source);
+  const header = positions.lineText(defLine);
+  if (header === null) return null;
+  const maxLine = defLine + MAX_SCAN_LINES;
+
+  const headerCode = stripRubyCommentsAndStrings(header);
+  // Single-line endless method (`def foo(x) = x + 1`) or one-line `def foo; 1; end`
+  if (/^\s*def\b[^;]*=\s*(?![=>~])/u.test(headerCode) && !/\bdo\b/u.test(headerCode)) return null;
+  if (/\bend\b/u.test(headerCode) && countRubyEndTokens(headerCode) >= countRubyBlockOpeners(headerCode)) {
+    return null;
+  }
+
+  let depth = 1;
+  for (let l = defLine + 1; l <= maxLine; l++) {
+    const text = positions.lineText(l);
+    if (text === null) break;
+    const code = stripRubyCommentsAndStrings(text);
+    if (!code.trim()) continue;
+    depth += countRubyBlockOpeners(code);
+    depth -= countRubyEndTokens(code);
+    if (depth <= 0) {
+      return { startLine: defLine, endLine: l, endCharacter: text.length };
+    }
+  }
+  return null;
+}
+
+function stripRubyCommentsAndStrings(line: string): string {
+  let out = '';
+  for (let i = 0; i < line.length;) {
+    const ch = line[i]!;
+    if (ch === '#') break;
+    if (ch === '"' || ch === "'") {
+      i = skipLineQuoted(line, i + 1, ch);
+      out += ' ';
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+function countRubyBlockOpeners(code: string): number {
+  let count = 0;
+  // Block openers at statement start or after assignment/delimiter (excludes postfix `x if cond`)
+  const stmtOpenerRe = /(?:^\s*|[;=(&|]\s*|\breturn\s+)(?:class|module|def|begin|case|if|unless|while|until|for)\b/gu;
+  for (let m = stmtOpenerRe.exec(code); m; m = stmtOpenerRe.exec(code)) {
+    // Ignore endless method `def foo = expr`
+    if (/\bdef\b/u.test(m[0]) && /^\s*[^;]*=\s*(?![=>~])/u.test(code.slice(m.index + m[0].length))) {
+      continue;
+    }
+    count++;
+  }
+  // `do` / `do |args|` block openers
+  const doRe = /(?<![.:@$])\bdo\b(?:\s*\|[^|]*\|)?(?=\s*(?:;|$))/gu;
+  for (let m = doRe.exec(code); m; m = doRe.exec(code)) count++;
+  return count;
+}
+
+function countRubyEndTokens(code: string): number {
+  let count = 0;
+  const endRe = /(?<![.:@$])\bend\b/gu;
+  for (let m = endRe.exec(code); m; m = endRe.exec(code)) count++;
+  return count;
+}
+
+function leadingIndent(line: string): number {
+  let width = 0;
+  for (let i = 0; i < line.length; i++) {
+    const ch = line[i]!;
+    if (ch === ' ') width += 1;
+    else if (ch === '\t') width += 4;
+    else break;
+  }
+  return width;
 }
 
 function findMatchingBrace(source: string, openIdx: number, limit: number, language: string): number | null {
