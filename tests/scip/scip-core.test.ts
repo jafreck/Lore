@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { mergeScipDocumentsWithUnits } from '../../src/scip/documents.js';
-import { normalizeDocumentPositions, SourcePositionConverter } from '../../src/scip/positions.js';
+import { needsPositionNormalization, normalizeDocumentPositions, SourcePositionConverter } from '../../src/scip/positions.js';
 import {
   DEFAULT_SCIP_INDEXERS,
   buildIndexerRegistry,
@@ -104,6 +104,23 @@ describe('scip/positions', () => {
     // ASCII fast path
     const asciiDoc = normalizeDocumentPositions(idx.documents[0]!, 'int x = 1;\n', 'c');
     expect(asciiDoc.positionEncoding).toBe(PositionEncoding.UTF16CodeUnitOffsetFromLineStart);
+  });
+
+  it('detects whether a SCIP document needs source-backed position normalization', () => {
+    const idx = buildScipIndex([
+      { relativePath: 'a.ts', positionEncoding: PositionEncoding.UnspecifiedPositionEncoding },
+      { relativePath: 'b.ts', positionEncoding: PositionEncoding.UTF16CodeUnitOffsetFromLineStart },
+      { relativePath: 'c.rs', positionEncoding: PositionEncoding.UTF8CodeUnitOffsetFromLineStart },
+      { relativePath: 'd.py', positionEncoding: PositionEncoding.UTF32CodeUnitOffsetFromLineStart },
+      { relativePath: 'e.c', positionEncoding: PositionEncoding.UnspecifiedPositionEncoding },
+      { relativePath: 'f.cpp', positionEncoding: PositionEncoding.UnspecifiedPositionEncoding },
+    ]);
+    expect(needsPositionNormalization(idx.documents[0]!, 'typescript')).toBe(false);
+    expect(needsPositionNormalization(idx.documents[1]!, 'typescript')).toBe(false);
+    expect(needsPositionNormalization(idx.documents[2]!, 'rust')).toBe(true);
+    expect(needsPositionNormalization(idx.documents[3]!, 'python')).toBe(true);
+    expect(needsPositionNormalization(idx.documents[4]!, 'c')).toBe(true);
+    expect(needsPositionNormalization(idx.documents[5]!, 'cpp')).toBe(true);
   });
 
   it('maps offsets to 0-based lines via lineOfOffset', () => {

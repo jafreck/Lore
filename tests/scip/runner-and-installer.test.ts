@@ -535,25 +535,51 @@ describe('scip/installer', () => {
     expect(nonRegularFiles.has(join('/tmp/lore-bin', 'scip-go'))).toBe(false);
   });
 
-  it('resolves the installed executable path after coursier cs install', async () => {
+  it('bootstraps scip-java into ~/.lore/bin via coursier and resolves the installed path', async () => {
+    const destPath = join('/tmp/lore-bin', 'scip-java');
     let javaInstalled = false;
+    let capturedArgs: string[] = [];
     const coursierRes = await installScipIndexers({
       languages: ['java'],
       io: makeMockIO({
         resolveExecutable: (cmd) => {
           if (cmd === 'cs') return '/usr/local/bin/cs';
-          if (cmd === 'scip-java' && javaInstalled) return '/home/user/.local/share/coursier/bin/scip-java';
+          if (cmd === 'scip-java' && javaInstalled) return destPath;
           return null;
         },
         execFile: async (cmd, args) => {
-          if (cmd === '/usr/local/bin/cs' && args[0] === 'install' && args[1] === 'scip-java') {
+          if (cmd === '/usr/local/bin/cs') {
+            capturedArgs = args;
             javaInstalled = true;
           }
         },
       }),
     });
     expect(coursierRes[0]?.installed).toBe(true);
-    expect(coursierRes[0]?.path).toBe('/home/user/.local/share/coursier/bin/scip-java');
+    expect(coursierRes[0]?.path).toBe(destPath);
+    expect(capturedArgs).toEqual([
+      'bootstrap',
+      '-f',
+      '-o',
+      destPath,
+      'org.scip-code:scip-java:latest.release',
+      '--main',
+      'org.scip_code.scip_java.ScipJava',
+    ]);
+
+    // Windows passes --bat=true and falls back to <dest>.bat
+    let winArgs: string[] = [];
+    const winRes = await installScipIndexers({
+      languages: ['java'],
+      io: makeMockIO({
+        getPlatformArch: () => ({ os: 'win32', cpu: 'x64' }),
+        resolveExecutable: (cmd) => (cmd === 'coursier' ? 'C:\\coursier.exe' : null),
+        execFile: async (_cmd, args) => { winArgs = args; },
+      }),
+    });
+    expect(winRes[0]?.installed).toBe(true);
+    expect(winRes[0]?.path).toBe(`${destPath}.bat`);
+    expect(winArgs).toContain('--bat=true');
   });
 
   it('exercises real createDefaultInstallerIO download, redirect, error cleanup, and isolated tarball extraction', async () => {

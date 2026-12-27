@@ -91,7 +91,7 @@ jobs:
         if: matrix.language == 'java'
         run: |
           mkdir -p "$HOME/.local/bin"
-          curl -fL "https://github.com/coursier/launchers/raw/master/cs-x86_64-pc-linux.gz" | gzip -d > "$HOME/.local/bin/cs"
+          curl -fL --retry 5 --retry-delay 2 --retry-all-errors "https://github.com/coursier/launchers/raw/master/cs-x86_64-pc-linux.gz" | gzip -d > "$HOME/.local/bin/cs"
           chmod +x "$HOME/.local/bin/cs"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           echo "$HOME/.local/share/coursier/bin" >> "$GITHUB_PATH"

@@ -16,6 +16,7 @@ import {
   indexCodebase,
   openLore,
 } from '../src/index.js';
+import { ingestScipIndexes } from '../src/scip/ingest.js';
 import {
   DocumentSchema,
   IndexSchema,
@@ -25,7 +26,7 @@ import {
   SingleLineRangeSchema,
   SymbolInformationSchema,
 } from '../src/scip/scip_pb.js';
-import { SymbolRole, buildScipBuffer } from './helpers/scip-fixture.js';
+import { PositionEncoding, SymbolRole, buildScipBuffer } from './helpers/scip-fixture.js';
 
 const tempDirs: string[] = [];
 function makeTmpDir(): string {
@@ -730,6 +731,178 @@ describe('batch pipeline and LoreIndex queries', () => {
     fs.writeFileSync(join(root, 'src/extra.ts'), 'export const extra = 1;\n');
     const updated = await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipPath], runIndexers: false });
     expect(updated.files).toBe(7);
+  });
+
+  it('streams workspace files in Step 3 without creating a staging DB on Step 2 failure and bounds per-file source reads during SCIP ingest', async () => {
+    const root = fs.realpathSync(makeTmpDir());
+    const write = (rel: string, content: string | Buffer): void => {
+      const full = join(root, rel);
+      fs.mkdirSync(join(full, '..'), { recursive: true });
+      fs.writeFileSync(full, content);
+    };
+
+    write('tsconfig.json', '{}');
+    write('src/app.ts', [
+      'export function alpha() { return beta(); }',
+      'export function beta() { return 1; }',
+      'export const VALUE = 42;',
+      '',
+    ].join('\n'));
+    write('src/refs-only.ts', 'import { alpha } from "./app";\nalpha();\n');
+    write('src/binary.ts', Buffer.from([0x61, 0x00, 0x62]));
+    // Multibyte comment before symbol so UTF-8 byte offset (14) != UTF-16 column (11)
+    write('native/calc.c', '/* é🚀 */ int calc(int a) {\n  return a + 1;\n}\n');
+
+    // Step 2 abort/failure must NOT create `.lore/` or any staging SQLite DB at all
+    const loreDir = join(root, '.lore');
+    const dbPath = join(loreDir, 'lore.db');
+    const step2Abort = new AbortController();
+    await expect(indexCodebase({
+      rootDir: root,
+      dbPath,
+      runIndexers: true,
+      signal: step2Abort.signal,
+      _runnerSeams: {
+        resolveCommand: () => '/bin/fake',
+        exec: async () => {
+          expect(fs.existsSync(loreDir)).toBe(false);
+          step2Abort.abort(new Error('step2-abort'));
+          throw new Error('step2-abort');
+        },
+      },
+    })).rejects.toThrow();
+    expect(fs.existsSync(loreDir)).toBe(false);
+
+    const P = 'scip-typescript npm stream 1.0.0';
+    const scipBuf = buildScipBuffer([
+      {
+        relativePath: 'src/app.ts',
+        language: 'typescript',
+        positionEncoding: PositionEncoding.UTF16CodeUnitOffsetFromLineStart,
+        symbols: [
+          { symbol: `${P} src/\`app.ts\`/alpha().`, displayName: 'alpha', kind: 17 },
+          { symbol: `${P} src/\`app.ts\`/beta().`, displayName: 'beta', kind: 17 },
+          { symbol: `${P} src/\`app.ts\`/VALUE.`, displayName: 'VALUE', kind: 8 },
+        ],
+        occurrences: [
+          { range: [0, 16, 21], enclosingRange: [0, 0, 0, 42], symbol: `${P} src/\`app.ts\`/alpha().`, symbolRoles: SymbolRole.Definition },
+          { range: [0, 33, 37], symbol: `${P} src/\`app.ts\`/beta().`, symbolRoles: 0 },
+          { range: [1, 16, 20], enclosingRange: [1, 0, 1, 36], symbol: `${P} src/\`app.ts\`/beta().`, symbolRoles: SymbolRole.Definition },
+          { range: [2, 13, 18], enclosingRange: [2, 0, 2, 24], symbol: `${P} src/\`app.ts\`/VALUE.`, symbolRoles: SymbolRole.Definition },
+        ],
+      },
+      {
+        relativePath: 'src/refs-only.ts',
+        language: 'typescript',
+        positionEncoding: PositionEncoding.UTF16CodeUnitOffsetFromLineStart,
+        occurrences: [
+          { range: [0, 9, 14], symbol: `${P} src/\`app.ts\`/alpha().`, symbolRoles: SymbolRole.Import },
+          { range: [1, 0, 5], symbol: `${P} src/\`app.ts\`/alpha().`, symbolRoles: 0 },
+        ],
+      },
+      {
+        relativePath: 'native/calc.c',
+        language: 'c',
+        positionEncoding: PositionEncoding.UnspecifiedPositionEncoding,
+        symbols: [{ symbol: 'scip-clang . . . $ calc(1234).', displayName: 'calc', kind: 17 }],
+        occurrences: [
+          // '/* ' (3) + 'é' (2 UTF-8 bytes) + '🚀' (4 UTF-8 bytes) + ' */ int ' (8) = 17 UTF-8 bytes -> UTF-16 col 14
+          { range: [0, 17, 21], symbol: 'scip-clang . . . $ calc(1234).', symbolRoles: SymbolRole.Definition },
+        ],
+      },
+      {
+        // Embedded UTF-8 document not on disk
+        relativePath: 'native/embedded.c',
+        language: 'c',
+        positionEncoding: PositionEncoding.UTF8CodeUnitOffsetFromLineStart,
+        text: '/* é🚀 */ int emb() {\n  return 7;\n}\n',
+        symbols: [{ symbol: 'scip-clang . . . $ emb(5678).', displayName: 'emb', kind: 17 }],
+        occurrences: [
+          { range: [0, 17, 20], symbol: 'scip-clang . . . $ emb(5678).', symbolRoles: SymbolRole.Definition },
+        ],
+      },
+    ], { projectRoot: pathToFileURL(root).toString() });
+
+    const scipPath = join(root, 'stream.scip');
+    fs.writeFileSync(scipPath, scipBuf);
+
+    // End-to-end streaming index: skips binary.ts, assigns unit_id directly on INSERT,
+    // normalizes UTF-8 positions, recovers brace spans, and ingests embedded doc.text
+    const summary = await indexCodebase({ rootDir: root, dbPath, scipFiles: [scipPath], runIndexers: false });
+    expect(summary.files).toBe(4); // app.ts, refs-only.ts, calc.c, embedded.c (binary.ts skipped)
+    expect(summary.scipIndexedFiles).toBe(4);
+    expect(summary.symbols).toBe(5);
+
+    const lore = openLore(dbPath);
+    try {
+      expect(lore.inspectFile('src/app.ts').file.unitId).toBe('js-ts:.');
+      expect(() => lore.inspectFile('src/binary.ts')).toThrow(FileNotFoundError);
+
+      const calc = lore.inspectSymbol({ name: 'calc' });
+      expect(calc.symbol.selectionCol).toBe(15); // 1-based UTF-16 column (0-based 14 + 1)
+      expect(calc.symbol.startLine).toBe(1);
+      expect(calc.symbol.endLine).toBe(3);
+
+      const emb = lore.inspectSymbol({ name: 'emb' });
+      expect(emb.symbol.selectionCol).toBe(15);
+      expect(emb.symbol.startLine).toBe(1);
+      expect(emb.symbol.endLine).toBe(3);
+    } finally {
+      lore.close();
+    }
+
+    // Verify bounded SQLite `SELECT source` reads directly inside ingestScipIndexes:
+    // - UTF-16 `src/app.ts` (3 symbols): 0 reads in Step 2 + 1 read in Step 4 = 1 total
+    // - UTF-16 `src/refs-only.ts` (0 defs): 0 reads in Step 2 + 0 reads in Step 4 = 0 total
+    // - Implicit UTF-8 `native/calc.c` (1 symbol): 1 read in Step 2 + 1 read in Step 4 = 2 total
+    // - Embedded `native/embedded.c` (1 symbol): 0 reads in Step 2 + 1 read in Step 4 = 1 total
+    const memDb = createFreshDb(':memory:');
+    try {
+      const ins = memDb.prepare(
+        'INSERT INTO files (path, language, unit_id, hash, mtime_ms, size_bytes, line_count, source, scip_indexed) VALUES (?, ?, NULL, ?, 0, ?, 1, ?, 0)',
+      );
+      for (const [rel, lang] of [
+        ['src/app.ts', 'typescript'],
+        ['src/refs-only.ts', 'typescript'],
+        ['native/calc.c', 'c'],
+      ] as const) {
+        const src = fs.readFileSync(join(root, rel), 'utf8');
+        ins.run(rel, lang, 'h', Buffer.byteLength(src), src);
+      }
+
+      const sourceReadCounts = new Map<string, number>();
+      const origPrepare = memDb.prepare.bind(memDb);
+      const prepareSpy = vi.spyOn(memDb, 'prepare').mockImplementation(((sql: string) => {
+        const stmt = origPrepare(sql);
+        if (sql.trim() === 'SELECT source FROM files WHERE path = ?') {
+          const origGet = stmt.get.bind(stmt);
+          stmt.get = ((...args: unknown[]) => {
+            const p = String(args[0] ?? '');
+            sourceReadCounts.set(p, (sourceReadCounts.get(p) ?? 0) + 1);
+            return origGet(...args);
+          }) as typeof stmt.get;
+        }
+        return stmt;
+      }) as typeof memDb.prepare);
+
+      try {
+        const stats = ingestScipIndexes(memDb, root, [{
+          buffer: scipBuf,
+          fallbackProjectRoot: root,
+          source: 'test',
+        }]);
+        expect(stats.symbols).toBe(5);
+      } finally {
+        prepareSpy.mockRestore();
+      }
+
+      expect(sourceReadCounts.get('src/app.ts')).toBe(1);
+      expect(sourceReadCounts.get('src/refs-only.ts')).toBeUndefined();
+      expect(sourceReadCounts.get('native/calc.c')).toBe(2);
+      expect(sourceReadCounts.get('native/embedded.c')).toBe(1);
+    } finally {
+      memDb.close();
+    }
   });
 
   it('handles empty repositories and 0%-SCIP repositories cleanly without NaN or errors', async () => {

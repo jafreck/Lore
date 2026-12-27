@@ -19,7 +19,7 @@ import {
   setMeta,
 } from '../db/schema.js';
 import { discoverUnits } from '../discovery/units.js';
-import { walkWorkspace } from '../discovery/walker.js';
+import { readSourceSnapshot, walkWorkspacePaths } from '../discovery/walker.js';
 import { ingestScipIndexes } from '../scip/ingest.js';
 import { collectScipIndexes, type CollectScipOptions } from '../scip/runner.js';
 import type { IndexOptions, IndexResult, UnitRecord } from '../types.js';
@@ -41,16 +41,15 @@ export async function indexCodebase(options: InternalIndexOptions): Promise<Inde
   const emit = options.onProgress;
   options.signal?.throwIfAborted();
 
-  // Step 1: Discover workspace files & project units
-  const { canonicalRoot, files, isExcluded } = walkWorkspace(options.rootDir, {
+  // Step 1: Discover workspace file paths & project units (lightweight metadata only)
+  const { canonicalRoot, files: discoveredFiles, isExcluded } = walkWorkspacePaths(options.rootDir, {
     exclude: options.exclude,
     respectGitignore: options.respectGitignore,
     maxFileBytes: options.maxFileBytes,
   });
   const dbPath = resolve(options.dbPath ?? join(canonicalRoot, '.lore', 'lore.db'));
-  const { units, fileToUnitId } = discoverUnits(canonicalRoot, files);
-  const filesByPath = new Map(files.map((f) => [f.path, f]));
-  emit?.(`Discovered ${files.length} file${files.length === 1 ? '' : 's'} across ${units.length} unit${units.length === 1 ? '' : 's'}`);
+  const { units, fileToUnitId } = discoverUnits(canonicalRoot, discoveredFiles);
+  emit?.(`Discovered ${discoveredFiles.length} file${discoveredFiles.length === 1 ? '' : 's'} across ${units.length} unit${units.length === 1 ? '' : 's'}`);
 
   // Step 2: Collect SCIP indexes (precomputed and/or executed per unit)
   const precomputedCount = options.scipFiles?.length ?? 0;
@@ -93,12 +92,14 @@ export async function indexCodebase(options: InternalIndexOptions): Promise<Inde
       for (const u of collected.unitRecords) {
         insertUnit.run(u.id, u.rootPath, u.ecosystem, u.manifestPath, u.manifestHash, u.indexer, u.status, u.error);
       }
-      for (const f of files) {
-        insertFile.run(f.path, f.language, fileToUnitId.get(f.path) ?? null, f.hash, f.mtimeMs, f.sizeBytes, f.lineCount, f.source);
+      for (const f of discoveredFiles) {
+        const snap = readSourceSnapshot(f, options.maxFileBytes);
+        if (!snap) continue;
+        insertFile.run(snap.path, snap.language, fileToUnitId.get(snap.path) ?? null, snap.hash, snap.mtimeMs, snap.sizeBytes, snap.lineCount, snap.source);
       }
     })();
 
-    const ingestStats = ingestScipIndexes(db, canonicalRoot, collected.indexes, filesByPath, {
+    const ingestStats = ingestScipIndexes(db, canonicalRoot, collected.indexes.splice(0), {
       isExcluded,
       maxFileBytes: options.maxFileBytes,
     });

@@ -46,8 +46,8 @@ npx @jafreck/lore mcp --db ./my-project/.lore/lore.db
 
 | Command | Usage | Purpose |
 |---|---|---|
-| `lore index` | `lore index [root] [--db <path>] [--scip <file>...] [--exclude <glob>...] [--no-gitignore] [--no-run-indexers] [--concurrency <n>] [--timeout <ms>] [--json]` | Batch-index a codebase into a portable SQLite database via atomic file swap. |
-| `lore mcp` | `lore mcp [--db <path>] [--root <dir>] [--http] [--port <n>] [--scip <file>...] [--exclude <glob>...] [--no-gitignore] [--no-run-indexers] [--concurrency <n>] [--timeout <ms>]` | Serve the 6 read-only MCP tools over stdio (default) or loopback Streamable HTTP (`127.0.0.1`). If `--root` is given and `--db` does not exist yet, auto-indexes once first. |
+| `lore index` | `lore index [root] [--root <dir>] [--db <path>] [--scip <file>...] [--exclude <glob>...] [--no-gitignore] [--no-run-indexers] [--concurrency <n>] [--timeout <ms>] [--json]` | Batch-index a codebase into a portable SQLite database via atomic file swap (writes progress milestones to `stderr` unless `--json` is set, and cancels cleanly on `SIGINT`/`SIGTERM`). |
+| `lore mcp` | `lore mcp [--db <path>] [--root <dir>] [--http] [--port <n>] [--scip <file>...] [--exclude <glob>...] [--no-gitignore] [--no-run-indexers] [--concurrency <n>] [--timeout <ms>]` | Serve the 6 read-only MCP tools over stdio (default) or loopback Streamable HTTP (`127.0.0.1`). If `--root` is given and `--db` does not exist yet, auto-indexes once first. On POSIX, running servers automatically reopen after atomic DB swaps. |
 | `lore status` | `lore status [--db <path>] [--json]` | Report index metadata, project units, SCIP coverage %, and any indexer errors. |
 | `lore overview` | `lore overview [--db <path>] [--language <lang>] [--unit <id>] [--max-hubs <n>] [--max-directories <n>] [--directory-depth <n>] [--json]` | Codebase map: languages, project units, SCIP coverage %, directories, and top hub symbols. |
 | `lore search` | `lore search <query> [--db <path>] [--target symbols\|files\|both] [--kind <kind>] [--language <lang>] [--unit <id>] [--path-prefix <prefix>] [--exported-only] [--limit <n>] [--json]` | Deterministic symbol (exact + FTS5 BM25) and/or file path search. |
@@ -56,6 +56,8 @@ npx @jafreck/lore mcp --db ./my-project/.lore/lore.db
 | `lore trace` | `lore trace [--db <path>] [--from-id <id>] [--from-name <name>] [--from-path <path>] [--to-id <id>] [--to-name <name>] [--to-path <path>] [--max-depth <n>] [--max-nodes <n>] [--include-source] [--max-source-lines <n>] [--json]` | Find the shortest call path between two symbols or expand a bounded forward call tree. |
 | `lore source` | `lore source [--db <path>] [--symbol-id <id>] [--name <name>] [--path <path>] [--kind <kind>] [--start-line <n>] [--end-line <n>] [--context-lines <n>] [--json]` | Read exact persisted 1-based source lines by symbol ID, symbol name (with optional `--path`/`--kind`), or file path/range. |
 | `lore install-scip` | `lore install-scip [--list] [languages...]` | List availability or install SCIP indexers on demand. |
+
+Global flags: `-v, --version` prints the Lore version; `-h, --help` prints usage (or per-command help via `lore <command> --help`).
 
 All 6 query commands (`overview`, `search`, `inspect`, `relations`, `trace`, `source`) open SQLite strictly read-only, default `--db` to `.lore/lore.db`, and support `--json` for machine-readable output. On ambiguous symbols or missing symbols/files, they exit with code `1` (emitting `{ ambiguous: true, message, candidates }` or `{ error, message }` in `--json` mode).
 
@@ -69,7 +71,7 @@ For untrusted checkouts—or any language/build system that already produces a `
 npx @jafreck/lore index ./my-project --scip ./index.scip --no-run-indexers
 ```
 
-Lore resolves indexer executables only from `~/.lore/bin`, `~/.lore/npm/node_modules/.bin`, Lore's own package directory, and `PATH`—never from the indexed repository's `node_modules/.bin`.
+Lore resolves indexer executables only from `~/.lore/bin`, `~/.lore/npm/node_modules/.bin`, standard user tool dirs (`~/.dotnet/tools`, Coursier), Lore's own package directory, and `PATH`—never from the indexed repository's `node_modules/.bin`.
 
 ## Supported languages
 
@@ -80,7 +82,7 @@ Built-in SCIP indexer specs cover 14 languages:
 | Ecosystem | Languages | Indexer | Manifest anchors |
 |---|---|---|---|
 | `js-ts` | TypeScript, JavaScript | `scip-typescript` | `tsconfig.json`, `jsconfig.json`, `package.json` |
-| `python` | Python | `scip-python` | `pyproject.toml`, `pyrightconfig.json`, `setup.py` |
+| `python` | Python | `scip-python` | `pyproject.toml`, `pyrightconfig.json`, `setup.cfg`, `setup.py` |
 | `go` | Go | `scip-go` | `go.mod` |
 | `rust` | Rust | `rust-analyzer scip` | `Cargo.toml` (workspace-aware) |
 | `jvm` | Java, Kotlin, Scala | `scip-java` | `settings.gradle*`, `pom.xml`, `build.gradle*`, `build.sbt` |

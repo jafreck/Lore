@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { LANGUAGES, detectLanguage, getEcosystem, resolveLanguage } from '../../src/discovery/languages.js';
 import { discoverUnits, findCompilationDatabase } from '../../src/discovery/units.js';
-import { walkWorkspace } from '../../src/discovery/walker.js';
+import { readSourceSnapshot, walkWorkspace, walkWorkspacePaths } from '../../src/discovery/walker.js';
 
 const tempDirs: string[] = [];
 function makeTmpDir(): string {
@@ -87,6 +87,39 @@ describe('discovery/walker', () => {
     expect(noGiPaths).toContain('ignored_dir/a.ts');
     expect(noGiPaths).toContain('src/skip.gen.ts');
     expect(noGiPaths).not.toContain('src/local-ignore.ts');
+  });
+
+  it('walkWorkspacePaths collects lightweight metadata without reading file contents and matches walkWorkspace with readSourceSnapshot', () => {
+    const root = makeTmpDir();
+    writeFiles(root, {
+      'src/a.ts': 'export const a = 1;\n',
+      'src/b.ts': 'export const b = 2;\nexport const c = 3;\n',
+      'src/binary.ts': Buffer.from([0x61, 0x00, 0x62]),
+      'src/huge.ts': 'x'.repeat(200),
+      'src/notes.txt': 'ignored non-code\n',
+    });
+
+    const pathRes = walkWorkspacePaths(root, { maxFileBytes: 100 });
+    // Lightweight walk filters huge.ts by stat.size, does not read file bodies, and keeps binary.ts until snapshot read
+    expect(pathRes.files.map((f) => f.path)).toEqual(['src/a.ts', 'src/b.ts', 'src/binary.ts']);
+    for (const meta of pathRes.files) {
+      expect('source' in meta).toBe(false);
+      expect('hash' in meta).toBe(false);
+      expect('lineCount' in meta).toBe(false);
+      expect(meta.mtimeMs).toBeGreaterThan(0);
+      expect(meta.sizeBytes).toBeGreaterThan(0);
+    }
+
+    const snapshots = pathRes.files
+      .map((f) => readSourceSnapshot(f, 100))
+      .filter((s) => s !== null);
+    const fullRes = walkWorkspace(root, { maxFileBytes: 100 });
+    expect(snapshots).toEqual(fullRes.files);
+
+    // readSourceSnapshot skips files that exceed maxFileBytes at read time or vanish on disk
+    const bMeta = pathRes.files.find((f) => f.path === 'src/b.ts')!;
+    expect(readSourceSnapshot(bMeta, 5)).toBeNull();
+    expect(readSourceSnapshot({ ...bMeta, absolutePath: join(root, 'src/missing.ts') })).toBeNull();
   });
 });
 
