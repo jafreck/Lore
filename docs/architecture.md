@@ -28,7 +28,8 @@ Lore is a deterministic, SCIP-native code-intelligence engine backed by a portab
                  (decode protobuf, rebase/merge docs, normalize positions, load source per file,
                  recover brace spans, extract symbols + FTS tokens, build unified edges & file_imports)
 4. Finalize   -> bulk-rebuild symbols_fts & install incremental sync triggers (rebuildAndEnableFts),
-                 reconcile unit statuses, write meta, atomic swap
+                 reconcile unit statuses (throwing LoreIndexingError when strict: true and any unit is not indexed),
+                 write meta, atomic swap
 ```
 
 ### Workspace discovery & project units
@@ -41,7 +42,7 @@ Lore is a deterministic, SCIP-native code-intelligence engine backed by a portab
 
 - Lore does not bundle language-specific SCIP indexers; `resolveExecutable()` searches `~/.lore/bin`, `~/.lore/npm/node_modules/.bin`, standard user tool dirs (`~/.dotnet/tools`, Coursier), Lore's own hoisted `node_modules/.bin`, and `PATH`—never the indexed repository's `node_modules/.bin`.
 - `lore install-scip` installs SCIP indexers on demand into `~/.lore/bin` or `~/.lore/npm`, verifying SHA-256 checksums for tarball releases and extracting archives in an isolated temporary directory while rejecting symlinks.
-- Indexer output always writes to an OS private temporary directory (`fs.mkdtempSync`), never polluting the repository.
+- Indexer output always writes to an OS private temporary directory (`fs.mkdtempSync`), never polluting the repository. Custom and built-in `ScipIndexerSpec` entries support declarative `inferTsconfig`, optional `env` overrides, and optional `cwd`.
 - Lore never executes C/C++ build systems (`cmake`, `meson`, `make`); `scip-clang` only reads an existing `compile_commands.json` under `.`, `build/`, or `builddir/`.
 - Note that running SCIP indexers (`runIndexers: true`, the default) invokes language toolchains (`rust-analyzer`, `scip-java`, `scip-dotnet`, `scip-typescript`, etc.) that may execute workspace build scripts or compiler plugins; only run indexers on trusted repositories. Passing `runIndexers: false` (`--no-run-indexers`) guarantees zero subprocesses are spawned.
 
