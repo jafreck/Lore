@@ -140,6 +140,8 @@ export interface IndexOptions {
   timeoutMs?: number;
   /** Optional abort signal for cancelling batch indexing. */
   signal?: AbortSignal;
+  /** Optional callback receiving concise indexing milestone messages. */
+  onProgress?: (message: string) => void;
 }
 
 export interface IndexResult {
