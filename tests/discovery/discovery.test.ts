@@ -2,7 +2,7 @@ import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { detectLanguage, getEcosystem, getLanguageDescriptor, resolveLanguage } from '../../src/discovery/languages.js';
+import { LANGUAGES, detectLanguage, getEcosystem, resolveLanguage } from '../../src/discovery/languages.js';
 import { discoverUnits, findCompilationDatabase } from '../../src/discovery/units.js';
 import { walkWorkspace } from '../../src/discovery/walker.js';
 
@@ -42,7 +42,7 @@ describe('discovery/languages', () => {
 
     expect(getEcosystem('typescript')).toBe('js-ts');
     expect(getEcosystem('unknown')).toBe('unknown');
-    expect(getLanguageDescriptor('rust')?.ecosystem).toBe('rust');
+    expect(LANGUAGES.find((l) => l.id === 'rust')?.ecosystem).toBe('rust');
   });
 });
 

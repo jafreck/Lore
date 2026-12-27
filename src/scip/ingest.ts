@@ -12,12 +12,11 @@
 
 import * as crypto from 'node:crypto';
 import { fromBinary } from '@bufbuild/protobuf';
-import { BinaryReader, WireType } from '@bufbuild/protobuf/wire';
 import type { Database } from '../db/schema.js';
 import { splitIdentifierTokens } from '../db/tokenize.js';
 import { resolveLanguage } from '../discovery/languages.js';
 import type { DiscoveredFile } from '../discovery/walker.js';
-import type { EdgeKind } from '../types.js';
+import type { EdgeKind, SymbolKind } from '../types.js';
 import { mergeScipDocumentsWithUnits, mergeSymbolInfo, type ParsedScipInput } from './documents.js';
 import { normalizeDocumentPositions } from './positions.js';
 import type { CollectedScipIndex } from './runner.js';
@@ -69,7 +68,7 @@ interface IngestedSymbol {
   filePath: string;
   name: string;
   qualifiedName: string;
-  kind: string;
+  kind: SymbolKind;
   parentId: string | null;
   startLine: number;     // 1-based
   startCol: number;
@@ -105,10 +104,10 @@ export function ingestScipIndexes(
     return { scipIndexedFiles: 0, symbols: 0, edges: 0, imports: 0 };
   }
 
-  // 1. Decode protobufs, hydrate SCIP typed ranges (fields 8-11), & merge documents
+  // 1. Decode protobufs, resolve SCIP typed ranges (fields 8-11), & merge documents
   const parsed: ParsedScipInput[] = collected.map((item) => {
-    const index = fromBinary(IndexSchema, item.buffer, { readUnknownFields: true });
-    hydrateTypedRanges(index);
+    const index = fromBinary(IndexSchema, item.buffer);
+    resolveTypedRanges(index);
     return {
       index,
       fallbackProjectRoot: item.fallbackProjectRoot,
@@ -314,8 +313,8 @@ export function ingestScipIndexes(
   const insertEdge = db.prepare(`
     INSERT INTO edges (
       kind, source_id, source_file, target_id, target_name, target_scip_id,
-      target_is_external, line, col, roles
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      line, col, roles
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   const insertImport = db.prepare(`
@@ -371,7 +370,6 @@ export function ingestScipIndexes(
         const extMeta = target ? null : resolveExternalTargetInfo(rel.symbol);
         const targetId = target?.id ?? computeSymbolId(rel.symbol);
         const targetName = target?.name ?? extMeta!.name;
-        const isExt = target ? 0 : 1;
 
         let kind: EdgeKind | null = null;
         if (rel.isImplementation) {
@@ -403,7 +401,6 @@ export function ingestScipIndexes(
           targetId,
           targetName,
           target ? null : rel.symbol,
-          isExt,
           sym.selectionLine,
           sym.selectionCol,
           0,
@@ -449,7 +446,6 @@ export function ingestScipIndexes(
           ifaceMethod.id,
           ifaceMethod.name,
           null,
-          0,
           concrete.selectionLine,
           concrete.selectionCol,
           0,
@@ -469,7 +465,6 @@ export function ingestScipIndexes(
         target.id,
         target.name,
         null,
-        0,
         fwd.line,
         fwd.col,
         fwd.roles,
@@ -494,7 +489,6 @@ export function ingestScipIndexes(
         const extMeta = target ? null : resolveExternalTargetInfo(occ.symbol);
         const targetId = target?.id ?? computeSymbolId(occ.symbol);
         const targetName = target?.name ?? extMeta!.name;
-        const isExt = target ? 0 : 1;
 
         if (isImport) {
           if (target) {
@@ -520,7 +514,6 @@ export function ingestScipIndexes(
           targetId,
           targetName,
           target ? null : occ.symbol,
-          isExt,
           line1,
           col1,
           occ.symbolRoles,
@@ -630,71 +623,29 @@ function getLine(source: string, line0: number): string | null {
 }
 
 /**
- * Hydrate SCIP typed range fields (`single_line_range` = 8, `multi_line_range` = 9,
- * `single_line_enclosing_range` = 10, `multi_line_enclosing_range` = 11) into
- * `occ.range` and `occ.enclosingRange` so indexers emitting the newer typed
- * encoding (e.g. `scip-go` >= 0.2.10) work transparently alongside legacy indexers.
- * Per the SCIP spec, typed ranges take precedence over deprecated repeated int32 fields.
+ * Resolve SCIP typed range fields (`typedRange` / `typedEnclosingRange`,
+ * proto fields 8-11) into `occ.range` and `occ.enclosingRange` so indexers
+ * emitting typed ranges (e.g. `scip-go` >= 0.2.10) work transparently alongside
+ * legacy indexers. Per the SCIP spec, typed ranges take precedence over the
+ * deprecated repeated int32 fields.
  */
-function hydrateTypedRanges(index: { documents: readonly ScipDocument[] }): void {
+function resolveTypedRanges(index: { documents: readonly ScipDocument[] }): void {
   for (const doc of index.documents) {
     for (const occ of doc.occurrences) {
-      const unknown = occ.$unknown;
-      if (!unknown || unknown.length === 0) continue;
-      for (const field of unknown) {
-        if (field.wireType !== WireType.LengthDelimited) continue;
-        if (field.no === 8 || field.no === 10) {
-          const decoded = decodeSingleLineRange(field.data);
-          if (field.no === 8) occ.range = decoded;
-          else occ.enclosingRange = decoded;
-        } else if (field.no === 9 || field.no === 11) {
-          const decoded = decodeMultiLineRange(field.data);
-          if (field.no === 9) occ.range = decoded;
-          else occ.enclosingRange = decoded;
-        }
+      if (occ.typedRange.case === 'singleLineRange') {
+        const { line, startCharacter, endCharacter } = occ.typedRange.value;
+        occ.range = [line, startCharacter, endCharacter];
+      } else if (occ.typedRange.case === 'multiLineRange') {
+        const { startLine, startCharacter, endLine, endCharacter } = occ.typedRange.value;
+        occ.range = [startLine, startCharacter, endLine, endCharacter];
+      }
+      if (occ.typedEnclosingRange.case === 'singleLineEnclosingRange') {
+        const { line, startCharacter, endCharacter } = occ.typedEnclosingRange.value;
+        occ.enclosingRange = [line, startCharacter, endCharacter];
+      } else if (occ.typedEnclosingRange.case === 'multiLineEnclosingRange') {
+        const { startLine, startCharacter, endLine, endCharacter } = occ.typedEnclosingRange.value;
+        occ.enclosingRange = [startLine, startCharacter, endLine, endCharacter];
       }
     }
   }
-}
-
-function decodeSingleLineRange(raw: Uint8Array): number[] {
-  const payload = new BinaryReader(raw).bytes();
-  const r = new BinaryReader(payload);
-  let line = 0;
-  let startChar = 0;
-  let endChar = 0;
-  while (r.pos < r.len) {
-    const [no, wt] = r.tag();
-    if (wt === WireType.Varint) {
-      const val = r.int32();
-      if (no === 1) line = val;
-      else if (no === 2) startChar = val;
-      else if (no === 3) endChar = val;
-    } else {
-      r.skip(wt);
-    }
-  }
-  return [line, startChar, endChar];
-}
-
-function decodeMultiLineRange(raw: Uint8Array): number[] {
-  const payload = new BinaryReader(raw).bytes();
-  const r = new BinaryReader(payload);
-  let startLine = 0;
-  let startChar = 0;
-  let endLine = 0;
-  let endChar = 0;
-  while (r.pos < r.len) {
-    const [no, wt] = r.tag();
-    if (wt === WireType.Varint) {
-      const val = r.int32();
-      if (no === 1) startLine = val;
-      else if (no === 2) startChar = val;
-      else if (no === 3) endLine = val;
-      else if (no === 4) endChar = val;
-    } else {
-      r.skip(wt);
-    }
-  }
-  return [startLine, startChar, endLine, endChar];
 }

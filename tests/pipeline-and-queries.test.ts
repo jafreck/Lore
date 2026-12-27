@@ -3,7 +3,6 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { create, toBinary } from '@bufbuild/protobuf';
-import { BinaryWriter, WireType } from '@bufbuild/protobuf/wire';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
   AmbiguousSymbolError,
@@ -12,7 +11,15 @@ import {
   indexCodebase,
   openLore,
 } from '../src/index.js';
-import { DocumentSchema, IndexSchema, MetadataSchema, OccurrenceSchema, SymbolInformationSchema } from '../src/scip/scip_pb.js';
+import {
+  DocumentSchema,
+  IndexSchema,
+  MetadataSchema,
+  MultiLineRangeSchema,
+  OccurrenceSchema,
+  SingleLineRangeSchema,
+  SymbolInformationSchema,
+} from '../src/scip/scip_pb.js';
 import { SymbolRole, buildScipBuffer } from './helpers/scip-fixture.js';
 
 const tempDirs: string[] = [];
@@ -776,29 +783,42 @@ describe('batch pipeline and LoreIndex queries', () => {
       '',
     ].join('\n'));
 
-    const encodeLenDelim = (fields: Array<[number, number]>): Uint8Array => {
-      const inner = new BinaryWriter();
-      for (const [no, val] of fields) inner.tag(no, WireType.Varint).int32(val);
-      return new BinaryWriter().bytes(inner.finish()).finish();
-    };
-
     const callerSym = 'scip-go gomod example.com/typed . `example.com/typed`/caller().';
     const calleeSym = 'scip-go gomod example.com/typed . `example.com/typed`/callee().';
 
-    const occCallerDef = create(OccurrenceSchema, { symbol: callerSym, symbolRoles: SymbolRole.Definition });
-    occCallerDef.$unknown = [
-      { no: 8, wireType: WireType.LengthDelimited, data: encodeLenDelim([[1, 1], [2, 5], [3, 11]]) },
-      { no: 11, wireType: WireType.LengthDelimited, data: encodeLenDelim([[1, 1], [2, 0], [3, 3], [4, 1]]) },
-    ];
-    const occCalleeCall = create(OccurrenceSchema, { symbol: calleeSym, symbolRoles: 8 });
-    occCalleeCall.$unknown = [
-      { no: 9, wireType: WireType.LengthDelimited, data: encodeLenDelim([[1, 2], [2, 2], [3, 2], [4, 8]]) },
-    ];
-    const occCalleeDef = create(OccurrenceSchema, { symbol: calleeSym, symbolRoles: SymbolRole.Definition });
-    occCalleeDef.$unknown = [
-      { no: 8, wireType: WireType.LengthDelimited, data: encodeLenDelim([[1, 4], [2, 5], [3, 11]]) },
-      { no: 10, wireType: WireType.LengthDelimited, data: encodeLenDelim([[1, 4], [2, 0], [3, 16]]) },
-    ];
+    const occCallerDef = create(OccurrenceSchema, {
+      symbol: callerSym,
+      symbolRoles: SymbolRole.Definition,
+      range: [99, 0, 1], // deprecated field; typedRange must take precedence
+      typedRange: {
+        case: 'singleLineRange',
+        value: create(SingleLineRangeSchema, { line: 1, startCharacter: 5, endCharacter: 11 }),
+      },
+      typedEnclosingRange: {
+        case: 'multiLineEnclosingRange',
+        value: create(MultiLineRangeSchema, { startLine: 1, startCharacter: 0, endLine: 3, endCharacter: 1 }),
+      },
+    });
+    const occCalleeCall = create(OccurrenceSchema, {
+      symbol: calleeSym,
+      symbolRoles: 8,
+      typedRange: {
+        case: 'multiLineRange',
+        value: create(MultiLineRangeSchema, { startLine: 2, startCharacter: 2, endLine: 2, endCharacter: 8 }),
+      },
+    });
+    const occCalleeDef = create(OccurrenceSchema, {
+      symbol: calleeSym,
+      symbolRoles: SymbolRole.Definition,
+      typedRange: {
+        case: 'singleLineRange',
+        value: create(SingleLineRangeSchema, { line: 4, startCharacter: 5, endCharacter: 11 }),
+      },
+      typedEnclosingRange: {
+        case: 'singleLineEnclosingRange',
+        value: create(SingleLineRangeSchema, { line: 4, startCharacter: 0, endCharacter: 16 }),
+      },
+    });
 
     const idx = create(IndexSchema, {
       metadata: create(MetadataSchema, { projectRoot: pathToFileURL(root).toString() }),
