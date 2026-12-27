@@ -46,8 +46,8 @@ npx @jafreck/lore mcp --db ./my-project/.lore/lore.db
 
 | Command | Usage | Purpose |
 |---|---|---|
-| `lore index` | `lore index [root] [--root <dir>] [--db <path>] [--scip <file>...] [--exclude <glob>...] [--no-gitignore] [--no-run-indexers] [--concurrency <n>] [--timeout <ms>] [--json]` | Batch-index a codebase into a portable SQLite database via atomic file swap (writes progress milestones to `stderr` unless `--json` is set, and cancels cleanly on `SIGINT`/`SIGTERM`). |
-| `lore mcp` | `lore mcp [--db <path>] [--root <dir>] [--http] [--port <n>] [--scip <file>...] [--exclude <glob>...] [--no-gitignore] [--no-run-indexers] [--concurrency <n>] [--timeout <ms>]` | Serve the 6 read-only MCP tools over stdio (default) or loopback Streamable HTTP (`127.0.0.1`). If `--root` is given and `--db` does not exist yet, auto-indexes once first. On POSIX, running servers automatically reopen after atomic DB swaps. |
+| `lore index` | `lore index [root] [--root <dir>] [--db <path>] [--scip <file>...] [--include <glob>...] [--exclude <glob>...] [--language <lang>...] [--no-gitignore] [--no-run-indexers] [--concurrency <n>] [--timeout <ms>] [--json]` | Batch-index a codebase into a portable SQLite database via atomic file swap (writes progress milestones to `stderr` unless `--json` is set, and cancels cleanly on `SIGINT`/`SIGTERM`). |
+| `lore mcp` | `lore mcp [--db <path>] [--root <dir>] [--http] [--port <n>] [--scip <file>...] [--include <glob>...] [--exclude <glob>...] [--language <lang>...] [--no-gitignore] [--no-run-indexers] [--concurrency <n>] [--timeout <ms>]` | Serve the 6 read-only MCP tools over stdio (default) or loopback Streamable HTTP (`127.0.0.1`). If `--root` is given and `--db` does not exist yet, auto-indexes once first. On POSIX, running servers automatically reopen after atomic DB swaps. |
 | `lore status` | `lore status [--db <path>] [--json]` | Report index metadata, project units, SCIP coverage %, and any indexer errors. |
 | `lore overview` | `lore overview [--db <path>] [--language <lang>] [--unit <id>] [--max-hubs <n>] [--max-directories <n>] [--directory-depth <n>] [--json]` | Codebase map: languages, project units, SCIP coverage %, directories, and top hub symbols. |
 | `lore search` | `lore search <query> [--db <path>] [--target symbols\|files\|both] [--kind <kind>] [--language <lang>] [--unit <id>] [--path-prefix <prefix>] [--exported-only] [--limit <n>] [--json]` | Deterministic symbol (exact + FTS5 BM25) and/or file path search. |
@@ -110,7 +110,9 @@ import { indexCodebase, openLore } from '@jafreck/lore';
 const summary = await indexCodebase({
   rootDir: './my-project',
   dbPath: './my-project/.lore/lore.db',
+  include: ['src/**'],
   exclude: ['**/generated/**'],
+  languages: ['typescript'],
   respectGitignore: true,
 });
 

@@ -2101,4 +2101,81 @@ describe('LoreIndex.search BM25 scoring', () => {
       pair.close();
     }
   });
+
+  it('restricts unit discovery, indexer execution, and embedded SCIP ingestion via include and languages filters', async () => {
+    const root = fs.realpathSync(makeTmpDir());
+    const write = (rel: string, content: string): void => {
+      const full = join(root, rel);
+      fs.mkdirSync(join(full, '..'), { recursive: true });
+      fs.writeFileSync(full, content);
+    };
+
+    write('pom.xml', '<project><modules><module>core</module></modules></project>');
+    write('core/src/App.java', 'public class App {}\n');
+    write('core/src/Util.scala', 'object Util {}\n');
+    write('other/src/Skip.java', 'public class Skip {}\n');
+    write('scripts/helper.py', 'def helper(): pass\n');
+    write('web/package.json', '{}');
+    write('web/index.ts', 'export const x = 1;\n');
+
+    // Precomputed SCIP index also includes embedded text for out-of-scope files;
+    // include/languages filtering must prevent them from leaking into lore.db.
+    const scipPath = join(root, 'mixed.scip');
+    fs.writeFileSync(scipPath, buildScipBuffer([
+      {
+        relativePath: 'core/src/App.java',
+        language: 'java',
+        symbols: [{ symbol: 'scip-java maven p 1 App#', displayName: 'App', kind: 7 }],
+        occurrences: [{ range: [0, 13, 16], symbol: 'scip-java maven p 1 App#', symbolRoles: SymbolRole.Definition }],
+      },
+      {
+        relativePath: 'scripts/helper.py',
+        language: 'python',
+        text: 'def helper(): pass\n',
+        symbols: [{ symbol: 'scip-python python p 1 helper/helper().', displayName: 'helper', kind: 17 }],
+        occurrences: [{ range: [0, 4, 10], symbol: 'scip-python python p 1 helper/helper().', symbolRoles: SymbolRole.Definition }],
+      },
+      {
+        relativePath: 'other/src/Skip.java',
+        language: 'java',
+        text: 'public class Skip {}\n',
+        symbols: [{ symbol: 'scip-java maven p 1 Skip#', displayName: 'Skip', kind: 7 }],
+        occurrences: [{ range: [0, 13, 17], symbol: 'scip-java maven p 1 Skip#', symbolRoles: SymbolRole.Definition }],
+      },
+    ], { projectRoot: pathToFileURL(root).toString() }));
+
+    const executedCommands: string[] = [];
+    const dbPath = join(root, '.lore', 'filtered.db');
+    const summary = await indexCodebase({
+      rootDir: root,
+      dbPath,
+      include: ['core/**'],
+      languages: ['java'],
+      scipFiles: [scipPath],
+      runIndexers: true,
+      _runnerSeams: {
+        resolveCommand: (cmd) => `/bin/${cmd}`,
+        exec: async (cmd, args) => {
+          executedCommands.push(cmd);
+          const outIdx = args.indexOf('--output');
+          if (outIdx >= 0) fs.writeFileSync(args[outIdx + 1]!, buildScipBuffer([]));
+        },
+      },
+    });
+
+    // Only the JVM unit (anchored at root pom.xml) was discovered and invoked — never python or js-ts
+    expect(summary.units.map((u) => u.id)).toEqual(['jvm:.']);
+    expect(executedCommands).toEqual(['/bin/scip-java']);
+    expect(summary.files).toBe(1);
+    expect(summary.symbols).toBe(1);
+
+    const lore = openLore(dbPath);
+    try {
+      const files = lore.search({ query: '', target: 'files' }).files;
+      expect(files.map((f) => f.path)).toEqual(['core/src/App.java']);
+      expect(lore.search({ query: '', target: 'symbols' }).symbols.map((s) => s.name)).toEqual(['App']);
+    } finally {
+      lore.close();
+    }
+  });
 });
