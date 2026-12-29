@@ -106,6 +106,7 @@ export async function indexCodebase(options: InternalIndexOptions): Promise<Inde
 
     const ingestStats = ingestScipIndexes(db, canonicalRoot, collected.indexes.splice(0), {
       isExcluded,
+      languages: options.languages,
       maxFileBytes: options.maxFileBytes,
     });
 

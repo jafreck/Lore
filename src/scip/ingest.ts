@@ -14,7 +14,7 @@ import * as crypto from 'node:crypto';
 import { fromBinary } from '@bufbuild/protobuf';
 import type { Database } from '../db/schema.js';
 import { splitIdentifierTokens } from '../db/tokenize.js';
-import { resolveLanguage } from '../discovery/languages.js';
+import { normalizeAllowedLanguages, resolveLanguage } from '../discovery/languages.js';
 import { DEFAULT_MAX_FILE_BYTES, countLines, looksBinary } from '../discovery/walker.js';
 import type { EdgeKind, SymbolKind } from '../types.js';
 import { mergeScipDocumentsWithUnits, mergeSymbolInfo, type MergedScipDocument, type ParsedScipInput } from './documents.js';
@@ -28,6 +28,7 @@ import {
 } from './scip_pb.js';
 import { SymbolSpanIndex, recoverBraceSpan, type SymbolSpan } from './spans.js';
 import {
+  C_HEADER_RE,
   classifyOccurrenceEdgeKind,
   collectExplicitExports,
   computeSymbolId,
@@ -80,7 +81,6 @@ interface IngestedSymbol {
   isExported: boolean;
 }
 
-const C_HEADER_RE = /\.(?:h|hh|hpp|hxx|h\+\+|inl)$/iu;
 const C_SOURCE_RE = /\.(?:c|cc|cpp|cxx|c\+\+|m|mm)$/iu;
 
 function definitionPriority(filePath: string): number {
@@ -92,6 +92,8 @@ function definitionPriority(filePath: string): number {
 export interface IngestScipOptions {
   /** Return true when a repo-relative POSIX path is excluded by `.gitignore`, `--exclude`, or ignored dirs. */
   isExcluded?: (relPath: string) => boolean;
+  /** Optional language filter list (matching `WalkOptions.languages`) for embedded SCIP documents. */
+  languages?: readonly string[];
   /** Maximum byte length allowed for embedded SCIP document text. */
   maxFileBytes?: number;
 }
@@ -111,6 +113,7 @@ export function ingestScipIndexes(
   }
   const maxFileBytes = options.maxFileBytes ?? DEFAULT_MAX_FILE_BYTES;
   const isExcluded = options.isExcluded;
+  const allowedLanguages = normalizeAllowedLanguages(options.languages);
 
   const symbolInfoMap = new Map<string, SymbolInformation>();
   const recordSymbolInfo = (sym: SymbolInformation): void => {
@@ -178,7 +181,7 @@ export function ingestScipIndexes(
         if (!rawDoc.text || isExcluded?.(rawDoc.relativePath)) {
           continue;
         }
-        language = resolveLanguage(rawDoc.language, rawDoc.relativePath);
+        language = resolveLanguage(rawDoc.language, rawDoc.relativePath, allowedLanguages);
         if (!language) continue;
         const source = rawDoc.text;
         const buf = Buffer.from(source, 'utf8');

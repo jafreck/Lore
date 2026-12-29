@@ -12,7 +12,7 @@
 import * as crypto from 'node:crypto';
 import * as fs from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { detectLanguage } from './languages.js';
+import { detectLanguage, normalizeAllowedLanguages } from './languages.js';
 
 export interface DiscoveredFilePath {
   /** Canonical repo-relative POSIX path (e.g. `src/auth/verify.ts`). */
@@ -94,10 +94,7 @@ export function walkWorkspacePaths(rootDir: string, options: WalkOptions = {}): 
   const includeMatchers: RegExp[] = (options.include ?? [])
     .map(compileIncludePattern)
     .filter((re): re is RegExp => re !== null);
-  const normalizedLanguages = (options.languages ?? [])
-    .map((lang) => lang.trim().toLowerCase())
-    .filter(Boolean);
-  const allowedLanguages = normalizedLanguages.length > 0 ? new Set(normalizedLanguages) : null;
+  const allowedLanguages = normalizeAllowedLanguages(options.languages);
 
   const visitedDirs = new Set<string>([canonicalRoot]);
   const seenFiles = new Set<string>();
@@ -158,9 +155,8 @@ export function walkWorkspacePaths(rootDir: string, options: WalkOptions = {}): 
       if (!canonicalRel || seenFiles.has(canonicalRel)) continue;
       if (includeMatchers.length > 0 && !includeMatchers.some((re) => re.test(canonicalRel))) continue;
 
-      const language = detectLanguage(canonicalRel);
+      const language = detectLanguage(canonicalRel, allowedLanguages);
       if (!language) continue;
-      if (allowedLanguages && !allowedLanguages.has(language)) continue;
       if (stat.size > maxFileBytes) continue;
 
       seenFiles.add(canonicalRel);
@@ -199,8 +195,7 @@ export function walkWorkspacePaths(rootDir: string, options: WalkOptions = {}): 
       return true;
     }
     if (allowedLanguages) {
-      const lang = detectLanguage(relPath);
-      if (!lang || !allowedLanguages.has(lang)) return true;
+      if (!detectLanguage(relPath, allowedLanguages)) return true;
     }
     return false;
   };
