@@ -181,10 +181,15 @@ export function normalizeQueryPath(inputPath: string, rootDir: string | null): s
   const trimmed = inputPath.trim();
   if (!trimmed) return '';
   if (isAbsolute(trimmed) && rootDir) {
+    let baseRoot = rootDir;
     let candidate = trimmed;
-    try { candidate = fs.realpathSync(trimmed); } catch { /* use lexical */ }
-    const rel = relative(rootDir, candidate);
-    if (rel && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)) {
+    try {
+      candidate = fs.realpathSync(trimmed);
+      try { baseRoot = fs.realpathSync(rootDir); } catch { /* use lexical rootDir */ }
+    } catch { /* use lexical */ }
+    const rel = relative(baseRoot, candidate);
+    if (rel === '') return '';
+    if (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)) {
       return rel.split(sep).join('/');
     }
   }
@@ -193,9 +198,9 @@ export function normalizeQueryPath(inputPath: string, rootDir: string | null): s
 }
 
 /**
- * Normalize a path prefix for `search({ pathPrefix })`, preserving whether the
- * caller explicitly requested a directory boundary (trailing slash) and
- * escaping SQL `LIKE` wildcards (`%`, `_`, `\`).
+ * Normalize a repo-relative or absolute path prefix for `pathPrefix` filters,
+ * preserving whether the caller explicitly requested a directory boundary
+ * (trailing `/` or `\`).
  */
 export function normalizePathPrefix(inputPath: string, rootDir: string | null): {
   prefix: string;
@@ -212,7 +217,29 @@ export function escapeLikePattern(value: string): string {
   return value.replace(/[\\_%]/gu, '\\$&');
 }
 
-/** Resolve an indexed file by repo-relative or absolute path. */
+/** Resolve and verify an indexed file's canonical repo-relative path without reading metadata or `source`. */
+export function resolveFilePath(db: Database.Database, inputPath: string, rootDir: string | null): string {
+  const norm = normalizeQueryPath(inputPath, rootDir);
+  const row = db.prepare('SELECT path FROM files WHERE path = ?').get(norm) as { path: string } | undefined;
+  if (!row) {
+    throw new FileNotFoundError(`File not found in index: "${inputPath}"`);
+  }
+  return row.path;
+}
+
+/** Resolve an indexed file's metadata by repo-relative or absolute path without loading `files.source`. */
+export function resolveFileMetadata(db: Database.Database, inputPath: string, rootDir: string | null): DbFileRow {
+  const norm = normalizeQueryPath(inputPath, rootDir);
+  const row = db.prepare(
+    'SELECT path, language, unit_id, hash, size_bytes, line_count, scip_indexed FROM files WHERE path = ?',
+  ).get(norm) as DbFileRow | undefined;
+  if (!row) {
+    throw new FileNotFoundError(`File not found in index: "${inputPath}"`);
+  }
+  return row;
+}
+
+/** Resolve an indexed file including its persisted `source` text by repo-relative or absolute path. */
 export function resolveFileRow(db: Database.Database, inputPath: string, rootDir: string | null): DbFileRow {
   const norm = normalizeQueryPath(inputPath, rootDir);
   const row = db.prepare(

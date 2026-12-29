@@ -228,6 +228,7 @@ export function openReadOnlyDb(dbPath: string): Database.Database {
   }
   const db = new Database(dbPath, { readonly: true, fileMustExist: true });
   try {
+    db.pragma('cache_size = -64000');
     assertSchemaCompatible(db, dbPath);
     return db;
   } catch (error) {
