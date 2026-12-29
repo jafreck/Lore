@@ -181,10 +181,15 @@ export function normalizeQueryPath(inputPath: string, rootDir: string | null): s
   const trimmed = inputPath.trim();
   if (!trimmed) return '';
   if (isAbsolute(trimmed) && rootDir) {
+    let baseRoot = rootDir;
     let candidate = trimmed;
-    try { candidate = fs.realpathSync(trimmed); } catch { /* use lexical */ }
-    const rel = relative(rootDir, candidate);
-    if (rel && rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)) {
+    try {
+      candidate = fs.realpathSync(trimmed);
+      try { baseRoot = fs.realpathSync(rootDir); } catch { /* use lexical rootDir */ }
+    } catch { /* use lexical */ }
+    const rel = relative(baseRoot, candidate);
+    if (rel === '') return '';
+    if (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel)) {
       return rel.split(sep).join('/');
     }
   }
@@ -193,9 +198,9 @@ export function normalizeQueryPath(inputPath: string, rootDir: string | null): s
 }
 
 /**
- * Normalize a path prefix for `search({ pathPrefix })`, preserving whether the
- * caller explicitly requested a directory boundary (trailing slash) and
- * escaping SQL `LIKE` wildcards (`%`, `_`, `\`).
+ * Normalize a repo-relative or absolute path prefix for `pathPrefix` filters,
+ * preserving whether the caller explicitly requested a directory boundary
+ * (trailing `/` or `\`).
  */
 export function normalizePathPrefix(inputPath: string, rootDir: string | null): {
   prefix: string;

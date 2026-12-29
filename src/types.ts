@@ -205,8 +205,11 @@ export interface ListFilesOptions {
 }
 
 export interface ListFileImportsOptions {
+  /** Filter by importing (`sourceFile`) language. */
   language?: string;
+  /** Filter by importing (`sourceFile`) project unit ID. */
   unit?: string;
+  /** Restrict to imports originating from files under this repo-relative or absolute path prefix. */
   pathPrefix?: string;
   /** Include external package/unresolved imports (`targetFile === null`). Default: `true`. */
   includeExternal?: boolean;

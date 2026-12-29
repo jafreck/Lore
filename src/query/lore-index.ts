@@ -319,7 +319,7 @@ export class LoreIndex {
       params.push(options.unit);
     }
     if (activePathFilter) {
-      addPathPrefixFilter('fi.source_file', activePathFilter, clauses, params);
+      addPathPrefixFilter(needsFileJoin ? 'f.path' : 'fi.source_file', activePathFilter, clauses, params);
     }
 
     const joinSql = needsFileJoin ? 'JOIN files f ON f.path = fi.source_file' : '';
@@ -329,7 +329,7 @@ export class LoreIndex {
       FROM file_imports fi
       ${joinSql}
       ${whereSql}
-      ORDER BY fi.source_file ASC, fi.target_file ASC, fi.raw_specifier ASC, fi.line ASC
+      ORDER BY fi.source_file ASC, fi.target_file ASC, fi.raw_specifier ASC, fi.line ASC, fi.external_package ASC
     `).all(...params) as DbImportRow[];
     return rows.map(mapImport);
   }
@@ -375,47 +375,109 @@ export class LoreIndex {
       return { sql: clauses.join(' AND '), params };
     };
 
-    const joins: string[] = [];
-    if (needsFileJoin) {
-      joins.push('JOIN files sf ON sf.path = e.source_file');
-    }
-    joins.push('LEFT JOIN symbols tgt ON tgt.id = e.target_id');
-    if (needsFileJoin && hasFileFilter && scope !== 'outgoing') {
-      joins.push('LEFT JOIN files tf ON tf.path = tgt.file_path');
-    }
+    const srcPathCol = needsFileJoin ? 'sf.path' : 'e.source_file';
+    const tgtPathCol = needsFileJoin ? 'tf.path' : 'tgt.file_path';
+    const kindClause = kinds ? `e.kind IN (${kinds.map(() => '?').join(', ')})` : null;
 
-    const whereClauses: string[] = [];
+    let sql: string;
     const params: unknown[] = [];
 
-    if (kinds) {
-      whereClauses.push(`e.kind IN (${kinds.map(() => '?').join(', ')})`);
-      params.push(...kinds);
-    }
+    if (hasFileFilter && scope === 'touching') {
+      // Split into two strictly disjoint indexed branches (matching-source edges vs.
+      // strictly incoming boundary edges from non-matching sources) so SQLite uses
+      // B-tree index lookups on both sides instead of full-scanning `files` or `edges`.
+      const srcFilter = buildEndpointFilter(srcPathCol, 'sf');
+      const tgtFilter = buildEndpointFilter(tgtPathCol, 'tf');
 
-    if (hasFileFilter) {
-      const srcFilter = buildEndpointFilter('e.source_file', 'sf');
-      if (scope === 'outgoing') {
-        whereClauses.push(`(${srcFilter.sql})`);
-        params.push(...srcFilter.params);
-      } else if (scope === 'internal') {
-        const tgtFilter = buildEndpointFilter('tgt.file_path', 'tf');
-        whereClauses.push(`(${srcFilter.sql})`);
-        params.push(...srcFilter.params);
-        whereClauses.push(`(tgt.id IS NULL OR (${tgtFilter.sql}))`);
-        params.push(...tgtFilter.params);
-      } else {
-        const tgtFilter = buildEndpointFilter('tgt.file_path', 'tf');
-        whereClauses.push(`((${srcFilter.sql}) OR (tgt.id IS NOT NULL AND (${tgtFilter.sql})))`);
-        params.push(...srcFilter.params, ...tgtFilter.params);
+      const outClauses: string[] = [];
+      if (kindClause) {
+        outClauses.push(kindClause);
+        params.push(...kinds!);
       }
-    }
+      outClauses.push(`(${srcFilter.sql})`);
+      params.push(...srcFilter.params);
+      if (!includeSameFile) {
+        outClauses.push('(tgt.id IS NULL OR e.source_file != tgt.file_path)');
+      }
 
-    if (!includeSameFile) {
-      whereClauses.push('(tgt.id IS NULL OR e.source_file != tgt.file_path)');
-    }
+      const inClauses: string[] = [];
+      if (kindClause) {
+        inClauses.push(kindClause);
+        params.push(...kinds!);
+      }
+      inClauses.push(`(${tgtFilter.sql})`);
+      params.push(...tgtFilter.params);
+      // COALESCE(..., 0) = 0 handles SQL three-valued NULLs (e.g. sf.unit_id IS NULL)
+      // so every non-matching source file enters the incoming branch exactly once.
+      inClauses.push(`COALESCE((${srcFilter.sql}), 0) = 0`);
+      params.push(...srcFilter.params);
 
-    const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
-    const stmt = this.db.prepare(`
+      const outFrom = needsFileJoin
+        ? `FROM files sf
+      JOIN edges e ON e.source_file = sf.path
+      LEFT JOIN symbols tgt ON tgt.id = e.target_id`
+        : `FROM edges e
+      LEFT JOIN symbols tgt ON tgt.id = e.target_id`;
+
+      const inFrom = needsFileJoin
+        ? `FROM files tf
+      JOIN symbols tgt ON tgt.file_path = tf.path
+      JOIN edges e ON e.target_id = tgt.id
+      JOIN files sf ON sf.path = e.source_file`
+        : `FROM symbols tgt
+      JOIN edges e ON e.target_id = tgt.id`;
+
+      sql = `
+      SELECT e.source_file AS source_file,
+             tgt.file_path AS target_file,
+             e.kind AS kind,
+             COUNT(*) AS cnt
+      ${outFrom}
+      WHERE ${outClauses.join(' AND ')}
+      GROUP BY e.source_file, tgt.file_path, e.kind
+      UNION ALL
+      SELECT e.source_file AS source_file,
+             tgt.file_path AS target_file,
+             e.kind AS kind,
+             COUNT(*) AS cnt
+      ${inFrom}
+      WHERE ${inClauses.join(' AND ')}
+      GROUP BY e.source_file, tgt.file_path, e.kind
+      ORDER BY source_file ASC, target_file ASC, kind ASC
+    `;
+    } else {
+      const joins: string[] = [];
+      if (needsFileJoin) {
+        joins.push('JOIN files sf ON sf.path = e.source_file');
+      }
+      joins.push('LEFT JOIN symbols tgt ON tgt.id = e.target_id');
+      if (needsFileJoin && scope === 'internal') {
+        joins.push('LEFT JOIN files tf ON tf.path = tgt.file_path');
+      }
+
+      const whereClauses: string[] = [];
+      if (kindClause) {
+        whereClauses.push(kindClause);
+        params.push(...kinds!);
+      }
+
+      if (hasFileFilter) {
+        const srcFilter = buildEndpointFilter(srcPathCol, 'sf');
+        whereClauses.push(`(${srcFilter.sql})`);
+        params.push(...srcFilter.params);
+        if (scope === 'internal') {
+          const tgtFilter = buildEndpointFilter(tgtPathCol, 'tf');
+          whereClauses.push(`(tgt.id IS NULL OR (${tgtFilter.sql}))`);
+          params.push(...tgtFilter.params);
+        }
+      }
+
+      if (!includeSameFile) {
+        whereClauses.push('(tgt.id IS NULL OR e.source_file != tgt.file_path)');
+      }
+
+      const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+      sql = `
       SELECT e.source_file AS source_file,
              tgt.file_path AS target_file,
              e.kind AS kind,
@@ -425,7 +487,10 @@ export class LoreIndex {
       ${whereSql}
       GROUP BY e.source_file, tgt.file_path, e.kind
       ORDER BY e.source_file ASC, tgt.file_path ASC, e.kind ASC
-    `);
+    `;
+    }
+
+    const stmt = this.db.prepare(sql);
 
     const edges: FileGraphEdge[] = [];
     let current: FileGraphEdge | null = null;

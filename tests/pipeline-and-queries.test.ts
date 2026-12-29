@@ -2503,6 +2503,9 @@ describe('LoreIndex.search BM25 scoring', () => {
         insertFile.run('src/auth/login.ts', 'typescript', 'js-ts:.');
         insertFile.run('src/auth/token.ts', 'typescript', 'js-ts:.');
         insertFile.run('src/api/routes.ts', 'typescript', 'js-ts:.');
+        insertFile.run('src-dash/dash.ts', 'typescript', 'js-ts:.');
+        insertFile.run('src.dot/dot.ts', 'typescript', 'js-ts:.');
+        insertFile.run('src0/zero.ts', 'typescript', 'js-ts:.');
         insertFile.run('src_other/extra.ts', 'typescript', 'js-ts:.');
         insertFile.run('src/my_pkg/util.ts', 'typescript', 'js-ts:.');
         insertFile.run('src/myXpkg/decoy.ts', 'typescript', 'js-ts:.');
@@ -2513,6 +2516,9 @@ describe('LoreIndex.search BM25 scoring', () => {
         insertSymbol.run('s_login', 'scip login', 'src/auth/login.ts', 'login', 'login', 'login');
         insertSymbol.run('s_token', 'scip token', 'src/auth/token.ts', 'verifyToken', 'verifyToken', 'verify token');
         insertSymbol.run('s_routes', 'scip routes', 'src/api/routes.ts', 'routes', 'routes', 'routes');
+        insertSymbol.run('s_dash', 'scip dash', 'src-dash/dash.ts', 'dash', 'dash', 'dash');
+        insertSymbol.run('s_dot', 'scip dot', 'src.dot/dot.ts', 'dot', 'dot', 'dot');
+        insertSymbol.run('s_zero', 'scip zero', 'src0/zero.ts', 'zero', 'zero', 'zero');
         insertSymbol.run('s_extra', 'scip extra', 'src_other/extra.ts', 'extra', 'extra', 'extra');
         insertSymbol.run('s_util', 'scip util', 'src/my_pkg/util.ts', 'util', 'util', 'util');
         insertSymbol.run('s_decoy', 'scip decoy', 'src/myXpkg/decoy.ts', 'decoy', 'decoy', 'decoy');
@@ -2525,8 +2531,9 @@ describe('LoreIndex.search BM25 scoring', () => {
         insertEdge.run('call', 's_login', 'src/auth/login.ts', 's_token', 'verifyToken', null, 2);
         insertEdge.run('import', null, 'src/auth/login.ts', 's_token', 'verifyToken', null, 1);
         insertEdge.run('type_ref', 's_login', 'src/auth/login.ts', 's_token', 'verifyToken', null, 3);
-        // Same-file self-edge in src/auth/login.ts
+        // Same-file self-edge in src/auth/login.ts and in non-auth file src/api/routes.ts
         insertEdge.run('call', 's_login', 'src/auth/login.ts', 's_login', 'login', null, 4);
+        insertEdge.run('call', 's_routes', 'src/api/routes.ts', 's_routes', 'routes', null, 3);
         // Outgoing edge leaving src/auth/ to src/my_pkg/util.ts
         insertEdge.run('call', 's_login', 'src/auth/login.ts', 's_util', 'util', null, 5);
         // External edges from src/auth/login.ts (2 calls)
@@ -2538,15 +2545,18 @@ describe('LoreIndex.search BM25 scoring', () => {
         // External edge from src/api/routes.ts (1 reference)
         insertEdge.run('reference', 's_routes', 'src/api/routes.ts', 'ext_http', 'req', 'scip-ts npm http req', 2);
 
-        // Sibling src_other/extra.ts -> src/myXpkg/decoy.ts
+        // Sibling directories near ASCII '/' (0x2F): '-' (0x2D), '.' (0x2E), '0' (0x30), '_' (0x5F)
+        insertEdge.run('call', 's_dash', 'src-dash/dash.ts', 's_dot', 'dot', null, 1);
+        insertEdge.run('call', 's_zero', 'src0/zero.ts', 's_extra', 'extra', null, 1);
         insertEdge.run('call', 's_extra', 'src_other/extra.ts', 's_decoy', 'decoy', null, 1);
 
         // Python unit internal + external
         insertEdge.run('call', 's_worker', 'py/worker.py', 's_helper', 'help', null, 1);
         insertEdge.run('reference', 's_worker', 'py/worker.py', 'ext_os', 'getenv', 'scip-py os getenv', 2);
 
-        // Unassigned-unit file (unit_id = NULL) calling into js-ts:. unit
+        // Unassigned-unit file (unit_id = NULL) calling into js-ts:. unit, and js-ts:. calling into NULL-unit file
         insertEdge.run('call', 's_tool', 'scripts/tool.ts', 's_login', 'login', null, 1);
+        insertEdge.run('reference', 's_routes', 'src/api/routes.ts', 's_tool', 'tool', null, 4);
 
         // file_imports rows (internal + external)
         insertImport.run('src/auth/login.ts', 'src/auth/token.ts', './token', null, 1);
@@ -2568,9 +2578,12 @@ describe('LoreIndex.search BM25 scoring', () => {
       expect(full.edges).toEqual([
         { sourceFile: 'py/worker.py', targetFile: 'py/helper.py', weight: 1, kinds: { call: 1 } },
         { sourceFile: 'scripts/tool.ts', targetFile: 'src/auth/login.ts', weight: 1, kinds: { call: 1 } },
+        { sourceFile: 'src-dash/dash.ts', targetFile: 'src.dot/dot.ts', weight: 1, kinds: { call: 1 } },
+        { sourceFile: 'src/api/routes.ts', targetFile: 'scripts/tool.ts', weight: 1, kinds: { reference: 1 } },
         { sourceFile: 'src/api/routes.ts', targetFile: 'src/auth/login.ts', weight: 1, kinds: { call: 1 } },
         { sourceFile: 'src/auth/login.ts', targetFile: 'src/auth/token.ts', weight: 4, kinds: { call: 2, import: 1, type_ref: 1 } },
         { sourceFile: 'src/auth/login.ts', targetFile: 'src/my_pkg/util.ts', weight: 1, kinds: { call: 1 } },
+        { sourceFile: 'src0/zero.ts', targetFile: 'src_other/extra.ts', weight: 1, kinds: { call: 1 } },
         { sourceFile: 'src_other/extra.ts', targetFile: 'src/myXpkg/decoy.ts', weight: 1, kinds: { call: 1 } },
       ]);
 
@@ -2600,16 +2613,22 @@ describe('LoreIndex.search BM25 scoring', () => {
         { sourceFile: 'src/auth/login.ts', targetFile: 'src/auth/token.ts', weight: 1, kinds: { import: 1 } },
       ]);
 
-      // Empty kinds array and '.' pathPrefix behave identically to unfiltered
+      // Empty kinds array, '.' / rootDir / rootDir+'/' pathPrefix, and unfiltered scope:'touching' behave identically to unfiltered
       expect(lore.fileGraph({ kinds: [], pathPrefix: '.' })).toEqual(full);
+      expect(lore.fileGraph({ pathPrefix: dir })).toEqual(full);
+      expect(lore.fileGraph({ pathPrefix: `${dir}/` })).toEqual(full);
+      expect(lore.fileGraph({ scope: 'touching' })).toEqual(full);
+      expect(lore.listFiles({ pathPrefix: dir })).toHaveLength(12);
+      expect(lore.listFileImports({ pathPrefix: dir })).toHaveLength(6);
 
-      // 4. pathPrefix scopes: outgoing (default) vs internal vs touching
+      // 4. pathPrefix scopes: outgoing (default) vs internal vs touching (including Windows backslash prefix)
       const authOutgoing = lore.fileGraph({ pathPrefix: 'src/auth/' });
       expect(authOutgoing.externalEdgeCount).toBe(2);
       expect(authOutgoing.edges).toEqual([
         { sourceFile: 'src/auth/login.ts', targetFile: 'src/auth/token.ts', weight: 4, kinds: { call: 2, import: 1, type_ref: 1 } },
         { sourceFile: 'src/auth/login.ts', targetFile: 'src/my_pkg/util.ts', weight: 1, kinds: { call: 1 } },
       ]);
+      expect(lore.fileGraph({ pathPrefix: 'src\\auth\\' })).toEqual(authOutgoing);
 
       const authInternal = lore.fileGraph({ pathPrefix: join(dir, 'src/auth'), scope: 'internal' });
       expect(authInternal.externalEdgeCount).toBe(2);
@@ -2626,18 +2645,29 @@ describe('LoreIndex.search BM25 scoring', () => {
         { sourceFile: 'src/auth/login.ts', targetFile: 'src/my_pkg/util.ts', weight: 1, kinds: { call: 1 } },
       ]);
 
+      // scope:'touching' with includeSameFile: true includes self-edges ONLY for matching files (not routes.ts)
+      const authTouchingSelf = lore.fileGraph({ pathPrefix: 'src/auth/', scope: 'touching', includeSameFile: true });
+      expect(authTouchingSelf.externalEdgeCount).toBe(2);
+      expect(authTouchingSelf.edges).toEqual([
+        { sourceFile: 'scripts/tool.ts', targetFile: 'src/auth/login.ts', weight: 1, kinds: { call: 1 } },
+        { sourceFile: 'src/api/routes.ts', targetFile: 'src/auth/login.ts', weight: 1, kinds: { call: 1 } },
+        { sourceFile: 'src/auth/login.ts', targetFile: 'src/auth/login.ts', weight: 1, kinds: { call: 1 } },
+        { sourceFile: 'src/auth/login.ts', targetFile: 'src/auth/token.ts', weight: 4, kinds: { call: 2, import: 1, type_ref: 1 } },
+        { sourceFile: 'src/auth/login.ts', targetFile: 'src/my_pkg/util.ts', weight: 1, kinds: { call: 1 } },
+      ]);
+
       // Exact single-file pathPrefix (without trailing slash)
       const singleFile = lore.fileGraph({ pathPrefix: 'src/auth/login.ts', scope: 'outgoing' });
       expect(singleFile).toEqual(authOutgoing);
 
-      // Sibling prefix boundary ('src/' must not match 'src_other/', and '_' is literal, not wildcard)
+      // Sibling prefix boundaries around ASCII '/' (0x2F): must exclude 'src-dash/', 'src.dot/', 'src0/', 'src_other/'
       const srcOnly = lore.fileGraph({ pathPrefix: 'src/' });
-      expect(srcOnly.edges.some((e) => e.sourceFile.startsWith('src_other/'))).toBe(false);
+      expect(srcOnly.edges.every((e) => e.sourceFile.startsWith('src/'))).toBe(true);
       expect(lore.fileGraph({ pathPrefix: 'src/my_pkg/', scope: 'touching' }).edges).toEqual([
         { sourceFile: 'src/auth/login.ts', targetFile: 'src/my_pkg/util.ts', weight: 1, kinds: { call: 1 } },
       ]);
 
-      // 5. unit & language filters across scopes (including files with unit_id = NULL)
+      // 5. unit & language filters across scopes (including SQL three-valued NULL on unit_id = NULL)
       const pyGraph = lore.fileGraph({ language: 'python' });
       expect(pyGraph.externalEdgeCount).toBe(1);
       expect(pyGraph.edges).toEqual([
@@ -2646,11 +2676,33 @@ describe('LoreIndex.search BM25 scoring', () => {
 
       const jsUnitInternal = lore.fileGraph({ unit: 'js-ts:.', scope: 'internal' });
       expect(jsUnitInternal.externalEdgeCount).toBe(3);
-      expect(jsUnitInternal.edges.some((e) => e.sourceFile === 'scripts/tool.ts')).toBe(false);
+      // Both incoming from NULL-unit (scripts/tool.ts -> login.ts) and outgoing to NULL-unit (routes.ts -> scripts/tool.ts) are excluded
+      expect(jsUnitInternal.edges.some((e) => e.sourceFile === 'scripts/tool.ts' || e.targetFile === 'scripts/tool.ts')).toBe(false);
 
       const jsUnitTouching = lore.fileGraph({ unit: 'js-ts:.', scope: 'touching' });
       expect(jsUnitTouching.externalEdgeCount).toBe(3);
       expect(jsUnitTouching.edges.some((e) => e.sourceFile === 'scripts/tool.ts' && e.targetFile === 'src/auth/login.ts')).toBe(true);
+      expect(jsUnitTouching.edges.some((e) => e.sourceFile === 'src/api/routes.ts' && e.targetFile === 'scripts/tool.ts')).toBe(true);
+
+      // Combined language + unit + pathPrefix + kinds in touching scope
+      const combinedTouching = lore.fileGraph({
+        language: 'typescript',
+        unit: 'js-ts:.',
+        pathPrefix: 'src/auth/',
+        kinds: ['call'],
+        scope: 'touching',
+      });
+      expect(combinedTouching.externalEdgeCount).toBe(2);
+      expect(combinedTouching.edges).toEqual([
+        { sourceFile: 'scripts/tool.ts', targetFile: 'src/auth/login.ts', weight: 1, kinds: { call: 1 } },
+        { sourceFile: 'src/api/routes.ts', targetFile: 'src/auth/login.ts', weight: 1, kinds: { call: 1 } },
+        { sourceFile: 'src/auth/login.ts', targetFile: 'src/auth/token.ts', weight: 2, kinds: { call: 2 } },
+        { sourceFile: 'src/auth/login.ts', targetFile: 'src/my_pkg/util.ts', weight: 1, kinds: { call: 1 } },
+      ]);
+
+      // Empty result when filter matches nothing
+      expect(lore.fileGraph({ pathPrefix: 'nonexistent/', scope: 'touching' })).toEqual({ edges: [], externalEdgeCount: 0 });
+      expect(lore.listFileImports({ pathPrefix: 'nonexistent/' })).toEqual([]);
 
       // 6. listFileImports(): bulk deduplicated file_imports access
       const allImports = lore.listFileImports();
@@ -2673,6 +2725,10 @@ describe('LoreIndex.search BM25 scoring', () => {
     } finally {
       lore.close();
     }
+
+    // Closed DB rejects queries cleanly
+    expect(() => lore.fileGraph()).toThrow();
+    expect(() => lore.listFileImports()).toThrow();
   });
 
   it('avoids loading files.source in relations({ file }), inspectFile(), fileGraph(), and listFileImports(), uses B-tree index range scans, and handles atomic DB swaps', () => {
@@ -2684,38 +2740,54 @@ describe('LoreIndex.search BM25 scoring', () => {
         setMeta(db, 'root_dir', dir);
         setMeta(db, 'indexed_at', '2026-01-01T00:00:00Z');
         db.prepare(`
-          INSERT INTO files (path, language, unit_id, hash, mtime_ms, size_bytes, line_count, source, scip_indexed)
-          VALUES ('src/a.ts', 'typescript', NULL, 'h1', 0, 100, 1, 'export const a = 1;', 1),
-                 ('src/b.ts', 'typescript', NULL, 'h2', 0, 100, 1, 'export const b = 2;', 1)
+          INSERT INTO units (id, root_path, ecosystem, manifest_path, manifest_hash, indexer, status, error)
+          VALUES ('js-ts:src', 'src', 'js-ts', 'package.json', NULL, 'scip-typescript', 'indexed', NULL),
+                 ('python:py', 'py', 'python', 'py/pyproject.toml', NULL, 'scip-python', 'indexed', NULL)
         `).run();
-        db.prepare(`
+        const insertFile = db.prepare(`
+          INSERT INTO files (path, language, unit_id, hash, mtime_ms, size_bytes, line_count, source, scip_indexed)
+          VALUES (?, ?, ?, ?, 0, 100, 1, ?, 1)
+        `);
+        const insertSym = db.prepare(`
           INSERT INTO symbols (
             id, scip_id, file_path, name, qualified_name, tokens, kind, parent_id,
             start_line, start_col, end_line, end_col, selection_line, selection_col,
             signature, documentation, is_exported
-          ) VALUES ('sa', 'scip a', 'src/a.ts', 'a', 'a', 'a', 'function', NULL, 1, 1, 1, 10, 1, 1, NULL, NULL, 1),
-                   ('sb', 'scip b', 'src/b.ts', 'b', 'b', 'b', 'function', NULL, 1, 1, 1, 10, 1, 1, NULL, NULL, 1)
-        `).run();
-        db.prepare(`
+          ) VALUES (?, ?, ?, ?, ?, ?, 'function', NULL, 1, 1, 1, 10, 1, 1, NULL, NULL, 1)
+        `);
+        const insertEdge = db.prepare(`
           INSERT INTO edges (kind, source_id, source_file, target_id, target_name, target_scip_id, line, col, roles)
-          VALUES ('call', 'sa', 'src/a.ts', 'sb', 'b', NULL, 1, 1, 0)
-        `).run();
-        if (includeSecondEdge) {
-          db.prepare(`
-            INSERT INTO edges (kind, source_id, source_file, target_id, target_name, target_scip_id, line, col, roles)
-            VALUES ('reference', 'sb', 'src/b.ts', 'sa', 'a', NULL, 1, 1, 0)
-          `).run();
-        }
-        db.prepare(`
+          VALUES (?, ?, ?, ?, ?, NULL, 1, 1, 0)
+        `);
+        const insertImp = db.prepare(`
           INSERT INTO file_imports (source_file, target_file, raw_specifier, external_package, line)
-          VALUES ('src/a.ts', 'src/b.ts', './b', NULL, 1)
-        `).run();
-        if (includeSecondEdge) {
-          db.prepare(`
-            INSERT INTO file_imports (source_file, target_file, raw_specifier, external_package, line)
-            VALUES ('src/b.ts', 'src/a.ts', './a', NULL, 1)
-          `).run();
-        }
+          VALUES (?, ?, ?, NULL, 1)
+        `);
+        db.transaction(() => {
+          insertFile.run('src/a.ts', 'typescript', 'js-ts:src', 'h1', 'export const a = 1;');
+          insertFile.run('src/b.ts', 'typescript', 'js-ts:src', 'h2', 'export const b = 2;');
+          insertSym.run('sa', 'scip a', 'src/a.ts', 'a', 'a', 'a');
+          insertSym.run('sb', 'scip b', 'src/b.ts', 'b', 'b', 'b');
+          insertEdge.run('call', 'sa', 'src/a.ts', 'sb', 'b');
+          if (includeSecondEdge) {
+            insertEdge.run('reference', 'sb', 'src/b.ts', 'sa', 'a');
+          }
+          insertImp.run('src/a.ts', 'src/b.ts', './b');
+          if (includeSecondEdge) {
+            insertImp.run('src/b.ts', 'src/a.ts', './a');
+          }
+          // Populate background files/edges in another unit so ANALYZE reflects selective prefix/unit queries
+          for (let i = 0; i < 30; i++) {
+            const p = `py/mod_${String(i).padStart(2, '0')}.py`;
+            insertFile.run(p, 'python', 'python:py', `hp${i}`, `def f${i}(): pass`);
+            insertSym.run(`sp${i}`, `scip p${i}`, p, `f${i}`, `f${i}`, `f${i}`);
+            if (i > 0) {
+              insertEdge.run('call', `sp${i}`, p, `sp${i - 1}`, `f${i - 1}`);
+              insertImp.run(p, `py/mod_${String(i - 1).padStart(2, '0')}.py`, `./mod_${i - 1}`);
+            }
+          }
+        })();
+        db.exec('ANALYZE');
       } finally {
         db.close();
       }
@@ -2723,13 +2795,38 @@ describe('LoreIndex.search BM25 scoring', () => {
 
     buildDb(dbPath, false);
 
-    // 1. Spy on SQLite prepare() to confirm files.source is never selected
+    // 1. Spy on SQLite prepare() to confirm files.source is never selected and inspect real query plans
     const rawDb = openReadOnlyDb(dbPath);
-    const preparedSqls: string[] = [];
+    const preparedQueries: Array<{ sql: string; plan: string[] }> = [];
     const origPrepare = rawDb.prepare.bind(rawDb);
     rawDb.prepare = ((sql: string) => {
-      preparedSqls.push(sql);
-      return origPrepare(sql);
+      const stmt = origPrepare(sql);
+      const explainStmt = origPrepare(`EXPLAIN QUERY PLAN ${sql}`);
+      const origAll = stmt.all.bind(stmt);
+      const origGet = stmt.get.bind(stmt);
+      const origIterate = stmt.iterate.bind(stmt);
+      stmt.all = ((...args: unknown[]) => {
+        preparedQueries.push({
+          sql,
+          plan: (explainStmt.all(...args) as Array<{ detail: string }>).map((r) => r.detail),
+        });
+        return origAll(...args);
+      }) as typeof stmt.all;
+      stmt.get = ((...args: unknown[]) => {
+        preparedQueries.push({
+          sql,
+          plan: (explainStmt.all(...args) as Array<{ detail: string }>).map((r) => r.detail),
+        });
+        return origGet(...args);
+      }) as typeof stmt.get;
+      stmt.iterate = ((...args: unknown[]) => {
+        preparedQueries.push({
+          sql,
+          plan: (explainStmt.all(...args) as Array<{ detail: string }>).map((r) => r.detail),
+        });
+        return origIterate(...args);
+      }) as typeof stmt.iterate;
+      return stmt;
     }) as typeof rawDb.prepare;
 
     const spyIndex = new LoreIndex(rawDb);
@@ -2742,24 +2839,32 @@ describe('LoreIndex.search BM25 scoring', () => {
       expect(() => spyIndex.inspectFile('src/missing.ts')).toThrow(FileNotFoundError);
       expect(() => spyIndex.relations({ file: 'src/missing.ts', direction: 'outgoing' })).toThrow(FileNotFoundError);
 
-      for (const sql of preparedSqls) {
+      for (const { sql } of preparedQueries) {
         expect(sql).not.toMatch(/\bsource\b/u);
       }
 
-      // 2. Verify B-tree index range scan (SEARCH, not full SCAN) for pathPrefix queries
-      const filePlan = origPrepare('EXPLAIN QUERY PLAN SELECT path FROM files WHERE (path >= ? AND path < ?)')
-        .all('src/', 'src0') as Array<{ detail: string }>;
-      expect(filePlan.some((r) => /SEARCH files USING (?:COVERING )?INDEX/u.test(r.detail))).toBe(true);
+      // 2. Verify actual emitted SQL uses indexed SEARCH (never full table SCAN) for filtered fileGraph & listFileImports
+      const assertNoFullScan = (fn: () => unknown): string[] => {
+        preparedQueries.length = 0;
+        fn();
+        expect(preparedQueries).toHaveLength(1);
+        const plan = preparedQueries[0]!.plan;
+        expect(plan.some((line) => /^SCAN\b/u.test(line))).toBe(false);
+        expect(plan.some((line) => /\bSEARCH\b/u.test(line))).toBe(true);
+        return plan;
+      };
 
-      const edgePlan = origPrepare(`
-        EXPLAIN QUERY PLAN
-        SELECT e.source_file, tgt.file_path, e.kind, COUNT(*)
-        FROM edges e
-        LEFT JOIN symbols tgt ON tgt.id = e.target_id
-        WHERE (e.source_file >= ? AND e.source_file < ?)
-        GROUP BY e.source_file, tgt.file_path, e.kind
-      `).all('src/', 'src0') as Array<{ detail: string }>;
-      expect(edgePlan.some((r) => /SEARCH e USING INDEX idx_edges_source_file/u.test(r.detail))).toBe(true);
+      assertNoFullScan(() => spyIndex.listFiles({ pathPrefix: 'src/' }));
+      assertNoFullScan(() => spyIndex.listFiles({ pathPrefix: 'src' }));
+      assertNoFullScan(() => spyIndex.listFileImports({ pathPrefix: 'src/' }));
+      assertNoFullScan(() => spyIndex.listFileImports({ unit: 'js-ts:src' }));
+      assertNoFullScan(() => spyIndex.fileGraph({ pathPrefix: 'src/', scope: 'outgoing' }));
+      assertNoFullScan(() => spyIndex.fileGraph({ pathPrefix: 'src', scope: 'outgoing' }));
+      assertNoFullScan(() => spyIndex.fileGraph({ pathPrefix: 'src/', scope: 'internal' }));
+      const touchingPathPlan = assertNoFullScan(() => spyIndex.fileGraph({ pathPrefix: 'src/', scope: 'touching' }));
+      expect(touchingPathPlan.some((line) => line.includes('UNION ALL'))).toBe(true);
+      const touchingUnitPlan = assertNoFullScan(() => spyIndex.fileGraph({ unit: 'js-ts:src', scope: 'touching' }));
+      expect(touchingUnitPlan.some((line) => line.includes('UNION ALL'))).toBe(true);
     } finally {
       spyIndex.close();
     }
@@ -2767,16 +2872,16 @@ describe('LoreIndex.search BM25 scoring', () => {
     // 3. Atomic DB swap detection via ensureFreshDb() on fileGraph() and listFileImports()
     const lore = openLore(dbPath);
     try {
-      expect(lore.fileGraph().edges).toHaveLength(1);
-      expect(lore.listFileImports()).toHaveLength(1);
+      expect(lore.fileGraph({ pathPrefix: 'src/' }).edges).toHaveLength(1);
+      expect(lore.listFileImports({ pathPrefix: 'src/' })).toHaveLength(1);
 
       const staged = makeStagingDbPath(dbPath);
       buildDb(staged, true);
       const swappedDb = new Database(staged);
       finalizeAtomicDb(swappedDb, staged, dbPath);
 
-      expect(lore.fileGraph().edges).toHaveLength(2);
-      expect(lore.listFileImports()).toHaveLength(2);
+      expect(lore.fileGraph({ pathPrefix: 'src/' }).edges).toHaveLength(2);
+      expect(lore.listFileImports({ pathPrefix: 'src/' })).toHaveLength(2);
     } finally {
       lore.close();
     }
