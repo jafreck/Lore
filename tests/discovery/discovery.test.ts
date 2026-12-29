@@ -2,7 +2,7 @@ import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { LANGUAGES, detectLanguage, getEcosystem, resolveLanguage } from '../../src/discovery/languages.js';
+import { LANGUAGES, detectLanguage, detectLanguages, getEcosystem, resolveLanguage } from '../../src/discovery/languages.js';
 import { discoverUnits, findCompilationDatabase } from '../../src/discovery/units.js';
 import { readSourceSnapshot, walkWorkspace, walkWorkspacePaths } from '../../src/discovery/walker.js';
 
@@ -31,6 +31,17 @@ describe('discovery/languages', () => {
   it('detects languages from extensions and normalizes SCIP language aliases', () => {
     expect(detectLanguage('src/app.ts')).toBe('typescript');
     expect(detectLanguage('src/main.CPP')).toBe('cpp');
+    expect(detectLanguage('src/main.c')).toBe('c');
+    expect(detectLanguage('src/main.C')).toBe('cpp');
+    expect(detectLanguage('include/angle.h')).toBe('c');
+    expect(detectLanguage('include/angle.H')).toBe('c');
+    expect(detectLanguage('include/angle.h', new Set(['cpp']))).toBe('cpp');
+    expect(detectLanguage('include/angle.h', new Set(['objc']))).toBe('objc');
+    expect(detectLanguage('include/angle.h', new Set(['rust']))).toBeNull();
+    expect(detectLanguage('include/inline.inl')).toBe('cpp');
+    expect(detectLanguage('include/detail.ipp')).toBe('cpp');
+    expect(detectLanguages('include/angle.h')).toEqual(['c', 'cpp', 'objc']);
+    expect(detectLanguages('README')).toEqual([]);
     expect(detectLanguage('README')).toBeNull();
     expect(detectLanguage('notes.txt')).toBeNull();
 
@@ -176,6 +187,50 @@ describe('discovery/walker', () => {
     });
     expect(combined.files.map((f) => f.path)).toEqual(['core/src/App.java']);
     expect(combined.isExcluded('core/src/Helper.scala')).toBe(true);
+  });
+
+  it('includes shared .h headers and C++ inline headers when filtering by c, cpp, or objc', () => {
+    const root = makeTmpDir();
+    writeFiles(root, {
+      'CMakeLists.txt': 'project(demo)\n',
+      'include/api.h': 'int f(void);\n',
+      'include/inline.inl': 'inline int g() { return 1; }\n',
+      'include/detail.ipp': 'template <typename T> T id(T x) { return x; }\n',
+      'src/impl.cpp': '#include "api.h"\nint f() { return 0; }\n',
+      'src/legacy.c': 'int c_only(void) { return 0; }\n',
+      'src/bridge.m': '#import "api.h"\n',
+    });
+
+    const cppOnly = walkWorkspacePaths(root, { languages: ['cpp'] });
+    expect(cppOnly.files.map((f) => [f.path, f.language])).toEqual([
+      ['include/api.h', 'cpp'],
+      ['include/detail.ipp', 'cpp'],
+      ['include/inline.inl', 'cpp'],
+      ['src/impl.cpp', 'cpp'],
+    ]);
+    expect(cppOnly.isExcluded('include/api.h')).toBe(false);
+    expect(cppOnly.isExcluded('include/inline.inl')).toBe(false);
+    expect(cppOnly.isExcluded('include/detail.ipp')).toBe(false);
+    expect(cppOnly.isExcluded('src/legacy.c')).toBe(true);
+    const cppUnits = discoverUnits(cppOnly.canonicalRoot, cppOnly.files);
+    expect(cppUnits.units.map((u) => u.languages)).toEqual([['cpp']]);
+
+    const cOnly = walkWorkspacePaths(root, { languages: ['c'] });
+    expect(cOnly.files.map((f) => [f.path, f.language])).toEqual([
+      ['include/api.h', 'c'],
+      ['src/legacy.c', 'c'],
+    ]);
+    expect(cOnly.isExcluded('include/api.h')).toBe(false);
+    expect(cOnly.isExcluded('src/legacy.c')).toBe(false);
+    expect(cOnly.isExcluded('src/impl.cpp')).toBe(true);
+
+    const objcOnly = walkWorkspacePaths(root, { languages: ['objc'] });
+    expect(objcOnly.files.map((f) => [f.path, f.language])).toEqual([
+      ['include/api.h', 'objc'],
+      ['src/bridge.m', 'objc'],
+    ]);
+    expect(objcOnly.isExcluded('include/api.h')).toBe(false);
+    expect(objcOnly.isExcluded('src/legacy.c')).toBe(true);
   });
 });
 

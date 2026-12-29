@@ -15,7 +15,7 @@ export interface LanguageDescriptor {
 export const LANGUAGES: readonly LanguageDescriptor[] = Object.freeze([
   { id: 'bash',       ecosystem: 'bash',     extensions: ['.sh', '.bash', '.zsh'] },
   { id: 'c',          ecosystem: 'c-family', extensions: ['.c', '.h'], manifests: ['compile_commands.json', 'CMakeLists.txt', 'meson.build', 'Makefile'] },
-  { id: 'cpp',        ecosystem: 'c-family', extensions: ['.cpp', '.cc', '.cxx', '.c++', '.C', '.hpp', '.hh', '.hxx', '.h++'], manifests: ['compile_commands.json', 'CMakeLists.txt', 'meson.build', 'Makefile'] },
+  { id: 'cpp',        ecosystem: 'c-family', extensions: ['.cpp', '.cc', '.cxx', '.c++', '.C', '.h', '.hpp', '.hh', '.hxx', '.h++', '.inl', '.ipp'], manifests: ['compile_commands.json', 'CMakeLists.txt', 'meson.build', 'Makefile'] },
   { id: 'csharp',     ecosystem: 'dotnet',   extensions: ['.cs'], manifests: ['.sln', '.csproj'] },
   { id: 'dart',       ecosystem: 'dart',     extensions: ['.dart'], manifests: ['pubspec.yaml'] },
   { id: 'elixir',     ecosystem: 'elixir',   extensions: ['.ex', '.exs'], manifests: ['mix.exs'] },
@@ -27,7 +27,7 @@ export const LANGUAGES: readonly LanguageDescriptor[] = Object.freeze([
   { id: 'julia',      ecosystem: 'julia',    extensions: ['.jl'], manifests: ['Project.toml'] },
   { id: 'kotlin',     ecosystem: 'jvm',      extensions: ['.kt', '.kts'], manifests: ['settings.gradle.kts', 'settings.gradle', 'build.gradle.kts', 'build.gradle', 'pom.xml'] },
   { id: 'lua',        ecosystem: 'lua',      extensions: ['.lua'] },
-  { id: 'objc',       ecosystem: 'c-family', extensions: ['.m', '.mm'], manifests: ['compile_commands.json', 'CMakeLists.txt', 'Package.swift'] },
+  { id: 'objc',       ecosystem: 'c-family', extensions: ['.m', '.mm', '.h'], manifests: ['compile_commands.json', 'CMakeLists.txt', 'Package.swift'] },
   { id: 'ocaml',      ecosystem: 'ocaml',    extensions: ['.ml', '.mli'], manifests: ['dune-project'] },
   { id: 'php',        ecosystem: 'php',      extensions: ['.php'], manifests: ['composer.json'] },
   { id: 'python',     ecosystem: 'python',   extensions: ['.py'], manifests: ['pyproject.toml', 'pyrightconfig.json', 'setup.cfg', 'setup.py'] },
@@ -41,20 +41,39 @@ export const LANGUAGES: readonly LanguageDescriptor[] = Object.freeze([
 
 const BY_ID = new Map<string, LanguageDescriptor>(LANGUAGES.map((d) => [d.id, d]));
 
-const EXT_TO_LANG = new Map<string, string>();
+const EXACT_EXT_TO_LANGS = new Map<string, string[]>();
+const LOWER_EXT_TO_LANGS = new Map<string, string[]>();
+const addExtension = (map: Map<string, string[]>, ext: string, id: string): void => {
+  const existing = map.get(ext);
+  if (existing) {
+    if (!existing.includes(id)) existing.push(id);
+  } else {
+    map.set(ext, [id]);
+  }
+};
 for (const desc of LANGUAGES) {
   for (const ext of desc.extensions) {
-    EXT_TO_LANG.set(ext, desc.id);
-    EXT_TO_LANG.set(ext.toLowerCase(), desc.id);
+    addExtension(EXACT_EXT_TO_LANGS, ext, desc.id);
+    addExtension(LOWER_EXT_TO_LANGS, ext.toLowerCase(), desc.id);
   }
 }
 
-/** Detect canonical Lore language ID from a file path, or `null` if unrecognized. */
-export function detectLanguage(filePath: string): string | null {
+/** Return all canonical Lore language IDs matching a file path's extension. */
+export function detectLanguages(filePath: string): readonly string[] {
   const dot = filePath.lastIndexOf('.');
-  if (dot < 0) return null;
+  if (dot < 0) return [];
   const ext = filePath.slice(dot);
-  return EXT_TO_LANG.get(ext) ?? EXT_TO_LANG.get(ext.toLowerCase()) ?? null;
+  return EXACT_EXT_TO_LANGS.get(ext) ?? LOWER_EXT_TO_LANGS.get(ext.toLowerCase()) ?? [];
+}
+
+/** Detect canonical Lore language ID from a file path, optionally constrained to `allowedLanguages`. */
+export function detectLanguage(filePath: string, allowedLanguages?: ReadonlySet<string> | null): string | null {
+  const candidates = detectLanguages(filePath);
+  if (candidates.length === 0) return null;
+  if (allowedLanguages) {
+    return candidates.find((lang) => allowedLanguages.has(lang)) ?? null;
+  }
+  return candidates[0] ?? null;
 }
 
 /** Normalize a SCIP document language string or fall back to file extension. */

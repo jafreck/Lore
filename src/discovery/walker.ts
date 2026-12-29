@@ -158,9 +158,8 @@ export function walkWorkspacePaths(rootDir: string, options: WalkOptions = {}): 
       if (!canonicalRel || seenFiles.has(canonicalRel)) continue;
       if (includeMatchers.length > 0 && !includeMatchers.some((re) => re.test(canonicalRel))) continue;
 
-      const language = detectLanguage(canonicalRel);
+      const language = detectLanguage(canonicalRel, allowedLanguages);
       if (!language) continue;
-      if (allowedLanguages && !allowedLanguages.has(language)) continue;
       if (stat.size > maxFileBytes) continue;
 
       seenFiles.add(canonicalRel);
@@ -199,8 +198,7 @@ export function walkWorkspacePaths(rootDir: string, options: WalkOptions = {}): 
       return true;
     }
     if (allowedLanguages) {
-      const lang = detectLanguage(relPath);
-      if (!lang || !allowedLanguages.has(lang)) return true;
+      if (!detectLanguage(relPath, allowedLanguages)) return true;
     }
     return false;
   };

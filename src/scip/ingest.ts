@@ -80,7 +80,7 @@ interface IngestedSymbol {
   isExported: boolean;
 }
 
-const C_HEADER_RE = /\.(?:h|hh|hpp|hxx|h\+\+|inl)$/iu;
+const C_HEADER_RE = /\.(?:h|hh|hpp|hxx|h\+\+|inl|ipp)$/iu;
 const C_SOURCE_RE = /\.(?:c|cc|cpp|cxx|c\+\+|m|mm)$/iu;
 
 function definitionPriority(filePath: string): number {

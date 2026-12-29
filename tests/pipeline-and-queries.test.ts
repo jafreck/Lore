@@ -1133,14 +1133,13 @@ describe('batch pipeline and LoreIndex queries', () => {
     const lore = openLore(dbPath);
     try {
       const all = lore.overview();
-      expect(all.files).toBe(7); // 3 ts + 1 c + 1 cpp + 2 sh
+      expect(all.files).toBe(7); // 3 ts + 2 c + 2 sh
       expect(all.scipIndexedFiles).toBe(5);
       expect(all.symbols).toBe(10);
       expect(all.languages.map((l) => [l.language, l.files, l.scipIndexedFiles, l.symbols])).toEqual([
         ['typescript', 3, 3, 9],
         ['bash', 2, 0, 0],
-        ['c', 1, 1, 0],
-        ['cpp', 1, 1, 1],
+        ['c', 2, 2, 1],
       ]);
       expect(all.directories).toEqual([
         { directory: 'src', files: 3, symbols: 9 },
