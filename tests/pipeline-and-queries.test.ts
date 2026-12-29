@@ -1889,6 +1889,12 @@ describe('batch pipeline and LoreIndex queries', () => {
       expect(lore.search({ query: 'beta' }).symbols[0]?.name).toBe('beta');
       expect(lore.inspectSymbol({ name: 'beta' }).symbol.filePath).toBe('src/beta.ts');
       expect(lore.inspectFile('src/beta.ts').symbols[0]?.name).toBe('beta');
+      expect(lore.fileGraph().edges).toEqual([
+        { sourceFile: 'src/beta.ts', targetFile: 'src/alpha.ts', weight: 2, kinds: { call: 1, import: 1 } },
+      ]);
+      expect(lore.listFileImports().map((i) => ({ src: i.sourceFile, tgt: i.targetFile }))).toEqual([
+        { src: 'src/beta.ts', tgt: 'src/alpha.ts' },
+      ]);
       expect(lore.relations({ symbol: { name: 'alpha' }, direction: 'incoming', kinds: ['call'] }).edges[0]?.sourceName).toBe('beta');
       expect(lore.trace({ from: { name: 'beta' }, to: { name: 'alpha' } }).found).toBe(true);
       expect(lore.source({ path: 'src/alpha.ts' }).content).toContain('return 2;');
@@ -2869,21 +2875,24 @@ describe('LoreIndex.search BM25 scoring', () => {
       spyIndex.close();
     }
 
-    // 3. Atomic DB swap detection via ensureFreshDb() on fileGraph() and listFileImports()
-    const lore = openLore(dbPath);
-    try {
-      expect(lore.fileGraph({ pathPrefix: 'src/' }).edges).toHaveLength(1);
-      expect(lore.listFileImports({ pathPrefix: 'src/' })).toHaveLength(1);
+    // 3. Atomic DB swap detection via ensureFreshDb() on fileGraph() and listFileImports() (POSIX only;
+    //    Windows prevents renaming over open SQLite file handles).
+    if (process.platform !== 'win32') {
+      const lore = openLore(dbPath);
+      try {
+        expect(lore.fileGraph({ pathPrefix: 'src/' }).edges).toHaveLength(1);
+        expect(lore.listFileImports({ pathPrefix: 'src/' })).toHaveLength(1);
 
-      const staged = makeStagingDbPath(dbPath);
-      buildDb(staged, true);
-      const swappedDb = new Database(staged);
-      finalizeAtomicDb(swappedDb, staged, dbPath);
+        const staged = makeStagingDbPath(dbPath);
+        buildDb(staged, true);
+        const swappedDb = new Database(staged);
+        finalizeAtomicDb(swappedDb, staged, dbPath);
 
-      expect(lore.fileGraph({ pathPrefix: 'src/' }).edges).toHaveLength(2);
-      expect(lore.listFileImports({ pathPrefix: 'src/' })).toHaveLength(2);
-    } finally {
-      lore.close();
+        expect(lore.fileGraph({ pathPrefix: 'src/' }).edges).toHaveLength(2);
+        expect(lore.listFileImports({ pathPrefix: 'src/' })).toHaveLength(2);
+      } finally {
+        lore.close();
+      }
     }
   });
 });
