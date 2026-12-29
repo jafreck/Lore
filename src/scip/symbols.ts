@@ -209,7 +209,7 @@ export function extractMethodDescriptor(scipSymbol: string): string | null {
 
 // ─── Export visibility inference ─────────────────────────────────────────────
 
-const C_HEADER_RE = /\.(?:h|hh|hpp|hxx|h\+\+)$/iu;
+export const C_HEADER_RE = /\.(?:h|hh|hpp|hxx|h\+\+|inl|ipp)$/iu;
 
 export function collectExplicitExports(language: string, source: string): ReadonlySet<string> {
   const exported = new Set<string>();

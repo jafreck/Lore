@@ -272,6 +272,8 @@ describe('scip/symbols', () => {
     expect(inferIsExported({ language: 'zig', name: 'pubZig', kind: 'function', hasParent: false, sourceLine: 'pub fn pubZig() void {}', signature: null, filePath: 'a.zig', explicitExports: new Set() })).toBe(true);
     expect(inferIsExported({ language: 'ruby', name: 'pub_rb', kind: 'function', hasParent: false, sourceLine: 'def pub_rb; end', signature: null, filePath: 'a.rb', explicitExports: new Set() })).toBe(true);
     expect(inferIsExported({ language: 'c', name: 'api', kind: 'function', hasParent: false, sourceLine: 'int api();', signature: null, filePath: 'a.h', explicitExports: new Set() })).toBe(true);
+    expect(inferIsExported({ language: 'cpp', name: 'inl_helper', kind: 'function', hasParent: false, sourceLine: 'static inline int inl_helper() { return 1; }', signature: null, filePath: 'a.inl', explicitExports: new Set() })).toBe(true);
+    expect(inferIsExported({ language: 'cpp', name: 'ipp_helper', kind: 'function', hasParent: false, sourceLine: 'static inline int ipp_helper() { return 2; }', signature: null, filePath: 'a.ipp', explicitExports: new Set() })).toBe(true);
     expect(inferIsExported({ language: 'c', name: 'helper', kind: 'function', hasParent: false, sourceLine: 'static int helper() {}', signature: null, filePath: 'a.c', explicitExports: new Set() })).toBe(false);
     expect(inferIsExported({ language: 'typescript', name: 'x', kind: 'parameter', hasParent: true, sourceLine: '', signature: null, filePath: 'a.ts', explicitExports: new Set() })).toBe(false);
 

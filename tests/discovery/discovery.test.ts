@@ -2,7 +2,14 @@ import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { LANGUAGES, detectLanguage, detectLanguages, getEcosystem, resolveLanguage } from '../../src/discovery/languages.js';
+import {
+  LANGUAGES,
+  detectLanguage,
+  detectLanguages,
+  getEcosystem,
+  normalizeAllowedLanguages,
+  resolveLanguage,
+} from '../../src/discovery/languages.js';
 import { discoverUnits, findCompilationDatabase } from '../../src/discovery/units.js';
 import { readSourceSnapshot, walkWorkspace, walkWorkspacePaths } from '../../src/discovery/walker.js';
 
@@ -50,6 +57,13 @@ describe('discovery/languages', () => {
     expect(resolveLanguage('golang', 'main.go')).toBe('go');
     expect(resolveLanguage('unknown-lang', 'mod.rs')).toBe('rust');
     expect(resolveLanguage('', 'script.py')).toBe('python');
+    expect(resolveLanguage('', 'include/generated.h', new Set(['cpp']))).toBe('cpp');
+    expect(resolveLanguage('c', 'include/generated.h', new Set(['cpp']))).toBe('cpp');
+    expect(resolveLanguage('c++', 'include/generated.h', new Set(['c', 'cpp']))).toBe('cpp');
+    expect(resolveLanguage('c', 'src/legacy.c', new Set(['cpp']))).toBeNull();
+    expect(normalizeAllowedLanguages()).toBeNull();
+    expect(normalizeAllowedLanguages(['', '  '])).toBeNull();
+    expect([...(normalizeAllowedLanguages(['CPP', ' objc ']) ?? [])]).toEqual(['cpp', 'objc']);
 
     expect(getEcosystem('typescript')).toBe('js-ts');
     expect(getEcosystem('unknown')).toBe('unknown');

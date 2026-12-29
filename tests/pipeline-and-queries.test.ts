@@ -2179,6 +2179,74 @@ describe('LoreIndex.search BM25 scoring', () => {
     }
   });
 
+  it('assigns embedded SCIP .h documents to the filtered C++ language and treats .ipp inline headers as exported', async () => {
+    const root = fs.realpathSync(makeTmpDir());
+    fs.mkdirSync(join(root, 'include'), { recursive: true });
+    fs.mkdirSync(join(root, 'src'), { recursive: true });
+    fs.writeFileSync(join(root, 'CMakeLists.txt'), 'project(demo)\n');
+    fs.writeFileSync(join(root, 'include/detail.ipp'), 'static inline int detail_fn() { return 1; }\n');
+    fs.writeFileSync(join(root, 'src/impl.cpp'), 'int impl_fn() { return 2; }\n');
+    fs.writeFileSync(join(root, 'src/legacy.c'), 'int c_only(void) { return 3; }\n');
+
+    const scipPath = join(root, 'cpp.scip');
+    fs.writeFileSync(scipPath, buildScipBuffer([
+      {
+        relativePath: 'include/detail.ipp',
+        language: 'cpp',
+        symbols: [{ symbol: 'scip-clang . . . $ detail_fn(1111).', displayName: 'detail_fn', kind: 17 }],
+        occurrences: [{ range: [0, 18, 27], symbol: 'scip-clang . . . $ detail_fn(1111).', symbolRoles: SymbolRole.Definition }],
+      },
+      {
+        // Embedded generated header not on disk with empty SCIP language
+        relativePath: 'include/generated.h',
+        language: '',
+        text: 'static inline int gen_fn() { return 4; }\n',
+        symbols: [{ symbol: 'scip-clang . . . $ gen_fn(2222).', displayName: 'gen_fn', kind: 17 }],
+        occurrences: [{ range: [0, 18, 24], symbol: 'scip-clang . . . $ gen_fn(2222).', symbolRoles: SymbolRole.Definition }],
+      },
+      {
+        // Embedded C-tagged header not on disk under a cpp-only filter
+        relativePath: 'include/c_tagged.h',
+        language: 'c',
+        text: 'int c_tagged_fn();\n',
+        symbols: [{ symbol: 'scip-clang . . . $ c_tagged_fn(3333).', displayName: 'c_tagged_fn', kind: 17 }],
+        occurrences: [{ range: [0, 4, 15], symbol: 'scip-clang . . . $ c_tagged_fn(3333).', symbolRoles: SymbolRole.Definition }],
+      },
+      {
+        // Embedded .c file should stay excluded under languages: ['cpp']
+        relativePath: 'src/embedded_legacy.c',
+        language: 'c',
+        text: 'int excluded_c(void) { return 0; }\n',
+        symbols: [{ symbol: 'scip-clang . . . $ excluded_c(4444).', displayName: 'excluded_c', kind: 17 }],
+        occurrences: [{ range: [0, 4, 14], symbol: 'scip-clang . . . $ excluded_c(4444).', symbolRoles: SymbolRole.Definition }],
+      },
+    ], { projectRoot: pathToFileURL(root).toString() }));
+
+    const dbPath = join(root, '.lore', 'cpp.db');
+    await indexCodebase({
+      rootDir: root,
+      dbPath,
+      languages: ['cpp'],
+      scipFiles: [scipPath],
+      runIndexers: false,
+    });
+
+    const lore = openLore(dbPath);
+    try {
+      const files = lore.listFiles();
+      expect(files.map((f) => [f.path, f.language])).toEqual([
+        ['include/c_tagged.h', 'cpp'],
+        ['include/detail.ipp', 'cpp'],
+        ['include/generated.h', 'cpp'],
+        ['src/impl.cpp', 'cpp'],
+      ]);
+      expect(lore.inspectSymbol({ name: 'detail_fn' }).symbol.isExported).toBe(true);
+      expect(lore.inspectSymbol({ name: 'gen_fn' }).symbol.isExported).toBe(true);
+    } finally {
+      lore.close();
+    }
+  });
+
   it('strict mode throws LoreIndexingError, cleans up staging DBs, and leaves any existing dbPath intact', async () => {
     const root = fs.realpathSync(makeTmpDir());
     fs.writeFileSync(join(root, 'tsconfig.json'), '{}');

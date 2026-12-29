@@ -76,34 +76,50 @@ export function detectLanguage(filePath: string, allowedLanguages?: ReadonlySet<
   return candidates[0] ?? null;
 }
 
-/** Normalize a SCIP document language string or fall back to file extension. */
-export function resolveLanguage(scipLanguage: string | undefined, filePath: string): string | null {
-  const byExt = detectLanguage(filePath);
+/** Normalize a caller-provided language filter list into a lowercase lookup set, or `null` when unfiltered. */
+export function normalizeAllowedLanguages(languages?: readonly string[]): ReadonlySet<string> | null {
+  const normalized = (languages ?? [])
+    .map((lang) => lang.trim().toLowerCase())
+    .filter(Boolean);
+  return normalized.length > 0 ? new Set(normalized) : null;
+}
+
+const SCIP_LANGUAGE_ALIASES: Readonly<Record<string, string>> = {
+  'c++': 'cpp',
+  cxx: 'cpp',
+  'c#': 'csharp',
+  cs: 'csharp',
+  ts: 'typescript',
+  tsx: 'typescript',
+  typescriptreact: 'typescript',
+  js: 'javascript',
+  jsx: 'javascript',
+  javascriptreact: 'javascript',
+  py: 'python',
+  rs: 'rust',
+  rb: 'ruby',
+  kt: 'kotlin',
+  golang: 'go',
+  'objective-c': 'objc',
+  'objective-c++': 'objc',
+  shell: 'bash',
+  sh: 'bash',
+};
+
+/** Normalize a SCIP document language string or fall back to file extension, optionally constrained to `allowedLanguages`. */
+export function resolveLanguage(
+  scipLanguage: string | undefined,
+  filePath: string,
+  allowedLanguages?: ReadonlySet<string> | null,
+): string | null {
+  const byExt = detectLanguage(filePath, allowedLanguages);
   if (!scipLanguage) return byExt;
   const norm = scipLanguage.trim().toLowerCase();
-  if (BY_ID.has(norm)) return norm;
-  const aliases: Record<string, string> = {
-    'c++': 'cpp',
-    cxx: 'cpp',
-    'c#': 'csharp',
-    cs: 'csharp',
-    ts: 'typescript',
-    tsx: 'typescript',
-    typescriptreact: 'typescript',
-    js: 'javascript',
-    jsx: 'javascript',
-    javascriptreact: 'javascript',
-    py: 'python',
-    rs: 'rust',
-    rb: 'ruby',
-    kt: 'kotlin',
-    golang: 'go',
-    'objective-c': 'objc',
-    'objective-c++': 'objc',
-    shell: 'bash',
-    sh: 'bash',
-  };
-  return aliases[norm] ?? byExt;
+  const resolved = BY_ID.has(norm) ? norm : (SCIP_LANGUAGE_ALIASES[norm] ?? null);
+  if (resolved && (!allowedLanguages || allowedLanguages.has(resolved))) {
+    return resolved;
+  }
+  return byExt;
 }
 
 export function getEcosystem(language: string): string {
