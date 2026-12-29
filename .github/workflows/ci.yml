@@ -60,11 +60,11 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
-            languages: typescript,go
+            languages: typescript,go,self
             install_args: typescript go
             setup_go: true
           - os: windows-latest
-            languages: typescript
+            languages: typescript,self
             install_args: typescript
             setup_go: false
     steps:

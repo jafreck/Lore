@@ -1,11 +1,14 @@
 import { execFileSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { indexCodebase, openLore, resolveExecutable } from '../../src/index.js';
+import { assertIndexInvariants } from '../helpers/index-invariants.js';
 
-const ALL_LANGS = ['typescript', 'go', 'python', 'rust', 'c-cpp', 'java', 'dotnet', 'ruby', 'php'] as const;
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
+const ALL_LANGS = ['typescript', 'go', 'python', 'rust', 'c-cpp', 'java', 'dotnet', 'ruby', 'php', 'self'] as const;
 type ToolchainLang = (typeof ALL_LANGS)[number];
 
 const requestedRaw = (process.env.LORE_SCIP_LANGUAGES ?? 'typescript').trim().toLowerCase();
@@ -100,6 +103,7 @@ describe('real SCIP toolchain integration', () => {
 
     const lore = openLore(summary.dbPath);
     try {
+      assertIndexInvariants(summary.dbPath, lore);
       expect(lore.overview().coveragePercent).toBe(100);
       const trace = lore.trace({ from: { name: 'runAuth' }, to: { name: 'validateToken' } });
       expect(trace.found).toBe(true);
@@ -158,6 +162,7 @@ describe('real SCIP toolchain integration', () => {
 
     const lore = openLore(summary.dbPath);
     try {
+      assertIndexInvariants(summary.dbPath, lore);
       const runSym = lore.inspectSymbol({ name: 'RunAuth' }, { includeSource: true });
       expect(runSym.symbol.isExported).toBe(true);
       expect(runSym.symbol.endLine).toBeGreaterThan(runSym.symbol.startLine);
@@ -201,6 +206,7 @@ describe('real SCIP toolchain integration', () => {
 
     const lore = openLore(summary.dbPath);
     try {
+      assertIndexInvariants(summary.dbPath, lore);
       const entryFile = lore.inspectFile('app/entry.py');
       expect(entryFile.imports.some((i) => i.targetFile === 'app/auth.py')).toBe(true);
 
@@ -251,6 +257,7 @@ describe('real SCIP toolchain integration', () => {
 
     const lore = openLore(summary.dbPath);
     try {
+      assertIndexInvariants(summary.dbPath, lore);
       const traitMethod = lore.inspectSymbol({ name: 'AuthProvider::verify' });
       expect(traitMethod.symbol.qualifiedName).toBe('AuthProvider.verify');
 
@@ -296,6 +303,7 @@ describe('real SCIP toolchain integration', () => {
 
     const lore = openLore(summary.dbPath);
     try {
+      assertIndexInvariants(summary.dbPath, lore);
       const addSym = lore.inspectSymbol({ name: 'add_vals' });
       expect(addSym.symbol.filePath).toBe('src/math.c');
       expect(addSym.symbol.endLine).toBeGreaterThan(addSym.symbol.startLine);
@@ -355,6 +363,7 @@ describe('real SCIP toolchain integration', () => {
 
     const lore = openLore(summary.dbPath);
     try {
+      assertIndexInvariants(summary.dbPath, lore);
       const trace = lore.trace({
         from: { name: 'run', path: 'src/main/java/com/example/Entry.java' },
         to: { name: 'validate', path: 'src/main/java/com/example/Auth.java' },
@@ -403,6 +412,7 @@ describe('real SCIP toolchain integration', () => {
 
     const lore = openLore(summary.dbPath);
     try {
+      assertIndexInvariants(summary.dbPath, lore);
       const trace = lore.trace({
         from: { name: 'Run', path: 'Entry.cs' },
         to: { name: 'Validate', path: 'Auth.cs' },
@@ -448,6 +458,7 @@ describe('real SCIP toolchain integration', () => {
 
     const lore = openLore(summary.dbPath);
     try {
+      assertIndexInvariants(summary.dbPath, lore);
       expect(lore.overview().coveragePercent).toBe(100);
       const authClass = lore.inspectSymbol({ name: 'Auth' });
       expect(authClass.symbol.filePath).toBe('auth.rb');
@@ -509,6 +520,7 @@ describe('real SCIP toolchain integration', () => {
 
     const lore = openLore(summary.dbPath);
     try {
+      assertIndexInvariants(summary.dbPath, lore);
       const authClass = lore.inspectSymbol({ name: 'Auth', path: 'src/Auth.php' });
       expect(authClass.symbol.kind).toBe('class');
       const verifySym = lore.inspectSymbol({ name: 'verify', path: 'src/Auth.php' });
@@ -523,6 +535,51 @@ describe('real SCIP toolchain integration', () => {
       });
       expect(trace.found).toBe(true);
       expect(trace.steps.map((s) => s.symbol.name)).toEqual(['run', 'verify', 'validate']);
+    } finally {
+      lore.close();
+    }
+  });
+
+  it.runIf(shouldRun('self'))('dogfoods real scip-typescript on Lore itself with strict mode and invariants', async () => {
+    assertExecutableAvailable('scip-typescript');
+    const outDir = makeTmpDir('lore-self');
+    const dbPath = join(outDir, 'lore-self.db');
+
+    const summary = await indexCodebase({
+      rootDir: REPO_ROOT,
+      dbPath,
+      include: ['src/**'],
+      languages: ['typescript'],
+      runIndexers: true,
+      strict: true,
+      timeoutMs: 120_000,
+    });
+
+    expect(summary.scipIndexedFiles).toBeGreaterThan(15);
+    expect(summary.units.length).toBeGreaterThan(0);
+    expect(summary.units.every((u) => u.status === 'indexed')).toBe(true);
+
+    const lore = openLore(summary.dbPath);
+    try {
+      assertIndexInvariants(summary.dbPath, lore, { minMultilineSpanRatio: 0.7 });
+      expect(lore.overview().coveragePercent).toBe(100);
+
+      const inspected = lore.inspectSymbol({ name: 'indexCodebase' }, { includeSource: true });
+      expect(inspected.symbol.filePath).toBe('src/indexer/pipeline.ts');
+      expect(inspected.symbol.kind).toBe('function');
+      expect(inspected.symbol.isExported).toBe(true);
+      expect(inspected.symbol.endLine).toBeGreaterThan(inspected.symbol.startLine);
+      expect(inspected.source?.content).toContain('export async function indexCodebase');
+
+      const trace = lore.trace({
+        from: { name: 'indexCodebase' },
+        to: { name: 'ingestScipIndexes' },
+      });
+      expect(trace.found).toBe(true);
+      expect(trace.steps.map((s) => s.symbol.qualifiedName)).toEqual([
+        'indexCodebase',
+        'ingestScipIndexes',
+      ]);
     } finally {
       lore.close();
     }
