@@ -121,6 +121,8 @@ const lore = openLore(summary.dbPath);
 try {
   const map = lore.overview();
   const files = lore.listFiles({ language: 'typescript', pathPrefix: 'src/' });
+  const graph = lore.fileGraph({ pathPrefix: 'src/', scope: 'internal' });
+  const imports = lore.listFileImports({ pathPrefix: 'src/' });
   const hits = lore.search({ query: 'verifyToken', kind: 'method' });
 
   const detail = lore.inspectSymbol(

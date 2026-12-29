@@ -2,8 +2,9 @@
  * @module query/lore-index
  *
  * Synchronous, read-only query interface over a Lore SQLite database.
- * Exposes crisp operations: overview, listFiles, search, inspectSymbol,
- * inspectFile, relations, trace, source, plus status() and close().
+ * Exposes crisp operations: overview, listFiles, listFileImports, fileGraph,
+ * search, inspectSymbol, inspectFile, relations, trace, source, plus status()
+ * and close().
  */
 
 import * as fs from 'node:fs';
@@ -15,9 +16,14 @@ import {
   SymbolNotFoundError,
   type EdgeKind,
   type EdgeRecord,
+  type FileGraphEdge,
+  type FileGraphOptions,
+  type FileGraphResult,
+  type FileImportRecord,
   type FileInspection,
   type FileRecord,
   type InspectSymbolOptions,
+  type ListFileImportsOptions,
   type ListFilesOptions,
   type OverviewOptions,
   type OverviewResult,
@@ -44,6 +50,8 @@ import {
   mapSymbol,
   mapUnit,
   normalizePathPrefix,
+  resolveFileMetadata,
+  resolveFilePath,
   resolveFileRow,
   resolveSymbol,
   toCandidate,
@@ -285,6 +293,171 @@ export class LoreIndex {
     });
   }
 
+  /**
+   * List deduplicated file-level import records from `file_imports` in deterministic
+   * `(sourceFile, targetFile, rawSpecifier, line)` order without scanning `edges` or `files.source`.
+   */
+  listFileImports(options: ListFileImportsOptions = {}): FileImportRecord[] {
+    this.ensureFreshDb();
+    const includeExternal = options.includeExternal ?? true;
+    const pathFilter = options.pathPrefix ? normalizePathPrefix(options.pathPrefix, this.rootDir) : undefined;
+    const activePathFilter = pathFilter && pathFilter.prefix ? pathFilter : undefined;
+
+    const needsFileJoin = Boolean(options.language || options.unit);
+    const clauses: string[] = [];
+    const params: unknown[] = [];
+
+    if (!includeExternal) {
+      clauses.push('fi.target_file IS NOT NULL');
+    }
+    if (options.language) {
+      clauses.push('f.language = ?');
+      params.push(options.language);
+    }
+    if (options.unit) {
+      clauses.push('f.unit_id = ?');
+      params.push(options.unit);
+    }
+    if (activePathFilter) {
+      addPathPrefixFilter('fi.source_file', activePathFilter, clauses, params);
+    }
+
+    const joinSql = needsFileJoin ? 'JOIN files f ON f.path = fi.source_file' : '';
+    const whereSql = clauses.length > 0 ? `WHERE ${clauses.join(' AND ')}` : '';
+    const rows = this.db.prepare(`
+      SELECT fi.source_file, fi.target_file, fi.raw_specifier, fi.external_package, fi.line
+      FROM file_imports fi
+      ${joinSql}
+      ${whereSql}
+      ORDER BY fi.source_file ASC, fi.target_file ASC, fi.raw_specifier ASC, fi.line ASC
+    `).all(...params) as DbImportRow[];
+    return rows.map(mapImport);
+  }
+
+  /**
+   * Bulk-aggregate the repository file-to-file dependency graph directly in SQLite.
+   *
+   * Returns deduplicated `(sourceFile, targetFile)` edges with total `weight` and
+   * per-`EdgeKind` counts in deterministic `(sourceFile ASC, targetFile ASC)` order,
+   * plus `externalEdgeCount` for excluded edges targeting symbols outside the index.
+   * Never loads `files.source`.
+   */
+  fileGraph(options: FileGraphOptions = {}): FileGraphResult {
+    this.ensureFreshDb();
+    const scope = options.scope ?? 'outgoing';
+    const includeSameFile = options.includeSameFile ?? false;
+    const kinds = options.kinds && options.kinds.length > 0
+      ? [...new Set(options.kinds)]
+      : undefined;
+    const pathFilter = options.pathPrefix ? normalizePathPrefix(options.pathPrefix, this.rootDir) : undefined;
+    const activePathFilter = pathFilter && pathFilter.prefix ? pathFilter : undefined;
+
+    const needsFileJoin = Boolean(options.language || options.unit);
+    const hasFileFilter = needsFileJoin || activePathFilter !== undefined;
+
+    const buildEndpointFilter = (
+      pathCol: string,
+      fileAlias: string,
+    ): { sql: string; params: unknown[] } => {
+      const clauses: string[] = [];
+      const params: unknown[] = [];
+      if (options.language) {
+        clauses.push(`${fileAlias}.language = ?`);
+        params.push(options.language);
+      }
+      if (options.unit) {
+        clauses.push(`${fileAlias}.unit_id = ?`);
+        params.push(options.unit);
+      }
+      if (activePathFilter) {
+        addPathPrefixFilter(pathCol, activePathFilter, clauses, params);
+      }
+      return { sql: clauses.join(' AND '), params };
+    };
+
+    const joins: string[] = [];
+    if (needsFileJoin) {
+      joins.push('JOIN files sf ON sf.path = e.source_file');
+    }
+    joins.push('LEFT JOIN symbols tgt ON tgt.id = e.target_id');
+    if (needsFileJoin && hasFileFilter && scope !== 'outgoing') {
+      joins.push('LEFT JOIN files tf ON tf.path = tgt.file_path');
+    }
+
+    const whereClauses: string[] = [];
+    const params: unknown[] = [];
+
+    if (kinds) {
+      whereClauses.push(`e.kind IN (${kinds.map(() => '?').join(', ')})`);
+      params.push(...kinds);
+    }
+
+    if (hasFileFilter) {
+      const srcFilter = buildEndpointFilter('e.source_file', 'sf');
+      if (scope === 'outgoing') {
+        whereClauses.push(`(${srcFilter.sql})`);
+        params.push(...srcFilter.params);
+      } else if (scope === 'internal') {
+        const tgtFilter = buildEndpointFilter('tgt.file_path', 'tf');
+        whereClauses.push(`(${srcFilter.sql})`);
+        params.push(...srcFilter.params);
+        whereClauses.push(`(tgt.id IS NULL OR (${tgtFilter.sql}))`);
+        params.push(...tgtFilter.params);
+      } else {
+        const tgtFilter = buildEndpointFilter('tgt.file_path', 'tf');
+        whereClauses.push(`((${srcFilter.sql}) OR (tgt.id IS NOT NULL AND (${tgtFilter.sql})))`);
+        params.push(...srcFilter.params, ...tgtFilter.params);
+      }
+    }
+
+    if (!includeSameFile) {
+      whereClauses.push('(tgt.id IS NULL OR e.source_file != tgt.file_path)');
+    }
+
+    const whereSql = whereClauses.length > 0 ? `WHERE ${whereClauses.join(' AND ')}` : '';
+    const stmt = this.db.prepare(`
+      SELECT e.source_file AS source_file,
+             tgt.file_path AS target_file,
+             e.kind AS kind,
+             COUNT(*) AS cnt
+      FROM edges e
+      ${joins.join('\n      ')}
+      ${whereSql}
+      GROUP BY e.source_file, tgt.file_path, e.kind
+      ORDER BY e.source_file ASC, tgt.file_path ASC, e.kind ASC
+    `);
+
+    const edges: FileGraphEdge[] = [];
+    let current: FileGraphEdge | null = null;
+    let externalEdgeCount = 0;
+
+    for (const row of stmt.iterate(...params) as IterableIterator<{
+      source_file: string;
+      target_file: string | null;
+      kind: EdgeKind;
+      cnt: number;
+    }>) {
+      if (row.target_file === null) {
+        externalEdgeCount += row.cnt;
+        continue;
+      }
+      if (current && current.sourceFile === row.source_file && current.targetFile === row.target_file) {
+        current.weight += row.cnt;
+        current.kinds[row.kind] = row.cnt;
+      } else {
+        current = {
+          sourceFile: row.source_file,
+          targetFile: row.target_file,
+          weight: row.cnt,
+          kinds: { [row.kind]: row.cnt },
+        };
+        edges.push(current);
+      }
+    }
+
+    return { edges, externalEdgeCount };
+  }
+
   /** Deterministic search across symbols (exact + FTS5 BM25 with identifier splitting) and/or files. */
   search(options: SearchOptions): SearchResult {
     this.ensureFreshDb();
@@ -381,7 +554,7 @@ export class LoreIndex {
   /** Inspect a single file: metadata, imports, importers, and symbol outline. */
   inspectFile(inputPath: string): FileInspection {
     this.ensureFreshDb();
-    const fileRow = resolveFileRow(this.db, inputPath, this.rootDir);
+    const fileRow = resolveFileMetadata(this.db, inputPath, this.rootDir);
     const imports = (this.db.prepare(
       'SELECT source_file, target_file, raw_specifier, external_package, line FROM file_imports WHERE source_file = ? ORDER BY line ASC, raw_specifier ASC',
     ).all(fileRow.path) as DbImportRow[]).map(mapImport);
@@ -812,8 +985,8 @@ export class LoreIndex {
     includeExternal: boolean,
     limit: number,
   ): RelationsResult {
-    const fileRow = resolveFileRow(this.db, inputPath, this.rootDir);
-    const anchor = { type: 'file' as const, path: fileRow.path };
+    const canonicalPath = resolveFilePath(this.db, inputPath, this.rootDir);
+    const anchor = { type: 'file' as const, path: canonicalPath };
     const wantImportsOnly = !kinds || (kinds.length === 1 && kinds[0] === 'import');
 
     if (wantImportsOnly) {
@@ -844,11 +1017,11 @@ export class LoreIndex {
 
       if (direction === 'both') {
         const half = Number.isFinite(limit) ? Math.ceil(limit / 2) : Number.POSITIVE_INFINITY;
-        let inc = walkFrontiers(fileRow.path, depth, half, (p, rem) => fetchFileImports(p, 'incoming', rem), (e) => e.sourceFile);
+        let inc = walkFrontiers(canonicalPath, depth, half, (p, rem) => fetchFileImports(p, 'incoming', rem), (e) => e.sourceFile);
         const outLimit = Number.isFinite(limit) ? limit - inc.edges.length : Number.POSITIVE_INFINITY;
-        const out = walkFrontiers(fileRow.path, depth, outLimit, (p, rem) => fetchFileImports(p, 'outgoing', rem), (e) => e.targetFile);
+        const out = walkFrontiers(canonicalPath, depth, outLimit, (p, rem) => fetchFileImports(p, 'outgoing', rem), (e) => e.targetFile);
         if (inc.truncated && inc.edges.length + out.edges.length < limit) {
-          inc = walkFrontiers(fileRow.path, depth, limit - out.edges.length, (p, rem) => fetchFileImports(p, 'incoming', rem), (e) => e.sourceFile);
+          inc = walkFrontiers(canonicalPath, depth, limit - out.edges.length, (p, rem) => fetchFileImports(p, 'incoming', rem), (e) => e.sourceFile);
         }
         return {
           anchor,
@@ -859,7 +1032,7 @@ export class LoreIndex {
         };
       }
       const res = walkFrontiers(
-        fileRow.path,
+        canonicalPath,
         depth,
         limit,
         (p, rem) => fetchFileImports(p, direction, rem),
@@ -889,11 +1062,11 @@ export class LoreIndex {
 
     if (direction === 'both') {
       const half = Number.isFinite(limit) ? Math.ceil(limit / 2) : Number.POSITIVE_INFINITY;
-      let inc = walkFrontiers(fileRow.path, depth, half, (p, rem) => fetchFileEdges(p, 'incoming', rem), (e) => e.sourceFile);
+      let inc = walkFrontiers(canonicalPath, depth, half, (p, rem) => fetchFileEdges(p, 'incoming', rem), (e) => e.sourceFile);
       const outLimit = Number.isFinite(limit) ? limit - inc.edges.length : Number.POSITIVE_INFINITY;
-      const out = walkFrontiers(fileRow.path, depth, outLimit, (p, rem) => fetchFileEdges(p, 'outgoing', rem), (e) => (e.targetIsExternal ? null : e.targetFile));
+      const out = walkFrontiers(canonicalPath, depth, outLimit, (p, rem) => fetchFileEdges(p, 'outgoing', rem), (e) => (e.targetIsExternal ? null : e.targetFile));
       if (inc.truncated && inc.edges.length + out.edges.length < limit) {
-        inc = walkFrontiers(fileRow.path, depth, limit - out.edges.length, (p, rem) => fetchFileEdges(p, 'incoming', rem), (e) => e.sourceFile);
+        inc = walkFrontiers(canonicalPath, depth, limit - out.edges.length, (p, rem) => fetchFileEdges(p, 'incoming', rem), (e) => e.sourceFile);
       }
       return {
         anchor,
@@ -905,7 +1078,7 @@ export class LoreIndex {
     }
 
     const res = walkFrontiers(
-      fileRow.path,
+      canonicalPath,
       depth,
       limit,
       (p, rem) => fetchFileEdges(p, direction, rem),
@@ -959,13 +1132,17 @@ function addPathPrefixFilter(
   clauses: string[],
   params: unknown[],
 ): void {
-  const escaped = escapeLikePattern(filter.prefix);
+  // UTF-8/BINARY range bounds: `'/'` is 0x2F and `'0'` is 0x30 (no byte between them),
+  // so `col >= '<prefix>/' AND col < '<prefix>0'` is exact, case-sensitive, immune to
+  // LIKE wildcards, and enables B-tree index range scans in SQLite.
+  const lower = `${filter.prefix}/`;
+  const upper = `${filter.prefix}0`;
   if (filter.dirOnly) {
-    clauses.push(`${column} LIKE ? ESCAPE '\\'`);
-    params.push(`${escaped}/%`);
+    clauses.push(`(${column} >= ? AND ${column} < ?)`);
+    params.push(lower, upper);
   } else {
-    clauses.push(`(${column} = ? OR ${column} LIKE ? ESCAPE '\\')`);
-    params.push(filter.prefix, `${escaped}/%`);
+    clauses.push(`(${column} = ? OR (${column} >= ? AND ${column} < ?))`);
+    params.push(filter.prefix, lower, upper);
   }
 }
 

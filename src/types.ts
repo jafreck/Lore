@@ -204,6 +204,49 @@ export interface ListFilesOptions {
   pathPrefix?: string;
 }
 
+export interface ListFileImportsOptions {
+  language?: string;
+  unit?: string;
+  pathPrefix?: string;
+  /** Include external package/unresolved imports (`targetFile === null`). Default: `true`. */
+  includeExternal?: boolean;
+}
+
+export type FileGraphScope = 'outgoing' | 'internal' | 'touching';
+
+export interface FileGraphOptions {
+  /** Filter by file language (applied according to `scope`). */
+  language?: string;
+  /** Filter by project unit ID (applied according to `scope`). */
+  unit?: string;
+  /** Restrict to files under this repo-relative or absolute path prefix (applied according to `scope`). */
+  pathPrefix?: string;
+  /**
+   * How `language`, `unit`, and `pathPrefix` filters apply to edges:
+   * - `'outgoing'` (default): `sourceFile` matches the filter (targets may be outside the filter).
+   * - `'internal'`: both `sourceFile` and `targetFile` match the filter (induced subgraph).
+   * - `'touching'`: either `sourceFile` or `targetFile` matches the filter (internal + boundary edges).
+   */
+  scope?: FileGraphScope;
+  /** Restrict to specific edge kinds (defaults to all kinds in `edges`). */
+  kinds?: readonly EdgeKind[];
+  /** Include self-edges where `sourceFile === targetFile`. Default: `false`. */
+  includeSameFile?: boolean;
+}
+
+export interface FileGraphEdge {
+  sourceFile: string;
+  targetFile: string;
+  weight: number;
+  kinds: Partial<Record<EdgeKind, number>>;
+}
+
+export interface FileGraphResult {
+  edges: FileGraphEdge[];
+  /** Count of excluded edges whose target is external (`targetIsExternal`), scoped to matching source files and `kinds`. */
+  externalEdgeCount: number;
+}
+
 export interface SearchOptions {
   query: string;
   target?: 'symbols' | 'files' | 'both';

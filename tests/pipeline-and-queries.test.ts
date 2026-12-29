@@ -5,7 +5,13 @@ import { pathToFileURL } from 'node:url';
 import { create, toBinary } from '@bufbuild/protobuf';
 import Database from 'better-sqlite3';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createFreshDb, setMeta } from '../src/db/schema.js';
+import {
+  createFreshDb,
+  finalizeAtomicDb,
+  makeStagingDbPath,
+  openReadOnlyDb,
+  setMeta,
+} from '../src/db/schema.js';
 import { splitIdentifierTokens } from '../src/db/tokenize.js';
 import {
   AmbiguousSymbolError,
@@ -2455,6 +2461,322 @@ describe('LoreIndex.search BM25 scoring', () => {
       const deepPath = lore.trace({ from: { id: 'n0' }, to: { id: 'n12' }, maxDepth: 12 });
       expect(deepPath.found).toBe(true);
       expect(deepPath.steps).toHaveLength(13);
+    } finally {
+      lore.close();
+    }
+  });
+
+  it('aggregates fileGraph() across scopes, filters, kinds, and external counts, and lists file imports via listFileImports()', () => {
+    const dir = fs.realpathSync(makeTmpDir());
+    const dbPath = join(dir, 'graph.db');
+    const db = createFreshDb(dbPath);
+    try {
+      setMeta(db, 'root_dir', dir);
+      setMeta(db, 'indexed_at', '2026-01-01T00:00:00Z');
+      db.prepare(`
+        INSERT INTO units (id, root_path, ecosystem, manifest_path, manifest_hash, indexer, status, error)
+        VALUES ('js-ts:.', '.', 'js-ts', 'package.json', NULL, 'scip-typescript', 'indexed', NULL),
+               ('python:py', 'py', 'python', 'py/pyproject.toml', NULL, 'scip-python', 'indexed', NULL)
+      `).run();
+
+      const insertFile = db.prepare(`
+        INSERT INTO files (path, language, unit_id, hash, mtime_ms, size_bytes, line_count, source, scip_indexed)
+        VALUES (?, ?, ?, 'h', 0, 10, 1, 'export {}', 1)
+      `);
+      const insertSymbol = db.prepare(`
+        INSERT INTO symbols (
+          id, scip_id, file_path, name, qualified_name, tokens, kind, parent_id,
+          start_line, start_col, end_line, end_col, selection_line, selection_col,
+          signature, documentation, is_exported
+        ) VALUES (?, ?, ?, ?, ?, ?, 'function', NULL, 1, 1, 1, 10, 1, 1, NULL, NULL, 1)
+      `);
+      const insertEdge = db.prepare(`
+        INSERT INTO edges (kind, source_id, source_file, target_id, target_name, target_scip_id, line, col, roles)
+        VALUES (?, ?, ?, ?, ?, ?, ?, 1, 0)
+      `);
+      const insertImport = db.prepare(`
+        INSERT INTO file_imports (source_file, target_file, raw_specifier, external_package, line)
+        VALUES (?, ?, ?, ?, ?)
+      `);
+
+      db.transaction(() => {
+        insertFile.run('src/auth/login.ts', 'typescript', 'js-ts:.');
+        insertFile.run('src/auth/token.ts', 'typescript', 'js-ts:.');
+        insertFile.run('src/api/routes.ts', 'typescript', 'js-ts:.');
+        insertFile.run('src_other/extra.ts', 'typescript', 'js-ts:.');
+        insertFile.run('src/my_pkg/util.ts', 'typescript', 'js-ts:.');
+        insertFile.run('src/myXpkg/decoy.ts', 'typescript', 'js-ts:.');
+        insertFile.run('py/worker.py', 'python', 'python:py');
+        insertFile.run('py/helper.py', 'python', 'python:py');
+        insertFile.run('scripts/tool.ts', 'typescript', null);
+
+        insertSymbol.run('s_login', 'scip login', 'src/auth/login.ts', 'login', 'login', 'login');
+        insertSymbol.run('s_token', 'scip token', 'src/auth/token.ts', 'verifyToken', 'verifyToken', 'verify token');
+        insertSymbol.run('s_routes', 'scip routes', 'src/api/routes.ts', 'routes', 'routes', 'routes');
+        insertSymbol.run('s_extra', 'scip extra', 'src_other/extra.ts', 'extra', 'extra', 'extra');
+        insertSymbol.run('s_util', 'scip util', 'src/my_pkg/util.ts', 'util', 'util', 'util');
+        insertSymbol.run('s_decoy', 'scip decoy', 'src/myXpkg/decoy.ts', 'decoy', 'decoy', 'decoy');
+        insertSymbol.run('s_worker', 'scip worker', 'py/worker.py', 'work', 'work', 'work');
+        insertSymbol.run('s_helper', 'scip helper', 'py/helper.py', 'help', 'help', 'help');
+        insertSymbol.run('s_tool', 'scip tool', 'scripts/tool.ts', 'tool', 'tool', 'tool');
+
+        // src/auth/login.ts -> src/auth/token.ts: 2 calls + 1 import + 1 type_ref (weight 4)
+        insertEdge.run('call', 's_login', 'src/auth/login.ts', 's_token', 'verifyToken', null, 1);
+        insertEdge.run('call', 's_login', 'src/auth/login.ts', 's_token', 'verifyToken', null, 2);
+        insertEdge.run('import', null, 'src/auth/login.ts', 's_token', 'verifyToken', null, 1);
+        insertEdge.run('type_ref', 's_login', 'src/auth/login.ts', 's_token', 'verifyToken', null, 3);
+        // Same-file self-edge in src/auth/login.ts
+        insertEdge.run('call', 's_login', 'src/auth/login.ts', 's_login', 'login', null, 4);
+        // Outgoing edge leaving src/auth/ to src/my_pkg/util.ts
+        insertEdge.run('call', 's_login', 'src/auth/login.ts', 's_util', 'util', null, 5);
+        // External edges from src/auth/login.ts (2 calls)
+        insertEdge.run('call', 's_login', 'src/auth/login.ts', 'ext_crypto', 'hmac', 'scip-ts npm node crypto', 6);
+        insertEdge.run('call', 's_login', 'src/auth/login.ts', 'ext_zod', 'parse', 'scip-ts npm zod parse', 7);
+
+        // Incoming boundary edge into src/auth/ from src/api/routes.ts
+        insertEdge.run('call', 's_routes', 'src/api/routes.ts', 's_login', 'login', null, 1);
+        // External edge from src/api/routes.ts (1 reference)
+        insertEdge.run('reference', 's_routes', 'src/api/routes.ts', 'ext_http', 'req', 'scip-ts npm http req', 2);
+
+        // Sibling src_other/extra.ts -> src/myXpkg/decoy.ts
+        insertEdge.run('call', 's_extra', 'src_other/extra.ts', 's_decoy', 'decoy', null, 1);
+
+        // Python unit internal + external
+        insertEdge.run('call', 's_worker', 'py/worker.py', 's_helper', 'help', null, 1);
+        insertEdge.run('reference', 's_worker', 'py/worker.py', 'ext_os', 'getenv', 'scip-py os getenv', 2);
+
+        // Unassigned-unit file (unit_id = NULL) calling into js-ts:. unit
+        insertEdge.run('call', 's_tool', 'scripts/tool.ts', 's_login', 'login', null, 1);
+
+        // file_imports rows (internal + external)
+        insertImport.run('src/auth/login.ts', 'src/auth/token.ts', './token', null, 1);
+        insertImport.run('src/auth/login.ts', null, 'node:crypto', 'node', 2);
+        insertImport.run('src/api/routes.ts', 'src/auth/login.ts', '../auth/login', null, 1);
+        insertImport.run('src_other/extra.ts', 'src/myXpkg/decoy.ts', '../src/myXpkg/decoy', null, 1);
+        insertImport.run('py/worker.py', 'py/helper.py', 'helper', null, 1);
+        insertImport.run('py/worker.py', null, 'os', 'os', 2);
+      })();
+    } finally {
+      db.close();
+    }
+
+    const lore = openLore(dbPath);
+    try {
+      // 1. Default repo-wide fileGraph(): excludes same-file, aggregates weights/kinds, deterministic order
+      const full = lore.fileGraph();
+      expect(full.externalEdgeCount).toBe(4);
+      expect(full.edges).toEqual([
+        { sourceFile: 'py/worker.py', targetFile: 'py/helper.py', weight: 1, kinds: { call: 1 } },
+        { sourceFile: 'scripts/tool.ts', targetFile: 'src/auth/login.ts', weight: 1, kinds: { call: 1 } },
+        { sourceFile: 'src/api/routes.ts', targetFile: 'src/auth/login.ts', weight: 1, kinds: { call: 1 } },
+        { sourceFile: 'src/auth/login.ts', targetFile: 'src/auth/token.ts', weight: 4, kinds: { call: 2, import: 1, type_ref: 1 } },
+        { sourceFile: 'src/auth/login.ts', targetFile: 'src/my_pkg/util.ts', weight: 1, kinds: { call: 1 } },
+        { sourceFile: 'src_other/extra.ts', targetFile: 'src/myXpkg/decoy.ts', weight: 1, kinds: { call: 1 } },
+      ]);
+
+      // 2. includeSameFile: true adds self-edges without altering externalEdgeCount
+      const withSelf = lore.fileGraph({ includeSameFile: true });
+      expect(withSelf.externalEdgeCount).toBe(4);
+      expect(withSelf.edges.find((e) => e.sourceFile === 'src/auth/login.ts' && e.targetFile === 'src/auth/login.ts')).toEqual({
+        sourceFile: 'src/auth/login.ts',
+        targetFile: 'src/auth/login.ts',
+        weight: 1,
+        kinds: { call: 1 },
+      });
+
+      // 3. kinds filter (single, duplicate, empty array, import-only from edges without double-counting)
+      const callsOnly = lore.fileGraph({ kinds: ['call', 'call'] });
+      expect(callsOnly.externalEdgeCount).toBe(2); // only the 2 external call edges
+      expect(callsOnly.edges.find((e) => e.sourceFile === 'src/auth/login.ts' && e.targetFile === 'src/auth/token.ts')).toEqual({
+        sourceFile: 'src/auth/login.ts',
+        targetFile: 'src/auth/token.ts',
+        weight: 2,
+        kinds: { call: 2 },
+      });
+
+      const importsOnly = lore.fileGraph({ kinds: ['import'] });
+      expect(importsOnly.externalEdgeCount).toBe(0);
+      expect(importsOnly.edges).toEqual([
+        { sourceFile: 'src/auth/login.ts', targetFile: 'src/auth/token.ts', weight: 1, kinds: { import: 1 } },
+      ]);
+
+      // Empty kinds array and '.' pathPrefix behave identically to unfiltered
+      expect(lore.fileGraph({ kinds: [], pathPrefix: '.' })).toEqual(full);
+
+      // 4. pathPrefix scopes: outgoing (default) vs internal vs touching
+      const authOutgoing = lore.fileGraph({ pathPrefix: 'src/auth/' });
+      expect(authOutgoing.externalEdgeCount).toBe(2);
+      expect(authOutgoing.edges).toEqual([
+        { sourceFile: 'src/auth/login.ts', targetFile: 'src/auth/token.ts', weight: 4, kinds: { call: 2, import: 1, type_ref: 1 } },
+        { sourceFile: 'src/auth/login.ts', targetFile: 'src/my_pkg/util.ts', weight: 1, kinds: { call: 1 } },
+      ]);
+
+      const authInternal = lore.fileGraph({ pathPrefix: join(dir, 'src/auth'), scope: 'internal' });
+      expect(authInternal.externalEdgeCount).toBe(2);
+      expect(authInternal.edges).toEqual([
+        { sourceFile: 'src/auth/login.ts', targetFile: 'src/auth/token.ts', weight: 4, kinds: { call: 2, import: 1, type_ref: 1 } },
+      ]);
+
+      const authTouching = lore.fileGraph({ pathPrefix: 'src/auth/', scope: 'touching' });
+      expect(authTouching.externalEdgeCount).toBe(2); // only external edges from src/auth/
+      expect(authTouching.edges).toEqual([
+        { sourceFile: 'scripts/tool.ts', targetFile: 'src/auth/login.ts', weight: 1, kinds: { call: 1 } },
+        { sourceFile: 'src/api/routes.ts', targetFile: 'src/auth/login.ts', weight: 1, kinds: { call: 1 } },
+        { sourceFile: 'src/auth/login.ts', targetFile: 'src/auth/token.ts', weight: 4, kinds: { call: 2, import: 1, type_ref: 1 } },
+        { sourceFile: 'src/auth/login.ts', targetFile: 'src/my_pkg/util.ts', weight: 1, kinds: { call: 1 } },
+      ]);
+
+      // Exact single-file pathPrefix (without trailing slash)
+      const singleFile = lore.fileGraph({ pathPrefix: 'src/auth/login.ts', scope: 'outgoing' });
+      expect(singleFile).toEqual(authOutgoing);
+
+      // Sibling prefix boundary ('src/' must not match 'src_other/', and '_' is literal, not wildcard)
+      const srcOnly = lore.fileGraph({ pathPrefix: 'src/' });
+      expect(srcOnly.edges.some((e) => e.sourceFile.startsWith('src_other/'))).toBe(false);
+      expect(lore.fileGraph({ pathPrefix: 'src/my_pkg/', scope: 'touching' }).edges).toEqual([
+        { sourceFile: 'src/auth/login.ts', targetFile: 'src/my_pkg/util.ts', weight: 1, kinds: { call: 1 } },
+      ]);
+
+      // 5. unit & language filters across scopes (including files with unit_id = NULL)
+      const pyGraph = lore.fileGraph({ language: 'python' });
+      expect(pyGraph.externalEdgeCount).toBe(1);
+      expect(pyGraph.edges).toEqual([
+        { sourceFile: 'py/worker.py', targetFile: 'py/helper.py', weight: 1, kinds: { call: 1 } },
+      ]);
+
+      const jsUnitInternal = lore.fileGraph({ unit: 'js-ts:.', scope: 'internal' });
+      expect(jsUnitInternal.externalEdgeCount).toBe(3);
+      expect(jsUnitInternal.edges.some((e) => e.sourceFile === 'scripts/tool.ts')).toBe(false);
+
+      const jsUnitTouching = lore.fileGraph({ unit: 'js-ts:.', scope: 'touching' });
+      expect(jsUnitTouching.externalEdgeCount).toBe(3);
+      expect(jsUnitTouching.edges.some((e) => e.sourceFile === 'scripts/tool.ts' && e.targetFile === 'src/auth/login.ts')).toBe(true);
+
+      // 6. listFileImports(): bulk deduplicated file_imports access
+      const allImports = lore.listFileImports();
+      expect(allImports).toHaveLength(lore.status().imports);
+      expect(allImports).toHaveLength(6);
+
+      const internalImports = lore.listFileImports({ includeExternal: false });
+      expect(internalImports).toHaveLength(4);
+      expect(internalImports.every((imp) => imp.targetFile !== null)).toBe(true);
+
+      const pyImports = lore.listFileImports({ unit: 'python:py', language: 'python' });
+      expect(pyImports.map((imp) => ({ src: imp.sourceFile, tgt: imp.targetFile, ext: imp.externalPackage }))).toEqual([
+        { src: 'py/worker.py', tgt: null, ext: 'os' },
+        { src: 'py/worker.py', tgt: 'py/helper.py', ext: null },
+      ]);
+
+      const srcAuthImports = lore.listFileImports({ pathPrefix: 'src/auth/', includeExternal: false });
+      expect(srcAuthImports).toHaveLength(1);
+      expect(srcAuthImports[0]?.targetFile).toBe('src/auth/token.ts');
+    } finally {
+      lore.close();
+    }
+  });
+
+  it('avoids loading files.source in relations({ file }), inspectFile(), fileGraph(), and listFileImports(), uses B-tree index range scans, and handles atomic DB swaps', () => {
+    const dir = fs.realpathSync(makeTmpDir());
+    const dbPath = join(dir, 'perf.db');
+    const buildDb = (targetPath: string, includeSecondEdge: boolean): void => {
+      const db = createFreshDb(targetPath);
+      try {
+        setMeta(db, 'root_dir', dir);
+        setMeta(db, 'indexed_at', '2026-01-01T00:00:00Z');
+        db.prepare(`
+          INSERT INTO files (path, language, unit_id, hash, mtime_ms, size_bytes, line_count, source, scip_indexed)
+          VALUES ('src/a.ts', 'typescript', NULL, 'h1', 0, 100, 1, 'export const a = 1;', 1),
+                 ('src/b.ts', 'typescript', NULL, 'h2', 0, 100, 1, 'export const b = 2;', 1)
+        `).run();
+        db.prepare(`
+          INSERT INTO symbols (
+            id, scip_id, file_path, name, qualified_name, tokens, kind, parent_id,
+            start_line, start_col, end_line, end_col, selection_line, selection_col,
+            signature, documentation, is_exported
+          ) VALUES ('sa', 'scip a', 'src/a.ts', 'a', 'a', 'a', 'function', NULL, 1, 1, 1, 10, 1, 1, NULL, NULL, 1),
+                   ('sb', 'scip b', 'src/b.ts', 'b', 'b', 'b', 'function', NULL, 1, 1, 1, 10, 1, 1, NULL, NULL, 1)
+        `).run();
+        db.prepare(`
+          INSERT INTO edges (kind, source_id, source_file, target_id, target_name, target_scip_id, line, col, roles)
+          VALUES ('call', 'sa', 'src/a.ts', 'sb', 'b', NULL, 1, 1, 0)
+        `).run();
+        if (includeSecondEdge) {
+          db.prepare(`
+            INSERT INTO edges (kind, source_id, source_file, target_id, target_name, target_scip_id, line, col, roles)
+            VALUES ('reference', 'sb', 'src/b.ts', 'sa', 'a', NULL, 1, 1, 0)
+          `).run();
+        }
+        db.prepare(`
+          INSERT INTO file_imports (source_file, target_file, raw_specifier, external_package, line)
+          VALUES ('src/a.ts', 'src/b.ts', './b', NULL, 1)
+        `).run();
+        if (includeSecondEdge) {
+          db.prepare(`
+            INSERT INTO file_imports (source_file, target_file, raw_specifier, external_package, line)
+            VALUES ('src/b.ts', 'src/a.ts', './a', NULL, 1)
+          `).run();
+        }
+      } finally {
+        db.close();
+      }
+    };
+
+    buildDb(dbPath, false);
+
+    // 1. Spy on SQLite prepare() to confirm files.source is never selected
+    const rawDb = openReadOnlyDb(dbPath);
+    const preparedSqls: string[] = [];
+    const origPrepare = rawDb.prepare.bind(rawDb);
+    rawDb.prepare = ((sql: string) => {
+      preparedSqls.push(sql);
+      return origPrepare(sql);
+    }) as typeof rawDb.prepare;
+
+    const spyIndex = new LoreIndex(rawDb);
+    try {
+      expect(spyIndex.inspectFile('src/a.ts').file.path).toBe('src/a.ts');
+      expect(spyIndex.relations({ file: 'src/a.ts', direction: 'outgoing', kinds: ['call'] }).edges).toHaveLength(1);
+      expect(spyIndex.fileGraph({ pathPrefix: 'src/' }).edges).toHaveLength(1);
+      expect(spyIndex.listFileImports({ pathPrefix: 'src/' })).toHaveLength(1);
+
+      expect(() => spyIndex.inspectFile('src/missing.ts')).toThrow(FileNotFoundError);
+      expect(() => spyIndex.relations({ file: 'src/missing.ts', direction: 'outgoing' })).toThrow(FileNotFoundError);
+
+      for (const sql of preparedSqls) {
+        expect(sql).not.toMatch(/\bsource\b/u);
+      }
+
+      // 2. Verify B-tree index range scan (SEARCH, not full SCAN) for pathPrefix queries
+      const filePlan = origPrepare('EXPLAIN QUERY PLAN SELECT path FROM files WHERE (path >= ? AND path < ?)')
+        .all('src/', 'src0') as Array<{ detail: string }>;
+      expect(filePlan.some((r) => /SEARCH files USING (?:COVERING )?INDEX/u.test(r.detail))).toBe(true);
+
+      const edgePlan = origPrepare(`
+        EXPLAIN QUERY PLAN
+        SELECT e.source_file, tgt.file_path, e.kind, COUNT(*)
+        FROM edges e
+        LEFT JOIN symbols tgt ON tgt.id = e.target_id
+        WHERE (e.source_file >= ? AND e.source_file < ?)
+        GROUP BY e.source_file, tgt.file_path, e.kind
+      `).all('src/', 'src0') as Array<{ detail: string }>;
+      expect(edgePlan.some((r) => /SEARCH e USING INDEX idx_edges_source_file/u.test(r.detail))).toBe(true);
+    } finally {
+      spyIndex.close();
+    }
+
+    // 3. Atomic DB swap detection via ensureFreshDb() on fileGraph() and listFileImports()
+    const lore = openLore(dbPath);
+    try {
+      expect(lore.fileGraph().edges).toHaveLength(1);
+      expect(lore.listFileImports()).toHaveLength(1);
+
+      const staged = makeStagingDbPath(dbPath);
+      buildDb(staged, true);
+      const swappedDb = new Database(staged);
+      finalizeAtomicDb(swappedDb, staged, dbPath);
+
+      expect(lore.fileGraph().edges).toHaveLength(2);
+      expect(lore.listFileImports()).toHaveLength(2);
     } finally {
       lore.close();
     }

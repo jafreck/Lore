@@ -67,7 +67,7 @@ Lore is a deterministic, SCIP-native code-intelligence engine backed by a portab
 
 ## Read-only querying & MCP serving
 
-- `openLore(dbPath)` opens SQLite in strict read-only mode (`{ readonly: true, fileMustExist: true }`), asserts schema compatibility synchronously, and returns a `LoreIndex` with `overview`, `listFiles`, `search`, `inspectSymbol`, `inspectFile`, `relations`, `trace`, `source`, `status`, and `close`. On POSIX systems, queries automatically detect file-identity changes and reopen the handle after an atomic DB swap.
+- `openLore(dbPath)` opens SQLite in strict read-only mode (`{ readonly: true, fileMustExist: true }`, with a 64 MiB page cache), asserts schema compatibility synchronously, and returns a `LoreIndex` with `overview`, `listFiles`, `listFileImports`, `fileGraph`, `search`, `inspectSymbol`, `inspectFile`, `relations`, `trace`, `source`, `status`, and `close`. On POSIX systems, queries automatically detect file-identity changes and reopen the handle after an atomic DB swap.
 - `createLoreMcpServer(lore)` registers 6 orthogonal Zod-validated tools directly onto `@modelcontextprotocol/sdk`'s `McpServer`.
 - `LoreHttpServer` hosts multi-session Streamable HTTP bound strictly to `127.0.0.1` with `Host` header validation (DNS rebinding protection), 4 MiB body limits, session caps (default 32), idle session eviction (default 30 minutes), and graceful shutdown.
 

@@ -56,6 +56,7 @@ describe('db/schema', () => {
     const ro = openReadOnlyDb(targetPath);
     try {
       expect(getMeta(ro, 'root_dir')).toBe('/repo');
+      expect(ro.pragma('cache_size', { simple: true })).toBe(-64000);
       expect(() => setMeta(ro, 'root_dir', '/other')).toThrow();
     } finally {
       ro.close();
