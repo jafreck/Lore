@@ -1,0 +1,705 @@
+{
+  "schemaVersion": 1,
+  "repos": [
+    {
+      "id": "cjson",
+      "tier": "standard",
+      "url": "https://github.com/DaveGamble/cJSON.git",
+      "rev": "b2890c8d76bbb64e710585ebc0a917196b9c67e7",
+      "languages": ["c"],
+      "ecosystem": "c-family",
+      "requiredIndexers": ["scip-clang"],
+      "prepare": [
+        {
+          "command": "cmake",
+          "args": ["-B", "build", "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"],
+          "checkFile": "build/compile_commands.json"
+        }
+      ],
+      "indexOptions": {
+        "languages": ["c"],
+        "timeoutMs": 300000
+      },
+      "expectations": {
+        "minFiles": 45,
+        "minCoveragePercent": 40,
+        "minSymbols": 800,
+        "minEdges": 5000,
+        "minImports": 80,
+        "requiredEdgeKinds": ["call", "type_ref"],
+        "probes": [
+          {
+            "type": "inspectSymbol",
+            "selector": { "name": "cJSON_Parse", "path": "cJSON.c" },
+            "expectKind": "function",
+            "expectFileContains": "cJSON.c",
+            "expectExported": true,
+            "expectMultiline": true
+          },
+          {
+            "type": "trace",
+            "from": { "name": "cJSON_Parse", "path": "cJSON.c" },
+            "to": { "name": "cJSON_ParseWithOpts", "path": "cJSON.c" },
+            "expectMinSteps": 2
+          },
+          {
+            "type": "search",
+            "query": "cJSON_Print",
+            "expectName": "cJSON_Print",
+            "expectFileContains": "cJSON.c"
+          }
+        ]
+      }
+    },
+    {
+      "id": "nlohmann-json",
+      "tier": "standard",
+      "url": "https://github.com/nlohmann/json.git",
+      "rev": "9a737481aed085fd289f82dff1fa8c3c66627a7e",
+      "languages": ["cpp"],
+      "ecosystem": "c-family",
+      "requiredIndexers": ["scip-clang"],
+      "prepare": [
+        {
+          "command": "cmake",
+          "args": ["-B", "build", "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON", "-DJSON_BuildTests=ON"],
+          "checkFile": "build/compile_commands.json"
+        }
+      ],
+      "indexOptions": {
+        "languages": ["cpp"],
+        "timeoutMs": 600000
+      },
+      "expectations": {
+        "minFiles": 100,
+        "minCoveragePercent": 25,
+        "minSymbols": 1000,
+        "minEdges": 5000,
+        "minImports": 100,
+        "requiredEdgeKinds": ["call", "type_ref"],
+        "probes": [
+          {
+            "type": "search",
+            "query": "basic_json",
+            "expectName": "basic_json",
+            "expectFileContains": "json.hpp"
+          },
+          {
+            "type": "search",
+            "query": "json_pointer",
+            "expectName": "json_pointer"
+          }
+        ]
+      }
+    },
+    {
+      "id": "zod",
+      "tier": "standard",
+      "url": "https://github.com/colinhacks/zod.git",
+      "rev": "c7805073fef5b6b8857307c3d4b3597a70613bc2",
+      "languages": ["typescript"],
+      "ecosystem": "js-ts",
+      "requiredIndexers": ["scip-typescript"],
+      "indexOptions": {
+        "languages": ["typescript"],
+        "timeoutMs": 300000
+      },
+      "expectations": {
+        "minFiles": 300,
+        "minCoveragePercent": 85,
+        "minSymbols": 7000,
+        "minEdges": 60000,
+        "minImports": 500,
+        "requiredEdgeKinds": ["call", "type_ref", "extends"],
+        "probes": [
+          {
+            "type": "inspectSymbol",
+            "selector": { "name": "ZodError", "path": "packages/zod/src/v3/ZodError.ts" },
+            "expectKind": "class",
+            "expectFileContains": "ZodError.ts",
+            "expectExported": true,
+            "expectMultiline": true
+          },
+          {
+            "type": "inspectSymbol",
+            "selector": { "name": "string", "path": "packages/zod/src/v4/classic/schemas.ts" },
+            "expectKind": "function",
+            "expectFileContains": "schemas.ts",
+            "expectExported": true
+          },
+          {
+            "type": "search",
+            "query": "safeParse",
+            "expectName": "safeParse"
+          }
+        ]
+      }
+    },
+    {
+      "id": "express",
+      "tier": "standard",
+      "url": "https://github.com/expressjs/express.git",
+      "rev": "6c4249feec8ab40631817c8e7001baf2ed022224",
+      "languages": ["javascript"],
+      "ecosystem": "js-ts",
+      "requiredIndexers": ["scip-typescript"],
+      "prepare": [
+        {
+          "command": "npm",
+          "args": ["install", "--ignore-scripts"],
+          "checkFile": "node_modules"
+        }
+      ],
+      "indexOptions": {
+        "languages": ["javascript"],
+        "timeoutMs": 300000
+      },
+      "expectations": {
+        "minFiles": 100,
+        "minCoveragePercent": 85,
+        "minSymbols": 800,
+        "minEdges": 4000,
+        "minImports": 5,
+        "requiredEdgeKinds": ["call", "type_ref"],
+        "probes": [
+          {
+            "type": "inspectSymbol",
+            "selector": { "name": "createApplication", "path": "lib/express.js" },
+            "expectKind": "function",
+            "expectFileContains": "lib/express.js",
+            "expectMultiline": true
+          },
+          {
+            "type": "search",
+            "query": "View",
+            "expectName": "View",
+            "expectFileContains": "lib/"
+          }
+        ]
+      }
+    },
+    {
+      "id": "esbuild",
+      "tier": "standard",
+      "url": "https://github.com/evanw/esbuild.git",
+      "rev": "d50e88c00aaa424712eddda2f28aae299db4e0de",
+      "languages": ["go", "typescript", "javascript"],
+      "ecosystem": "go",
+      "requiredIndexers": ["scip-go", "scip-typescript"],
+      "prepare": [
+        {
+          "command": "go",
+          "args": ["mod", "download"]
+        }
+      ],
+      "indexOptions": {
+        "languages": ["go", "typescript", "javascript"],
+        "timeoutMs": 300000
+      },
+      "expectations": {
+        "minFiles": 150,
+        "minCoveragePercent": 70,
+        "minSymbols": 6000,
+        "minEdges": 80000,
+        "minImports": 400,
+        "requiredEdgeKinds": ["call", "type_ref", "implements"],
+        "requiredIndexedEcosystems": ["go", "js-ts"],
+        "probes": [
+          {
+            "type": "inspectSymbol",
+            "selector": { "name": "Build", "path": "pkg/api/api.go" },
+            "expectKind": "function",
+            "expectFileContains": "pkg/api/api.go",
+            "expectExported": true,
+            "expectMultiline": true
+          },
+          {
+            "type": "inspectSymbol",
+            "selector": { "name": "Transform", "path": "pkg/api/api.go" },
+            "expectKind": "function",
+            "expectFileContains": "pkg/api/api.go",
+            "expectExported": true
+          },
+          {
+            "type": "search",
+            "query": "Options",
+            "expectName": "Options"
+          }
+        ]
+      }
+    },
+    {
+      "id": "gin",
+      "tier": "standard",
+      "url": "https://github.com/gin-gonic/gin.git",
+      "rev": "d3ffc9985281dcf4d3bef604cce4e662b1a327a6",
+      "languages": ["go"],
+      "ecosystem": "go",
+      "requiredIndexers": ["scip-go"],
+      "prepare": [
+        {
+          "command": "go",
+          "args": ["mod", "download"]
+        }
+      ],
+      "indexOptions": {
+        "languages": ["go"],
+        "timeoutMs": 300000
+      },
+      "expectations": {
+        "minFiles": 80,
+        "minCoveragePercent": 85,
+        "minSymbols": 1400,
+        "minEdges": 15000,
+        "minImports": 200,
+        "requiredEdgeKinds": ["call", "type_ref", "implements"],
+        "probes": [
+          {
+            "type": "inspectSymbol",
+            "selector": { "name": "Engine", "path": "gin.go" },
+            "expectFileContains": "gin.go",
+            "expectExported": true,
+            "expectMultiline": true
+          },
+          {
+            "type": "inspectSymbol",
+            "selector": { "name": "Context", "path": "context.go" },
+            "expectFileContains": "context.go",
+            "expectExported": true,
+            "expectMultiline": true
+          },
+          {
+            "type": "trace",
+            "from": { "name": "AbortWithError", "path": "context.go" },
+            "to": { "name": "Abort", "path": "context.go" },
+            "expectMinSteps": 3
+          }
+        ]
+      }
+    },
+    {
+      "id": "fastapi",
+      "tier": "standard",
+      "url": "https://github.com/fastapi/fastapi.git",
+      "rev": "11614be9021aa4ac078d4d0693a8b5250a1010d8",
+      "languages": ["python"],
+      "ecosystem": "python",
+      "requiredIndexers": ["scip-python"],
+      "indexOptions": {
+        "languages": ["python"],
+        "timeoutMs": 300000
+      },
+      "expectations": {
+        "minFiles": 900,
+        "minCoveragePercent": 90,
+        "minSymbols": 6000,
+        "minEdges": 25000,
+        "minImports": 1500,
+        "requiredEdgeKinds": ["call", "type_ref", "extends"],
+        "probes": [
+          {
+            "type": "inspectSymbol",
+            "selector": { "name": "FastAPI", "path": "fastapi/applications.py" },
+            "expectKind": "class",
+            "expectFileContains": "fastapi/applications.py",
+            "expectExported": true,
+            "expectMultiline": true
+          },
+          {
+            "type": "inspectSymbol",
+            "selector": { "name": "Depends", "path": "fastapi/param_functions.py" },
+            "expectKind": "function",
+            "expectFileContains": "fastapi/param_functions.py",
+            "expectExported": true
+          },
+          {
+            "type": "search",
+            "query": "APIRouter",
+            "expectName": "APIRouter",
+            "expectFileContains": "fastapi/routing.py"
+          }
+        ]
+      }
+    },
+    {
+      "id": "once_cell",
+      "tier": "standard",
+      "url": "https://github.com/matklad/once_cell.git",
+      "rev": "80fe900b21f6d76c1a2ed74d3343e8a3a88c46d0",
+      "languages": ["rust"],
+      "ecosystem": "rust",
+      "requiredIndexers": ["rust-analyzer"],
+      "indexOptions": {
+        "languages": ["rust"],
+        "timeoutMs": 300000
+      },
+      "expectations": {
+        "minFiles": 15,
+        "minCoveragePercent": 80,
+        "minSymbols": 200,
+        "minEdges": 2000,
+        "minImports": 8,
+        "requiredEdgeKinds": ["call", "type_ref"],
+        "probes": [
+          {
+            "type": "inspectSymbol",
+            "selector": { "name": "OnceBox", "path": "src/race.rs" },
+            "expectKind": "struct",
+            "expectFileContains": "src/race.rs",
+            "expectExported": true
+          },
+          {
+            "type": "search",
+            "query": "OnceCell",
+            "expectName": "OnceCell",
+            "expectFileContains": "src/lib.rs"
+          },
+          {
+            "type": "search",
+            "query": "Lazy",
+            "expectName": "Lazy",
+            "expectFileContains": "src/lib.rs"
+          }
+        ]
+      }
+    },
+    {
+      "id": "jackson-databind",
+      "tier": "standard",
+      "url": "https://github.com/FasterXML/jackson-databind.git",
+      "rev": "331c4a8ef8616a9f2581dd990bd6b9e9d8bca68b",
+      "languages": ["java"],
+      "ecosystem": "jvm",
+      "requiredIndexers": ["scip-java"],
+      "indexOptions": {
+        "languages": ["java"],
+        "timeoutMs": 480000
+      },
+      "expectations": {
+        "minFiles": 1000,
+        "minCoveragePercent": 90,
+        "minSymbols": 20000,
+        "minEdges": 150000,
+        "minImports": 5000,
+        "requiredEdgeKinds": ["call", "type_ref", "implements", "extends"],
+        "probes": [
+          {
+            "type": "inspectSymbol",
+            "selector": {
+              "name": "ObjectMapper",
+              "path": "src/main/java/com/fasterxml/jackson/databind/ObjectMapper.java"
+            },
+            "expectKind": "class",
+            "expectFileContains": "ObjectMapper.java",
+            "expectMultiline": true
+          },
+          {
+            "type": "search",
+            "query": "JsonNode",
+            "expectName": "JsonNode",
+            "expectFileContains": "JsonNode.java"
+          },
+          {
+            "type": "search",
+            "query": "JsonDeserializer",
+            "expectName": "JsonDeserializer",
+            "expectFileContains": "JsonDeserializer.java"
+          }
+        ]
+      }
+    },
+    {
+      "id": "moshi",
+      "tier": "standard",
+      "url": "https://github.com/square/moshi.git",
+      "rev": "17eb411d097c364563b8f6478efbcc22035197e4",
+      "languages": ["kotlin", "java"],
+      "ecosystem": "jvm",
+      "requiredIndexers": ["scip-java"],
+      "indexOptions": {
+        "languages": ["kotlin", "java"],
+        "timeoutMs": 480000
+      },
+      "expectations": {
+        "minFiles": 100,
+        "minCoveragePercent": 50,
+        "minSymbols": 1000,
+        "minEdges": 5000,
+        "minImports": 200,
+        "requiredEdgeKinds": ["call", "type_ref"],
+        "probes": [
+          {
+            "type": "search",
+            "query": "Moshi",
+            "expectName": "Moshi",
+            "expectFileContains": "Moshi.kt"
+          },
+          {
+            "type": "search",
+            "query": "JsonReader",
+            "expectName": "JsonReader",
+            "expectFileContains": "JsonReader.kt"
+          }
+        ]
+      }
+    },
+    {
+      "id": "playframework",
+      "tier": "standard",
+      "url": "https://github.com/playframework/playframework.git",
+      "rev": "6c14473a4a581b24b12121dee4952cf9615065d0",
+      "languages": ["scala"],
+      "ecosystem": "jvm",
+      "requiredIndexers": ["scip-java"],
+      "indexOptions": {
+        "languages": ["scala"],
+        "timeoutMs": 600000
+      },
+      "expectations": {
+        "minFiles": 500,
+        "minCoveragePercent": 40,
+        "minSymbols": 5000,
+        "minEdges": 20000,
+        "minImports": 1000,
+        "requiredEdgeKinds": ["call", "type_ref"],
+        "probes": [
+          {
+            "type": "search",
+            "query": "RequestHeader",
+            "expectName": "RequestHeader",
+            "expectFileContains": "RequestHeader.scala"
+          },
+          {
+            "type": "search",
+            "query": "Results",
+            "expectName": "Results",
+            "expectFileContains": "Results.scala"
+          }
+        ]
+      }
+    },
+    {
+      "id": "humanizer",
+      "tier": "standard",
+      "url": "https://github.com/Humanizr/Humanizer.git",
+      "rev": "3ebc38de585fc641a04b0e78ed69468453b0f8a1",
+      "languages": ["csharp"],
+      "ecosystem": "dotnet",
+      "requiredIndexers": ["scip-dotnet"],
+      "prepare": [
+        {
+          "command": "dotnet",
+          "args": ["restore", "src/Humanizer.sln"],
+          "checkFile": "src/Humanizer/obj/project.assets.json"
+        }
+      ],
+      "indexOptions": {
+        "languages": ["csharp"],
+        "timeoutMs": 360000
+      },
+      "expectations": {
+        "minFiles": 300,
+        "minCoveragePercent": 80,
+        "minSymbols": 2500,
+        "minEdges": 25000,
+        "minImports": 500,
+        "requiredEdgeKinds": ["call", "type_ref", "implements"],
+        "probes": [
+          {
+            "type": "inspectSymbol",
+            "selector": { "name": "InflectorExtensions", "path": "src/Humanizer/InflectorExtensions.cs" },
+            "expectKind": "class",
+            "expectFileContains": "InflectorExtensions.cs",
+            "expectMultiline": true
+          },
+          {
+            "type": "search",
+            "query": "CasingExtensions",
+            "expectName": "CasingExtensions",
+            "expectFileContains": "CasingExtensions.cs"
+          }
+        ]
+      }
+    },
+    {
+      "id": "jekyll",
+      "tier": "standard",
+      "url": "https://github.com/jekyll/jekyll.git",
+      "rev": "ff0d4dd78d939d8596f5ded57f3b2b321eb66b5a",
+      "languages": ["ruby"],
+      "ecosystem": "ruby",
+      "requiredIndexers": ["scip-ruby"],
+      "indexOptions": {
+        "languages": ["ruby"],
+        "timeoutMs": 300000
+      },
+      "expectations": {
+        "minFiles": 130,
+        "minCoveragePercent": 90,
+        "minSymbols": 1500,
+        "minEdges": 6000,
+        "minImports": 350,
+        "requiredEdgeKinds": ["call", "type_ref"],
+        "probes": [
+          {
+            "type": "inspectSymbol",
+            "selector": { "name": "Site", "path": "lib/jekyll/site.rb" },
+            "expectKind": "class",
+            "expectFileContains": "lib/jekyll/site.rb",
+            "expectMultiline": true
+          },
+          {
+            "type": "inspectSymbol",
+            "selector": { "name": "Document", "path": "lib/jekyll/document.rb" },
+            "expectKind": "class",
+            "expectFileContains": "lib/jekyll/document.rb",
+            "expectMultiline": true
+          },
+          {
+            "type": "search",
+            "query": "Configuration",
+            "expectName": "Configuration",
+            "expectFileContains": "lib/jekyll/configuration.rb"
+          }
+        ]
+      }
+    },
+    {
+      "id": "phpmailer",
+      "tier": "standard",
+      "url": "https://github.com/PHPMailer/PHPMailer.git",
+      "rev": "cce0438c9bf8ae3285059e5715c78d89ccc10c9c",
+      "languages": ["php"],
+      "ecosystem": "php",
+      "requiredIndexers": ["scip-php"],
+      "prepare": [
+        {
+          "command": "composer",
+          "args": ["install", "--no-interaction", "--quiet"],
+          "checkFile": "vendor/autoload.php"
+        }
+      ],
+      "indexOptions": {
+        "languages": ["php"],
+        "timeoutMs": 300000
+      },
+      "expectations": {
+        "minFiles": 100,
+        "minCoveragePercent": 35,
+        "minSymbols": 500,
+        "minEdges": 3500,
+        "minImports": 80,
+        "requiredEdgeKinds": ["call", "type_ref"],
+        "probes": [
+          {
+            "type": "inspectSymbol",
+            "selector": { "name": "PHPMailer", "path": "src/PHPMailer.php" },
+            "expectKind": "class",
+            "expectFileContains": "src/PHPMailer.php",
+            "expectMultiline": true
+          },
+          {
+            "type": "inspectSymbol",
+            "selector": { "name": "SMTP", "path": "src/SMTP.php" },
+            "expectKind": "class",
+            "expectFileContains": "src/SMTP.php",
+            "expectMultiline": true
+          },
+          {
+            "type": "trace",
+            "from": { "name": "DKIM_Add", "path": "src/PHPMailer.php" },
+            "to": { "name": "DKIM_Sign", "path": "src/PHPMailer.php" },
+            "expectMinSteps": 2
+          }
+        ]
+      }
+    },
+    {
+      "id": "shelf",
+      "tier": "standard",
+      "url": "https://github.com/dart-lang/shelf.git",
+      "rev": "c4b94d3879e627c0b1fe95d9e1ce5f93ebf122d3",
+      "languages": ["dart"],
+      "ecosystem": "dart",
+      "requiredIndexers": ["scip_dart"],
+      "prepare": [
+        {
+          "command": "dart",
+          "args": ["pub", "get"],
+          "cwd": "pkgs/shelf",
+          "checkFile": "pkgs/shelf/.dart_tool/package_config.json"
+        }
+      ],
+      "indexOptions": {
+        "languages": ["dart"],
+        "timeoutMs": 300000
+      },
+      "expectations": {
+        "minFiles": 50,
+        "minCoveragePercent": 20,
+        "minSymbols": 200,
+        "minEdges": 500,
+        "minImports": 50,
+        "requiredEdgeKinds": ["call", "type_ref"],
+        "probes": [
+          {
+            "type": "search",
+            "query": "Request",
+            "expectName": "Request",
+            "expectFileContains": "request.dart"
+          },
+          {
+            "type": "search",
+            "query": "Response",
+            "expectName": "Response",
+            "expectFileContains": "response.dart"
+          }
+        ]
+      }
+    },
+    {
+      "id": "postgres",
+      "tier": "stress",
+      "url": "https://github.com/postgres/postgres.git",
+      "rev": "c2d4d393e6d3dd0745c7c54867dc5537508ef7de",
+      "languages": ["c"],
+      "ecosystem": "c-family",
+      "requiredIndexers": ["scip-clang"],
+      "prepare": [
+        {
+          "command": "meson",
+          "args": ["setup", "builddir"],
+          "checkFile": "builddir/compile_commands.json",
+          "timeoutMs": 600000
+        }
+      ],
+      "indexOptions": {
+        "languages": ["c"],
+        "timeoutMs": 900000
+      },
+      "expectations": {
+        "minFiles": 2000,
+        "minCoveragePercent": 50,
+        "minSymbols": 50000,
+        "minEdges": 200000,
+        "minImports": 5000,
+        "requiredEdgeKinds": ["call", "type_ref"],
+        "probes": [
+          {
+            "type": "inspectSymbol",
+            "selector": { "name": "transformStmt", "path": "src/backend/parser/analyze.c" },
+            "expectKind": "function",
+            "expectFileContains": "analyze.c",
+            "expectMultiline": true
+          },
+          {
+            "type": "search",
+            "query": "parse_analyze_fixedparams",
+            "expectName": "parse_analyze_fixedparams",
+            "expectFileContains": "analyze.c"
+          }
+        ]
+      }
+    }
+  ]
+}

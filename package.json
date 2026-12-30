@@ -33,6 +33,7 @@
     "test": "npm run build && vitest run",
     "test:scip-smoke": "vitest run --config vitest.integration.config.ts tests/integration/scip-toolchains.test.ts",
     "test:package-smoke": "vitest run --config vitest.integration.config.ts tests/integration/package-smoke.test.ts",
+    "test:corpus": "vitest run --config vitest.corpus.config.ts",
     "coverage": "npm run build && vitest run --coverage"
   },
   "repository": {

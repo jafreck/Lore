@@ -8,6 +8,7 @@ export default defineConfig({
       "**/dist/**",
       ".benchmark/**",
       "tests/integration/**",
+      "tests/corpus/**",
     ],
     coverage: {
       provider: "v8",
