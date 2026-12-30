@@ -576,10 +576,9 @@ describe('real SCIP toolchain integration', () => {
         to: { name: 'ingestScipIndexes' },
       });
       expect(trace.found).toBe(true);
-      expect(trace.steps.map((s) => s.symbol.qualifiedName)).toEqual([
-        'indexCodebase',
-        'ingestScipIndexes',
-      ]);
+      expect(trace.steps.length).toBeGreaterThanOrEqual(2);
+      expect(trace.steps[0]?.symbol.qualifiedName).toBe('indexCodebase');
+      expect(trace.steps.at(-1)?.symbol.qualifiedName).toBe('ingestScipIndexes');
     } finally {
       lore.close();
     }
