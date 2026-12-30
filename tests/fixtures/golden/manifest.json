@@ -39,12 +39,11 @@
         "dart"
       ],
       "indexer": "scip-dart",
-      "generator": "synthetic",
-      "indexerVersion": "synthetic-1.4.0",
+      "generator": "real",
+      "indexerVersion": "1.7.0",
       "scipFiles": [
         "index.scip"
-      ],
-      "notes": "Serialized with @bufbuild/protobuf matching scip-dart conventions because scip-dart is not installed locally."
+      ]
     },
     "go-demo": {
       "languages": [

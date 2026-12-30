@@ -64,6 +64,8 @@ const IGNORED_COPY_NAMES = new Set([
   '.scip-indexes',
   'compile_commands.json',
   'composer.lock',
+  '.dart_tool',
+  'pubspec.lock',
 ]);
 
 function buildToolEnv(extra = {}) {
@@ -583,7 +585,7 @@ function buildManifestEntry(spec, existingEntry, regenMeta) {
     indexerVersion,
     scipFiles: spec.scipFiles,
   };
-  const notes = regenMeta?.notes ?? existingEntry?.notes;
+  const notes = regenMeta ? regenMeta.notes : existingEntry?.notes;
   if (notes) entry.notes = notes;
   return entry;
 }
