@@ -110,7 +110,7 @@ describe('golden corpus manifest integrity', () => {
     for (const [name, entry] of Object.entries(MANIFEST.fixtures)) {
       expect(entry.languages.length, `${name} languages`).toBeGreaterThan(0);
       expect(entry.indexer.length, `${name} indexer`).toBeGreaterThan(0);
-      expect(['real', 'synthetic']).toContain(entry.generator);
+      expect(entry.generator, `${name} generator`).toBe('real');
       expect(entry.indexerVersion.length, `${name} indexerVersion`).toBeGreaterThan(0);
       expect(entry.scipFiles.length, `${name} scipFiles`).toBeGreaterThan(0);
       for (const rel of entry.scipFiles) {
@@ -533,19 +533,29 @@ describe('golden real-SCIP ingestion', () => {
     });
   });
 
-  it('ingests a synthetic scip-dart binary index with library-private visibility, implements/overrides, and trace', async () => {
-    await withGoldenIndex('dart-demo', { files: 2, languages: ['dart'] }, ({ lore }) => {
-      expect(lore.inspectSymbol({ name: 'AuthProvider' }).symbol.kind).toBe('interface');
-      expect(lore.inspectSymbol({ name: 'JwtAuth' }).symbol.kind).toBe('class');
-      expect(lore.inspectSymbol({ name: 'JwtAuth' }).symbol.isExported).toBe(true);
-      expect(lore.inspectSymbol({ name: '_validateFormat' }).symbol.isExported).toBe(false);
+  it('ingests a real scip-dart index with inheritance, overrides, imports, and cross-file trace', async () => {
+    await withGoldenIndex('dart-demo', { files: 2, languages: ['dart'] }, ({ summary, lore }) => {
+      expect(summary.symbols).toBeGreaterThanOrEqual(6);
+      expect(summary.imports).toBeGreaterThanOrEqual(1);
 
-      const impls = lore.relations({
+      const authProvider = lore.inspectSymbol({ name: 'AuthProvider' });
+      expect(authProvider.symbol.kind).toBe('class');
+      expect(authProvider.symbol.isExported).toBe(true);
+
+      const jwt = lore.inspectSymbol({ name: 'JwtAuth' }, { includeSource: true });
+      expect(jwt.symbol.kind).toBe('class');
+      expect(jwt.symbol.filePath).toBe('lib/auth.dart');
+      expect(jwt.symbol.isExported).toBe(true);
+      expect(jwt.symbol.endLine).toBeGreaterThan(jwt.symbol.startLine);
+      expect(jwt.children.map((c) => c.name)).toContain('verify');
+      expect(jwt.source?.content).toContain('class JwtAuth implements AuthProvider');
+
+      const baseRels = lore.relations({
         symbol: { name: 'AuthProvider' },
         direction: 'incoming',
-        kinds: ['implements'],
+        kinds: ['extends', 'implements'],
       });
-      expect(impls.edges.map((e) => e.sourceName)).toContain('JwtAuth');
+      expect(baseRels.edges.map((e) => e.sourceName)).toContain('JwtAuth');
 
       const overrides = lore.relations({
         symbol: { name: 'AuthProvider.verify' },
@@ -556,13 +566,12 @@ describe('golden real-SCIP ingestion', () => {
 
       expect(lore.inspectFile('lib/main.dart').imports.some((i) => i.targetFile === 'lib/auth.dart')).toBe(true);
 
-      const trace = lore.trace({ from: { name: 'run' }, to: { name: '_validateFormat' } });
+      const trace = lore.trace({ from: { name: 'run' }, to: { name: 'JwtAuth.verify' } });
       expect(trace.found).toBe(true);
       expect(trace.steps.map((s) => s.symbol.qualifiedName)).toEqual([
         'run',
         'handleRequest',
         'JwtAuth.verify',
-        '_validateFormat',
       ]);
     });
   });

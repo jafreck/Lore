@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import http from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { DiscoveredUnit } from '../../src/discovery/units.js';
@@ -550,7 +550,7 @@ describe('scip/installer', () => {
       downloadText: async () => `${DEFAULT_TARBALL_SHA256}  scip-go-darwin-arm64.tar.gz\n`,
       getLatestReleaseTag: async () => 'v0.3.0',
       execFile: makeTarExtractMock(files),
-      resolveExecutable: (cmd) => (cmd === 'npm' || cmd === 'dotnet' || cmd === 'cs' ? `/usr/bin/${cmd}` : null),
+      resolveExecutable: (cmd) => (cmd === 'npm' || cmd === 'dotnet' || cmd === 'cs' || cmd === 'dart' ? `/usr/bin/${cmd}` : null),
       getPlatformArch: () => ({ os: 'darwin', cpu: 'arm64' }),
       getLoreBinDir: () => '/tmp/lore-bin',
       getLoreNpmDir: () => '/tmp/lore-npm',
@@ -576,6 +576,7 @@ describe('scip/installer', () => {
     expect(byCmd.get('scip-ruby')?.installed).toBe(true);
     expect(byCmd.get('scip-dotnet')?.installed).toBe(true);
     expect(byCmd.get('scip-java')?.installed).toBe(true);
+    expect(byCmd.get('scip_dart')?.installed).toBe(true);
     expect(byCmd.get('rust-analyzer')?.installed).toBe(false);
     expect(byCmd.get('rust-analyzer')?.error).toContain('Manual install required');
 
@@ -607,9 +608,9 @@ describe('scip/installer', () => {
     expect(filtered).toHaveLength(1);
     expect(filtered[0]!.alreadyAvailable).toBe(true);
 
-    // Missing tools (npm, dotnet, coursier), missing GitHub release, missing extracted binary, and download error
+    // Missing tools (npm, dotnet, coursier, dart), missing GitHub release, missing extracted binary, and download error
     const missingTools = await installScipIndexers({
-      languages: ['typescript', 'csharp', 'java'],
+      languages: ['typescript', 'csharp', 'java', 'dart'],
       io: makeMockIO({ resolveExecutable: () => null }),
     });
     expect(missingTools.every((r) => !r.installed)).toBe(true);
@@ -781,6 +782,88 @@ describe('scip/installer', () => {
     expect(winRes[0]?.installed).toBe(true);
     expect(winRes[0]?.path).toBe(`${destPath}.bat`);
     expect(winArgs).toContain('--bat=true');
+  });
+
+  it('activates scip_dart via dart pub global activate and resolves the installed path', async () => {
+    const installedBin = join(homedir(), '.pub-cache', 'bin', 'scip_dart');
+    let dartActivated = false;
+    let capturedCmd = '';
+    let capturedArgs: string[] = [];
+
+    const dartRes = await installScipIndexers({
+      languages: ['dart'],
+      io: makeMockIO({
+        resolveExecutable: (cmd) => {
+          if (cmd === 'dart') return '/opt/homebrew/bin/dart';
+          if (cmd === 'scip_dart' && dartActivated) return installedBin;
+          return null;
+        },
+        execFile: async (cmd, args) => {
+          capturedCmd = cmd;
+          capturedArgs = args;
+          dartActivated = true;
+        },
+      }),
+    });
+    expect(dartRes[0]?.installed).toBe(true);
+    expect(dartRes[0]?.path).toBe(installedBin);
+    expect(capturedCmd).toBe('/opt/homebrew/bin/dart');
+    expect(capturedArgs).toEqual(['pub', 'global', 'activate', 'scip_dart']);
+
+    // Falls back to ~/.pub-cache/bin/scip_dart on Unix when resolveExecutable still returns null
+    const unixFallbackRes = await installScipIndexers({
+      languages: ['dart'],
+      io: makeMockIO({
+        getPlatformArch: () => ({ os: 'linux', cpu: 'x64' }),
+        resolveExecutable: (cmd) => (cmd === 'dart' ? '/usr/bin/dart' : null),
+        execFile: async () => {},
+      }),
+    });
+    expect(unixFallbackRes[0]?.installed).toBe(true);
+    expect(unixFallbackRes[0]?.path).toBe(join(homedir(), '.pub-cache', 'bin', 'scip_dart'));
+
+    // Falls back to %LOCALAPPDATA%/Pub/Cache/bin/scip_dart.bat on Windows
+    const prevLocalAppData = process.env.LOCALAPPDATA;
+    try {
+      process.env.LOCALAPPDATA = 'C:\\Users\\dev\\AppData\\Local';
+      const winEnvRes = await installScipIndexers({
+        languages: ['dart'],
+        io: makeMockIO({
+          getPlatformArch: () => ({ os: 'win32', cpu: 'x64' }),
+          resolveExecutable: (cmd) => (cmd === 'dart' ? 'C:\\dart\\bin\\dart.exe' : null),
+          execFile: async () => {},
+        }),
+      });
+      expect(winEnvRes[0]?.installed).toBe(true);
+      expect(winEnvRes[0]?.path).toBe(join('C:\\Users\\dev\\AppData\\Local', 'Pub', 'Cache', 'bin', 'scip_dart.bat'));
+
+      delete process.env.LOCALAPPDATA;
+      const winDefaultRes = await installScipIndexers({
+        languages: ['dart'],
+        io: makeMockIO({
+          getPlatformArch: () => ({ os: 'win32', cpu: 'x64' }),
+          resolveExecutable: (cmd) => (cmd === 'dart' ? 'C:\\dart\\bin\\dart.exe' : null),
+          execFile: async () => {},
+        }),
+      });
+      expect(winDefaultRes[0]?.installed).toBe(true);
+      expect(winDefaultRes[0]?.path).toBe(join(homedir(), 'AppData', 'Local', 'Pub', 'Cache', 'bin', 'scip_dart.bat'));
+    } finally {
+      if (prevLocalAppData === undefined) {
+        delete process.env.LOCALAPPDATA;
+      } else {
+        process.env.LOCALAPPDATA = prevLocalAppData;
+      }
+    }
+
+    // Missing dart executable fails cleanly with manual instructions
+    const missingDartRes = await installScipIndexers({
+      languages: ['dart'],
+      io: makeMockIO({ resolveExecutable: () => null }),
+    });
+    expect(missingDartRes[0]?.installed).toBe(false);
+    expect(missingDartRes[0]?.error).toContain('dart not found on PATH');
+    expect(missingDartRes[0]?.error).toContain('dart pub global activate scip_dart');
   });
 
   it('exercises real createDefaultInstallerIO download, redirect, error cleanup, and isolated tarball extraction', async () => {

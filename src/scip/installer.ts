@@ -5,8 +5,8 @@
  *
  * Installs npm-based indexers (`scip-typescript`, `scip-python`) into
  * `~/.lore/npm` (no global sudo required), GitHub release binaries into
- * `~/.lore/bin`, and invokes native tool managers (`dotnet`, `cs`) where
- * applicable.
+ * `~/.lore/bin`, and invokes native tool managers (`dotnet`, `cs`, `dart`)
+ * where applicable.
  */
 
 import { createHash } from 'node:crypto';
@@ -22,7 +22,7 @@ import {
   rmSync,
   unlinkSync,
 } from 'node:fs';
-import { arch, platform } from 'node:os';
+import { arch, homedir, platform } from 'node:os';
 import { dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -33,7 +33,7 @@ import { execFileCrossPlatform } from './runner.js';
 export interface ScipInstallSpec {
   readonly command: string;
   readonly languages: readonly string[];
-  readonly method: 'npm' | 'github-binary' | 'github-tarball' | 'dotnet-tool' | 'coursier' | 'manual';
+  readonly method: 'npm' | 'github-binary' | 'github-tarball' | 'dotnet-tool' | 'coursier' | 'dart-pub' | 'manual';
   readonly packageName?: string;
   readonly mainClass?: string;
   readonly repo?: string;
@@ -154,7 +154,8 @@ export const SCIP_INSTALL_SPECS: readonly ScipInstallSpec[] = Object.freeze([
   {
     command: 'scip_dart',
     languages: ['dart'],
-    method: 'manual',
+    method: 'dart-pub',
+    packageName: 'scip_dart',
     manualInstructions: 'dart pub global activate scip_dart (https://github.com/scip-code/scip-dart)',
   },
 ]);
@@ -402,6 +403,19 @@ async function installOne(spec: ScipInstallSpec, io: InstallerIO): Promise<ScipI
         if (spec.mainClass) args.push('--main', spec.mainClass);
         await io.execFile(cs, args);
         const fallbackPath = os === 'win32' ? `${destPath}.bat` : destPath;
+        const installedPath = io.resolveExecutable(spec.command) ?? fallbackPath;
+        return { command: spec.command, languages: spec.languages, installed: true, path: installedPath };
+      }
+
+      case 'dart-pub': {
+        const dart = io.resolveExecutable('dart');
+        if (!dart) return fail(`dart not found on PATH (${spec.manualInstructions})`);
+        await io.execFile(dart, ['pub', 'global', 'activate', spec.packageName!]);
+        const { os } = io.getPlatformArch();
+        const pubBinDir = os === 'win32'
+          ? join(process.env.LOCALAPPDATA ?? join(homedir(), 'AppData', 'Local'), 'Pub', 'Cache', 'bin')
+          : join(homedir(), '.pub-cache', 'bin');
+        const fallbackPath = join(pubBinDir, os === 'win32' ? `${spec.command}.bat` : spec.command);
         const installedPath = io.resolveExecutable(spec.command) ?? fallbackPath;
         return { command: spec.command, languages: spec.languages, installed: true, path: installedPath };
       }

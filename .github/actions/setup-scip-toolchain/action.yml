@@ -145,7 +145,7 @@ runs:
               echo "$HOME/.lore/bin" >> "$GITHUB_PATH"
               ;;
             dart)
-              dart pub global activate scip_dart
+              node dist/cli.js install-scip dart
               ;;
             polyglot)
               node dist/cli.js install-scip typescript go python

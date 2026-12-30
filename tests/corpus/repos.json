@@ -671,19 +671,62 @@
           "args": ["pub", "get"],
           "cwd": "pkgs/shelf",
           "checkFile": "pkgs/shelf/.dart_tool/package_config.json"
+        },
+        {
+          "command": "dart",
+          "args": ["pub", "get"],
+          "cwd": "pkgs/shelf_packages_handler",
+          "checkFile": "pkgs/shelf_packages_handler/.dart_tool/package_config.json"
+        },
+        {
+          "command": "dart",
+          "args": ["pub", "get"],
+          "cwd": "pkgs/shelf_proxy",
+          "checkFile": "pkgs/shelf_proxy/.dart_tool/package_config.json"
+        },
+        {
+          "command": "dart",
+          "args": ["pub", "get"],
+          "cwd": "pkgs/shelf_router",
+          "checkFile": "pkgs/shelf_router/.dart_tool/package_config.json"
+        },
+        {
+          "command": "dart",
+          "args": ["pub", "get"],
+          "cwd": "pkgs/shelf_router_generator",
+          "checkFile": "pkgs/shelf_router_generator/.dart_tool/package_config.json"
+        },
+        {
+          "command": "dart",
+          "args": ["pub", "get"],
+          "cwd": "pkgs/shelf_static",
+          "checkFile": "pkgs/shelf_static/.dart_tool/package_config.json"
+        },
+        {
+          "command": "dart",
+          "args": ["pub", "get"],
+          "cwd": "pkgs/shelf_test_handler",
+          "checkFile": "pkgs/shelf_test_handler/.dart_tool/package_config.json"
+        },
+        {
+          "command": "dart",
+          "args": ["pub", "get"],
+          "cwd": "pkgs/shelf_web_socket",
+          "checkFile": "pkgs/shelf_web_socket/.dart_tool/package_config.json"
         }
       ],
       "indexOptions": {
         "languages": ["dart"],
-        "timeoutMs": 300000
+        "timeoutMs": 300000,
+        "strict": true
       },
       "expectations": {
-        "minFiles": 50,
-        "minCoveragePercent": 20,
-        "minSymbols": 100,
-        "minEdges": 500,
-        "minImports": 50,
-        "requiredEdgeKinds": ["call", "type_ref"],
+        "minFiles": 85,
+        "minCoveragePercent": 95,
+        "minSymbols": 250,
+        "minEdges": 7000,
+        "minImports": 150,
+        "requiredEdgeKinds": ["call", "type_ref", "extends", "overrides"],
         "probes": [
           {
             "type": "search",
@@ -696,6 +739,12 @@
             "query": "Response",
             "expectName": "Response",
             "expectFileContains": "response.dart"
+          },
+          {
+            "type": "search",
+            "query": "Router",
+            "expectName": "Router",
+            "expectFileContains": "router.dart"
           }
         ]
       }
