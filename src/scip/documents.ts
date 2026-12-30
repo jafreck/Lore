@@ -7,7 +7,7 @@
  */
 
 import * as fs from 'node:fs';
-import { basename, isAbsolute, resolve, sep } from 'node:path';
+import { basename, isAbsolute, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { isPathInside, toPosixRelative } from '../discovery/walker.js';
 import type {
@@ -101,24 +101,38 @@ function resolveProjectRoot(
   const absMeta = safeRealpath(isAbsolute(decoded) ? decoded : resolve(safeFallback, decoded));
   if (isPathInside(canonicalRoot, absMeta)) return absMeta;
 
-  // Handle relocated precomputed SCIP indexes by rebasing on workspace basename.
+  // Handle relocated precomputed SCIP indexes (including cross-OS POSIX <-> Windows paths)
+  // by rebasing on workspace basename.
   const wsName = basename(canonicalRoot);
-  const components = absMeta.split(sep).filter(Boolean);
+  const components = decoded.split(/[\\/]+/u).filter(Boolean);
   const anchor = components.lastIndexOf(wsName);
   if (anchor >= 0) {
     const suffix = components.slice(anchor + 1);
     const rebased = safeRealpath(resolve(canonicalRoot, ...suffix));
     if (isPathInside(canonicalRoot, rebased)) return rebased;
   }
-  const child = resolve(canonicalRoot, basename(absMeta));
-  if (fs.existsSync(child)) return safeRealpath(child);
+  const leaf = components[components.length - 1];
+  if (leaf) {
+    const child = resolve(canonicalRoot, leaf);
+    if (fs.existsSync(child)) return safeRealpath(child);
+  }
   return safeFallback;
 }
 
 function decodeProjectRoot(raw: string): string | null {
   if (!raw.trim()) return null;
   if (raw.startsWith('file://')) {
-    try { return fileURLToPath(raw); } catch { return null; }
+    try {
+      return fileURLToPath(raw);
+    } catch {
+      // Cross-OS file:// URI (e.g. macOS/Linux file:///tmp/... decoded on Windows):
+      // preserve decoded pathname so basename rebasing still recovers subdirectory suffixes.
+      try {
+        return decodeURIComponent(new URL(raw).pathname) || null;
+      } catch {
+        return null;
+      }
+    }
   }
   return raw;
 }

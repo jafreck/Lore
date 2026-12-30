@@ -33,6 +33,7 @@ import {
   SingleLineRangeSchema,
   SymbolInformationSchema,
 } from '../src/scip/scip_pb.js';
+import { assertIndexInvariants } from './helpers/index-invariants.js';
 import { PositionEncoding, SymbolRole, buildScipBuffer } from './helpers/scip-fixture.js';
 
 const tempDirs: string[] = [];
@@ -2960,6 +2961,124 @@ describe('LoreIndex.search BM25 scoring', () => {
       } finally {
         lore.close();
       }
+    }
+  });
+
+  it('clamps inverted enclosingRange bounds and skips synthetic module symbols in 0-byte Python __init__.py while preserving imports', async () => {
+    const root = fs.realpathSync(makeTmpDir());
+    fs.mkdirSync(join(root, 'pkg'), { recursive: true });
+    fs.mkdirSync(join(root, 'src'), { recursive: true });
+    fs.writeFileSync(join(root, 'tsconfig.json'), '{}');
+    fs.writeFileSync(join(root, 'pyproject.toml'), '[project]\nname = "demo"\n');
+    fs.writeFileSync(join(root, 'pkg', '__init__.py'), '');
+    fs.writeFileSync(join(root, 'pkg', 'main.py'), 'import pkg\n\ndef run() -> int:\n    return 1\n');
+    fs.writeFileSync(
+      join(root, 'src', 'schemas.ts'),
+      [
+        'export const stringbool =',
+        '  (v: string): boolean => {',
+        '    return v === "true";',
+        '  };',
+        '',
+      ].join('\n'),
+    );
+
+    const scipBytes = buildScipBuffer(
+      [
+        {
+          relativePath: 'src/schemas.ts',
+          language: 'typescript',
+          symbols: [
+            {
+              symbol: 'scip-typescript npm demo 1.0.0 src/`schemas.ts`/stringbool.',
+              displayName: 'stringbool',
+              documentation: ['```ts\nconst stringbool: (v: string) => boolean\n```'],
+            },
+          ],
+          occurrences: [
+            {
+              // Reproduces scip-typescript emitting enclosingRange starting on line 1 while range is on line 0
+              range: [0, 13, 23],
+              enclosingRange: [1, 2, 3, 3],
+              symbol: 'scip-typescript npm demo 1.0.0 src/`schemas.ts`/stringbool.',
+              symbolRoles: SymbolRole.Definition,
+            },
+          ],
+        },
+        {
+          relativePath: 'pkg/__init__.py',
+          language: 'python',
+          symbols: [
+            {
+              symbol: 'scip-python python demo 0.1.0 pkg/__init__:',
+              documentation: ['(module) pkg'],
+            },
+          ],
+          occurrences: [
+            {
+              range: [0, 0, 0],
+              symbol: 'scip-python python demo 0.1.0 pkg/__init__:',
+              symbolRoles: SymbolRole.Definition,
+            },
+          ],
+        },
+        {
+          relativePath: 'pkg/main.py',
+          language: 'python',
+          symbols: [
+            {
+              symbol: 'scip-python python demo 0.1.0 `pkg.main`/run().',
+              displayName: 'run',
+              documentation: ['```python\ndef run() -> int\n```'],
+            },
+          ],
+          occurrences: [
+            {
+              range: [0, 7, 10],
+              symbol: 'scip-python python demo 0.1.0 pkg/__init__:',
+              symbolRoles: SymbolRole.Import,
+            },
+            {
+              range: [2, 4, 7],
+              enclosingRange: [2, 0, 3, 12],
+              symbol: 'scip-python python demo 0.1.0 `pkg.main`/run().',
+              symbolRoles: SymbolRole.Definition,
+            },
+          ],
+        },
+      ],
+      { projectRoot: pathToFileURL(root).href },
+    );
+
+    const scipPath = join(makeTmpDir(), 'bounds.scip');
+    fs.writeFileSync(scipPath, scipBytes);
+    const dbPath = join(makeTmpDir(), 'bounds.db');
+
+    const summary = await indexCodebase({
+      rootDir: root,
+      dbPath,
+      scipFiles: [scipPath],
+      runIndexers: false,
+    });
+
+    expect(summary.scipIndexedFiles).toBe(3);
+
+    const lore = openLore(dbPath);
+    try {
+      assertIndexInvariants(dbPath, lore);
+
+      const sb = lore.inspectSymbol({ name: 'stringbool', path: 'src/schemas.ts' });
+      expect(sb.symbol.startLine).toBe(1);
+      expect(sb.symbol.selectionLine).toBe(1);
+      expect(sb.symbol.endLine).toBe(4);
+
+      // 0-byte __init__.py has no phantom symbol, while `import pkg` still resolves internal file_imports
+      const initFile = lore.inspectFile('pkg/__init__.py');
+      expect(initFile.symbols).toEqual([]);
+      const mainFile = lore.inspectFile('pkg/main.py');
+      expect(mainFile.imports.some((i) => i.targetFile === 'pkg/__init__.py')).toBe(true);
+    } finally {
+      lore.close();
     }
   });
 });

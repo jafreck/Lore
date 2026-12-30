@@ -1,0 +1,151 @@
+name: Set up SCIP toolchain and indexers
+description: Install language runtimes and SCIP indexers required for the given comma-separated languages
+
+inputs:
+  languages:
+    description: 'Comma-separated language IDs (e.g. "typescript,go,python" or "scala" or "polyglot")'
+    required: true
+  github-token:
+    description: 'GitHub token for lore install-scip release downloads'
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Set up Go
+      if: contains(format(',{0},', inputs.languages), ',go,') || contains(format(',{0},', inputs.languages), ',polyglot,')
+      uses: actions/setup-go@v7
+      with:
+        go-version: '1.22'
+
+    - name: Set up Python
+      if: contains(format(',{0},', inputs.languages), ',python,') || contains(format(',{0},', inputs.languages), ',polyglot,')
+      uses: actions/setup-python@v7
+      with:
+        python-version: '3.12'
+
+    - name: Set up Java
+      if: contains(format(',{0},', inputs.languages), ',java,') || contains(format(',{0},', inputs.languages), ',kotlin,') || contains(format(',{0},', inputs.languages), ',scala,')
+      uses: actions/setup-java@v6
+      with:
+        distribution: 'temurin'
+        java-version: '17'
+
+    - name: Install Coursier CLI (and sbt for Scala)
+      if: contains(format(',{0},', inputs.languages), ',java,') || contains(format(',{0},', inputs.languages), ',kotlin,') || contains(format(',{0},', inputs.languages), ',scala,')
+      shell: bash
+      run: |
+        mkdir -p "$HOME/.local/bin"
+        curl -fL --retry 5 --retry-delay 2 --retry-all-errors "https://github.com/coursier/launchers/raw/master/cs-x86_64-pc-linux.gz" | gzip -d > "$HOME/.local/bin/cs"
+        chmod +x "$HOME/.local/bin/cs"
+        echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+        echo "$HOME/.local/share/coursier/bin" >> "$GITHUB_PATH"
+        if [[ ",${{ inputs.languages }}," == *",scala,"* ]]; then
+          command -v sbt >/dev/null 2>&1 || "$HOME/.local/bin/cs" install sbt
+        fi
+
+    - name: Set up .NET
+      if: contains(format(',{0},', inputs.languages), ',dotnet,') || contains(format(',{0},', inputs.languages), ',csharp,')
+      uses: actions/setup-dotnet@v6
+      with:
+        dotnet-version: |
+          8.0.x
+          10.0.x
+
+    - name: Add .NET global tools to PATH
+      if: contains(format(',{0},', inputs.languages), ',dotnet,') || contains(format(',{0},', inputs.languages), ',csharp,')
+      shell: bash
+      run: echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
+
+    - name: Ensure clang and clang++ are installed
+      if: runner.os == 'Linux' && (contains(format(',{0},', inputs.languages), ',c,') || contains(format(',{0},', inputs.languages), ',c-cpp,') || contains(format(',{0},', inputs.languages), ',cpp,'))
+      shell: bash
+      run: |
+        (command -v clang >/dev/null 2>&1 && command -v clang++ >/dev/null 2>&1) || (sudo apt-get update && sudo apt-get install -y clang)
+
+    - name: Set up PHP & Composer
+      if: contains(format(',{0},', inputs.languages), ',php,')
+      uses: shivammathur/setup-php@v2
+      with:
+        php-version: '8.3'
+        tools: composer:v2
+
+    - name: Set up Dart
+      if: contains(format(',{0},', inputs.languages), ',dart,')
+      uses: dart-lang/setup-dart@v1
+      with:
+        sdk: stable
+
+    - name: Add Dart pub global bin to PATH
+      if: contains(format(',{0},', inputs.languages), ',dart,')
+      shell: bash
+      run: echo "$HOME/.pub-cache/bin" >> "$GITHUB_PATH"
+
+    - name: Install SCIP indexers
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: |
+        IFS=',' read -ra LANGS <<< "${{ inputs.languages }}"
+        has_scala=false
+        for lang in "${LANGS[@]}"; do
+          if [ "$lang" = "scala" ]; then has_scala=true; fi
+        done
+        for lang in "${LANGS[@]}"; do
+          case "$lang" in
+            typescript|javascript)
+              node dist/cli.js install-scip typescript
+              ;;
+            go)
+              if [ "${{ runner.os }}" = "Windows" ]; then
+                go install github.com/sourcegraph/scip-go/cmd/scip-go@latest
+                echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
+              else
+                node dist/cli.js install-scip go
+              fi
+              ;;
+            python)
+              node dist/cli.js install-scip python
+              ;;
+            rust)
+              rustup component add rust-analyzer
+              ;;
+            c|c-cpp)
+              node dist/cli.js install-scip c
+              ;;
+            cpp)
+              node dist/cli.js install-scip cpp
+              ;;
+            java|kotlin)
+              if [ "$has_scala" = false ]; then
+                node dist/cli.js install-scip "$lang"
+              fi
+              ;;
+            scala)
+              # org.scip-code:scip-java 0.13+ dropped Scala/sbt; use com.sourcegraph:scip-java_2.13:0.12.1
+              mkdir -p "$HOME/.lore/bin"
+              "$HOME/.local/bin/cs" bootstrap -f -o "$HOME/.lore/bin/scip-java" com.sourcegraph:scip-java_2.13:0.12.1
+              ;;
+            dotnet|csharp)
+              node dist/cli.js install-scip csharp
+              ;;
+            ruby)
+              node dist/cli.js install-scip ruby
+              ;;
+            php)
+              composer global require --no-interaction davidrjenni/scip-php
+              COMPOSER_BIN="$(composer global config bin-dir --absolute)"
+              echo "$COMPOSER_BIN" >> "$GITHUB_PATH"
+              ;;
+            dart)
+              dart pub global activate scip_dart
+              ;;
+            polyglot)
+              node dist/cli.js install-scip typescript go python
+              ;;
+            *)
+              echo "Unsupported toolchain language: $lang" >&2
+              exit 1
+              ;;
+          esac
+        done

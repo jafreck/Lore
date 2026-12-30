@@ -74,7 +74,10 @@ export function inferSymbolKind(scipSymbol: string, docHint: string, scipKind = 
     if (/\([0-9a-f]{8,}\)\.$/u.test(scipSymbol)) return 'function';
     return 'variable';
   }
-  if (scipSymbol.endsWith(':')) return 'property';
+  if (scipSymbol.endsWith(':')) {
+    if (docHint.includes('(module)')) return 'module';
+    return 'property';
+  }
   if (scipSymbol.endsWith('!')) return 'macro';
   if ((scipSymbol.endsWith(')') && !scipSymbol.endsWith(').')) || scipSymbol.endsWith(']')) return 'parameter';
   return 'variable';

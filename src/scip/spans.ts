@@ -129,8 +129,27 @@ export interface RecoveredSpan {
 const MAX_SCAN_CHARS = 512 * 1024;
 const MAX_SCAN_LINES = 10_000;
 
-const BRACE_LANGUAGES = new Set(['c', 'cpp', 'go', 'java', 'csharp', 'rust', 'javascript', 'typescript', 'php']);
+const BRACE_LANGUAGES = new Set([
+  'c',
+  'cpp',
+  'go',
+  'java',
+  'kotlin',
+  'scala',
+  'csharp',
+  'rust',
+  'javascript',
+  'typescript',
+  'php',
+  'dart',
+  'swift',
+  'zig',
+  'objc',
+]);
 const BRACE_KINDS = new Set(['function', 'method', 'constructor', 'class', 'interface', 'struct', 'enum', 'type_alias']);
+const OBJC_BRACE_KINDS = new Set(['function', 'method', 'struct', 'enum']);
+const TRIPLE_DOUBLE_QUOTE_LANGUAGES = new Set(['kotlin', 'scala', 'dart', 'swift']);
+const NESTED_BLOCK_COMMENT_LANGUAGES = new Set(['kotlin', 'scala', 'swift', 'rust']);
 const PYTHON_BLOCK_KINDS = new Set(['function', 'method', 'class']);
 const RUBY_BLOCK_KINDS = new Set(['function', 'method', 'class']);
 
@@ -169,12 +188,16 @@ export function recoverBraceSpan(
 
   const isJsTsFunctionVar = (language === 'javascript' || language === 'typescript')
     && (kind === 'variable' || kind === 'constant');
+  if (language === 'objc' && !OBJC_BRACE_KINDS.has(kind)) return null;
   if (!BRACE_KINDS.has(kind) && !isJsTsFunctionVar) return null;
   const startOffset = pos.toSourceOffset(defLine, defChar, PositionEncoding.UTF16CodeUnitOffsetFromLineStart);
   if (startOffset === null) return null;
 
   const lineLimit = pos.lineStart(defLine + MAX_SCAN_LINES) ?? source.length;
   const scanEnd = Math.min(source.length, startOffset + MAX_SCAN_CHARS, lineLimit);
+
+  const isKotlinOrScalaExprCandidate = (language === 'kotlin' || language === 'scala')
+    && (kind === 'function' || kind === 'method' || kind === 'constructor');
 
   // For JS/TS variable/constant declarations, require passing the top-level `=`
   // initializer (ignoring any TS type annotation before `=`) and then seeing a
@@ -202,7 +225,23 @@ export function recoverBraceSpan(
     } else if (ch === '[') bracketDepth++;
     else if (ch === ']' && bracketDepth > 0) bracketDepth--;
     else if (top && (ch === ';' || ch === '}')) return null; // prototype / declaration
-    else if (top && !sawInitializerAssign) {
+    else if (
+      top
+      && isKotlinOrScalaExprCandidate
+      && ch === '='
+      && source[i + 1] !== '>'
+      && source[i + 1] !== '='
+      && source[i - 1] !== '!'
+      && source[i - 1] !== '<'
+      && source[i - 1] !== '>'
+    ) {
+      // Kotlin/Scala expression-body functions (`fun f(x: Int) = x + 1` or `def f(x: Int) = x + 1`)
+      // have no braces and no semicolons. Only continue if the next code token after `=` is `{`.
+      const nextToken = skipWhitespaceAndComments(source, i + 1, scanEnd, language);
+      if (nextToken >= scanEnd || source[nextToken] !== '{') return null;
+      bodyStart = nextToken;
+      break;
+    } else if (top && !sawInitializerAssign) {
       if (ch === '{') {
         // Inline object type inside TS variable type annotation (e.g. `const fn: () => { ok: boolean } = ...`)
         const close = findMatchingBrace(source, i, scanEnd, language);
@@ -468,6 +507,26 @@ function findMatchingBrace(source: string, openIdx: number, limit: number, langu
   return null;
 }
 
+function skipWhitespaceAndComments(source: string, i: number, limit: number, language: string): number {
+  let cur = i;
+  while (cur < limit) {
+    const ch = source[cur]!;
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+      cur++;
+      continue;
+    }
+    if (ch === '/' && (source[cur + 1] === '/' || source[cur + 1] === '*')) {
+      const next = skipNonCode(source, cur, limit, language);
+      if (next > cur) {
+        cur = next;
+        continue;
+      }
+    }
+    break;
+  }
+  return cur;
+}
+
 function skipNonCode(source: string, i: number, limit: number, language: string): number {
   const ch = source[i];
   const next = source[i + 1];
@@ -476,15 +535,29 @@ function skipNonCode(source: string, i: number, limit: number, language: string)
     return nl < 0 || nl >= limit ? limit : nl + 1;
   }
   if (ch === '/' && next === '*') {
+    if (NESTED_BLOCK_COMMENT_LANGUAGES.has(language)) {
+      return skipNestedBlockComment(source, i + 2, limit);
+    }
     const end = source.indexOf('*/', i + 2);
     return end < 0 || end + 2 > limit ? limit : end + 2;
   }
+  if (language === 'zig' && ch === '\\' && next === '\\') {
+    const nl = source.indexOf('\n', i + 2);
+    return nl < 0 || nl >= limit ? limit : nl + 1;
+  }
   if (ch === '"') {
+    if (TRIPLE_DOUBLE_QUOTE_LANGUAGES.has(language) && source.startsWith('"""', i)) {
+      const allowEscapes = language === 'dart' || language === 'swift';
+      return skipTripleQuoted(source, i + 3, '"""', limit, allowEscapes);
+    }
     return skipQuoted(source, i + 1, '"', limit);
   }
   if (ch === "'") {
     if (language === 'rust') {
       return skipRustCharOrLifetime(source, i, limit);
+    }
+    if (language === 'dart' && source.startsWith("'''", i)) {
+      return skipTripleQuoted(source, i + 3, "'''", limit, true);
     }
     return skipQuoted(source, i + 1, "'", limit);
   }
@@ -498,6 +571,45 @@ function skipNonCode(source: string, i: number, limit: number, language: string)
     }
   }
   return i;
+}
+
+function skipNestedBlockComment(source: string, start: number, limit: number): number {
+  let depth = 1;
+  for (let i = start; i + 1 < limit;) {
+    const ch = source[i];
+    const next = source[i + 1];
+    if (ch === '/' && next === '*') {
+      depth++;
+      i += 2;
+      continue;
+    }
+    if (ch === '*' && next === '/') {
+      depth--;
+      i += 2;
+      if (depth === 0) return i;
+      continue;
+    }
+    i++;
+  }
+  return limit;
+}
+
+function skipTripleQuoted(
+  source: string,
+  start: number,
+  delim: '"""' | "'''",
+  limit: number,
+  allowEscapes: boolean,
+): number {
+  for (let i = start; i < limit;) {
+    if (allowEscapes && source[i] === '\\') {
+      i += 2;
+      continue;
+    }
+    if (source.startsWith(delim, i)) return i + 3;
+    i++;
+  }
+  return limit;
 }
 
 /**

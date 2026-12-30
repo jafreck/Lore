@@ -15,10 +15,16 @@ on:
           - go
           - python
           - rust
-          - c-cpp
+          - c
+          - cpp
           - java
+          - kotlin
+          - scala
           - dotnet
           - ruby
+          - php
+          - dart
+          - polyglot
   schedule:
     # Weekly Monday 09:00 UTC to catch upstream indexer CLI or release-asset drift
     - cron: '0 9 * * 1'
@@ -32,6 +38,7 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       languages: ${{ steps.select.outputs.languages }}
+      cross_os_languages: ${{ steps.select.outputs.cross_os_languages }}
     steps:
       - name: Select toolchain matrix
         id: select
@@ -41,8 +48,17 @@ jobs:
         run: |
           if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_LANG" ] && [ "$INPUT_LANG" != "all" ]; then
             echo "languages=[\"$INPUT_LANG\"]" >> "$GITHUB_OUTPUT"
+            case "$INPUT_LANG" in
+              typescript|go|python|dotnet)
+                echo "cross_os_languages=[\"$INPUT_LANG\"]" >> "$GITHUB_OUTPUT"
+                ;;
+              *)
+                echo 'cross_os_languages=[]' >> "$GITHUB_OUTPUT"
+                ;;
+            esac
           else
-            echo 'languages=["typescript","go","python","rust","c-cpp","java","dotnet","ruby"]' >> "$GITHUB_OUTPUT"
+            echo 'languages=["typescript","go","python","rust","c","cpp","java","kotlin","scala","dotnet","ruby","php","dart","polyglot"]' >> "$GITHUB_OUTPUT"
+            echo 'cross_os_languages=["typescript","go","python","dotnet"]' >> "$GITHUB_OUTPUT"
           fi
 
   toolchain:
@@ -61,65 +77,43 @@ jobs:
         with:
           build: 'true'
 
-      - name: Set up Go
-        if: matrix.language == 'go'
-        uses: actions/setup-go@v7
+      - name: Set up SCIP toolchain and indexer
+        uses: ./.github/actions/setup-scip-toolchain
         with:
-          go-version: '1.22'
-
-      - name: Set up Python
-        if: matrix.language == 'python'
-        uses: actions/setup-python@v7
-        with:
-          python-version: '3.12'
-
-      - name: Set up Java & Coursier
-        if: matrix.language == 'java'
-        uses: actions/setup-java@v6
-        with:
-          distribution: 'temurin'
-          java-version: '17'
-
-      - name: Install Coursier CLI
-        if: matrix.language == 'java'
-        run: |
-          mkdir -p "$HOME/.local/bin"
-          curl -fL --retry 5 --retry-delay 2 --retry-all-errors "https://github.com/coursier/launchers/raw/master/cs-x86_64-pc-linux.gz" | gzip -d > "$HOME/.local/bin/cs"
-          chmod +x "$HOME/.local/bin/cs"
-          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-          echo "$HOME/.local/share/coursier/bin" >> "$GITHUB_PATH"
-
-      - name: Set up .NET
-        if: matrix.language == 'dotnet'
-        uses: actions/setup-dotnet@v6
-        with:
-          dotnet-version: '8.0.x'
-
-      - name: Add .NET global tools to PATH
-        if: matrix.language == 'dotnet'
-        run: echo "$HOME/.dotnet/tools" >> "$GITHUB_PATH"
-
-      - name: Ensure clang is installed
-        if: matrix.language == 'c-cpp'
-        run: |
-          command -v clang >/dev/null 2>&1 || (sudo apt-get update && sudo apt-get install -y clang)
-
-      - name: Install SCIP indexer
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: |
-          case "${{ matrix.language }}" in
-            typescript) node dist/cli.js install-scip typescript ;;
-            go)         node dist/cli.js install-scip go ;;
-            python)     node dist/cli.js install-scip python ;;
-            rust)       rustup component add rust-analyzer ;;
-            c-cpp)      node dist/cli.js install-scip c ;;
-            java)       node dist/cli.js install-scip java ;;
-            dotnet)     node dist/cli.js install-scip csharp ;;
-            ruby)       node dist/cli.js install-scip ruby ;;
-          esac
+          languages: ${{ matrix.language }}
+          github-token: ${{ github.token }}
 
       - name: Run real SCIP toolchain integration test (${{ matrix.language }})
+        env:
+          LORE_SCIP_LANGUAGES: ${{ matrix.language }}
+        run: npm run test:scip-smoke
+
+  toolchain-cross-os:
+    name: scip-${{ matrix.language }} (${{ matrix.os }})
+    needs: plan
+    if: needs.plan.outputs.cross_os_languages != '[]'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+        language: ${{ fromJSON(needs.plan.outputs.cross_os_languages) }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Set up Node.js, install dependencies, and build
+        uses: ./.github/actions/setup-node
+        with:
+          build: 'true'
+
+      - name: Set up SCIP toolchain and indexer
+        uses: ./.github/actions/setup-scip-toolchain
+        with:
+          languages: ${{ matrix.language }}
+          github-token: ${{ github.token }}
+
+      - name: Run real SCIP toolchain integration test (${{ matrix.language }} on ${{ matrix.os }})
+        shell: bash
         env:
           LORE_SCIP_LANGUAGES: ${{ matrix.language }}
         run: npm run test:scip-smoke

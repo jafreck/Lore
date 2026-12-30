@@ -290,4 +290,80 @@ describe('discovery/units', () => {
     );
     expect(findCompilationDatabase(join(canonicalRoot, 'packages/web'))).toBeNull();
   });
+
+  it('consolidates multi-project .NET solutions under .sln/.slnx and anchors Ruby gems on .gemspec', () => {
+    const root = makeTmpDir();
+    writeFiles(root, {
+      // Multi-project .NET solution with .sln
+      'sln-workspace/MyApp.sln': 'Microsoft Visual Studio Solution File, Format Version 12.00\n',
+      'sln-workspace/src/Core/Core.csproj': '<Project Sdk="Microsoft.NET.Sdk" />\n',
+      'sln-workspace/src/Core/Auth.cs': 'namespace Core; public class Auth {}\n',
+      'sln-workspace/src/App/App.csproj': '<Project Sdk="Microsoft.NET.Sdk" />\n',
+      'sln-workspace/src/App/Program.cs': 'namespace App; public class Program {}\n',
+      // Multi-project .NET solution with .slnx
+      'slnx-workspace/Modern.slnx': '<Solution />\n',
+      'slnx-workspace/lib/Lib.csproj': '<Project Sdk="Microsoft.NET.Sdk" />\n',
+      'slnx-workspace/lib/Util.cs': 'namespace Lib; public class Util {}\n',
+      // Standalone .csproj without any enclosing .sln/.slnx
+      'standalone-cs/Tool.csproj': '<Project Sdk="Microsoft.NET.Sdk" />\n',
+      'standalone-cs/Tool.cs': 'namespace Tool; public class Runner {}\n',
+      // Ruby gem anchored by .gemspec without a Gemfile
+      'gems/my_gem/my_gem.gemspec': 'Gem::Specification.new { |s| s.name = "my_gem" }\n',
+      'gems/my_gem/lib/my_gem.rb': 'module MyGem; end\n',
+    });
+
+    const { canonicalRoot, files } = walkWorkspace(root);
+    const { units, fileToUnitId } = discoverUnits(canonicalRoot, files);
+    const byId = new Map(units.map((u) => [u.id, u]));
+
+    const slnUnit = byId.get('dotnet:sln-workspace');
+    expect(slnUnit?.manifestPath).toBe('sln-workspace/MyApp.sln');
+    expect(slnUnit?.files).toEqual([
+      'sln-workspace/src/App/Program.cs',
+      'sln-workspace/src/Core/Auth.cs',
+    ]);
+    expect(fileToUnitId.get('sln-workspace/src/Core/Auth.cs')).toBe('dotnet:sln-workspace');
+    expect(fileToUnitId.get('sln-workspace/src/App/Program.cs')).toBe('dotnet:sln-workspace');
+    expect(byId.has('dotnet:sln-workspace/src/Core')).toBe(false);
+    expect(byId.has('dotnet:sln-workspace/src/App')).toBe(false);
+
+    const slnxUnit = byId.get('dotnet:slnx-workspace');
+    expect(slnxUnit?.manifestPath).toBe('slnx-workspace/Modern.slnx');
+    expect(slnxUnit?.files).toEqual(['slnx-workspace/lib/Util.cs']);
+
+    const standaloneUnit = byId.get('dotnet:standalone-cs');
+    expect(standaloneUnit?.manifestPath).toBe('standalone-cs/Tool.csproj');
+    expect(standaloneUnit?.files).toEqual(['standalone-cs/Tool.cs']);
+
+    const rubyUnit = byId.get('ruby:gems/my_gem');
+    expect(rubyUnit?.manifestPath).toBe('gems/my_gem/my_gem.gemspec');
+    expect(rubyUnit?.files).toEqual(['gems/my_gem/lib/my_gem.rb']);
+  });
+
+  it('ignores non-file .sln directories and bare .sln dotfiles while keeping outermost solution root', () => {
+    const root = makeTmpDir();
+    writeFiles(root, {
+      'dir-named.sln/App.csproj': '<Project Sdk="Microsoft.NET.Sdk" />\n',
+      'dir-named.sln/Program.cs': 'class Program {}\n',
+      'bare-dotfile/.sln': 'not a named solution\n',
+      'bare-dotfile/Tool.csproj': '<Project Sdk="Microsoft.NET.Sdk" />\n',
+      'bare-dotfile/Tool.cs': 'class Tool {}\n',
+      'nested-sln/Outer.sln': 'Microsoft Visual Studio Solution File\n',
+      'nested-sln/sub/Inner.sln': 'Microsoft Visual Studio Solution File\n',
+      'nested-sln/sub/Sub.csproj': '<Project Sdk="Microsoft.NET.Sdk" />\n',
+      'nested-sln/sub/Sub.cs': 'class Sub {}\n',
+    });
+
+    const { canonicalRoot, files } = walkWorkspace(root);
+    const { units } = discoverUnits(canonicalRoot, files);
+    const byId = new Map(units.map((u) => [u.id, u]));
+
+    // Directory ending in `.sln` must not be matched as a manifest file
+    expect(byId.get('dotnet:dir-named.sln')?.manifestPath).toBe('dir-named.sln/App.csproj');
+    // Bare `.sln` dotfile must not be matched as a solution manifest
+    expect(byId.get('dotnet:bare-dotfile')?.manifestPath).toBe('bare-dotfile/Tool.csproj');
+    // Enclosing outermost .sln consolidates nested sub-solutions
+    expect(byId.get('dotnet:nested-sln')?.manifestPath).toBe('nested-sln/Outer.sln');
+    expect(byId.get('dotnet:nested-sln')?.files).toEqual(['nested-sln/sub/Sub.cs']);
+  });
 });
