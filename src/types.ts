@@ -165,6 +165,7 @@ export interface IndexResult {
   symbols: number;
   edges: number;
   imports: number;
+  communities: number;
   units: UnitRecord[];
 }
 
@@ -379,6 +380,7 @@ export interface StatusResult {
   symbols: number;
   edges: number;
   imports: number;
+  communities: number;
   units: UnitRecord[];
 }
 
@@ -388,9 +390,6 @@ export interface CommunityGraphOptions {
   parentId?: string;
   maxNodes?: number;
   maxEdges?: number;
-  entryPoints?: readonly string[];
-  includeDeclarations?: boolean;
-  maxDeclarationsBytes?: number;
 }
 
 export interface CommunityGraphNode {
@@ -405,7 +404,6 @@ export interface CommunityGraphNode {
   hubSymbols: string[];
   sampleFiles: string[];
   canDrillDown: boolean;
-  hasEntryPoint: boolean;
 }
 
 export interface CommunityGraphEdge {
@@ -419,22 +417,12 @@ export interface CommunityScopeCrumb {
   label: string;
 }
 
-export interface CommunityDeclaration {
-  id: string;
-  name: string;
-  kind: SymbolKind;
-  signature: string | null;
-  startLine: number;
-  endLine: number;
-}
-
 export interface CommunityGraphResult {
   parentId: string | null;
   level: number;
   scope: CommunityScopeCrumb[];
   nodes: CommunityGraphNode[];
   edges: CommunityGraphEdge[];
-  cycles: string[][];
   totals: {
     nodes: number;
     edges: number;
@@ -444,21 +432,20 @@ export interface CommunityGraphResult {
   };
   truncatedNodes: boolean;
   truncatedEdges: boolean;
-  declarations?: Record<string, CommunityDeclaration[]>;
 }
 
 export interface ResolvedCommunitySymbol {
-  file: string;
-  symbolId: string;
+  id: string;
+  filePath: string;
   name: string;
   kind: SymbolKind;
+  signature: string | null;
   startLine: number;
   endLine: number;
 }
 
 export interface ResolvedCommunityFile {
-  file: string;
-  ownership: 'whole' | 'partial';
+  filePath: string;
   totalLines: number;
   ownedLines: number;
   ranges: Array<{ start: number; end: number }>;
@@ -468,10 +455,13 @@ export interface CommunityResolution {
   id: string;
   parentId: string | null;
   label: string;
+  kind: CommunityNodeKind;
   level: number;
   fileCount: number;
   symbolCount: number;
   totalLines: number;
+  hubSymbols: string[];
+  sampleFiles: string[];
   canDrillDown: boolean;
   wholeFiles: string[];
   partialFiles: ResolvedCommunityFile[];

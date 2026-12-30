@@ -1,15 +1,16 @@
 /**
  * @module server/mcp-server
  *
- * Read-only MCP server exposing 6 orthogonal code-intelligence tools backed
+ * Read-only MCP server exposing 7 orthogonal code-intelligence tools backed
  * directly by a `LoreIndex` handle:
  *
- *   1. lore_overview   — codebase map (languages, units, directories, hub symbols)
- *   2. lore_search     — deterministic symbol (FTS5 BM25) and file search
- *   3. lore_inspect    — deep symbol or file inspection (definition, members, summary, source)
- *   4. lore_relations  — multi-hop incoming/outgoing relationships for symbols or files
- *   5. lore_trace      — shortest call path between two symbols or bounded call tree
- *   6. lore_source     — exact 1-based persisted source lines by symbol or path
+ *   1. lore_overview    — codebase map (languages, units, directories, hub symbols)
+ *   2. lore_search      — deterministic symbol (FTS5 BM25) and file search
+ *   3. lore_inspect     — deep symbol, file, or community inspection
+ *   4. lore_relations   — multi-hop incoming/outgoing relationships for symbols or files
+ *   5. lore_trace       — shortest call path between two symbols or bounded call tree
+ *   6. lore_source      — exact 1-based persisted source lines by symbol or path
+ *   7. lore_communities — hierarchical symbol communities and drill-down
  */
 
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -49,12 +50,11 @@ const MCP_INSTRUCTIONS =
   'Recommended workflow: ' +
   '(1) Start with `lore_overview` to see languages, project units, directories, coverage, and top hub symbols; ' +
   '(2) Find symbols or files with `lore_search`; ' +
-  '(3) Call `lore_inspect` on a symbol (or file) to get its definition, signature, docs, members, relationship summary, and optional source; ' +
+  '(3) Call `lore_inspect` on a symbol, file, or `community_id` to get its definition/members/outline; ' +
   '(4) Traverse multi-hop callers, callees, references, implementations, types, or imports with `lore_relations`; ' +
   '(5) Trace execution paths between two symbols or expand call trees with `lore_trace`; ' +
   '(6) Read exact source ranges with `lore_source`; ' +
-  '(7) Explore hierarchical symbol communities and drill down with `lore_communities`; ' +
-  '(8) Resolve any community ID to its constituent files, ranges, and symbols with `lore_community_members`.';
+  '(7) Explore hierarchical symbol communities and drill down with `lore_communities` (drilling into a leaf returns its resolved files and symbols).';
 
 type ToolContent = {
   content: Array<{ type: 'text'; text: string }>;
@@ -141,7 +141,7 @@ function buildSymbolRef(
 }
 
 /**
- * Create a read-only `McpServer` wired to `lore` with all 6 orthogonal tools.
+ * Create a read-only `McpServer` wired to `lore` with all 7 orthogonal tools.
  */
 export function createLoreMcpServer(lore: LoreIndex, version = LORE_VERSION): McpServer {
   const server = new McpServer(
@@ -213,11 +213,12 @@ export function createLoreMcpServer(lore: LoreIndex, version = LORE_VERSION): Mc
   server.registerTool(
     'lore_inspect',
     {
-      description: 'Inspect a single symbol (definition location, signature, docs, parent/children, relationship summary, optional source) OR a file (language, imports, importers, symbol outline).',
+      description: 'Inspect a single symbol (definition location, signature, docs, parent/children, relationship summary, optional source), a file (language, imports, importers, symbol outline), OR a community (constituent whole files, split-file line ranges, and top-level symbols).',
       inputSchema: {
         symbol_id: z.string().optional().describe('Deterministic symbol ID.'),
         name: z.string().optional().describe('Symbol name or qualified name (e.g. "AuthService.verify").'),
         path: z.string().optional().describe('Repo-relative file path (disambiguates `name`, or inspects the file when neither `symbol_id` nor `name` is set).'),
+        community_id: z.string().optional().describe('Community ID (e.g. "c-a1b2c3d4e5f6") returned by `lore_communities` to inspect its files, line ranges, and symbols.'),
         kind: z.string().optional().describe('Optional symbol kind to disambiguate `name`.'),
         include_source: z.boolean().optional().describe('Include the symbol definition source code (default false).'),
         max_preview: z.number().int().min(0).max(100).optional().describe('Max preview edges per category (default 10).'),
@@ -241,10 +242,13 @@ export function createLoreMcpServer(lore: LoreIndex, version = LORE_VERSION): Mc
           },
         };
       }
+      if (args.community_id) {
+        return lore.resolveCommunity(args.community_id);
+      }
       if (args.path) {
         return lore.inspectFile(args.path);
       }
-      throw new SymbolNotFoundError('Provide `symbol_id`, `name`, or `path` to lore_inspect.');
+      throw new SymbolNotFoundError('Provide `symbol_id`, `name`, `path`, or `community_id` to lore_inspect.');
     }),
   );
 
@@ -346,38 +350,29 @@ export function createLoreMcpServer(lore: LoreIndex, version = LORE_VERSION): Mc
     }),
   );
 
+  // 7. lore_communities
   server.registerTool(
     'lore_communities',
     {
-      description: 'Inspect hierarchical symbol communities at the root level or drill into direct children of a community by `parent_id`, including directed edges, SCC cycles, hub symbols, and sample files.',
+      description: 'Inspect hierarchical symbol communities at the root level or drill into children of `parent_id`, including directed inter-community edges, hub symbols, and sample files. Drilling into a leaf community returns its resolved files, line ranges, and symbols.',
       inputSchema: {
         parent_id: z.string().optional().describe('Community ID to drill into (omit for root-level communities).'),
         max_nodes: z.number().int().min(1).max(200).optional().describe('Maximum community nodes to return (default 50).'),
         max_edges: z.number().int().min(0).max(1000).optional().describe('Maximum directed inter-community edges to return (default 200).'),
-        entry_points: z.array(z.string()).optional().describe('Optional repo-relative entry point file paths to highlight owning communities.'),
-        include_declarations: z.boolean().optional().describe('Include bounded top-level symbol declarations when they fit under the byte budget (default false).'),
       },
       annotations: READ_ONLY_ANNOTATIONS,
     },
-    async (args) => runTool(() => lore.communityGraph({
-      parentId: args.parent_id,
-      maxNodes: args.max_nodes,
-      maxEdges: args.max_edges,
-      entryPoints: args.entry_points,
-      includeDeclarations: args.include_declarations,
-    })),
-  );
-
-  server.registerTool(
-    'lore_community_members',
-    {
-      description: 'Resolve any community ID at any depth in the hierarchy to its constituent whole files, partial split-file line ranges, and top-level symbols.',
-      inputSchema: {
-        community_id: z.string().describe('Community ID (e.g. "c-a1b2c3d4e5f6") returned by `lore_communities`.'),
-      },
-      annotations: READ_ONLY_ANNOTATIONS,
-    },
-    async (args) => runTool(() => lore.resolveCommunity(args.community_id)),
+    async (args) => runTool(() => {
+      const graph = lore.communityGraph({
+        parentId: args.parent_id,
+        maxNodes: args.max_nodes,
+        maxEdges: args.max_edges,
+      });
+      if (args.parent_id && graph.totals.nodes === 0) {
+        return lore.resolveCommunity(args.parent_id);
+      }
+      return graph;
+    }),
   );
 
   return server;

@@ -6,6 +6,8 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest
 import { runCli } from '../src/cli.js';
 import { indexCodebase } from '../src/indexer/pipeline.js';
 import type {
+  CommunityGraphResult,
+  CommunityResolution,
   FileInspection,
   OverviewResult,
   RelationsResult,
@@ -175,7 +177,7 @@ afterAll(() => {
 
 describe('CLI read-only query commands', () => {
   it('prints query help and rejects invalid flags and unexpected positionals', async () => {
-    for (const cmd of ['overview', 'search', 'inspect', 'relations', 'trace', 'source']) {
+    for (const cmd of ['overview', 'search', 'inspect', 'relations', 'trace', 'source', 'communities']) {
       const res = await execCli([cmd, '--help']);
       expect(res.code).toBe(0);
       expect(res.stdout).toContain(`Usage: lore ${cmd}`);
@@ -193,6 +195,7 @@ describe('CLI read-only query commands', () => {
     await expect(runCli(['search', 'check', '--db', dbPath, '--target', 'bogus'])).rejects.toThrow('--target');
     await expect(runCli(['inspect', 'a', 'b', '--db', dbPath])).rejects.toThrow('too many arguments');
     await expect(runCli(['inspect', 'check', '--name', 'check', '--db', dbPath])).rejects.toThrow('Cannot specify both');
+    await expect(runCli(['inspect', 'check', '--community-id', 'c-000000000000', '--db', dbPath])).rejects.toThrow('Cannot combine --community-id');
     await expect(runCli(['inspect', 'check', '--db', dbPath, '--max-preview', '-1'])).rejects.toThrow('--max-preview');
     await expect(runCli(['relations', '--db', dbPath, '--direction', 'sideways'])).rejects.toThrow('--direction');
     await expect(runCli(['relations', '--db', dbPath, '--kinds', ''])).rejects.toThrow('--kinds');
@@ -464,5 +467,43 @@ describe('CLI read-only query commands', () => {
     const notFoundFileHuman = await execCli(['inspect', '--db', dbPath, '--path', 'src/missing.ts']);
     expect(notFoundFileHuman.code).toBe(1);
     expect(notFoundFileHuman.stderr).toContain('src/missing.ts');
+
+    const notFoundCommJson = await execCli(['inspect', '--db', dbPath, '--community-id', 'c-000000000000', '--json']);
+    expect(notFoundCommJson.code).toBe(1);
+    expect((JSON.parse(notFoundCommJson.stdout) as { error: string }).error).toBe('COMMUNITY_NOT_FOUND');
+
+    const notFoundCommHuman = await execCli(['communities', '--db', dbPath, '--parent-id', 'c-000000000000']);
+    expect(notFoundCommHuman.code).toBe(1);
+    expect(notFoundCommHuman.stderr).toContain('Community not found');
+  });
+
+  it('runs lore communities and lore inspect --community-id in JSON and human modes', async () => {
+    const rootJson = await execCli(['communities', '--db', dbPath, '--json']);
+    expect(rootJson.code).toBe(0);
+    const rootGraph = JSON.parse(rootJson.stdout) as CommunityGraphResult;
+    expect(rootGraph.nodes.length).toBeGreaterThan(0);
+    expect(rootGraph.totals.files).toBe(4);
+
+    const rootHuman = await execCli(['communities', '--db', dbPath]);
+    expect(rootHuman.code).toBe(0);
+    expect(rootHuman.stdout).toContain('Communities (root,');
+
+    const firstId = rootGraph.nodes[0]!.id;
+    const inspectJson = await execCli(['inspect', '--db', dbPath, '--community-id', firstId, '--json']);
+    expect(inspectJson.code).toBe(0);
+    const resolved = JSON.parse(inspectJson.stdout) as CommunityResolution;
+    expect(resolved.id).toBe(firstId);
+    expect(resolved.wholeFiles.length + resolved.partialFiles.length).toBe(resolved.fileCount);
+
+    const inspectHuman = await execCli(['inspect', '--db', dbPath, '--community-id', firstId]);
+    expect(inspectHuman.code).toBe(0);
+    expect(inspectHuman.stdout).toContain(`Community: ${resolved.label} [${firstId}]`);
+
+    const leaf = rootGraph.nodes.find((n) => !n.canDrillDown);
+    if (leaf) {
+      const drillLeafJson = await execCli(['communities', '--db', dbPath, '--parent-id', leaf.id, '--json']);
+      expect(drillLeafJson.code).toBe(0);
+      expect((JSON.parse(drillLeafJson.stdout) as CommunityResolution).id).toBe(leaf.id);
+    }
   });
 });

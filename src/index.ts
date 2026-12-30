@@ -70,7 +70,6 @@ export type {
   CommunityGraphNode,
   CommunityGraphEdge,
   CommunityScopeCrumb,
-  CommunityDeclaration,
   CommunityGraphResult,
   ResolvedCommunitySymbol,
   ResolvedCommunityFile,

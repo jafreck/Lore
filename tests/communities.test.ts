@@ -1,6 +1,6 @@
 import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
@@ -17,6 +17,7 @@ import { createLoreMcpServer } from '../src/mcp.js';
 import { SymbolRole, buildScipBuffer } from './helpers/scip-fixture.js';
 
 const COMMUNITY_ID_RE = /^c-[0-9a-f]{12}$/;
+const GOLDEN_DIR = resolve(import.meta.dirname, 'fixtures', 'golden');
 
 const tempDirs: string[] = [];
 function makeTmpDir(): string {
@@ -50,7 +51,7 @@ interface FixtureSymbol {
 }
 
 interface FixtureEdge {
-  from: string;
+  from: string | null;
   fromFile: string;
   to: string;
   kind?: string;
@@ -146,9 +147,9 @@ describe('hierarchical symbol communities', () => {
       const graph = lore.communityGraph();
       expect(graph.nodes).toEqual([]);
       expect(graph.edges).toEqual([]);
-      expect(graph.cycles).toEqual([]);
       expect(graph.scope).toEqual([]);
       expect(graph.totals).toEqual({ nodes: 0, edges: 0, files: 0, symbols: 0, lines: 0 });
+      expect(lore.status().communities).toBe(0);
       expect(() => lore.resolveCommunity('c-000000000000')).toThrow(CommunityNotFoundError);
       expect(() => lore.communityGraph({ parentId: 'c-000000000000' })).toThrow(CommunityNotFoundError);
     } finally {
@@ -176,7 +177,7 @@ describe('hierarchical symbol communities', () => {
 
     const { lore } = buildGraphDb({ files, symbols, edges });
     try {
-      const root = lore.communityGraph({ entryPoints: ['src/auth_1.ts'] });
+      const root = lore.communityGraph();
       expect(root.nodes).toHaveLength(3);
       expect(root.totals.files).toBe(12);
       expect(root.totals.symbols).toBe(12);
@@ -184,16 +185,64 @@ describe('hierarchical symbol communities', () => {
 
       for (const node of root.nodes) {
         expect(node.id).toMatch(COMMUNITY_ID_RE);
+        expect(node.level).toBe(0);
         const resolved = lore.resolveCommunity(node.id);
+        expect(resolved.kind).toBe(node.kind);
+        expect(resolved.hubSymbols).toEqual(node.hubSymbols);
+        expect(resolved.sampleFiles).toEqual(node.sampleFiles);
         expect(resolved.wholeFiles).toHaveLength(4);
         expect(resolved.partialFiles).toEqual([]);
         const prefixes = new Set(resolved.wholeFiles.map((f) => f.replace(/^src\/([a-z]+)_\d+\.ts$/, '$1')));
         expect(prefixes.size).toBe(1);
       }
+    } finally {
+      lore.close();
+    }
+  });
 
-      const entryNodes = root.nodes.filter((n) => n.hasEntryPoint);
-      expect(entryNodes).toHaveLength(1);
-      expect(lore.resolveCommunity(entryNodes[0]!.id).wholeFiles).toContain('src/auth_1.ts');
+  it('resists utility hub gravity wells when unrelated domains repeatedly call a shared logger', () => {
+    const files: FixtureFile[] = [
+      { path: 'src/logger.ts', lines: 30 },
+    ];
+    const symbols: FixtureSymbol[] = [
+      { id: 'log_info', file: 'src/logger.ts', name: 'logInfo', startLine: 1, endLine: 30 },
+    ];
+    const edges: FixtureEdge[] = [];
+
+    for (const domain of ['auth', 'billing', 'search']) {
+      const members: Array<{ id: string; file: string }> = [];
+      for (let i = 1; i <= 4; i++) {
+        const file = `src/${domain}_${i}.ts`;
+        const id = `${domain}_${i}`;
+        files.push({ path: file, lines: 25 });
+        symbols.push({ id, file, name: `${domain}Op${i}`, startLine: 1, endLine: 25 });
+        members.push({ id, file });
+        // Every domain function logs 5 times via the shared utility hub
+        for (let k = 0; k < 5; k++) {
+          edges.push({ from: id, fromFile: file, to: 'log_info', kind: 'call' });
+        }
+      }
+      addCliqueEdges(edges, members, 1);
+    }
+
+    const { lore } = buildGraphDb({ files, symbols, edges });
+    try {
+      const root = lore.communityGraph();
+      // The 3 domains must remain separated rather than collapsing into a single mega-community
+      expect(root.nodes.length).toBeGreaterThanOrEqual(3);
+      const resolvedGroups = root.nodes.map((n) => lore.resolveCommunity(n.id).wholeFiles);
+      for (const domain of ['auth', 'billing', 'search']) {
+        const domainGroup = resolvedGroups.find((g) => g.includes(`src/${domain}_1.ts`));
+        expect(domainGroup).toBeDefined();
+        expect(domainGroup).toContain(`src/${domain}_2.ts`);
+        expect(domainGroup).toContain(`src/${domain}_3.ts`);
+        expect(domainGroup).toContain(`src/${domain}_4.ts`);
+        for (const other of ['auth', 'billing', 'search']) {
+          if (other !== domain) {
+            expect(domainGroup).not.toContain(`src/${other}_1.ts`);
+          }
+        }
+      }
     } finally {
       lore.close();
     }
@@ -236,16 +285,16 @@ describe('hierarchical symbol communities', () => {
     }
   });
 
-  it('splits mega-files at symbol granularity, rolls up child-symbol edges, and preserves disjoint line ranges', () => {
+  it('splits mega-files at symbol granularity, rolls up child-symbol edges, preserves disjoint ranges, and keeps totalLines additive', () => {
     const files: FixtureFile[] = [{ path: 'src/god.ts', lines: 200 }];
     const symbols: FixtureSymbol[] = [
-      { id: 'OrderSvc', file: 'src/god.ts', name: 'OrderService', kind: 'class', startLine: 1, endLine: 50 },
+      { id: 'OrderSvc', file: 'src/god.ts', name: 'OrderService', kind: 'class', startLine: 1, endLine: 50, signature: 'class OrderService' },
       { id: 'OrderSvc.run', file: 'src/god.ts', name: 'run', kind: 'method', parentId: 'OrderSvc', startLine: 10, endLine: 30 },
-      { id: 'parseOrder', file: 'src/god.ts', name: 'parseOrder', startLine: 51, endLine: 90 },
+      { id: 'parseOrder', file: 'src/god.ts', name: 'parseOrder', startLine: 51, endLine: 90, signature: 'function parseOrder()' },
       { id: 'orderConst', file: 'src/god.ts', name: 'ORDER_LIMIT', kind: 'constant', startLine: 92, endLine: 95 },
-      { id: 'AuthSvc', file: 'src/god.ts', name: 'AuthService', kind: 'class', startLine: 110, endLine: 155 },
+      { id: 'AuthSvc', file: 'src/god.ts', name: 'AuthService', kind: 'class', startLine: 110, endLine: 155, signature: 'class AuthService' },
       { id: 'AuthSvc.check', file: 'src/god.ts', name: 'check', kind: 'method', parentId: 'AuthSvc', startLine: 120, endLine: 145 },
-      { id: 'hashPass', file: 'src/god.ts', name: 'hashPass', startLine: 160, endLine: 200 },
+      { id: 'hashPass', file: 'src/god.ts', name: 'hashPass', startLine: 160, endLine: 200, signature: 'function hashPass()' },
     ];
     const edges: FixtureEdge[] = [
       { from: 'OrderSvc.run', fromFile: 'src/god.ts', to: 'parseOrder' },
@@ -260,6 +309,7 @@ describe('hierarchical symbol communities', () => {
       expect(root.nodes).toHaveLength(2);
       expect(root.totals.files).toBe(1);
       expect(root.totals.symbols).toBe(5);
+      expect(root.totals.lines).toBe(root.nodes.reduce((sum, n) => sum + n.totalLines, 0));
 
       const resolved = root.nodes.map((n) => lore.resolveCommunity(n.id));
       for (const n of root.nodes) {
@@ -267,16 +317,16 @@ describe('hierarchical symbol communities', () => {
         expect(n.fileCount).toBe(1);
       }
 
-      const symSets = resolved.map((r) => r.symbols.map((s) => s.symbolId).sort());
+      const symSets = resolved.map((r) => r.symbols.map((s) => s.id).sort());
       expect(symSets).toContainEqual(['OrderSvc', 'orderConst', 'parseOrder']);
       expect(symSets).toContainEqual(['AuthSvc', 'hashPass']);
 
       for (const r of resolved) {
         expect(r.wholeFiles).toEqual([]);
         expect(r.partialFiles).toHaveLength(1);
-        expect(r.partialFiles[0]!.file).toBe('src/god.ts');
-        expect(r.partialFiles[0]!.ownership).toBe('partial');
+        expect(r.partialFiles[0]!.filePath).toBe('src/god.ts');
         expect(r.partialFiles[0]!.ranges.length).toBeGreaterThanOrEqual(1);
+        expect(r.symbols.every((s) => s.filePath === 'src/god.ts')).toBe(true);
       }
 
       const allRanges = resolved.flatMap((r) => r.partialFiles[0]!.ranges).sort((a, b) => a.start - b.start);
@@ -288,9 +338,53 @@ describe('hierarchical symbol communities', () => {
     }
   });
 
-  it('builds a multi-level hierarchy (depth >= 2) with O(children) drill-down, breadcrumbs, edges, SCC cycles, and declarations', () => {
-    const files: FixtureFile[] = [];
-    const symbols: FixtureSymbol[] = [];
+  it('preserves module-level (source_id IS NULL) edges in multi-symbol files and file_imports into degree-0-first files', () => {
+    const files: FixtureFile[] = [
+      { path: 'src/entry.ts', lines: 30 },
+      { path: 'src/service.ts', lines: 60 },
+      { path: 'src/barrel.ts', lines: 5 },
+      { path: 'src/other.ts', lines: 20 },
+    ];
+    const symbols: FixtureSymbol[] = [
+      // Multi-symbol entry file with module-level (source_id = null) call into service.ts
+      { id: 'entryHelperA', file: 'src/entry.ts', name: 'entryHelperA', startLine: 1, endLine: 10 },
+      { id: 'entryHelperB', file: 'src/entry.ts', name: 'entryHelperB', startLine: 11, endLine: 20 },
+      // Multi-symbol target file whose FIRST symbol is degree-0 (deferred) while second is connected
+      { id: 'svcConst', file: 'src/service.ts', name: 'SVC_VERSION', kind: 'constant', startLine: 1, endLine: 3 },
+      { id: 'svcRun', file: 'src/service.ts', name: 'svcRun', startLine: 10, endLine: 50 },
+      { id: 'otherFn', file: 'src/other.ts', name: 'otherFn', startLine: 1, endLine: 20 },
+    ];
+    const edges: FixtureEdge[] = [
+      { from: null, fromFile: 'src/entry.ts', to: 'svcRun', kind: 'call' },
+    ];
+    const imports: FixtureImport[] = [
+      // Zero-symbol barrel imports service.ts (whose first symbol svcConst has degree 0)
+      { from: 'src/barrel.ts', to: 'src/service.ts' },
+    ];
+
+    const { lore } = buildGraphDb({ files, symbols, edges, imports });
+    try {
+      const root = lore.communityGraph();
+      const groupWithSvc = root.nodes
+        .map((n) => lore.resolveCommunity(n.id).wholeFiles)
+        .find((fsList) => fsList.includes('src/service.ts'));
+      expect(groupWithSvc).toBeDefined();
+      expect(groupWithSvc).toContain('src/entry.ts');
+      expect(groupWithSvc).toContain('src/barrel.ts');
+      expect(groupWithSvc).not.toContain('src/other.ts');
+    } finally {
+      lore.close();
+    }
+  });
+
+  it('builds a multi-level hierarchy (depth >= 2) with bottom-up leaf levels, breadcrumbs, additive lines, and caps', () => {
+    const files: FixtureFile[] = [
+      // Standalone disconnected leaf to verify unbalanced tree keeps leaf level === 0
+      { path: 'standalone/alone.ts', lines: 15 },
+    ];
+    const symbols: FixtureSymbol[] = [
+      { id: 'alone_fn', file: 'standalone/alone.ts', name: 'aloneFn', startLine: 1, endLine: 15 },
+    ];
     const edges: FixtureEdge[] = [];
 
     for (let domain = 0; domain < 3; domain++) {
@@ -324,45 +418,42 @@ describe('hierarchical symbol communities', () => {
       expect(root.scope).toEqual([]);
       expect(root.totals.files).toBe(files.length);
       expect(root.totals.symbols).toBe(symbols.length);
-      expect(root.cycles.length).toBeGreaterThanOrEqual(1);
+      expect(root.totals.lines).toBe(root.nodes.reduce((sum, n) => sum + n.totalLines, 0));
 
-      const drillableRoot = root.nodes.find((n) => n.canDrillDown);
+      // Unbalanced leaf root MUST have level === 0 (never inherited from maxTreeDepth)
+      const aloneRoot = root.nodes.find((n) => !n.canDrillDown && n.sampleFiles.includes('standalone/alone.ts'));
+      expect(aloneRoot).toBeDefined();
+      expect(aloneRoot!.level).toBe(0);
+
+      const drillableRoot = root.nodes.find((n) => n.canDrillDown && n.level >= 2);
       expect(drillableRoot).toBeDefined();
 
       const depth1 = lore.communityGraph({ parentId: drillableRoot!.id });
       expect(depth1.parentId).toBe(drillableRoot!.id);
       expect(depth1.scope).toEqual([{ id: drillableRoot!.id, label: drillableRoot!.label }]);
       expect(depth1.nodes.length).toBeGreaterThanOrEqual(2);
+      expect(depth1.totals.lines).toBe(drillableRoot!.totalLines);
+      expect(depth1.nodes.reduce((sum, n) => sum + n.totalLines, 0)).toBe(drillableRoot!.totalLines);
 
       const drillableMid = depth1.nodes.find((n) => n.canDrillDown);
       expect(drillableMid).toBeDefined();
 
-      const depth2 = lore.communityGraph({
-        parentId: drillableMid!.id,
-        includeDeclarations: true,
-        maxDeclarationsBytes: 128 * 1024,
-      });
+      const depth2 = lore.communityGraph({ parentId: drillableMid!.id });
       expect(depth2.scope).toEqual([
         { id: drillableRoot!.id, label: drillableRoot!.label },
         { id: drillableMid!.id, label: drillableMid!.label },
       ]);
       expect(depth2.nodes.length).toBeGreaterThanOrEqual(2);
-      expect(depth2.declarations).toBeDefined();
-      expect(Object.keys(depth2.declarations!).length).toBeGreaterThan(0);
-
-      const tooSmallBudget = lore.communityGraph({
-        parentId: drillableMid!.id,
-        includeDeclarations: true,
-        maxDeclarationsBytes: 10,
-      });
-      expect(tooSmallBudget.declarations).toBeUndefined();
+      for (const leaf of depth2.nodes) {
+        if (!leaf.canDrillDown) expect(leaf.level).toBe(0);
+      }
 
       const rootResolved = lore.resolveCommunity(drillableRoot!.id);
       const childResolvedFiles = new Set<string>();
       for (const child of depth1.nodes) {
         const cr = lore.resolveCommunity(child.id);
         for (const f of cr.wholeFiles) childResolvedFiles.add(f);
-        for (const pf of cr.partialFiles) childResolvedFiles.add(pf.file);
+        for (const pf of cr.partialFiles) childResolvedFiles.add(pf.filePath);
       }
       expect(childResolvedFiles.size).toBe(rootResolved.wholeFiles.length + rootResolved.partialFiles.length);
 
@@ -375,7 +466,7 @@ describe('hierarchical symbol communities', () => {
     }
   });
 
-  it('accounts for 100% of indexed files including zero-symbol files and caps wide disconnected graphs', () => {
+  it('accounts for 100% of indexed files including zero-symbol files and caps wide disconnected graphs by dominant directory', () => {
     const files: FixtureFile[] = [];
     const symbols: FixtureSymbol[] = [];
     const imports: FixtureImport[] = [];
@@ -398,7 +489,7 @@ describe('hierarchical symbol communities', () => {
       for (const node of root.nodes) {
         const resolved = lore.resolveCommunity(node.id);
         for (const f of resolved.wholeFiles) seenFiles.add(f);
-        for (const pf of resolved.partialFiles) seenFiles.add(pf.file);
+        for (const pf of resolved.partialFiles) seenFiles.add(pf.filePath);
       }
       expect(seenFiles.size).toBe(31);
       expect(seenFiles.has('pkg_a/empty_0.ts')).toBe(true);
@@ -408,7 +499,83 @@ describe('hierarchical symbol communities', () => {
     }
   });
 
-  it('produces identical deterministic community IDs across indexCodebase runs and exposes MCP tools', async () => {
+  it('produces deterministic IDs on golden SCIP fixtures and supports 7-tool MCP (lore_communities + lore_inspect)', async () => {
+    const tmp = makeTmpDir();
+    const polyglotRoot = join(GOLDEN_DIR, 'polyglot-demo');
+    const dbA = join(tmp, 'polyglot-a.db');
+    const dbB = join(tmp, 'polyglot-b.db');
+    const scipFiles = [
+      join(polyglotRoot, 'go', 'index.scip'),
+      join(polyglotRoot, 'ts', 'index.scip'),
+    ];
+
+    const resA = await indexCodebase({ rootDir: polyglotRoot, dbPath: dbA, scipFiles, runIndexers: false });
+    const resB = await indexCodebase({ rootDir: polyglotRoot, dbPath: dbB, scipFiles, runIndexers: false });
+    expect(resA.communities).toBeGreaterThan(0);
+    expect(resA.communities).toBe(resB.communities);
+
+    const loreA = openLore(dbA);
+    const loreB = openLore(dbB);
+    const server = createLoreMcpServer(loreA);
+    const client = new Client({ name: 'comm-mcp-test', version: '1.0.0' });
+    const [ct, st] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(st), client.connect(ct)]);
+
+    try {
+      expect(loreA.status().communities).toBe(resA.communities);
+      const graphA = loreA.communityGraph();
+      const graphB = loreB.communityGraph();
+      expect(graphA).toEqual(graphB);
+      expect(graphA.totals.files).toBe(resA.files);
+
+      // Verify 100% file coverage across communities on a real golden SCIP repo
+      const coveredFiles = new Set<string>();
+      for (const node of graphA.nodes) {
+        const r = loreA.resolveCommunity(node.id);
+        for (const f of r.wholeFiles) coveredFiles.add(f);
+        for (const pf of r.partialFiles) coveredFiles.add(pf.filePath);
+      }
+      expect(coveredFiles.size).toBe(resA.files);
+
+      // MCP lore_communities at root matches communityGraph()
+      const mcpRoot = JSON.parse(
+        ((await client.callTool({ name: 'lore_communities', arguments: {} })) as { content: Array<{ text: string }> }).content[0]!.text,
+      ) as typeof graphA;
+      expect(mcpRoot).toEqual(graphA);
+
+      // MCP lore_communities drilling into a leaf auto-resolves members (no empty graph dead-end)
+      const leafNode = graphA.nodes.find((n) => !n.canDrillDown)!;
+      expect(leafNode).toBeDefined();
+      const mcpLeaf = JSON.parse(
+        ((await client.callTool({ name: 'lore_communities', arguments: { parent_id: leafNode.id } })) as { content: Array<{ text: string }> }).content[0]!.text,
+      );
+      expect(mcpLeaf).toEqual(loreA.resolveCommunity(leafNode.id));
+
+      // MCP lore_inspect({ community_id }) resolves any community ID
+      const mcpInspected = JSON.parse(
+        ((await client.callTool({ name: 'lore_inspect', arguments: { community_id: leafNode.id } })) as { content: Array<{ text: string }> }).content[0]!.text,
+      );
+      expect(mcpInspected).toEqual(loreA.resolveCommunity(leafNode.id));
+
+      // Missing community ID returns structured COMMUNITY_NOT_FOUND error
+      const missing = await client.callTool({
+        name: 'lore_inspect',
+        arguments: { community_id: 'c-deadbeef0000' },
+      });
+      expect(missing.isError).toBe(true);
+      const missingPayload = JSON.parse(
+        (missing as { content: Array<{ text: string }> }).content[0]!.text,
+      ) as { error: string };
+      expect(missingPayload.error).toBe('COMMUNITY_NOT_FOUND');
+    } finally {
+      await client.close();
+      await server.close();
+      loreA.close();
+      loreB.close();
+    }
+  });
+
+  it('produces identical deterministic community IDs for synthetic indexCodebase with zero-symbol files', async () => {
     const root = makeTmpDir();
     fs.mkdirSync(join(root, 'src'), { recursive: true });
     fs.writeFileSync(join(root, 'tsconfig.json'), '{}');
@@ -440,36 +607,10 @@ describe('hierarchical symbol communities', () => {
 
     const loreA = openLore(dbA);
     const loreB = openLore(dbB);
-    const server = createLoreMcpServer(loreA);
-    const client = new Client({ name: 'comm-mcp-test', version: '1.0.0' });
-    const [ct, st] = InMemoryTransport.createLinkedPair();
-    await Promise.all([server.connect(st), client.connect(ct)]);
-
     try {
-      const graphA = loreA.communityGraph();
-      const graphB = loreB.communityGraph();
-      expect(graphA).toEqual(graphB);
-      expect(graphA.totals.files).toBe(2);
-
-      const mcpGraph = JSON.parse(
-        ((await client.callTool({ name: 'lore_communities', arguments: {} })) as { content: Array<{ text: string }> }).content[0]!.text,
-      ) as typeof graphA;
-      expect(mcpGraph).toEqual(graphA);
-
-      const firstId = graphA.nodes[0]!.id;
-      const mcpMembers = JSON.parse(
-        ((await client.callTool({ name: 'lore_community_members', arguments: { community_id: firstId } })) as { content: Array<{ text: string }> }).content[0]!.text,
-      );
-      expect(mcpMembers).toEqual(loreA.resolveCommunity(firstId));
-
-      const missing = await client.callTool({
-        name: 'lore_community_members',
-        arguments: { community_id: 'c-deadbeef0000' },
-      });
-      expect(missing.isError).toBe(true);
+      expect(loreA.communityGraph()).toEqual(loreB.communityGraph());
+      expect(loreA.communityGraph().totals.files).toBe(2);
     } finally {
-      await client.close();
-      await server.close();
       loreA.close();
       loreB.close();
     }

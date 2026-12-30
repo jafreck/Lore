@@ -115,7 +115,7 @@ export async function indexCodebase(options: InternalIndexOptions): Promise<Inde
     // compute persisted hierarchical symbol communities,
     // reconcile precomputed unit statuses, write metadata, and atomically swap DB.
     rebuildAndEnableFts(db);
-    rebuildCommunities(db);
+    const communityCount = rebuildCommunities(db);
     const scipCountByUnit = new Map<string, number>();
     const unitScipRows = db.prepare(
       'SELECT unit_id, COUNT(*) AS c FROM files WHERE scip_indexed = 1 AND unit_id IS NOT NULL GROUP BY unit_id',
@@ -166,6 +166,7 @@ export async function indexCodebase(options: InternalIndexOptions): Promise<Inde
       symbols: ingestStats.symbols,
       edges: ingestStats.edges,
       imports: ingestStats.imports,
+      communities: communityCount,
       units: finalUnits,
     };
   } catch (error) {

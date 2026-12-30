@@ -2,9 +2,9 @@
  * @module cli-query
  *
  * Read-only query subcommands for the Lore CLI (`overview`, `search`, `inspect`,
- * `relations`, `trace`, `source`), aligned 1:1 with `LoreIndex` and the MCP tool
- * surface. Opens SQLite strictly read-only and supports both concise human output
- * and machine-readable `--json` output.
+ * `relations`, `trace`, `source`, `communities`), aligned 1:1 with `LoreIndex`
+ * and the MCP tool surface. Opens SQLite strictly read-only and supports both
+ * concise human output and machine-readable `--json` output.
  */
 
 import { join, resolve } from 'node:path';
@@ -12,8 +12,11 @@ import { type Command, InvalidArgumentError, Option } from 'commander';
 import { openLore, type LoreIndex } from './query/lore-index.js';
 import {
   AmbiguousSymbolError,
+  CommunityNotFoundError,
   FileNotFoundError,
   SymbolNotFoundError,
+  type CommunityGraphResult,
+  type CommunityResolution,
   type EdgeKind,
   type EdgeRecord,
   type FileInspection,
@@ -118,19 +121,27 @@ export function registerQueryCommands(program: Command, setExitCode: (code: numb
     });
 
   addSymbolSelectorOptions(
-    queryCommand(program, 'inspect [target]', 'Inspect a symbol or file in detail'),
+    queryCommand(program, 'inspect [target]', 'Inspect a symbol, file, or community in detail'),
     'File path (disambiguates --name, or inspects file)',
   )
+    .option('--community-id <id>', 'Community ID to resolve to constituent files, ranges, and symbols')
     .option('--include-source', 'Include symbol definition source code')
     .option('--max-preview <n>', 'Max preview edges per category (default 10)', nonNegInt('--max-preview'))
-    .action((positional: string | undefined, opts: SelectorOpts & { includeSource?: boolean; maxPreview?: number }) => {
+    .action((positional: string | undefined, opts: SelectorOpts & { communityId?: string; includeSource?: boolean; maxPreview?: number }) => {
       const inspectOpts = { includeSource: Boolean(opts.includeSource), maxPreview: opts.maxPreview };
       const explicitRef = buildSymbolRef(opts.symbolId, opts.name, opts.path, opts.kind);
       if (explicitRef && positional) {
         throw new Error('Cannot specify both a positional [target] argument and --symbol-id/--name');
       }
+      if (opts.communityId && (positional || explicitRef || opts.path)) {
+        throw new Error('Cannot combine --community-id with a symbol or file selector');
+      }
 
       runWithLore(opts, setExitCode, (lore, json) => {
+        if (opts.communityId) {
+          emitResult(lore.resolveCommunity(opts.communityId), json, printCommunityResolution);
+          return;
+        }
         if (explicitRef) {
           emitResult(lore.inspectSymbol(explicitRef, inspectOpts), json, printSymbolInspection);
           return;
@@ -162,7 +173,7 @@ export function registerQueryCommands(program: Command, setExitCode: (code: numb
           emitResult(lore.inspectSymbol({ name: positional }, inspectOpts), json, printSymbolInspection);
           return;
         }
-        throw new SymbolNotFoundError('Provide a symbol name, file path, --symbol-id, --name, or --path to lore inspect.');
+        throw new SymbolNotFoundError('Provide a symbol name, file path, --symbol-id, --name, --path, or --community-id to lore inspect.');
       });
     });
 
@@ -256,6 +267,25 @@ export function registerQueryCommands(program: Command, setExitCode: (code: numb
         emitResult(result, json, printSource);
       });
     });
+
+  queryCommand(program, 'communities', 'Explore hierarchical symbol communities and drill down')
+    .option('--parent-id <id>', 'Community ID to drill into (omit for root-level communities)')
+    .option('--max-nodes <n>', 'Maximum community nodes to return (default 50)', posInt('--max-nodes'))
+    .option('--max-edges <n>', 'Maximum inter-community edges to return (default 200)', nonNegInt('--max-edges'))
+    .action((opts: BaseOpts & { parentId?: string; maxNodes?: number; maxEdges?: number }) => {
+      runWithLore(opts, setExitCode, (lore, json) => {
+        const graph = lore.communityGraph({
+          parentId: opts.parentId,
+          maxNodes: opts.maxNodes,
+          maxEdges: opts.maxEdges,
+        });
+        if (opts.parentId && graph.totals.nodes === 0) {
+          emitResult(lore.resolveCommunity(opts.parentId), json, printCommunityResolution);
+          return;
+        }
+        emitResult(graph, json, printCommunityGraph);
+      });
+    });
 }
 
 function queryCommand(program: Command, name: string, description: string): Command {
@@ -313,7 +343,7 @@ function handleQueryError(error: unknown, json: boolean): number {
     }
     return 1;
   }
-  if (error instanceof SymbolNotFoundError || error instanceof FileNotFoundError) {
+  if (error instanceof SymbolNotFoundError || error instanceof FileNotFoundError || error instanceof CommunityNotFoundError) {
     if (json) {
       console.log(JSON.stringify({ error: error.code, message: error.message }, null, 2));
     } else {
@@ -518,6 +548,50 @@ function printNumberedSource(source: SourceResult, indent: string): void {
   for (let i = 0; i < lines.length; i++) {
     const lineNo = String(source.startLine + i).padStart(width);
     console.log(`${indent}${lineNo} | ${lines[i] ?? ''}`);
+  }
+}
+
+function printCommunityGraph(result: CommunityGraphResult): void {
+  const scopePath = result.scope.length > 0 ? result.scope.map((c) => `${c.label} [${c.id}]`).join(' > ') : 'root';
+  console.log(`Communities (${scopePath}, level ${result.level}): ${result.totals.nodes} node(s), ${result.totals.edges} edge(s), ${result.totals.files} file(s), ${result.totals.symbols} symbol(s), ${result.totals.lines} line(s)`);
+  if (result.nodes.length === 0) {
+    console.log('  (none)');
+    return;
+  }
+  for (const node of result.nodes) {
+    const drill = node.canDrillDown ? ' [+]' : '';
+    const hubs = node.hubSymbols.length > 0 ? ` hubs: ${node.hubSymbols.slice(0, 3).join(', ')}` : '';
+    console.log(`  ${node.id}  ${node.kind.padEnd(12)} ${node.label}${drill} (${node.fileCount} files, ${node.symbolCount} syms, ${node.totalLines} lines)${hubs}`);
+  }
+  if (result.edges.length > 0) {
+    console.log(`  Edges (${result.edges.length}${result.truncatedEdges ? ', truncated' : ''}):`);
+    for (const edge of result.edges) {
+      console.log(`    ${edge.from} -> ${edge.to} (weight ${edge.weight})`);
+    }
+  }
+}
+
+function printCommunityResolution(result: CommunityResolution): void {
+  console.log(`Community: ${result.label} [${result.id}] (${result.kind}, level ${result.level})`);
+  console.log(`  Stats: ${result.fileCount} file(s), ${result.symbolCount} symbol(s), ${result.totalLines} line(s)`);
+  if (result.wholeFiles.length > 0) {
+    console.log(`  Whole files (${result.wholeFiles.length}):`);
+    for (const filePath of result.wholeFiles) {
+      console.log(`    ${filePath}`);
+    }
+  }
+  if (result.partialFiles.length > 0) {
+    console.log(`  Partial files (${result.partialFiles.length}):`);
+    for (const pf of result.partialFiles) {
+      const rangeStr = pf.ranges.map((r) => `L${r.start}-${r.end}`).join(', ');
+      console.log(`    ${pf.filePath} (${pf.ownedLines}/${pf.totalLines} lines: ${rangeStr})`);
+    }
+  }
+  if (result.symbols.length > 0) {
+    console.log(`  Symbols (${result.symbols.length}):`);
+    for (const sym of result.symbols) {
+      console.log(`    ${sym.filePath}:L${sym.startLine}-${sym.endLine}  ${sym.kind.padEnd(10)} ${sym.name} [id: ${sym.id}]`);
+    }
   }
 }
 
