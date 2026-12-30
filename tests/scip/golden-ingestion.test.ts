@@ -4,6 +4,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import { indexCodebase, openLore } from '../../src/index.js';
+import { assertDeterministicReindex, assertIndexInvariants } from '../helpers/index-invariants.js';
 
 const FIXTURES_DIR = resolve(dirname(fileURLToPath(import.meta.url)), '..', 'fixtures', 'golden');
 
@@ -40,6 +41,8 @@ describe('golden real-SCIP ingestion', () => {
 
     const lore = openLore(dbPath);
     try {
+      assertIndexInvariants(dbPath, lore);
+
       const ov = lore.overview();
       expect(ov.coveragePercent).toBe(100);
       expect(ov.languages.map((l) => l.language)).toEqual(['typescript']);
@@ -99,6 +102,8 @@ describe('golden real-SCIP ingestion', () => {
 
     const lore = openLore(dbPath);
     try {
+      assertIndexInvariants(dbPath, lore);
+
       const ov = lore.overview();
       expect(ov.coveragePercent).toBe(100);
       expect(ov.languages.map((l) => l.language)).toEqual(['rust']);
@@ -140,5 +145,27 @@ describe('golden real-SCIP ingestion', () => {
     } finally {
       lore.close();
     }
+  });
+
+  it('produces deterministic symbol IDs, edges, and imports across repeated ingestion runs', async () => {
+    const tsDir = join(FIXTURES_DIR, 'ts-demo');
+    await assertDeterministicReindex(
+      {
+        rootDir: tsDir,
+        scipFiles: [join(tsDir, 'index.scip')],
+        runIndexers: false,
+      },
+      makeTmpDir(),
+    );
+
+    const rustDir = join(FIXTURES_DIR, 'rust-demo');
+    await assertDeterministicReindex(
+      {
+        rootDir: rustDir,
+        scipFiles: [join(rustDir, 'index.scip')],
+        runIndexers: false,
+      },
+      makeTmpDir(),
+    );
   });
 });

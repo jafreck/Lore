@@ -53,18 +53,21 @@ jobs:
         run: npm run coverage
 
   scip-smoke:
-    name: scip-smoke (${{ matrix.os }} - ${{ matrix.languages }})
+    # Keep job name stable so main branch protection required status checks match
+    name: scip-smoke (${{ matrix.os }} - ${{ matrix.check_label }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
-            languages: typescript,go
+            check_label: typescript,go
+            languages: typescript,go,self
             install_args: typescript go
             setup_go: true
           - os: windows-latest
-            languages: typescript
+            check_label: typescript
+            languages: typescript,self
             install_args: typescript
             setup_go: false
     steps:
