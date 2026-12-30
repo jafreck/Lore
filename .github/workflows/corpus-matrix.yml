@@ -1,6 +1,21 @@
 name: Real-Repo Corpus Matrix
 
 on:
+  push:
+    branches:
+      - main
+  pull_request:
+    paths:
+      - 'src/discovery/**'
+      - 'src/scip/**'
+      - 'src/indexer/**'
+      - 'src/db/**'
+      - 'src/types.ts'
+      - 'tests/corpus/**'
+      - 'tests/helpers/index-invariants.ts'
+      - 'vitest.corpus.config.ts'
+      - '.github/actions/setup-scip-toolchain/**'
+      - '.github/workflows/corpus-matrix.yml'
   schedule:
     # Weekly Sunday 06:00 UTC to validate real-world indexing quality & detect regressions
     - cron: '0 6 * * 0'
@@ -31,6 +46,15 @@ on:
         required: false
         default: 'standard'
         type: string
+      from_release_gate:
+        description: 'Set by ci.yml release-corpus-gate to prevent duplicate runs on release/* PRs'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: corpus-matrix-${{ inputs.from_release_gate && 'release-gate' || github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -38,6 +62,8 @@ permissions:
 jobs:
   plan:
     name: plan-corpus
+    # Release PRs invoke this workflow via ci.yml's release-corpus-gate; avoid duplicate runs
+    if: inputs.from_release_gate || github.event_name != 'pull_request' || !startsWith(github.head_ref, 'release/')
     runs-on: ubuntu-latest
     outputs:
       matrix: ${{ steps.select.outputs.matrix }}

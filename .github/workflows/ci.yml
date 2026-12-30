@@ -116,3 +116,10 @@ jobs:
     name: release-toolchain-gate
     if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/')
     uses: ./.github/workflows/toolchain-matrix.yml
+
+  release-corpus-gate:
+    name: release-corpus-gate
+    if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/')
+    uses: ./.github/workflows/corpus-matrix.yml
+    with:
+      from_release_gate: true
