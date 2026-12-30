@@ -1,0 +1,173 @@
+{
+  "schemaVersion": 1,
+  "fixtures": {
+    "c-demo": {
+      "languages": [
+        "c"
+      ],
+      "indexer": "scip-clang",
+      "generator": "real",
+      "indexerVersion": "0.4.0",
+      "scipFiles": [
+        "index.scip"
+      ]
+    },
+    "cpp-demo": {
+      "languages": [
+        "cpp"
+      ],
+      "indexer": "scip-clang",
+      "generator": "real",
+      "indexerVersion": "0.4.0",
+      "scipFiles": [
+        "index.scip"
+      ]
+    },
+    "csharp-demo": {
+      "languages": [
+        "csharp"
+      ],
+      "indexer": "scip-dotnet",
+      "generator": "real",
+      "indexerVersion": "0.1.0-SNAPSHOT",
+      "scipFiles": [
+        "index.scip"
+      ]
+    },
+    "dart-demo": {
+      "languages": [
+        "dart"
+      ],
+      "indexer": "scip-dart",
+      "generator": "synthetic",
+      "indexerVersion": "synthetic-1.4.0",
+      "scipFiles": [
+        "index.scip"
+      ],
+      "notes": "Serialized with @bufbuild/protobuf matching scip-dart conventions because scip-dart is not installed locally."
+    },
+    "go-demo": {
+      "languages": [
+        "go"
+      ],
+      "indexer": "scip-go",
+      "generator": "real",
+      "indexerVersion": "0.1.26",
+      "scipFiles": [
+        "index.scip"
+      ]
+    },
+    "java-demo": {
+      "languages": [
+        "java"
+      ],
+      "indexer": "scip-java",
+      "generator": "real",
+      "indexerVersion": "0.11.2",
+      "scipFiles": [
+        "index.scip"
+      ]
+    },
+    "js-demo": {
+      "languages": [
+        "javascript"
+      ],
+      "indexer": "scip-typescript",
+      "generator": "real",
+      "indexerVersion": "0.4.0",
+      "scipFiles": [
+        "index.scip"
+      ]
+    },
+    "kotlin-demo": {
+      "languages": [
+        "kotlin"
+      ],
+      "indexer": "scip-java",
+      "generator": "real",
+      "indexerVersion": "0.11.2",
+      "scipFiles": [
+        "index.scip"
+      ]
+    },
+    "php-demo": {
+      "languages": [
+        "php"
+      ],
+      "indexer": "scip-php",
+      "generator": "real",
+      "indexerVersion": "0.0.1",
+      "scipFiles": [
+        "index.scip"
+      ]
+    },
+    "polyglot-demo": {
+      "languages": [
+        "go",
+        "typescript"
+      ],
+      "indexer": "scip-typescript, scip-go",
+      "generator": "real",
+      "indexerVersion": "scip-typescript 0.4.0; scip-go 0.1.26",
+      "scipFiles": [
+        "ts/index.scip",
+        "go/index.scip"
+      ]
+    },
+    "py-demo": {
+      "languages": [
+        "python"
+      ],
+      "indexer": "scip-python",
+      "generator": "real",
+      "indexerVersion": "0.6.8",
+      "scipFiles": [
+        "index.scip"
+      ]
+    },
+    "ruby-demo": {
+      "languages": [
+        "ruby"
+      ],
+      "indexer": "scip-ruby",
+      "generator": "real",
+      "indexerVersion": "0.4.7",
+      "scipFiles": [
+        "index.scip"
+      ]
+    },
+    "rust-demo": {
+      "languages": [
+        "rust"
+      ],
+      "indexer": "rust-analyzer",
+      "generator": "real",
+      "indexerVersion": "1.100.1 (20ddd0171 2026-11-25)",
+      "scipFiles": [
+        "index.scip"
+      ]
+    },
+    "scala-demo": {
+      "languages": [
+        "scala"
+      ],
+      "indexer": "scip-java",
+      "generator": "real",
+      "indexerVersion": "0.11.1",
+      "scipFiles": [
+        "index.scip"
+      ]
+    },
+    "ts-demo": {
+      "languages": [
+        "typescript"
+      ],
+      "indexer": "scip-typescript",
+      "generator": "real",
+      "indexerVersion": "0.4.0",
+      "scipFiles": [
+        "index.scip"
+      ]
+    }
+  }
+}

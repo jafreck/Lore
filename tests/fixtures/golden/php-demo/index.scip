@@ -1,0 +1,77 @@
+
+1
+scip-php0.0.1file:///fixture/php-demo è
+src/AuthProvider.php_
+'-Sscip-php composer golden/php-demo 1.0.0.0 Golden/Php/AuthProvider#verify().($token)(W
+Kscip-php composer golden/php-demo 1.0.0.0 Golden/Php/AuthProvider#verify().(N
+
+Bscip-php composer golden/php-demo 1.0.0.0 Golden/Php/AuthProvider#(o
+Sscip-php composer golden/php-demo 1.0.0.0 Golden/Php/AuthProvider#verify().($token)```php
+string $token
+```å
+Kscip-php composer golden/php-demo 1.0.0.0 Golden/Php/AuthProvider#verify().=```php
+public static function verify(string $token): bool
+```g
+Bscip-php composer golden/php-demo 1.0.0.0 Golden/Php/AuthProvider#!```php
+interface AuthProvider
+```"190¯
+
+src/JwtAuth.phpL
+%Bscip-php composer golden/php-demo 1.0.0.0 Golden/Php/AuthProvider#(Z
+'-Nscip-php composer golden/php-demo 1.0.0.0 Golden/Php/JwtAuth#verify().($token)(G
+=scip-php composer golden/php-demo 1.0.0.0 Golden/Php/JwtAuth#(X
+Nscip-php composer golden/php-demo 1.0.0.0 Golden/Php/JwtAuth#validateFormat().(R
+Fscip-php composer golden/php-demo 1.0.0.0 Golden/Php/JwtAuth#verify().(b
+	0	6Vscip-php composer golden/php-demo 1.0.0.0 Golden/Php/JwtAuth#validateFormat().($token)(/
+
+
+%scip-php composer php 8.6.1 strlen().(Z
+		(Nscip-php composer golden/php-demo 1.0.0.0 Golden/Php/JwtAuth#validateFormat().(I
+=scip-php composer golden/php-demo 1.0.0.0 Golden/Php/JwtAuth#(j
+Nscip-php composer golden/php-demo 1.0.0.0 Golden/Php/JwtAuth#verify().($token)```php
+string $token
+```á
+Fscip-php composer golden/php-demo 1.0.0.0 Golden/Php/JwtAuth#verify().=```php
+public static function verify(string $token): bool
+```r
+Vscip-php composer golden/php-demo 1.0.0.0 Golden/Php/JwtAuth#validateFormat().($token)```php
+string $token
+```ò
+Nscip-php composer golden/php-demo 1.0.0.0 Golden/Php/JwtAuth#validateFormat().F```php
+private static function validateFormat(string $token): bool
+```}
+=scip-php composer golden/php-demo 1.0.0.0 Golden/Php/JwtAuth#<```php
+class JwtAuth implements \Golden\Php\AuthProvider
+```"190Ø
+
+src/Main.php^
+.4Rscip-php composer golden/php-demo 1.0.0.0 Golden/Php/Main#handleRequest().($token)(G
+=scip-php composer golden/php-demo 1.0.0.0 Golden/Php/JwtAuth#(P
+Fscip-php composer golden/php-demo 1.0.0.0 Golden/Php/JwtAuth#verify().(V
+&Jscip-php composer golden/php-demo 1.0.0.0 Golden/Php/Main#handleRequest().(T
+	$	*Hscip-php composer golden/php-demo 1.0.0.0 Golden/Php/Main#run().($token)(D
+
+
+:scip-php composer golden/php-demo 1.0.0.0 Golden/Php/Main#(T
+
+
+Jscip-php composer golden/php-demo 1.0.0.0 Golden/Php/Main#handleRequest().(L
+		@scip-php composer golden/php-demo 1.0.0.0 Golden/Php/Main#run().(F
+
+:scip-php composer golden/php-demo 1.0.0.0 Golden/Php/Main#(n
+Rscip-php composer golden/php-demo 1.0.0.0 Golden/Php/Main#handleRequest().($token)```php
+string $token
+```í
+Jscip-php composer golden/php-demo 1.0.0.0 Golden/Php/Main#handleRequest().D```php
+public static function handleRequest(string $token): bool
+```d
+Hscip-php composer golden/php-demo 1.0.0.0 Golden/Php/Main#run().($token)```php
+string $token
+```~
+@scip-php composer golden/php-demo 1.0.0.0 Golden/Php/Main#run().:```php
+public static function run(string $token): bool
+```S
+:scip-php composer golden/php-demo 1.0.0.0 Golden/Php/Main#```php
+class Main
+```"190'
+%scip-php composer php 8.6.1 strlen().

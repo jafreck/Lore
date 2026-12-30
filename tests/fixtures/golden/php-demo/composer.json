@@ -1,0 +1,8 @@
+{
+  "name": "golden/php-demo",
+  "autoload": {
+    "psr-4": {
+      "Golden\\Php\\": "src/"
+    }
+  }
+}

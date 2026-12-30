@@ -1,0 +1,3 @@
+# SCIP index files are binary Protocol Buffers; prevent Git CRLF mangling on Windows
+# (small protobuf files without NUL bytes can otherwise be misclassified as text).
+*.scip binary
