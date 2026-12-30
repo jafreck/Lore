@@ -341,11 +341,20 @@ async function defaultExecIndexer(
 ): Promise<void> {
   const currentPath = (process.env.PATH ?? '').split(delimiter).filter(Boolean);
   const mergedPath = [...new Set([...getTrustedBinDirs(), ...currentPath])].join(delimiter);
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  // On Windows, process.env may expose a mixed-case `Path` key; normalize to a single `PATH` entry.
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase() === 'PATH' && key !== 'PATH') {
+      delete env[key];
+    }
+  }
+  env.PATH = mergedPath;
+  if (opts.env) Object.assign(env, opts.env);
   await execFileCrossPlatform(command, args, {
     cwd: opts.cwd,
     timeoutMs: opts.timeoutMs,
     signal: opts.signal,
-    env: { ...process.env, PATH: mergedPath, ...opts.env },
+    env,
     maxBuffer: MAX_OUTPUT_BYTES,
   });
 }

@@ -220,8 +220,9 @@ describe('real SCIP toolchain integration', () => {
     });
 
     const summary = await indexCodebase({ rootDir: root, runIndexers: true, timeoutMs: 120_000 });
+    const pyUnit = summary.units.find((u) => u.ecosystem === 'python');
+    expect(pyUnit?.status, `python unit status=${pyUnit?.status} error=${pyUnit?.error ?? 'none'}`).toBe('indexed');
     expect(summary.scipIndexedFiles).toBeGreaterThanOrEqual(2);
-    expect(summary.units.find((u) => u.ecosystem === 'python')?.status).toBe('indexed');
 
     const lore = openLore(summary.dbPath);
     try {
