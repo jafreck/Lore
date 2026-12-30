@@ -133,11 +133,16 @@ runs:
               node dist/cli.js install-scip ruby
               ;;
             php)
-              # davidrjenni/scip-php pins google/protobuf ^3.22 which Composer 2.9+ blocks by default
-              composer global config policy.advisories.block false
-              composer global require --no-interaction davidrjenni/scip-php
-              COMPOSER_BIN="$(composer global config bin-dir --absolute)"
-              echo "$COMPOSER_BIN" >> "$GITHUB_PATH"
+              # davidrjenni/scip-php requires its own standalone vendor/ dir (cannot run from
+              # composer global vendor/) and pins google/protobuf ^3.22 (blocked by Composer 2.9+ default policy).
+              mkdir -p "$HOME/.lore/lib" "$HOME/.lore/bin"
+              rm -rf "$HOME/.lore/lib/scip-php"
+              git clone --depth 1 https://github.com/davidrjenni/scip-php.git "$HOME/.lore/lib/scip-php"
+              composer --working-dir="$HOME/.lore/lib/scip-php" config policy.advisories.block false
+              composer --working-dir="$HOME/.lore/lib/scip-php" install --no-dev --no-interaction --quiet
+              printf '#!/usr/bin/env bash\nexec php "%s/bin/scip-php" "$@"\n' "$HOME/.lore/lib/scip-php" > "$HOME/.lore/bin/scip-php"
+              chmod +x "$HOME/.lore/bin/scip-php"
+              echo "$HOME/.lore/bin" >> "$GITHUB_PATH"
               ;;
             dart)
               dart pub global activate scip_dart

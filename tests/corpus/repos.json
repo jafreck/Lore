@@ -437,8 +437,53 @@
       }
     },
     {
-      "id": "playframework",
+      "id": "scala-xml",
       "tier": "standard",
+      "url": "https://github.com/scala/scala-xml.git",
+      "rev": "dbbfd0f3188913da0e978bcfbb5a45957acf50b4",
+      "languages": ["scala"],
+      "ecosystem": "jvm",
+      "requiredIndexers": ["scip-java"],
+      "indexOptions": {
+        "languages": ["scala"],
+        "timeoutMs": 300000
+      },
+      "expectations": {
+        "minFiles": 90,
+        "minCoveragePercent": 80,
+        "minSymbols": 1200,
+        "minEdges": 10000,
+        "minImports": 350,
+        "requiredEdgeKinds": ["call", "type_ref"],
+        "probes": [
+          {
+            "type": "inspectSymbol",
+            "selector": { "name": "Node", "path": "shared/src/main/scala/scala/xml/Node.scala", "kind": "class" },
+            "expectKind": "class",
+            "expectFileContains": "Node.scala",
+            "expectExported": true,
+            "expectMultiline": true
+          },
+          {
+            "type": "inspectSymbol",
+            "selector": { "name": "Elem", "path": "shared/src/main/scala/scala/xml/Elem.scala", "kind": "class" },
+            "expectKind": "class",
+            "expectFileContains": "Elem.scala",
+            "expectExported": true,
+            "expectMultiline": true
+          },
+          {
+            "type": "search",
+            "query": "NodeSeq",
+            "expectName": "NodeSeq",
+            "expectFileContains": "NodeSeq.scala"
+          }
+        ]
+      }
+    },
+    {
+      "id": "playframework",
+      "tier": "stress",
       "url": "https://github.com/playframework/playframework.git",
       "rev": "6c14473a4a581b24b12121dee4952cf9615065d0",
       "languages": ["scala"],
