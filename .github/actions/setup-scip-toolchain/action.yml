@@ -89,10 +89,10 @@ runs:
         sha="$(git ls-remote https://github.com/jafreck/scip-ada.git HEAD | awk '{print $1}')"
         echo "sha=${sha:-main}" >> "$GITHUB_OUTPUT"
 
-    - name: Cache scip_ada binary
+    - name: Restore cached scip_ada binary
       id: cache-scip-ada
       if: contains(format(',{0},', inputs.languages), ',ada,')
-      uses: actions/cache@v4
+      uses: actions/cache/restore@v4
       with:
         path: ~/.lore/bin/scip_ada
         key: scip-ada-${{ runner.os }}-${{ runner.arch }}-${{ steps.scip-ada-sha.outputs.sha }}
@@ -102,6 +102,14 @@ runs:
       uses: alire-project/setup-alire@v6.0.0
       with:
         version: '2.1.1'
+
+    - name: Restore Node.js 22 after setup-alire
+      # alire-project/setup-alire@v6.0.0 internally invokes actions/setup-node with Node 20,
+      # which breaks native addons (better-sqlite3) compiled under Node 22.
+      if: contains(format(',{0},', inputs.languages), ',ada,') && steps.cache-scip-ada.outputs.cache-hit != 'true'
+      uses: actions/setup-node@v7.2.0
+      with:
+        node-version: '22'
 
     - name: Set up Erlang/OTP and Rebar3
       if: contains(format(',{0},', inputs.languages), ',erlang,')
@@ -234,3 +242,10 @@ runs:
               ;;
           esac
         done
+
+    - name: Save scip_ada binary to cache
+      if: contains(format(',{0},', inputs.languages), ',ada,') && steps.cache-scip-ada.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ~/.lore/bin/scip_ada
+        key: scip-ada-${{ runner.os }}-${{ runner.arch }}-${{ steps.scip-ada-sha.outputs.sha }}
