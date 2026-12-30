@@ -1,6 +1,6 @@
 {
   "name": "@jafreck/lore",
-  "version": "0.12.0",
+  "version": "0.11.0",
   "description": "Simple, deterministic SCIP-native code intelligence for AI agents and developers — SQLite index, TypeScript library API, and MCP server",
   "type": "module",
   "main": "./dist/index.js",
