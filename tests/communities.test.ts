@@ -16,7 +16,7 @@ import { rebuildCommunities } from '../src/indexer/communities.js';
 import { createLoreMcpServer } from '../src/mcp.js';
 import { SymbolRole, buildScipBuffer } from './helpers/scip-fixture.js';
 
-const COMMUNITY_ID_RE = /^c-[0-9a-f]{12}$/;
+const COMMUNITY_ID_RE = /^c-[0-9a-f]{16}$/;
 const GOLDEN_DIR = resolve(import.meta.dirname, 'fixtures', 'golden');
 
 const tempDirs: string[] = [];
@@ -150,8 +150,8 @@ describe('hierarchical symbol communities', () => {
       expect(graph.scope).toEqual([]);
       expect(graph.totals).toEqual({ nodes: 0, edges: 0, files: 0, symbols: 0, lines: 0 });
       expect(lore.status().communities).toBe(0);
-      expect(() => lore.resolveCommunity('c-000000000000')).toThrow(CommunityNotFoundError);
-      expect(() => lore.communityGraph({ parentId: 'c-000000000000' })).toThrow(CommunityNotFoundError);
+      expect(() => lore.resolveCommunity('c-0000000000000000')).toThrow(CommunityNotFoundError);
+      expect(() => lore.communityGraph({ parentId: 'c-0000000000000000' })).toThrow(CommunityNotFoundError);
     } finally {
       lore.close();
     }
@@ -560,13 +560,39 @@ describe('hierarchical symbol communities', () => {
       // Missing community ID returns structured COMMUNITY_NOT_FOUND error
       const missing = await client.callTool({
         name: 'lore_inspect',
-        arguments: { community_id: 'c-deadbeef0000' },
+        arguments: { community_id: 'c-deadbeef00000000' },
       });
       expect(missing.isError).toBe(true);
       const missingPayload = JSON.parse(
         (missing as { content: Array<{ text: string }> }).content[0]!.text,
       ) as { error: string };
       expect(missingPayload.error).toBe('COMMUNITY_NOT_FOUND');
+
+      // MCP lore_inspect supports include_symbols=false and max_symbols=1
+      const noSyms = JSON.parse(
+        ((await client.callTool({
+          name: 'lore_inspect',
+          arguments: { community_id: leafNode.id, include_symbols: false },
+        })) as { content: Array<{ text: string }> }).content[0]!.text,
+      ) as ReturnType<LoreIndex['resolveCommunity']>;
+      expect(noSyms.symbols).toEqual([]);
+      expect(noSyms.truncatedSymbols).toBe(false);
+      expect(noSyms.wholeFiles).toEqual(loreA.resolveCommunity(leafNode.id).wholeFiles);
+
+      // MCP lore_inspect rejects conflicting selectors with community_id (matching CLI)
+      const conflictName = await client.callTool({
+        name: 'lore_inspect',
+        arguments: { community_id: leafNode.id, name: 'run' },
+      });
+      expect(conflictName.isError).toBe(true);
+      expect((conflictName as { content: Array<{ text: string }> }).content[0]!.text).toContain('Cannot combine');
+
+      const conflictPath = await client.callTool({
+        name: 'lore_inspect',
+        arguments: { community_id: leafNode.id, path: 'ts/index.ts' },
+      });
+      expect(conflictPath.isError).toBe(true);
+      expect((conflictPath as { content: Array<{ text: string }> }).content[0]!.text).toContain('Cannot combine');
     } finally {
       await client.close();
       await server.close();
@@ -613,6 +639,334 @@ describe('hierarchical symbol communities', () => {
     } finally {
       loreA.close();
       loreB.close();
+    }
+  });
+
+  it('preserves cross-file parent_id methods (Go receivers / C++ out-of-line) as entities in their own files and links them to their parent type', () => {
+    const files: FixtureFile[] = [
+      { path: 'go/types.go', lines: 40, language: 'go' },
+      { path: 'go/handlers.go', lines: 90, language: 'go' },
+      { path: 'cpp/foo.h', lines: 30, language: 'cpp' },
+      { path: 'cpp/foo.cpp', lines: 80, language: 'cpp' },
+    ];
+    const symbols: FixtureSymbol[] = [
+      { id: 'Server', file: 'go/types.go', name: 'Server', kind: 'struct', startLine: 1, endLine: 25 },
+      { id: 'Server.HandleA', file: 'go/handlers.go', name: 'HandleA', kind: 'method', parentId: 'Server', startLine: 1, endLine: 40 },
+      { id: 'Server.HandleA.local', file: 'go/handlers.go', name: 'parseReq', kind: 'function', parentId: 'Server.HandleA', startLine: 10, endLine: 20 },
+      { id: 'Server.HandleB', file: 'go/handlers.go', name: 'HandleB', kind: 'method', parentId: 'Server', startLine: 45, endLine: 85 },
+      { id: 'Foo', file: 'cpp/foo.h', name: 'Foo', kind: 'class', startLine: 1, endLine: 25 },
+      { id: 'Foo.bar', file: 'cpp/foo.cpp', name: 'bar', kind: 'method', parentId: 'Foo', startLine: 1, endLine: 40 },
+      { id: 'Foo.baz', file: 'cpp/foo.cpp', name: 'baz', kind: 'method', parentId: 'Foo', startLine: 42, endLine: 75 },
+    ];
+    const edges: FixtureEdge[] = [
+      // Nested child inside HandleA calls HandleB in the same file
+      { from: 'Server.HandleA.local', fromFile: 'go/handlers.go', to: 'Server.HandleB', kind: 'call' },
+      { from: 'Foo.baz', fromFile: 'cpp/foo.cpp', to: 'Foo.bar', kind: 'call' },
+    ];
+
+    const { db, lore } = buildGraphDb({ files, symbols, edges });
+    try {
+      const root = lore.communityGraph();
+      expect(root.nodes).toHaveLength(2);
+      // 6 top-level entities (Server, HandleA, HandleB, Foo, bar, baz); local nested symbol rolls up to HandleA
+      expect(root.totals.symbols).toBe(6);
+
+      const resolved = root.nodes.map((n) => lore.resolveCommunity(n.id));
+      const goComm = resolved.find((r) => r.wholeFiles.includes('go/types.go'));
+      const cppComm = resolved.find((r) => r.wholeFiles.includes('cpp/foo.h'));
+      expect(goComm).toBeDefined();
+      expect(cppComm).toBeDefined();
+      expect(goComm!.wholeFiles.sort()).toEqual(['go/handlers.go', 'go/types.go']);
+      expect(goComm!.symbols.map((s) => s.id).sort()).toEqual(['Server', 'Server.HandleA', 'Server.HandleB']);
+      expect(cppComm!.wholeFiles.sort()).toEqual(['cpp/foo.cpp', 'cpp/foo.h']);
+      expect(cppComm!.symbols.map((s) => s.id).sort()).toEqual(['Foo', 'Foo.bar', 'Foo.baz']);
+
+      // Confirm handlers.go and foo.cpp have real symbol members (never zero-symbol synthetics)
+      const nullMembers = db.prepare(
+        "SELECT file_path FROM community_members WHERE symbol_id IS NULL",
+      ).all() as Array<{ file_path: string }>;
+      expect(nullMembers).toEqual([]);
+    } finally {
+      lore.close();
+    }
+  });
+
+  it('does not let source_id IS NULL import edges hijack list[0] into a 1-line symbol_slice and deduplicates file_imports', () => {
+    const files: FixtureFile[] = [
+      { path: 'src/feature.ts', lines: 100 },
+      { path: 'src/feature_helper.ts', lines: 60 },
+      { path: 'src/logger.ts', lines: 40 },
+      { path: 'src/metrics.ts', lines: 40 },
+      { path: 'src/barrel.ts', lines: 10 },
+    ];
+    const symbols: FixtureSymbol[] = [
+      // Top-of-file constant (list[0]) with NO real symbol edges
+      { id: 'FEATURE_FLAG', file: 'src/feature.ts', name: 'FEATURE_FLAG', kind: 'constant', startLine: 1, endLine: 1 },
+      { id: 'runFeature', file: 'src/feature.ts', name: 'runFeature', startLine: 5, endLine: 50 },
+      { id: 'finishFeature', file: 'src/feature.ts', name: 'finishFeature', startLine: 55, endLine: 95 },
+      { id: 'helperA', file: 'src/feature_helper.ts', name: 'helperA', startLine: 1, endLine: 30 },
+      { id: 'helperB', file: 'src/feature_helper.ts', name: 'helperB', startLine: 32, endLine: 60 },
+      { id: 'logInfo', file: 'src/logger.ts', name: 'logInfo', startLine: 1, endLine: 40 },
+      { id: 'recordMetric', file: 'src/metrics.ts', name: 'recordMetric', startLine: 1, endLine: 40 },
+    ];
+    const edges: FixtureEdge[] = [
+      // Strong feature clique
+      { from: 'runFeature', fromFile: 'src/feature.ts', to: 'finishFeature', kind: 'call' },
+      { from: 'runFeature', fromFile: 'src/feature.ts', to: 'helperA', kind: 'call' },
+      { from: 'finishFeature', fromFile: 'src/feature.ts', to: 'helperB', kind: 'call' },
+      { from: 'helperA', fromFile: 'src/feature_helper.ts', to: 'helperB', kind: 'call' },
+      { from: 'helperB', fromFile: 'src/feature_helper.ts', to: 'runFeature', kind: 'call' },
+      // Separate telemetry clique
+      { from: 'logInfo', fromFile: 'src/logger.ts', to: 'recordMetric', kind: 'call' },
+      { from: 'recordMetric', fromFile: 'src/metrics.ts', to: 'logInfo', kind: 'call' },
+      // Repeated SCIP import edges (source_id = null, kind = 'import') from src/feature.ts to telemetry
+      { from: null, fromFile: 'src/feature.ts', to: 'logInfo', kind: 'import' },
+      { from: null, fromFile: 'src/feature.ts', to: 'logInfo', kind: 'import' },
+      { from: null, fromFile: 'src/feature.ts', to: 'recordMetric', kind: 'import' },
+      { from: null, fromFile: 'src/feature.ts', to: 'recordMetric', kind: 'import' },
+    ];
+
+    const { db, lore } = buildGraphDb({
+      files,
+      symbols,
+      edges,
+      imports: [
+        // Duplicate (source_file, target_file) rows with different specifiers
+        { from: 'src/barrel.ts', to: 'src/logger.ts' },
+        { from: 'src/barrel.ts', to: 'src/logger.ts' },
+      ],
+    });
+    try {
+      const root = lore.communityGraph();
+      const resolved = root.nodes.map((n) => lore.resolveCommunity(n.id));
+      const featureComm = resolved.find((r) => r.wholeFiles.includes('src/feature.ts'));
+      expect(featureComm).toBeDefined();
+      expect(featureComm!.partialFiles).toEqual([]);
+      expect(featureComm!.wholeFiles.sort()).toEqual(['src/feature.ts', 'src/feature_helper.ts']);
+      expect(featureComm!.symbols.map((s) => s.id)).toContain('FEATURE_FLAG');
+      // FEATURE_FLAG must NOT be inflated into the top hub symbol by import edges
+      expect(featureComm!.hubSymbols[0]).not.toBe('FEATURE_FLAG');
+
+      // Verify idx_community_members_symbol exists in schema
+      const idx = db.prepare(
+        "SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_community_members_symbol'",
+      ).get() as { name: string } | undefined;
+      expect(idx?.name).toBe('idx_community_members_symbol');
+    } finally {
+      lore.close();
+    }
+  });
+
+  it('assigns deferred degree-0 symbols strictly to nearest fixed connected anchor without cascading mid-loop', () => {
+    const files: FixtureFile[] = [
+      { path: 'src/split.ts', lines: 200 },
+      { path: 'src/a1.ts', lines: 30 },
+      { path: 'src/a2.ts', lines: 30 },
+      { path: 'src/b1.ts', lines: 30 },
+      { path: 'src/b2.ts', lines: 30 },
+    ];
+    const symbols: FixtureSymbol[] = [
+      { id: 'topAnchor', file: 'src/split.ts', name: 'topAnchor', startLine: 1, endLine: 10 },
+      { id: 'd1', file: 'src/split.ts', name: 'D1', kind: 'constant', startLine: 30, endLine: 32 },
+      { id: 'd2', file: 'src/split.ts', name: 'D2', kind: 'constant', startLine: 70, endLine: 72 },
+      { id: 'd3', file: 'src/split.ts', name: 'D3', kind: 'constant', startLine: 110, endLine: 112 },
+      { id: 'd4', file: 'src/split.ts', name: 'D4', kind: 'constant', startLine: 140, endLine: 142 },
+      { id: 'd5', file: 'src/split.ts', name: 'D5', kind: 'constant', startLine: 162, endLine: 164 },
+      { id: 'botAnchor', file: 'src/split.ts', name: 'botAnchor', startLine: 190, endLine: 200 },
+      { id: 'a1', file: 'src/a1.ts', name: 'a1', startLine: 1, endLine: 30 },
+      { id: 'a2', file: 'src/a2.ts', name: 'a2', startLine: 1, endLine: 30 },
+      { id: 'b1', file: 'src/b1.ts', name: 'b1', startLine: 1, endLine: 30 },
+      { id: 'b2', file: 'src/b2.ts', name: 'b2', startLine: 1, endLine: 30 },
+    ];
+    const edges: FixtureEdge[] = [];
+    addCliqueEdges(edges, [
+      { id: 'topAnchor', file: 'src/split.ts' },
+      { id: 'a1', file: 'src/a1.ts' },
+      { id: 'a2', file: 'src/a2.ts' },
+    ], 2);
+    addCliqueEdges(edges, [
+      { id: 'botAnchor', file: 'src/split.ts' },
+      { id: 'b1', file: 'src/b1.ts' },
+      { id: 'b2', file: 'src/b2.ts' },
+    ], 2);
+
+    const { lore } = buildGraphDb({ files, symbols, edges });
+    try {
+      const root = lore.communityGraph();
+      expect(root.nodes).toHaveLength(2);
+      const resolved = root.nodes.map((n) => lore.resolveCommunity(n.id));
+      const topComm = resolved.find((r) => r.symbols.some((s) => s.id === 'topAnchor'))!;
+      const botComm = resolved.find((r) => r.symbols.some((s) => s.id === 'botAnchor'))!;
+
+      const topIds = new Set(topComm.symbols.map((s) => s.id));
+      const botIds = new Set(botComm.symbols.map((s) => s.id));
+      // d1 (L30) and d2 (L70) are closer to topAnchor (L10) than botAnchor (L190)
+      expect(topIds.has('d1')).toBe(true);
+      expect(topIds.has('d2')).toBe(true);
+      // d3 (L110: dist 100 vs 78), d4 (L140: dist 130 vs 48), d5 (L162: dist 152 vs 26)
+      // are all strictly closer to botAnchor (L190) than topAnchor (L10)
+      expect(botIds.has('d3')).toBe(true);
+      expect(botIds.has('d4')).toBe(true);
+      expect(botIds.has('d5')).toBe(true);
+    } finally {
+      lore.close();
+    }
+  });
+
+  it('ascends parent directories in groupDisconnectedRoots when >24 disconnected roots occupy distinct subdirectories', () => {
+    const files: FixtureFile[] = [];
+    const symbols: FixtureSymbol[] = [];
+    for (let i = 0; i < 15; i++) {
+      files.push({ path: `pkg_a/sub_${String(i).padStart(2, '0')}/f.ts`, lines: 10 });
+      symbols.push({ id: `a_${i}`, file: `pkg_a/sub_${String(i).padStart(2, '0')}/f.ts`, name: `aFn${i}`, startLine: 1, endLine: 10 });
+      files.push({ path: `pkg_b/sub_${String(i).padStart(2, '0')}/f.ts`, lines: 10 });
+      symbols.push({ id: `b_${i}`, file: `pkg_b/sub_${String(i).padStart(2, '0')}/f.ts`, name: `bFn${i}`, startLine: 1, endLine: 10 });
+    }
+
+    const { lore } = buildGraphDb({ files, symbols });
+    try {
+      const root = lore.communityGraph();
+      expect(root.nodes.length).toBeLessThanOrEqual(24);
+      expect(root.totals.files).toBe(30);
+
+      for (const node of root.nodes) {
+        const resolved = lore.resolveCommunity(node.id);
+        const topDirs = new Set(resolved.wholeFiles.map((f) => f.split('/')[0]));
+        // Directory ascension must group by pkg_a and pkg_b before flat chunking across unrelated packages
+        expect(topDirs.size).toBe(1);
+      }
+    } finally {
+      lore.close();
+    }
+  });
+
+  it('emits directed community_edges with exact orientation, aggregated weights, cross-level LCA placement, and truncation', () => {
+    const files: FixtureFile[] = [];
+    const symbols: FixtureSymbol[] = [];
+    const edges: FixtureEdge[] = [];
+
+    // 3 domains, each with 3 sub-cliques of 4 files to create depth >= 1 with known directed inter-community edges
+    const rep = (d: number, s: number): { id: string; file: string } => ({
+      id: `d${d}_s${s}_0`,
+      file: `d${d}/s${s}/f0.ts`,
+    });
+
+    for (let d = 0; d < 3; d++) {
+      for (let s = 0; s < 3; s++) {
+        const clique: Array<{ id: string; file: string }> = [];
+        for (let k = 0; k < 4; k++) {
+          const file = `d${d}/s${s}/f${k}.ts`;
+          const id = `d${d}_s${s}_${k}`;
+          files.push({ path: file, lines: 20 });
+          symbols.push({ id, file, name: `fn_${id}`, startLine: 1, endLine: 20 });
+          clique.push({ id, file });
+        }
+        addCliqueEdges(edges, clique, 6);
+      }
+      // Directed sibling edges inside each domain (strongly binding s0, s1, s2 into one domain):
+      // s0 -> s1 (weight 4 via 2 symbol pairs), s1 -> s2 (weight 3 via 2 symbol pairs), s2 -> s0 (weight 2)
+      for (let k = 0; k < 2; k++) {
+        edges.push({ from: `d${d}_s0_${k}`, fromFile: `d${d}/s0/f${k}.ts`, to: `d${d}_s1_${k}`, kind: 'call' });
+        edges.push({ from: `d${d}_s0_${k}`, fromFile: `d${d}/s0/f${k}.ts`, to: `d${d}_s1_${k}`, kind: 'call' });
+        edges.push({ from: `d${d}_s1_${k}`, fromFile: `d${d}/s1/f${k}.ts`, to: `d${d}_s2_${k}`, kind: 'call' });
+        edges.push({ from: `d${d}_s2_${k}`, fromFile: `d${d}/s2/f${k}.ts`, to: `d${d}_s0_${k}`, kind: 'call' });
+      }
+      edges.push({ from: rep(d, 1).id, fromFile: rep(d, 1).file, to: rep(d, 2).id, kind: 'call' });
+    }
+
+    // Weak directed cross-domain edges ONLY one way:
+    // d0 -> d1 (weight 3 across two calls), d1 -> d2 (weight 1)
+    for (let w = 0; w < 3; w++) {
+      edges.push({ from: rep(0, 0).id, fromFile: rep(0, 0).file, to: rep(1, 0).id, kind: 'reference' });
+    }
+    edges.push({ from: rep(1, 2).id, fromFile: rep(1, 2).file, to: rep(2, 0).id, kind: 'reference' });
+
+    const { lore } = buildGraphDb({ files, symbols, edges });
+    try {
+      const root = lore.communityGraph();
+      expect(root.nodes).toHaveLength(3);
+      const idForDomain = (prefix: string): string => {
+        const hit = root.nodes.find((n) => lore.resolveCommunity(n.id, { includeSymbols: false }).wholeFiles.some((f) => f.startsWith(`${prefix}/`)));
+        expect(hit).toBeDefined();
+        return hit!.id;
+      };
+      const d0Id = idForDomain('d0');
+      const d1Id = idForDomain('d1');
+      const d2Id = idForDomain('d2');
+
+      // Positive oriented edges at root level with exact aggregated weights (sorted DESC by weight)
+      expect(root.edges).toEqual([
+        { from: d0Id, to: d1Id, weight: 3 },
+        { from: d1Id, to: d2Id, weight: 1 },
+      ]);
+      expect(root.totals.edges).toBe(2);
+      expect(root.truncatedEdges).toBe(false);
+
+      // Edge truncation preserves top-weighted edge and sets truncatedEdges = true
+      const trunc = lore.communityGraph({ maxEdges: 1 });
+      expect(trunc.edges).toEqual([{ from: d0Id, to: d1Id, weight: 3 }]);
+      expect(trunc.totals.edges).toBe(2);
+      expect(trunc.truncatedEdges).toBe(true);
+
+      // Drill into d0: sibling community_edges scoped to parentId = d0Id
+      const d0Children = lore.communityGraph({ parentId: d0Id });
+      expect(d0Children.nodes).toHaveLength(3);
+      const childIdForSub = (subPrefix: string): string => {
+        const hit = d0Children.nodes.find((n) => lore.resolveCommunity(n.id, { includeSymbols: false }).wholeFiles.some((f) => f.startsWith(subPrefix)));
+        expect(hit).toBeDefined();
+        return hit!.id;
+      };
+      const s0Id = childIdForSub('d0/s0/');
+      const s1Id = childIdForSub('d0/s1/');
+      const s2Id = childIdForSub('d0/s2/');
+      expect(d0Children.edges).toEqual([
+        { from: s0Id, to: s1Id, weight: 4 },
+        { from: s1Id, to: s2Id, weight: 3 },
+        { from: s2Id, to: s0Id, weight: 2 },
+      ]);
+    } finally {
+      lore.close();
+    }
+  });
+
+  it('bounds resolveCommunity.symbols with includeSymbols/maxSymbols/truncatedSymbols and clamps out-of-bounds lines', () => {
+    const files: FixtureFile[] = [{ path: 'src/many.ts', lines: 50 }];
+    const symbols: FixtureSymbol[] = [
+      // Deliberately out-of-bounds line range to verify query clamping
+      { id: 'sym_0', file: 'src/many.ts', name: 'sym0', startLine: 0, endLine: 999 },
+      { id: 'sym_1', file: 'src/many.ts', name: 'sym1', startLine: 10, endLine: 20 },
+      { id: 'sym_2', file: 'src/many.ts', name: 'sym2', startLine: 21, endLine: 30 },
+      { id: 'sym_3', file: 'src/many.ts', name: 'sym3', startLine: 31, endLine: 40 },
+    ];
+    const { lore } = buildGraphDb({ files, symbols });
+    try {
+      const root = lore.communityGraph();
+      expect(root.nodes).toHaveLength(1);
+      const commId = root.nodes[0]!.id;
+
+      const full = lore.resolveCommunity(commId);
+      expect(full.symbols).toHaveLength(4);
+      expect(full.truncatedSymbols).toBe(false);
+      expect(full.symbols[0]!.startLine).toBe(1);
+      expect(full.symbols[0]!.endLine).toBe(50);
+
+      const capped = lore.resolveCommunity(commId, { maxSymbols: 2 });
+      expect(capped.symbols).toHaveLength(2);
+      expect(capped.truncatedSymbols).toBe(true);
+      expect(capped.symbolCount).toBe(4);
+      expect(capped.wholeFiles).toEqual(['src/many.ts']);
+
+      const omitted = lore.resolveCommunity(commId, { includeSymbols: false });
+      expect(omitted.symbols).toEqual([]);
+      expect(omitted.truncatedSymbols).toBe(false);
+      expect(omitted.symbolCount).toBe(4);
+      expect(omitted.wholeFiles).toEqual(['src/many.ts']);
+
+      const unbounded = lore.resolveCommunity(commId, { maxSymbols: Number.POSITIVE_INFINITY });
+      expect(unbounded.symbols).toHaveLength(4);
+      expect(unbounded.truncatedSymbols).toBe(false);
+    } finally {
+      lore.close();
     }
   });
 });

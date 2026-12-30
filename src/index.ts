@@ -71,6 +71,7 @@ export type {
   CommunityGraphEdge,
   CommunityScopeCrumb,
   CommunityGraphResult,
+  ResolveCommunityOptions,
   ResolvedCommunitySymbol,
   ResolvedCommunityFile,
   CommunityResolution,

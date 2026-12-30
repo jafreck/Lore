@@ -218,14 +218,25 @@ export function createLoreMcpServer(lore: LoreIndex, version = LORE_VERSION): Mc
         symbol_id: z.string().optional().describe('Deterministic symbol ID.'),
         name: z.string().optional().describe('Symbol name or qualified name (e.g. "AuthService.verify").'),
         path: z.string().optional().describe('Repo-relative file path (disambiguates `name`, or inspects the file when neither `symbol_id` nor `name` is set).'),
-        community_id: z.string().optional().describe('Community ID (e.g. "c-a1b2c3d4e5f6") returned by `lore_communities` to inspect its files, line ranges, and symbols.'),
+        community_id: z.string().optional().describe('Community ID (e.g. "c-a1b2c3d4e5f60718") returned by `lore_communities` to inspect its files, line ranges, and symbols.'),
         kind: z.string().optional().describe('Optional symbol kind to disambiguate `name`.'),
         include_source: z.boolean().optional().describe('Include the symbol definition source code (default false).'),
         max_preview: z.number().int().min(0).max(100).optional().describe('Max preview edges per category (default 10).'),
+        include_symbols: z.boolean().optional().describe('Include constituent top-level symbols when inspecting a community (default true).'),
+        max_symbols: z.number().int().min(0).max(500).optional().describe('Max constituent top-level symbols to return when inspecting a community (default 200).'),
       },
       annotations: READ_ONLY_ANNOTATIONS,
     },
     async (args) => runTool(() => {
+      if (args.community_id && (args.symbol_id || args.name || args.path || args.kind)) {
+        throw new Error('Cannot combine `community_id` with `symbol_id`, `name`, `path`, or `kind` in lore_inspect.');
+      }
+      if (args.community_id) {
+        return lore.resolveCommunity(args.community_id, {
+          includeSymbols: args.include_symbols,
+          maxSymbols: args.max_symbols,
+        });
+      }
       const ref = buildSymbolRef(args.symbol_id, args.name, args.path, args.kind);
       if (ref) {
         const inspection = lore.inspectSymbol(ref, {
@@ -241,9 +252,6 @@ export function createLoreMcpServer(lore: LoreIndex, version = LORE_VERSION): Mc
             supertypes: inspection.preview.supertypes.map(toMcpEdge),
           },
         };
-      }
-      if (args.community_id) {
-        return lore.resolveCommunity(args.community_id);
       }
       if (args.path) {
         return lore.inspectFile(args.path);

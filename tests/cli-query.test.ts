@@ -195,7 +195,8 @@ describe('CLI read-only query commands', () => {
     await expect(runCli(['search', 'check', '--db', dbPath, '--target', 'bogus'])).rejects.toThrow('--target');
     await expect(runCli(['inspect', 'a', 'b', '--db', dbPath])).rejects.toThrow('too many arguments');
     await expect(runCli(['inspect', 'check', '--name', 'check', '--db', dbPath])).rejects.toThrow('Cannot specify both');
-    await expect(runCli(['inspect', 'check', '--community-id', 'c-000000000000', '--db', dbPath])).rejects.toThrow('Cannot combine --community-id');
+    await expect(runCli(['inspect', 'check', '--community-id', 'c-0000000000000000', '--db', dbPath])).rejects.toThrow('Cannot combine --community-id');
+    await expect(runCli(['inspect', '--community-id', 'c-0000000000000000', '--kind', 'function', '--db', dbPath])).rejects.toThrow('Cannot combine --community-id');
     await expect(runCli(['inspect', 'check', '--db', dbPath, '--max-preview', '-1'])).rejects.toThrow('--max-preview');
     await expect(runCli(['relations', '--db', dbPath, '--direction', 'sideways'])).rejects.toThrow('--direction');
     await expect(runCli(['relations', '--db', dbPath, '--kinds', ''])).rejects.toThrow('--kinds');
@@ -468,11 +469,11 @@ describe('CLI read-only query commands', () => {
     expect(notFoundFileHuman.code).toBe(1);
     expect(notFoundFileHuman.stderr).toContain('src/missing.ts');
 
-    const notFoundCommJson = await execCli(['inspect', '--db', dbPath, '--community-id', 'c-000000000000', '--json']);
+    const notFoundCommJson = await execCli(['inspect', '--db', dbPath, '--community-id', 'c-0000000000000000', '--json']);
     expect(notFoundCommJson.code).toBe(1);
     expect((JSON.parse(notFoundCommJson.stdout) as { error: string }).error).toBe('COMMUNITY_NOT_FOUND');
 
-    const notFoundCommHuman = await execCli(['communities', '--db', dbPath, '--parent-id', 'c-000000000000']);
+    const notFoundCommHuman = await execCli(['communities', '--db', dbPath, '--parent-id', 'c-0000000000000000']);
     expect(notFoundCommHuman.code).toBe(1);
     expect(notFoundCommHuman.stderr).toContain('Community not found');
   });
@@ -494,6 +495,21 @@ describe('CLI read-only query commands', () => {
     const resolved = JSON.parse(inspectJson.stdout) as CommunityResolution;
     expect(resolved.id).toBe(firstId);
     expect(resolved.wholeFiles.length + resolved.partialFiles.length).toBe(resolved.fileCount);
+    expect(resolved.truncatedSymbols).toBe(false);
+
+    const noSymsJson = await execCli(['inspect', '--db', dbPath, '--community-id', firstId, '--no-symbols', '--json']);
+    expect(noSymsJson.code).toBe(0);
+    const noSyms = JSON.parse(noSymsJson.stdout) as CommunityResolution;
+    expect(noSyms.symbols).toEqual([]);
+    expect(noSyms.truncatedSymbols).toBe(false);
+
+    if (resolved.symbols.length > 1) {
+      const cappedJson = await execCli(['inspect', '--db', dbPath, '--community-id', firstId, '--max-symbols', '1', '--json']);
+      expect(cappedJson.code).toBe(0);
+      const capped = JSON.parse(cappedJson.stdout) as CommunityResolution;
+      expect(capped.symbols).toHaveLength(1);
+      expect(capped.truncatedSymbols).toBe(true);
+    }
 
     const inspectHuman = await execCli(['inspect', '--db', dbPath, '--community-id', firstId]);
     expect(inspectHuman.code).toBe(0);

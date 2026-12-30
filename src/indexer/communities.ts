@@ -97,8 +97,8 @@ const EDGE_KIND_WEIGHT: Record<EdgeKind, number> = {
   import: 0.5,
 };
 
-function sha12(payload: unknown): string {
-  return createHash('sha256').update(JSON.stringify(payload), 'utf8').digest('hex').slice(0, 12);
+function sha16(payload: unknown): string {
+  return createHash('sha256').update(JSON.stringify(payload), 'utf8').digest('hex').slice(0, 16);
 }
 
 function dirnamePosix(filePath: string): string {
@@ -218,17 +218,15 @@ function makeInternalNode(children: TreeNode[]): TreeNode {
 }
 
 function groupDisconnectedRoots(nodes: TreeNode[]): TreeNode[] {
-  const sortKey = (node: TreeNode): string => {
-    const files = [...collectNodeFiles(node)].sort(compareText);
-    return `${dominantDirectory(files)}\0${files[0] ?? ''}`;
-  };
-
   let current = nodes;
   let step = 0;
   while (current.length > ROOT_MAX) {
+    const nodeMeta = new Map<TreeNode, { domDir: string; sortKey: string }>();
     const buckets = new Map<string, TreeNode[]>();
     for (const node of current) {
-      const domDir = dominantDirectory([...collectNodeFiles(node)]);
+      const files = [...collectNodeFiles(node)].sort(compareText);
+      const domDir = dominantDirectory(files);
+      nodeMeta.set(node, { domDir, sortKey: `${domDir}\0${files[0] ?? ''}` });
       const segments = domDir === '.' ? [] : domDir.split('/');
       const depth = Math.max(0, segments.length - step);
       const key = depth > 0 ? segments.slice(0, depth).join('/') : '.';
@@ -245,7 +243,7 @@ function groupDisconnectedRoots(nodes: TreeNode[]): TreeNode[] {
         nextLevel.push(group.length === 1 ? group[0]! : makeInternalNode(group));
       } else {
         const chunkSize = Math.max(2, Math.ceil(group.length / Math.max(2, Math.ceil(group.length / GROUP_TARGET))));
-        const sortedGroup = [...group].sort((a, b) => compareText(sortKey(a), sortKey(b)));
+        const sortedGroup = [...group].sort((a, b) => compareText(nodeMeta.get(a)!.sortKey, nodeMeta.get(b)!.sortKey));
         for (let i = 0; i < sortedGroup.length; i += chunkSize) {
           const slice = sortedGroup.slice(i, i + chunkSize);
           nextLevel.push(slice.length === 1 ? slice[0]! : makeInternalNode(slice));
@@ -253,17 +251,17 @@ function groupDisconnectedRoots(nodes: TreeNode[]): TreeNode[] {
       }
     }
 
-    if (nextLevel.length >= current.length) {
+    if (nextLevel.length < current.length) {
+      current = nextLevel;
+    } else if (buckets.size === 1) {
       const chunkSize = Math.max(2, Math.ceil(current.length / Math.min(ROOT_MAX, Math.ceil(current.length / GROUP_TARGET))));
-      const sorted = [...current].sort((a, b) => compareText(sortKey(a), sortKey(b)));
+      const sorted = [...current].sort((a, b) => compareText(nodeMeta.get(a)!.sortKey, nodeMeta.get(b)!.sortKey));
       const forced: TreeNode[] = [];
       for (let i = 0; i < sorted.length; i += chunkSize) {
         const slice = sorted.slice(i, i + chunkSize);
         forced.push(slice.length === 1 ? slice[0]! : makeInternalNode(slice));
       }
       current = forced;
-    } else {
-      current = nextLevel;
     }
     step++;
   }
@@ -289,7 +287,7 @@ function finalizeNodeMetrics(
   if (node.children.length === 0) {
     allMembers = node.members;
     const memberKeys = allMembers.map((e) => e.key).sort(compareText);
-    node.id = `c-${sha12(['leaf', ...memberKeys])}`;
+    node.id = `c-${sha16(['leaf', ...memberKeys])}`;
     node.level = 0;
   } else {
     allMembers = [];
@@ -302,7 +300,7 @@ function finalizeNodeMetrics(
     }
     node.level = maxChildLevel + 1;
     const childIds = node.children.map((c) => c.id).sort(compareText);
-    node.id = `c-${sha12(['node', ...childIds])}`;
+    node.id = `c-${sha16(['node', ...childIds])}`;
     node.children.sort(
       (a, b) => b.totalLines - a.totalLines || b.fileCount - a.fileCount || compareText(a.id, b.id),
     );
@@ -393,8 +391,10 @@ export function rebuildCommunities(db: Database.Database): number {
   `).all() as SymbolRow[];
 
   const parentById = new Map<string, string | null>();
+  const fileById = new Map<string, string>();
   for (const s of symbols) {
     parentById.set(s.id, s.parent_id);
+    fileById.set(s.id, s.file_path);
   }
 
   const rootCache = new Map<string, string>();
@@ -404,10 +404,12 @@ export function rebuildCommunities(db: Database.Database): number {
     if (!parentById.has(symId)) return null;
     const seen = new Set<string>();
     let cur = symId;
+    const curFile = fileById.get(cur);
     for (;;) {
       seen.add(cur);
       const parent = parentById.get(cur);
       if (!parent || !parentById.has(parent) || seen.has(parent)) break;
+      if (fileById.get(parent) !== curFile) break;
       cur = parent;
     }
     for (const id of seen) rootCache.set(id, cur);
@@ -418,11 +420,12 @@ export function rebuildCommunities(db: Database.Database): number {
   const entityIndexByKey = new Map<string, number>();
   const fileEntities = new Map<string, number[]>();
   const fileTotalTopSymbols = new Map<string, number>();
+  const crossFileParentLinks: Array<{ childId: string; parentId: string }> = [];
 
   for (const s of symbols) {
     if (resolveTopLevelRoot(s.id) !== s.id) continue;
     const fileLines = fileLineCounts.get(s.file_path) ?? 0;
-    const startLine = Math.max(1, s.start_line);
+    const startLine = fileLines > 0 ? Math.max(1, Math.min(fileLines, s.start_line)) : Math.max(1, s.start_line);
     const endLine = Math.max(startLine, fileLines > 0 ? Math.min(fileLines, s.end_line) : s.end_line);
     const idx = entities.length;
     entities.push({
@@ -442,6 +445,9 @@ export function rebuildCommunities(db: Database.Database): number {
     if (list) list.push(idx);
     else fileEntities.set(s.file_path, [idx]);
     fileTotalTopSymbols.set(s.file_path, (fileTotalTopSymbols.get(s.file_path) ?? 0) + 1);
+    if (s.parent_id !== null && parentById.has(s.parent_id) && fileById.get(s.parent_id) !== s.file_path) {
+      crossFileParentLinks.push({ childId: s.id, parentId: s.parent_id });
+    }
   }
 
   for (const f of files) {
@@ -480,6 +486,18 @@ export function rebuildCommunities(db: Database.Database): number {
 
   const hasSymbolEdge = new Uint8Array(entities.length);
 
+  for (const { childId, parentId } of crossFileParentLinks) {
+    const srcIdx = entityIndexByKey.get(childId);
+    const parentRoot = resolveTopLevelRoot(parentId);
+    const tgtIdx = parentRoot ? entityIndexByKey.get(parentRoot) : undefined;
+    if (srcIdx === undefined || tgtIdx === undefined || srcIdx === tgtIdx) continue;
+    entities[srcIdx]!.outDegree += 1;
+    entities[tgtIdx]!.inDegree += 1;
+    hasSymbolEdge[srcIdx] = 1;
+    hasSymbolEdge[tgtIdx] = 1;
+    addDirectedEntityEdge(srcIdx, tgtIdx, 1, EDGE_KIND_WEIGHT.implements);
+  }
+
   const edgeStmt = db.prepare(`
     SELECT e.source_id, e.source_file, e.target_id, e.kind, COUNT(*) AS cnt
     FROM edges e
@@ -487,22 +505,23 @@ export function rebuildCommunities(db: Database.Database): number {
     GROUP BY e.source_id, e.source_file, e.target_id, e.kind
   `);
 
+  const moduleLevelEdges: Array<{ sourceFile: string; tgtIdx: number; kind: EdgeKind; cnt: number }> = [];
+
   for (const row of edgeStmt.iterate() as IterableIterator<AggregatedEdgeRow>) {
     const tgtRoot = resolveTopLevelRoot(row.target_id);
     if (!tgtRoot) continue;
     const tgtIdx = entityIndexByKey.get(tgtRoot);
     if (tgtIdx === undefined) continue;
 
-    let srcIdx: number | undefined;
-    if (row.source_id !== null) {
-      const srcRoot = resolveTopLevelRoot(row.source_id);
-      if (srcRoot) srcIdx = entityIndexByKey.get(srcRoot);
-    } else {
-      const list = fileEntities.get(row.source_file);
-      if (list && list.length > 0 && entities[tgtIdx]!.filePath !== row.source_file) {
-        srcIdx = list[0];
+    if (row.source_id === null) {
+      if (entities[tgtIdx]!.filePath !== row.source_file) {
+        moduleLevelEdges.push({ sourceFile: row.source_file, tgtIdx, kind: row.kind, cnt: row.cnt });
       }
+      continue;
     }
+
+    const srcRoot = resolveTopLevelRoot(row.source_id);
+    const srcIdx = srcRoot ? entityIndexByKey.get(srcRoot) : undefined;
     if (srcIdx === undefined || srcIdx === tgtIdx) continue;
 
     entities[srcIdx]!.outDegree += row.cnt;
@@ -516,14 +535,15 @@ export function rebuildCommunities(db: Database.Database): number {
   }
 
   const fileHasAnySymbolEdge = new Map<string, boolean>();
+  const fileAnchor = new Map<string, number>();
   for (const [filePath, list] of fileEntities) {
-    fileHasAnySymbolEdge.set(filePath, list.some((idx) => hasSymbolEdge[idx] === 1));
-  }
-
-  const pickFileAnchor = (filePath: string): number | undefined => {
-    const list = fileEntities.get(filePath);
-    if (!list || list.length === 0) return undefined;
-    if (!fileHasAnySymbolEdge.get(filePath)) return list[0];
+    const hasAny = list.some((idx) => hasSymbolEdge[idx] === 1);
+    fileHasAnySymbolEdge.set(filePath, hasAny);
+    if (list.length === 0) continue;
+    if (!hasAny) {
+      fileAnchor.set(filePath, list[0]!);
+      continue;
+    }
     let bestIdx = -1;
     let bestDeg = -1;
     for (const idx of list) {
@@ -534,26 +554,59 @@ export function rebuildCommunities(db: Database.Database): number {
         bestIdx = idx;
       }
     }
-    return bestIdx >= 0 ? bestIdx : list[0];
-  };
+    fileAnchor.set(filePath, bestIdx >= 0 ? bestIdx : list[0]!);
+  }
 
-  const importStmt = db.prepare(
-    'SELECT source_file, target_file FROM file_imports WHERE target_file IS NOT NULL',
-  );
+  for (const modEdge of moduleLevelEdges) {
+    const srcFileHasEdge = fileHasAnySymbolEdge.get(modEdge.sourceFile) ?? false;
+    if (modEdge.kind === 'import' && srcFileHasEdge) {
+      continue;
+    }
+    const srcIdx = fileAnchor.get(modEdge.sourceFile);
+    if (srcIdx === undefined) continue;
+
+    const tgtFile = entities[modEdge.tgtIdx]!.filePath;
+    const tgtFileHasEdge = fileHasAnySymbolEdge.get(tgtFile) ?? false;
+    let tgtIdx = modEdge.tgtIdx;
+    if (modEdge.kind === 'import' && tgtFileHasEdge && hasSymbolEdge[tgtIdx] !== 1) {
+      const anchor = fileAnchor.get(tgtFile);
+      if (anchor !== undefined) tgtIdx = anchor;
+    }
+    if (srcIdx === tgtIdx) continue;
+
+    const kindWeight = EDGE_KIND_WEIGHT[modEdge.kind] ?? 1.0;
+    const kindScore = kindWeight * (1 + 0.25 * Math.log2(Math.max(1, modEdge.cnt)));
+    addDirectedEntityEdge(srcIdx, tgtIdx, modEdge.cnt, kindScore);
+
+    if (modEdge.kind !== 'import') {
+      entities[srcIdx]!.outDegree += modEdge.cnt;
+      entities[tgtIdx]!.inDegree += modEdge.cnt;
+      if (tgtFileHasEdge) {
+        hasSymbolEdge[tgtIdx] = 1;
+      }
+    }
+  }
+
+  const importStmt = db.prepare(`
+    SELECT DISTINCT source_file, target_file
+    FROM file_imports
+    WHERE target_file IS NOT NULL
+    ORDER BY source_file ASC, target_file ASC
+  `);
   for (const imp of importStmt.iterate() as IterableIterator<ImportRow>) {
     if (imp.source_file === imp.target_file) continue;
     if (fileHasAnySymbolEdge.get(imp.source_file) && fileHasAnySymbolEdge.get(imp.target_file)) {
       continue;
     }
-    const srcIdx = pickFileAnchor(imp.source_file);
-    const tgtIdx = pickFileAnchor(imp.target_file);
+    const srcIdx = fileAnchor.get(imp.source_file);
+    const tgtIdx = fileAnchor.get(imp.target_file);
     if (srcIdx === undefined || tgtIdx === undefined) continue;
     addDirectedEntityEdge(srcIdx, tgtIdx, 1, EDGE_KIND_WEIGHT.import);
   }
 
   const atomicMembers: number[][] = [];
   const entityToAtomic = new Int32Array(entities.length).fill(-1);
-  const deferredDegreeZero: Array<{ entityIdx: number; filePath: string }> = [];
+  const deferredFiles: Array<{ anchors: number[]; deferred: number[] }> = [];
 
   for (const f of files) {
     const list = fileEntities.get(f.path)!;
@@ -563,14 +616,18 @@ export function rebuildCommunities(db: Database.Database): number {
       atomicMembers.push(list);
       for (const idx of list) entityToAtomic[idx] = atomicId;
     } else {
+      const deferred: number[] = [];
       for (const idx of list) {
         if (hasSymbolEdge[idx] === 1) {
           const atomicId = atomicMembers.length;
           atomicMembers.push([idx]);
           entityToAtomic[idx] = atomicId;
         } else {
-          deferredDegreeZero.push({ entityIdx: idx, filePath: f.path });
+          deferred.push(idx);
         }
+      }
+      if (deferred.length > 0) {
+        deferredFiles.push({ anchors: connected, deferred });
       }
     }
   }
@@ -604,35 +661,40 @@ export function rebuildCommunities(db: Database.Database): number {
     }
   }
 
-  for (const { entityIdx, filePath } of deferredDegreeZero) {
-    const list = fileEntities.get(filePath)!;
-    const connectedIndices = list.filter((idx) => entityLeafIndex[idx]! >= 0);
-    const distinctLeaves = new Set(connectedIndices.map((idx) => entityLeafIndex[idx]!));
-    let chosenLeaf: number;
+  for (const { anchors, deferred } of deferredFiles) {
+    const distinctLeaves = new Set<number>();
+    for (const anchorIdx of anchors) {
+      distinctLeaves.add(entityLeafIndex[anchorIdx]!);
+    }
     if (distinctLeaves.size === 1) {
-      chosenLeaf = [...distinctLeaves][0]!;
-    } else {
+      const onlyLeaf = [...distinctLeaves][0]!;
+      for (const entityIdx of deferred) {
+        leafBuckets[onlyLeaf]!.push(entities[entityIdx]!);
+        entityLeafIndex[entityIdx] = onlyLeaf;
+      }
+      continue;
+    }
+    for (const entityIdx of deferred) {
       const targetStart = entities[entityIdx]!.startLine;
       const targetEnd = entities[entityIdx]!.endLine;
       let bestDist = Number.POSITIVE_INFINITY;
-      let bestLeaf = connectedIndices[0] !== undefined ? entityLeafIndex[connectedIndices[0]]! : 0;
-      for (const connIdx of connectedIndices) {
-        const conn = entities[connIdx]!;
-        const dist = targetEnd < conn.startLine
-          ? conn.startLine - targetEnd
-          : conn.endLine < targetStart
-            ? targetStart - conn.endLine
+      let bestLeaf = entityLeafIndex[anchors[0]!]!;
+      for (const anchorIdx of anchors) {
+        const anchor = entities[anchorIdx]!;
+        const dist = targetEnd < anchor.startLine
+          ? anchor.startLine - targetEnd
+          : anchor.endLine < targetStart
+            ? targetStart - anchor.endLine
             : 0;
-        const candLeaf = entityLeafIndex[connIdx]!;
+        const candLeaf = entityLeafIndex[anchorIdx]!;
         if (dist < bestDist || (dist === bestDist && candLeaf < bestLeaf)) {
           bestDist = dist;
           bestLeaf = candLeaf;
         }
       }
-      chosenLeaf = bestLeaf;
+      leafBuckets[bestLeaf]!.push(entities[entityIdx]!);
+      entityLeafIndex[entityIdx] = bestLeaf;
     }
-    leafBuckets[chosenLeaf]!.push(entities[entityIdx]!);
-    entityLeafIndex[entityIdx] = chosenLeaf;
   }
 
   let currentNodes: TreeNode[] = leafBuckets.map((members) => ({

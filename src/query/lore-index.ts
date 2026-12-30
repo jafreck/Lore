@@ -17,6 +17,7 @@ import {
   type CommunityGraphOptions,
   type CommunityGraphResult,
   type CommunityResolution,
+  type ResolveCommunityOptions,
   type EdgeKind,
   type EdgeRecord,
   type FileGraphEdge,
@@ -532,9 +533,9 @@ export class LoreIndex {
     return queryCommunityGraph(this.db, options);
   }
 
-  resolveCommunity(communityId: string): CommunityResolution {
+  resolveCommunity(communityId: string, options: ResolveCommunityOptions = {}): CommunityResolution {
     this.ensureFreshDb();
-    return queryResolveCommunity(this.db, communityId);
+    return queryResolveCommunity(this.db, communityId, options);
   }
 
   /** Deterministic search across symbols (exact + FTS5 BM25 with identifier splitting) and/or files. */

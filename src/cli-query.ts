@@ -125,21 +125,30 @@ export function registerQueryCommands(program: Command, setExitCode: (code: numb
     'File path (disambiguates --name, or inspects file)',
   )
     .option('--community-id <id>', 'Community ID to resolve to constituent files, ranges, and symbols')
+    .option('--no-symbols', 'Omit constituent symbols when inspecting a community')
+    .option('--max-symbols <n>', 'Max constituent symbols when inspecting a community (default 200)', nonNegInt('--max-symbols'))
     .option('--include-source', 'Include symbol definition source code')
     .option('--max-preview <n>', 'Max preview edges per category (default 10)', nonNegInt('--max-preview'))
-    .action((positional: string | undefined, opts: SelectorOpts & { communityId?: string; includeSource?: boolean; maxPreview?: number }) => {
+    .action((positional: string | undefined, opts: SelectorOpts & { communityId?: string; symbols?: boolean; maxSymbols?: number; includeSource?: boolean; maxPreview?: number }) => {
       const inspectOpts = { includeSource: Boolean(opts.includeSource), maxPreview: opts.maxPreview };
       const explicitRef = buildSymbolRef(opts.symbolId, opts.name, opts.path, opts.kind);
       if (explicitRef && positional) {
         throw new Error('Cannot specify both a positional [target] argument and --symbol-id/--name');
       }
-      if (opts.communityId && (positional || explicitRef || opts.path)) {
+      if (opts.communityId && (positional || explicitRef || opts.path || opts.kind)) {
         throw new Error('Cannot combine --community-id with a symbol or file selector');
       }
 
       runWithLore(opts, setExitCode, (lore, json) => {
         if (opts.communityId) {
-          emitResult(lore.resolveCommunity(opts.communityId), json, printCommunityResolution);
+          emitResult(
+            lore.resolveCommunity(opts.communityId, {
+              includeSymbols: opts.symbols,
+              maxSymbols: opts.maxSymbols,
+            }),
+            json,
+            printCommunityResolution,
+          );
           return;
         }
         if (explicitRef) {
@@ -588,7 +597,8 @@ function printCommunityResolution(result: CommunityResolution): void {
     }
   }
   if (result.symbols.length > 0) {
-    console.log(`  Symbols (${result.symbols.length}):`);
+    const trunc = result.truncatedSymbols ? ` of ${result.symbolCount}, truncated` : '';
+    console.log(`  Symbols (${result.symbols.length}${trunc}):`);
     for (const sym of result.symbols) {
       console.log(`    ${sym.filePath}:L${sym.startLine}-${sym.endLine}  ${sym.kind.padEnd(10)} ${sym.name} [id: ${sym.id}]`);
     }

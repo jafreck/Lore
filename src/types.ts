@@ -451,6 +451,13 @@ export interface ResolvedCommunityFile {
   ranges: Array<{ start: number; end: number }>;
 }
 
+export interface ResolveCommunityOptions {
+  /** Include constituent top-level symbols in the result (default true). */
+  includeSymbols?: boolean;
+  /** Maximum number of top-level symbols to return when `includeSymbols` is true (default 200). */
+  maxSymbols?: number;
+}
+
 export interface CommunityResolution {
   id: string;
   parentId: string | null;
@@ -466,6 +473,7 @@ export interface CommunityResolution {
   wholeFiles: string[];
   partialFiles: ResolvedCommunityFile[];
   symbols: ResolvedCommunitySymbol[];
+  truncatedSymbols: boolean;
 }
 
 // ─── Typed errors ────────────────────────────────────────────────────────────

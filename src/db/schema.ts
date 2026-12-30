@@ -130,6 +130,7 @@ CREATE TABLE community_members (
 );
 CREATE INDEX idx_community_members_community ON community_members(community_id);
 CREATE INDEX idx_community_members_file ON community_members(file_path);
+CREATE INDEX idx_community_members_symbol ON community_members(symbol_id);
 CREATE UNIQUE INDEX idx_community_members_unique
   ON community_members(community_id, file_path, COALESCE(symbol_id, ''));
 

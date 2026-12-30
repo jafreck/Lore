@@ -5,7 +5,7 @@
  * (`communityGraph` and `resolveCommunity`).
  */
 
-import { compareText, mergeLineRanges } from '../db/ranges.js';
+import { compareText, type LineRange, mergeLineRanges } from '../db/ranges.js';
 import type { Database } from '../db/schema.js';
 import {
   CommunityNotFoundError,
@@ -16,6 +16,7 @@ import {
   type CommunityNodeKind,
   type CommunityResolution,
   type CommunityScopeCrumb,
+  type ResolveCommunityOptions,
   type ResolvedCommunityFile,
   type ResolvedCommunitySymbol,
   type SymbolKind,
@@ -55,10 +56,22 @@ interface DbMemberRow {
 
 const DEFAULT_MAX_NODES = 50;
 const DEFAULT_MAX_EDGES = 200;
+const DEFAULT_MAX_SYMBOLS = 200;
 
 function clampInt(value: number | undefined, fallback: number, min: number): number {
   if (value === undefined || !Number.isFinite(value)) return fallback;
   return Math.max(min, Math.trunc(value));
+}
+
+function clampMaxSymbols(value: number | undefined): number {
+  if (value === Number.POSITIVE_INFINITY) return Number.POSITIVE_INFINITY;
+  return clampInt(value, DEFAULT_MAX_SYMBOLS, 0);
+}
+
+function clampLineSpan(start: number, end: number, fileLines: number): LineRange {
+  const startLine = fileLines > 0 ? Math.max(1, Math.min(fileLines, start)) : Math.max(1, start);
+  const endLine = Math.max(startLine, fileLines > 0 ? Math.min(fileLines, end) : end);
+  return { start: startLine, end: endLine };
 }
 
 function buildScopeBreadcrumb(db: Database.Database, parentId: string): CommunityScopeCrumb[] {
@@ -191,6 +204,7 @@ export function queryCommunityGraph(
 export function queryResolveCommunity(
   db: Database.Database,
   communityId: string,
+  options: ResolveCommunityOptions = {},
 ): CommunityResolution {
   const head = db.prepare(`
     SELECT id, parent_id, level, label, kind, hub_symbols_json, sample_files_json,
@@ -202,6 +216,10 @@ export function queryResolveCommunity(
   if (!head) {
     throw new CommunityNotFoundError(`Community not found: ${communityId}`);
   }
+
+  const includeSymbols = options.includeSymbols ?? true;
+  const maxSymbols = includeSymbols ? clampMaxSymbols(options.maxSymbols) : 0;
+  const fetchSymbolDetails = includeSymbols && maxSymbols > 0;
 
   const rows = db.prepare(`
     WITH RECURSIVE subtree(id) AS (
@@ -221,7 +239,8 @@ export function queryResolveCommunity(
       GROUP BY cm.file_path
     )
     SELECT mr.symbol_id, mr.file_path,
-           s.name, s.kind, s.signature, s.start_line, s.end_line,
+           ${fetchSymbolDetails ? 's.name, s.kind, s.signature,' : 'NULL AS name, NULL AS kind, NULL AS signature,'}
+           s.start_line, s.end_line,
            f.line_count AS file_lines,
            COALESCE(ft.total_top, 0) AS total_top
     FROM member_rows mr
@@ -231,27 +250,36 @@ export function queryResolveCommunity(
     ORDER BY mr.file_path ASC, s.start_line ASC, mr.symbol_id ASC
   `).all(communityId) as DbMemberRow[];
 
-  const byFile = new Map<string, { fileLines: number; totalTop: number; symbols: ResolvedCommunitySymbol[] }>();
+  const byFile = new Map<string, { fileLines: number; totalTop: number; spans: LineRange[] }>();
   const symbols: ResolvedCommunitySymbol[] = [];
+  let truncatedSymbols = false;
 
   for (const row of rows) {
     let entry = byFile.get(row.file_path);
     if (!entry) {
-      entry = { fileLines: row.file_lines, totalTop: row.total_top, symbols: [] };
+      entry = { fileLines: row.file_lines, totalTop: row.total_top, spans: [] };
       byFile.set(row.file_path, entry);
     }
-    if (row.symbol_id !== null && row.name !== null && row.kind !== null && row.start_line !== null && row.end_line !== null) {
-      const sym: ResolvedCommunitySymbol = {
-        id: row.symbol_id,
-        filePath: row.file_path,
-        name: row.name,
-        kind: row.kind,
-        signature: row.signature,
-        startLine: row.start_line,
-        endLine: row.end_line,
-      };
-      entry.symbols.push(sym);
-      symbols.push(sym);
+    if (row.symbol_id !== null && row.start_line !== null && row.end_line !== null) {
+      const span = clampLineSpan(row.start_line, row.end_line, row.file_lines);
+      entry.spans.push(span);
+      if (includeSymbols) {
+        if (symbols.length < maxSymbols) {
+          if (row.name !== null && row.kind !== null) {
+            symbols.push({
+              id: row.symbol_id,
+              filePath: row.file_path,
+              name: row.name,
+              kind: row.kind,
+              signature: row.signature,
+              startLine: span.start,
+              endLine: span.end,
+            });
+          }
+        } else {
+          truncatedSymbols = true;
+        }
+      }
     }
   }
 
@@ -261,14 +289,11 @@ export function queryResolveCommunity(
 
   for (const filePath of filePaths) {
     const entry = byFile.get(filePath)!;
-    const isWhole = entry.totalTop === 0 || entry.symbols.length >= entry.totalTop;
+    const isWhole = entry.totalTop === 0 || entry.spans.length >= entry.totalTop;
     if (isWhole) {
       wholeFiles.push(filePath);
     } else {
-      const ranges = mergeLineRanges(
-        entry.symbols.map((s) => ({ start: s.startLine, end: s.endLine })),
-        entry.fileLines,
-      );
+      const ranges = mergeLineRanges(entry.spans, entry.fileLines);
       const ownedLines = ranges.reduce((acc, r) => acc + (r.end - r.start + 1), 0);
       partialFiles.push({
         filePath,
@@ -294,5 +319,6 @@ export function queryResolveCommunity(
     wholeFiles,
     partialFiles,
     symbols,
+    truncatedSymbols,
   };
 }
