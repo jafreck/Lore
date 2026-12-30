@@ -613,8 +613,13 @@
       "prepare": [
         {
           "command": "composer",
-          "args": ["install", "--no-interaction", "--quiet"],
-          "checkFile": "vendor/autoload.php"
+          "args": ["config", "lock", "true"],
+          "checkFile": "composer.lock"
+        },
+        {
+          "command": "composer",
+          "args": ["install", "--no-dev", "--no-interaction", "--quiet"],
+          "checkFile": "composer.lock"
         }
       ],
       "indexOptions": {
