@@ -26,6 +26,7 @@ export {
   SymbolNotFoundError,
   AmbiguousSymbolError,
   FileNotFoundError,
+  CommunityNotFoundError,
   LoreSchemaError,
   LoreIndexingError,
 } from './types.js';
@@ -64,4 +65,14 @@ export type {
   SourceOptions,
   SourceResult,
   StatusResult,
+  CommunityNodeKind,
+  CommunityGraphOptions,
+  CommunityGraphNode,
+  CommunityGraphEdge,
+  CommunityScopeCrumb,
+  CommunityGraphResult,
+  ResolveCommunityOptions,
+  ResolvedCommunitySymbol,
+  ResolvedCommunityFile,
+  CommunityResolution,
 } from './types.js';

@@ -165,6 +165,7 @@ export interface IndexResult {
   symbols: number;
   edges: number;
   imports: number;
+  communities: number;
   units: UnitRecord[];
 }
 
@@ -379,7 +380,100 @@ export interface StatusResult {
   symbols: number;
   edges: number;
   imports: number;
+  communities: number;
   units: UnitRecord[];
+}
+
+export type CommunityNodeKind = 'community' | 'file' | 'symbol_slice';
+
+export interface CommunityGraphOptions {
+  parentId?: string;
+  maxNodes?: number;
+  maxEdges?: number;
+}
+
+export interface CommunityGraphNode {
+  id: string;
+  parentId: string | null;
+  label: string;
+  kind: CommunityNodeKind;
+  level: number;
+  fileCount: number;
+  symbolCount: number;
+  totalLines: number;
+  hubSymbols: string[];
+  sampleFiles: string[];
+  canDrillDown: boolean;
+}
+
+export interface CommunityGraphEdge {
+  from: string;
+  to: string;
+  weight: number;
+}
+
+export interface CommunityScopeCrumb {
+  id: string;
+  label: string;
+}
+
+export interface CommunityGraphResult {
+  parentId: string | null;
+  level: number;
+  scope: CommunityScopeCrumb[];
+  nodes: CommunityGraphNode[];
+  edges: CommunityGraphEdge[];
+  totals: {
+    nodes: number;
+    edges: number;
+    files: number;
+    symbols: number;
+    lines: number;
+  };
+  truncatedNodes: boolean;
+  truncatedEdges: boolean;
+}
+
+export interface ResolvedCommunitySymbol {
+  id: string;
+  filePath: string;
+  name: string;
+  kind: SymbolKind;
+  signature: string | null;
+  startLine: number;
+  endLine: number;
+}
+
+export interface ResolvedCommunityFile {
+  filePath: string;
+  totalLines: number;
+  ownedLines: number;
+  ranges: Array<{ start: number; end: number }>;
+}
+
+export interface ResolveCommunityOptions {
+  /** Include constituent top-level symbols in the result (default true). */
+  includeSymbols?: boolean;
+  /** Maximum number of top-level symbols to return when `includeSymbols` is true (default 200). */
+  maxSymbols?: number;
+}
+
+export interface CommunityResolution {
+  id: string;
+  parentId: string | null;
+  label: string;
+  kind: CommunityNodeKind;
+  level: number;
+  fileCount: number;
+  symbolCount: number;
+  totalLines: number;
+  hubSymbols: string[];
+  sampleFiles: string[];
+  canDrillDown: boolean;
+  wholeFiles: string[];
+  partialFiles: ResolvedCommunityFile[];
+  symbols: ResolvedCommunitySymbol[];
+  truncatedSymbols: boolean;
 }
 
 // ─── Typed errors ────────────────────────────────────────────────────────────
@@ -412,6 +506,13 @@ export class FileNotFoundError extends LoreError {
   constructor(message: string) {
     super(message, 'FILE_NOT_FOUND');
     this.name = 'FileNotFoundError';
+  }
+}
+
+export class CommunityNotFoundError extends LoreError {
+  constructor(message: string) {
+    super(message, 'COMMUNITY_NOT_FOUND');
+    this.name = 'CommunityNotFoundError';
   }
 }
 

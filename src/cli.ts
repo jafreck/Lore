@@ -6,7 +6,7 @@
  *   lore index [root] [--db <path>] [--scip <file>...] [--include <glob>...] [--exclude <glob>...] [--language <lang>...] [--no-gitignore] [--no-run-indexers] [--strict] [--concurrency <n>] [--timeout <ms>] [--json]
  *   lore mcp [--db <path>] [--root <dir>] [--http] [--port <n>] [--scip <file>...] [--include <glob>...] [--exclude <glob>...] [--language <lang>...] [--no-gitignore] [--no-run-indexers] [--strict] [--concurrency <n>] [--timeout <ms>]
  *   lore status [--db <path>] [--json]
- *   lore overview | search | inspect | relations | trace | source  (read-only queries, see cli-query.ts)
+ *   lore overview | search | inspect | relations | trace | source | communities  (read-only queries, see cli-query.ts)
  *   lore install-scip [--list] [languages...]
  */
 
@@ -101,7 +101,7 @@ function createProgram(setExitCode: (code: number) => void, signalSource?: Signa
   addIndexingOptions(
     program
       .command('mcp')
-      .description('Serve the 6 MCP tools over stdio (or --http)')
+      .description('Serve the 7 MCP tools over stdio (or --http)')
       .option('--db <path>', 'SQLite DB path (default "<root>/.lore/lore.db" or ".lore/lore.db")')
       .option('--root <dir>', 'Codebase root; auto-indexes if DB does not exist yet')
       .option('--http', 'Serve Streamable HTTP on 127.0.0.1 instead of stdio')
@@ -194,7 +194,7 @@ async function handleIndex(
     const pct = result.files > 0 ? Math.round((result.scipIndexedFiles / result.files) * 1000) / 10 : 0;
     console.log(`Indexed ${result.rootDir} -> ${result.dbPath} (${result.durationMs}ms)`);
     console.log(`  Files:   ${result.files} (${result.scipIndexedFiles} SCIP-indexed, ${pct}%)`);
-    console.log(`  Symbols: ${result.symbols}  Edges: ${result.edges}  Imports: ${result.imports}`);
+    console.log(`  Symbols: ${result.symbols}  Edges: ${result.edges}  Imports: ${result.imports}  Communities: ${result.communities}`);
     for (const unit of result.units) {
       const note = unit.error ? ` — ${unit.error}` : '';
       console.log(`  Unit ${unit.id}: ${unit.status} (${unit.indexer ?? 'none'})${note}`);
@@ -293,7 +293,7 @@ function handleStatus(opts: { db?: string; json?: boolean }): void {
       console.log(`  Root:       ${status.rootDir}`);
       console.log(`  Indexed at: ${status.indexedAt}${status.gitHead ? ` (HEAD ${status.gitHead.slice(0, 8)})` : ''}`);
       console.log(`  Files:      ${status.files} (${status.scipIndexedFiles} SCIP-indexed, ${status.coveragePercent}%)`);
-      console.log(`  Symbols:    ${status.symbols}  Edges: ${status.edges}  Imports: ${status.imports}`);
+      console.log(`  Symbols:    ${status.symbols}  Edges: ${status.edges}  Imports: ${status.imports}  Communities: ${status.communities}`);
       for (const unit of status.units) {
         const note = unit.error ? ` — ${unit.error}` : '';
         console.log(`  Unit ${unit.id}: ${unit.status} (${unit.indexer ?? 'none'})${note}`);

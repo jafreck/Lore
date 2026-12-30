@@ -12,7 +12,7 @@
 
 **Simple, deterministic, SCIP-native code intelligence for AI agents and developers.**
 
-Lore batch-indexes an entire codebase via [SCIP](https://github.com/sourcegraph/scip) into a portable SQLite database and exposes exact, deterministic answers about any symbol, where it is defined, and how it relates to other symbols — through both a **TypeScript library API** and a **6-tool MCP server** (stdio or loopback Streamable HTTP).
+Lore batch-indexes an entire codebase via [SCIP](https://github.com/sourcegraph/scip) into a portable SQLite database and exposes exact, deterministic answers about any symbol, where it is defined, and how it relates to other symbols — through both a **TypeScript library API** and a **7-tool MCP server** (stdio or loopback Streamable HTTP).
 
 See [docs/architecture.md](docs/architecture.md) for the schema, indexing pipeline, and incremental-readiness design.
 
@@ -47,19 +47,20 @@ npx @jafreck/lore mcp --db ./my-project/.lore/lore.db
 | Command | Usage | Purpose |
 |---|---|---|
 | `lore index` | `lore index [root] [--root <dir>] [--db <path>] [--scip <file>...] [--include <glob>...] [--exclude <glob>...] [--language <lang>...] [--no-gitignore] [--no-run-indexers] [--strict] [--concurrency <n>] [--timeout <ms>] [--json]` | Batch-index a codebase into a portable SQLite database via atomic file swap (writes progress milestones to `stderr` unless `--json` is set, and cancels cleanly on `SIGINT`/`SIGTERM`). |
-| `lore mcp` | `lore mcp [--db <path>] [--root <dir>] [--http] [--port <n>] [--scip <file>...] [--include <glob>...] [--exclude <glob>...] [--language <lang>...] [--no-gitignore] [--no-run-indexers] [--strict] [--concurrency <n>] [--timeout <ms>]` | Serve the 6 read-only MCP tools over stdio (default) or loopback Streamable HTTP (`127.0.0.1`). If `--root` is given and `--db` does not exist yet, auto-indexes once first. On POSIX, running servers automatically reopen after atomic DB swaps. |
+| `lore mcp` | `lore mcp [--db <path>] [--root <dir>] [--http] [--port <n>] [--scip <file>...] [--include <glob>...] [--exclude <glob>...] [--language <lang>...] [--no-gitignore] [--no-run-indexers] [--strict] [--concurrency <n>] [--timeout <ms>]` | Serve the 7 read-only MCP tools over stdio (default) or loopback Streamable HTTP (`127.0.0.1`). If `--root` is given and `--db` does not exist yet, auto-indexes once first. On POSIX, running servers automatically reopen after atomic DB swaps. |
 | `lore status` | `lore status [--db <path>] [--json]` | Report index metadata, project units, SCIP coverage %, and any indexer errors. |
 | `lore overview` | `lore overview [--db <path>] [--language <lang>] [--unit <id>] [--max-hubs <n>] [--max-directories <n>] [--directory-depth <n>] [--json]` | Codebase map: languages, project units, SCIP coverage %, directories, and top hub symbols. |
 | `lore search` | `lore search <query> [--db <path>] [--target symbols\|files\|both] [--kind <kind>] [--language <lang>] [--unit <id>] [--path-prefix <prefix>] [--exported-only] [--limit <n>] [--json]` | Deterministic symbol (exact + FTS5 BM25) and/or file path search. |
-| `lore inspect` | `lore inspect [name-or-path] [--db <path>] [--symbol-id <id>] [--name <name>] [--path <path>] [--kind <kind>] [--include-source] [--max-preview <n>] [--json]` | Inspect a single symbol (definition, signature, docs, parent/children, edges, optional source) or file (imports, importers, symbols). |
+| `lore inspect` | `lore inspect [name-or-path] [--db <path>] [--symbol-id <id>] [--name <name>] [--path <path>] [--community-id <id>] [--no-symbols] [--max-symbols <n>] [--kind <kind>] [--include-source] [--max-preview <n>] [--json]` | Inspect a single symbol (definition, signature, docs, parent/children, edges, optional source), a file (imports, importers, symbols), or a community (whole files, split-file ranges, bounded symbols). |
 | `lore relations` | `lore relations [--db <path>] [--symbol-id <id>] [--name <name>] [--path <path>] [--kind <kind>] [--direction incoming\|outgoing\|both] [--kinds <k1,k2>] [--depth <n>] [--include-external] [--limit <n>] [--json]` | Traverse incoming, outgoing, or bidirectional relationships for a symbol or file (1–5 hops). |
 | `lore trace` | `lore trace [--db <path>] [--from-id <id>] [--from-name <name>] [--from-path <path>] [--to-id <id>] [--to-name <name>] [--to-path <path>] [--max-depth <n>] [--max-nodes <n>] [--include-source] [--max-source-lines <n>] [--json]` | Find the shortest call path between two symbols or expand a bounded forward call tree. |
 | `lore source` | `lore source [--db <path>] [--symbol-id <id>] [--name <name>] [--path <path>] [--kind <kind>] [--start-line <n>] [--end-line <n>] [--context-lines <n>] [--json]` | Read exact persisted 1-based source lines by symbol ID, symbol name (with optional `--path`/`--kind`), or file path/range. |
+| `lore communities` | `lore communities [--db <path>] [--parent-id <id>] [--max-nodes <n>] [--max-edges <n>] [--json]` | Explore hierarchical symbol communities at the root level or drill into `--parent-id` (drilling into a leaf resolves its files, line ranges, and symbols). |
 | `lore install-scip` | `lore install-scip [--list] [languages...]` | List availability or install SCIP indexers on demand. |
 
 Global flags: `-v, --version` prints the Lore version; `-h, --help` prints usage (or per-command help via `lore <command> --help`).
 
-All 6 query commands (`overview`, `search`, `inspect`, `relations`, `trace`, `source`) open SQLite strictly read-only, default `--db` to `.lore/lore.db`, and support `--json` for machine-readable output. On ambiguous symbols or missing symbols/files, they exit with code `1` (emitting `{ ambiguous: true, message, candidates }` or `{ error, message }` in `--json` mode).
+All 7 query commands (`overview`, `search`, `inspect`, `relations`, `trace`, `source`, `communities`) open SQLite strictly read-only, default `--db` to `.lore/lore.db`, and support `--json` for machine-readable output. On ambiguous symbols or missing symbols/files/communities, they exit with code `1` (emitting `{ ambiguous: true, message, candidates }` or `{ error, message }` in `--json` mode).
 
 ### Bring-your-own `.scip` files & untrusted repositories
 
@@ -120,6 +121,8 @@ const summary = await indexCodebase({
 const lore = openLore(summary.dbPath);
 try {
   const map = lore.overview();
+  const communities = lore.communityGraph();
+  const members = communities.nodes[0] ? lore.resolveCommunity(communities.nodes[0].id) : null;
   const files = lore.listFiles({ language: 'typescript', pathPrefix: 'src/' });
   const graph = lore.fileGraph({ pathPrefix: 'src/', scope: 'internal' });
   const imports = lore.listFileImports({ pathPrefix: 'src/' });
@@ -171,16 +174,17 @@ console.log(httpServer.url); // http://127.0.0.1:<port>/mcp
 
 ## MCP tools
 
-The MCP server exposes **6 orthogonal, read-only tools** (all annotated with `readOnlyHint: true`, `idempotentHint: true`, and `openWorldHint: false`). All paths are repo-relative POSIX paths (absolute paths are accepted and normalized), and all line and column numbers are **1-based**.
+The MCP server exposes **7 orthogonal, read-only tools** (all annotated with `readOnlyHint: true`, `idempotentHint: true`, and `openWorldHint: false`). All paths are repo-relative POSIX paths (absolute paths are accepted and normalized), and all line and column numbers are **1-based**.
 
 | Tool | Purpose |
 |---|---|
 | `lore_overview` | Codebase map: languages, project units, SCIP coverage %, directory summary (with `directory_depth` 1–5; auto-descends to 2 when a single top-level directory holds nested files), and top hub symbols. |
 | `lore_search` | Deterministic search across symbols (exact match + FTS5 BM25 with `camelCase`/`snake_case` tokenization) and/or file paths. Supports `unit`, `language`, `kind`, `path_prefix`, `exported_only`, and `include_docs` (compact symbol payloads omitting `scipId`, `documentation`, and column offsets by default). |
-| `lore_inspect` | Inspect a single symbol (definition location, signature, docs, parent/children, relationship summary, optional source) OR a file (imports, importers, symbol outline). |
+| `lore_inspect` | Inspect a single symbol (definition location, signature, docs, parent/children, relationship summary, optional source), a file (imports, importers, symbol outline), or a community by `community_id` (whole files, split-file line ranges, top-level symbols). |
 | `lore_relations` | Traverse incoming, outgoing, or bidirectional relationships (`call`, `reference`, `type_ref`, `implements`, `extends`, `overrides`, `import`) for a symbol or file up to 5 hops (omitting raw SCIP `roles` bitmasks and null `targetScipId` fields). |
 | `lore_trace` | Find the shortest call path between `from` and `to` symbols, or expand a bounded forward call tree from `from`, with optional source snippets. |
 | `lore_source` | Read exact persisted 1-based source lines by `symbol_id` or `name` (with optional `path`/`kind` to disambiguate), or by `path` + line range. |
+| `lore_communities` | Explore hierarchical symbol communities at the root level or drill into `parent_id` (directed edges, hub symbols, sample files). Drilling into a leaf community automatically resolves its constituent files, line ranges, and symbols. |
 
 Ambiguous symbol names return `{ ambiguous: true, candidates: [...] }` with exact `id`, `qualifiedName`, `kind`, `filePath`, and `line` so agents can disambiguate cleanly on the next call.
 

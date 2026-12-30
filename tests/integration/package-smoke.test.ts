@@ -138,7 +138,7 @@ describe('packaged npm tarball smoke test', () => {
     await client.connect(transport);
     try {
       const { tools } = await client.listTools();
-      expect(tools).toHaveLength(6);
+      expect(tools).toHaveLength(7);
     } finally {
       await client.close();
     }

@@ -146,7 +146,7 @@ describe('compiled CLI binary & real stdio MCP server', () => {
     expect(humanErr).toContain('lore: Discovered 2 files');
   });
 
-  it('serves all 6 MCP tools cleanly over real stdin/stdout JSON-RPC with auto-indexing and clean EOF exit', async () => {
+  it('serves all 7 MCP tools cleanly over real stdin/stdout JSON-RPC with auto-indexing and clean EOF exit', async () => {
     const dbPath = join(makeTmpDir(), 'stdio-auto.db');
     const transport = new StdioClientTransport({
       command: process.execPath,
@@ -171,6 +171,7 @@ describe('compiled CLI binary & real stdio MCP server', () => {
 
       const { tools } = await client.listTools();
       expect(tools.map((t) => t.name).sort()).toEqual([
+        'lore_communities',
         'lore_inspect',
         'lore_overview',
         'lore_relations',

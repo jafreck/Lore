@@ -3,8 +3,8 @@
  *
  * Synchronous, read-only query interface over a Lore SQLite database.
  * Exposes crisp operations: overview, listFiles, listFileImports, fileGraph,
- * search, inspectSymbol, inspectFile, relations, trace, source, plus status()
- * and close().
+ * communityGraph, resolveCommunity, search, inspectSymbol, inspectFile,
+ * relations, trace, source, plus status() and close().
  */
 
 import * as fs from 'node:fs';
@@ -14,6 +14,10 @@ import { buildFtsMatchQuery, buildSplitFtsMatchQuery } from '../db/tokenize.js';
 import {
   FileNotFoundError,
   SymbolNotFoundError,
+  type CommunityGraphOptions,
+  type CommunityGraphResult,
+  type CommunityResolution,
+  type ResolveCommunityOptions,
   type EdgeKind,
   type EdgeRecord,
   type FileGraphEdge,
@@ -42,6 +46,7 @@ import {
   type TraceResult,
   type TraceStep,
 } from '../types.js';
+import { queryCommunityGraph, queryResolveCommunity } from './communities.js';
 import {
   escapeLikePattern,
   mapEdge,
@@ -523,6 +528,16 @@ export class LoreIndex {
     return { edges, externalEdgeCount };
   }
 
+  communityGraph(options: CommunityGraphOptions = {}): CommunityGraphResult {
+    this.ensureFreshDb();
+    return queryCommunityGraph(this.db, options);
+  }
+
+  resolveCommunity(communityId: string, options: ResolveCommunityOptions = {}): CommunityResolution {
+    this.ensureFreshDb();
+    return queryResolveCommunity(this.db, communityId, options);
+  }
+
   /** Deterministic search across symbols (exact + FTS5 BM25 with identifier splitting) and/or files. */
   search(options: SearchOptions): SearchResult {
     this.ensureFreshDb();
@@ -810,6 +825,7 @@ export class LoreIndex {
     const symbols = (this.db.prepare('SELECT COUNT(*) AS c FROM symbols').get() as { c: number }).c;
     const edges = (this.db.prepare('SELECT COUNT(*) AS c FROM edges').get() as { c: number }).c;
     const imports = (this.db.prepare('SELECT COUNT(*) AS c FROM file_imports').get() as { c: number }).c;
+    const communities = (this.db.prepare('SELECT COUNT(*) AS c FROM communities').get() as { c: number }).c;
     const units = (this.db.prepare('SELECT * FROM units ORDER BY id').all() as DbUnitRow[]).map(mapUnit);
     const coveragePercent = files > 0 ? Math.round((scipIndexedFiles / files) * 1000) / 10 : 0;
 
@@ -825,6 +841,7 @@ export class LoreIndex {
       symbols,
       edges,
       imports,
+      communities,
       units,
     };
   }

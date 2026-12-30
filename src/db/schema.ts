@@ -1,7 +1,7 @@
 /**
  * @module db/schema
  *
- * SQLite schema (6 core tables + 1 FTS5 virtual table), read-only/writable
+ * SQLite schema (9 core tables + 1 FTS5 virtual table), read-only/writable
  * connection helpers, and atomic batch-swap support.
  */
 
@@ -12,8 +12,8 @@ import { LoreSchemaError } from '../types.js';
 
 export type { Database };
 
-export const LORE_SCHEMA_VERSION = 1;
-export const LORE_SCHEMA_FORMAT = 'lore-scip-v1';
+export const LORE_SCHEMA_VERSION = 2;
+export const LORE_SCHEMA_FORMAT = 'lore-scip-v2';
 
 const DDL = `
 CREATE TABLE meta (
@@ -107,6 +107,41 @@ CREATE VIRTUAL TABLE symbols_fts USING fts5(
   content='symbols',
   content_rowid='rowid'
 );
+
+CREATE TABLE communities (
+  id                TEXT PRIMARY KEY,
+  parent_id         TEXT REFERENCES communities(id) ON DELETE CASCADE,
+  level             INTEGER NOT NULL,
+  label             TEXT NOT NULL,
+  kind              TEXT NOT NULL,
+  hub_symbols_json  TEXT NOT NULL DEFAULT '[]',
+  sample_files_json TEXT NOT NULL DEFAULT '[]',
+  symbol_count      INTEGER NOT NULL DEFAULT 0,
+  file_count        INTEGER NOT NULL DEFAULT 0,
+  total_lines       INTEGER NOT NULL DEFAULT 0,
+  has_children      INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX idx_communities_parent ON communities(parent_id);
+
+CREATE TABLE community_members (
+  community_id TEXT NOT NULL REFERENCES communities(id) ON DELETE CASCADE,
+  symbol_id    TEXT REFERENCES symbols(id) ON DELETE CASCADE,
+  file_path    TEXT NOT NULL REFERENCES files(path) ON DELETE CASCADE
+);
+CREATE INDEX idx_community_members_community ON community_members(community_id);
+CREATE INDEX idx_community_members_file ON community_members(file_path);
+CREATE INDEX idx_community_members_symbol ON community_members(symbol_id);
+CREATE UNIQUE INDEX idx_community_members_unique
+  ON community_members(community_id, file_path, COALESCE(symbol_id, ''));
+
+CREATE TABLE community_edges (
+  parent_id TEXT REFERENCES communities(id) ON DELETE CASCADE,
+  from_id   TEXT NOT NULL REFERENCES communities(id) ON DELETE CASCADE,
+  to_id     TEXT NOT NULL REFERENCES communities(id) ON DELETE CASCADE,
+  weight    INTEGER NOT NULL,
+  PRIMARY KEY (from_id, to_id)
+);
+CREATE INDEX idx_community_edges_parent ON community_edges(parent_id);
 `;
 
 const FTS_TRIGGERS_DDL = `
@@ -136,6 +171,9 @@ const REQUIRED_TABLES = [
   'edges',
   'file_imports',
   'symbols_fts',
+  'communities',
+  'community_members',
+  'community_edges',
 ] as const;
 
 export interface CreateFreshDbOptions {

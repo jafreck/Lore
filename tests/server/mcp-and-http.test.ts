@@ -109,11 +109,12 @@ describe('MCP server (stdio / in-memory)', () => {
     }
   }
 
-  it('registers all 6 orthogonal tools and executes every workflow cleanly', async () => {
+  it('registers all 7 orthogonal tools and executes every workflow cleanly', async () => {
     await withSampleMcpClient(async (client) => {
       const listed = await client.listTools();
       const names = listed.tools.map((t) => t.name).sort();
       expect(names).toEqual([
+        'lore_communities',
         'lore_inspect',
         'lore_overview',
         'lore_relations',
@@ -216,10 +217,10 @@ describe('MCP server (stdio / in-memory)', () => {
     });
   });
 
-  it('annotates all 6 tools as read-only, idempotent, and closed-world', async () => {
+  it('annotates all 7 tools as read-only, idempotent, and closed-world', async () => {
     await withSampleMcpClient(async (client) => {
       const listed = await client.listTools();
-      expect(listed.tools).toHaveLength(6);
+      expect(listed.tools).toHaveLength(7);
       for (const tool of listed.tools) {
         expect(tool.annotations).toEqual({
           readOnlyHint: true,

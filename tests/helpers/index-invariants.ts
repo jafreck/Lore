@@ -438,11 +438,36 @@ export function assertDeterministicIndexSnapshot(dbPathA: string, dbPathB: strin
         ORDER BY source_file ASC, target_file ASC, raw_specifier ASC, external_package ASC, line ASC
       `).all() as Array<Record<string, unknown>>;
 
+    const readCommunities = (db: Database.Database): Array<Record<string, unknown>> =>
+      db.prepare(`
+        SELECT id, parent_id, level, label, kind, hub_symbols_json, sample_files_json,
+               symbol_count, file_count, total_lines, has_children
+        FROM communities
+        ORDER BY id ASC
+      `).all() as Array<Record<string, unknown>>;
+
+    const readCommunityMembers = (db: Database.Database): Array<Record<string, unknown>> =>
+      db.prepare(`
+        SELECT community_id, symbol_id, file_path
+        FROM community_members
+        ORDER BY community_id ASC, file_path ASC, symbol_id ASC
+      `).all() as Array<Record<string, unknown>>;
+
+    const readCommunityEdges = (db: Database.Database): Array<Record<string, unknown>> =>
+      db.prepare(`
+        SELECT parent_id, from_id, to_id, weight
+        FROM community_edges
+        ORDER BY parent_id ASC, from_id ASC, to_id ASC
+      `).all() as Array<Record<string, unknown>>;
+
     expect(readUnits(dbB)).toEqual(readUnits(dbA));
     expect(readFiles(dbB)).toEqual(readFiles(dbA));
     expect(readSymbols(dbB)).toEqual(readSymbols(dbA));
     expect(readEdges(dbB)).toEqual(readEdges(dbA));
     expect(readImports(dbB)).toEqual(readImports(dbA));
+    expect(readCommunities(dbB)).toEqual(readCommunities(dbA));
+    expect(readCommunityMembers(dbB)).toEqual(readCommunityMembers(dbA));
+    expect(readCommunityEdges(dbB)).toEqual(readCommunityEdges(dbA));
   } finally {
     dbA.close();
     dbB.close();
