@@ -1,0 +1,189 @@
+name: Real-Repo Corpus Matrix
+
+on:
+  schedule:
+    # Weekly Sunday 06:00 UTC to validate real-world indexing quality & detect regressions
+    - cron: '0 6 * * 0'
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: 'Run a single repo ID from tests/corpus/repos.json (or "all")'
+        required: false
+        default: 'all'
+        type: string
+      tier:
+        description: 'Corpus tier to run when repo is "all"'
+        required: false
+        default: 'standard'
+        type: choice
+        options:
+          - standard
+          - stress
+  workflow_call:
+    inputs:
+      repo:
+        description: 'Run a single repo ID from tests/corpus/repos.json (or "all")'
+        required: false
+        default: 'all'
+        type: string
+      tier:
+        description: 'Corpus tier to run when repo is "all"'
+        required: false
+        default: 'standard'
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    name: plan-corpus
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.select.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Select corpus matrix from tests/corpus/repos.json
+        id: select
+        env:
+          INPUT_REPO: ${{ inputs.repo || 'all' }}
+          INPUT_TIER: ${{ inputs.tier || 'standard' }}
+        run: |
+          node --input-type=module -e '
+            import fs from "node:fs";
+            const manifest = JSON.parse(fs.readFileSync("tests/corpus/repos.json", "utf8"));
+            const repoInput = (process.env.INPUT_REPO || "all").trim().toLowerCase();
+            const tierInput = (process.env.INPUT_TIER || "standard").trim().toLowerCase();
+
+            let selected;
+            if (repoInput && repoInput !== "all") {
+              const ids = new Set(repoInput.split(",").map((s) => s.trim()).filter(Boolean));
+              selected = manifest.repos.filter((r) => ids.has(r.id.toLowerCase()));
+              if (selected.length === 0) {
+                console.error(`Unknown repo(s): ${repoInput}`);
+                process.exit(1);
+              }
+            } else {
+              selected = manifest.repos.filter((r) => r.tier === tierInput);
+            }
+
+            const entries = selected.map((r) => ({
+              id: r.id,
+              rev: r.rev,
+              tier: r.tier,
+              ecosystem: r.ecosystem,
+              languages: r.languages.join(","),
+              requiredIndexers: r.requiredIndexers.join(","),
+            }));
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, `matrix=${JSON.stringify(entries)}\n`);
+          '
+
+  corpus:
+    name: corpus (${{ matrix.repo.id }})
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        repo: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Set up Node.js, install dependencies, and build
+        uses: ./.github/actions/setup-node
+        with:
+          build: 'true'
+
+      - name: Cache pinned corpus repository checkout
+        uses: actions/cache@v4
+        with:
+          path: .integration-repos/${{ matrix.repo.id }}
+          key: corpus-repo-${{ runner.os }}-${{ matrix.repo.id }}-${{ matrix.repo.rev }}
+
+      - name: Cache Go module cache
+        if: contains(format(',{0},', matrix.repo.languages), ',go,')
+        uses: actions/cache@v4
+        with:
+          path: ~/go/pkg/mod
+          key: corpus-go-mod-${{ runner.os }}-${{ matrix.repo.id }}-${{ matrix.repo.rev }}
+          restore-keys: corpus-go-mod-${{ runner.os }}-${{ matrix.repo.id }}-
+
+      - name: Cache Cargo registry
+        if: contains(format(',{0},', matrix.repo.languages), ',rust,')
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: corpus-cargo-${{ runner.os }}-${{ matrix.repo.id }}-${{ matrix.repo.rev }}
+          restore-keys: corpus-cargo-${{ runner.os }}-${{ matrix.repo.id }}-
+
+      - name: Cache JVM build caches
+        if: matrix.repo.ecosystem == 'jvm'
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.m2/repository
+            ~/.gradle/caches
+            ~/.cache/coursier
+            ~/.sbt
+            ~/.ivy2/cache
+          key: corpus-jvm-${{ runner.os }}-${{ matrix.repo.id }}-${{ matrix.repo.rev }}
+          restore-keys: corpus-jvm-${{ runner.os }}-${{ matrix.repo.id }}-
+
+      - name: Cache NuGet packages
+        if: matrix.repo.ecosystem == 'dotnet'
+        uses: actions/cache@v4
+        with:
+          path: ~/.nuget/packages
+          key: corpus-nuget-${{ runner.os }}-${{ matrix.repo.id }}-${{ matrix.repo.rev }}
+          restore-keys: corpus-nuget-${{ runner.os }}-${{ matrix.repo.id }}-
+
+      - name: Cache Composer packages
+        if: matrix.repo.ecosystem == 'php'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/composer
+          key: corpus-composer-${{ runner.os }}-${{ matrix.repo.id }}-${{ matrix.repo.rev }}
+          restore-keys: corpus-composer-${{ runner.os }}-${{ matrix.repo.id }}-
+
+      - name: Cache Dart pub packages
+        if: matrix.repo.ecosystem == 'dart'
+        uses: actions/cache@v4
+        with:
+          path: ~/.pub-cache
+          key: corpus-dart-${{ runner.os }}-${{ matrix.repo.id }}-${{ matrix.repo.rev }}
+          restore-keys: corpus-dart-${{ runner.os }}-${{ matrix.repo.id }}-
+
+      - name: Set up SCIP toolchain and indexers
+        uses: ./.github/actions/setup-scip-toolchain
+        with:
+          languages: ${{ matrix.repo.languages }}
+          github-token: ${{ github.token }}
+
+      - name: Install C/C++ build system dependencies
+        if: matrix.repo.ecosystem == 'c-family'
+        run: |
+          sudo apt-get update
+          if [ "${{ matrix.repo.id }}" = "postgres" ]; then
+            sudo apt-get install -y cmake meson ninja-build bison flex pkg-config libreadline-dev zlib1g-dev
+          else
+            sudo apt-get install -y cmake ninja-build
+          fi
+
+      - name: Run real-repo corpus suite (${{ matrix.repo.id }})
+        env:
+          LORE_CORPUS_REPOS: ${{ matrix.repo.id }}
+          LORE_CORPUS_REPORT: corpus-report-${{ matrix.repo.id }}.json
+          DOTNET_ROLL_FORWARD: Major
+        run: npm run test:corpus
+
+      - name: Upload corpus telemetry report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: corpus-report-${{ matrix.repo.id }}
+          path: corpus-report-${{ matrix.repo.id }}.*
+          if-no-files-found: warn
