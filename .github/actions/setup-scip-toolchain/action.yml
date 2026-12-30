@@ -16,7 +16,7 @@ runs:
       if: contains(format(',{0},', inputs.languages), ',go,') || contains(format(',{0},', inputs.languages), ',polyglot,')
       uses: actions/setup-go@v7
       with:
-        go-version: '1.22'
+        go-version: '1.25'
 
     - name: Set up Python
       if: contains(format(',{0},', inputs.languages), ',python,') || contains(format(',{0},', inputs.languages), ',polyglot,')
@@ -124,7 +124,7 @@ runs:
             scala)
               # org.scip-code:scip-java 0.13+ dropped Scala/sbt; use com.sourcegraph:scip-java_2.13:0.12.1
               mkdir -p "$HOME/.lore/bin"
-              "$HOME/.local/bin/cs" bootstrap -f -o "$HOME/.lore/bin/scip-java" com.sourcegraph:scip-java_2.13:0.12.1
+              "$HOME/.local/bin/cs" bootstrap -f -o "$HOME/.lore/bin/scip-java" com.sourcegraph:scip-java_2.13:0.12.1 --main com.sourcegraph.scip_java.ScipJava
               ;;
             dotnet|csharp)
               node dist/cli.js install-scip csharp
@@ -133,6 +133,8 @@ runs:
               node dist/cli.js install-scip ruby
               ;;
             php)
+              # davidrjenni/scip-php pins google/protobuf ^3.22 which Composer 2.9+ blocks by default
+              composer global config policy.advisories.block false
               composer global require --no-interaction davidrjenni/scip-php
               COMPOSER_BIN="$(composer global config bin-dir --absolute)"
               echo "$COMPOSER_BIN" >> "$GITHUB_PATH"
