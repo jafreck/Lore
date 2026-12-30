@@ -382,6 +382,102 @@ export interface StatusResult {
   units: UnitRecord[];
 }
 
+export type CommunityNodeKind = 'community' | 'file' | 'symbol_slice';
+
+export interface CommunityGraphOptions {
+  parentId?: string;
+  maxNodes?: number;
+  maxEdges?: number;
+  entryPoints?: readonly string[];
+  includeDeclarations?: boolean;
+  maxDeclarationsBytes?: number;
+}
+
+export interface CommunityGraphNode {
+  id: string;
+  parentId: string | null;
+  label: string;
+  kind: CommunityNodeKind;
+  level: number;
+  fileCount: number;
+  symbolCount: number;
+  totalLines: number;
+  hubSymbols: string[];
+  sampleFiles: string[];
+  canDrillDown: boolean;
+  hasEntryPoint: boolean;
+}
+
+export interface CommunityGraphEdge {
+  from: string;
+  to: string;
+  weight: number;
+}
+
+export interface CommunityScopeCrumb {
+  id: string;
+  label: string;
+}
+
+export interface CommunityDeclaration {
+  id: string;
+  name: string;
+  kind: SymbolKind;
+  signature: string | null;
+  startLine: number;
+  endLine: number;
+}
+
+export interface CommunityGraphResult {
+  parentId: string | null;
+  level: number;
+  scope: CommunityScopeCrumb[];
+  nodes: CommunityGraphNode[];
+  edges: CommunityGraphEdge[];
+  cycles: string[][];
+  totals: {
+    nodes: number;
+    edges: number;
+    files: number;
+    symbols: number;
+    lines: number;
+  };
+  truncatedNodes: boolean;
+  truncatedEdges: boolean;
+  declarations?: Record<string, CommunityDeclaration[]>;
+}
+
+export interface ResolvedCommunitySymbol {
+  file: string;
+  symbolId: string;
+  name: string;
+  kind: SymbolKind;
+  startLine: number;
+  endLine: number;
+}
+
+export interface ResolvedCommunityFile {
+  file: string;
+  ownership: 'whole' | 'partial';
+  totalLines: number;
+  ownedLines: number;
+  ranges: Array<{ start: number; end: number }>;
+}
+
+export interface CommunityResolution {
+  id: string;
+  parentId: string | null;
+  label: string;
+  level: number;
+  fileCount: number;
+  symbolCount: number;
+  totalLines: number;
+  canDrillDown: boolean;
+  wholeFiles: string[];
+  partialFiles: ResolvedCommunityFile[];
+  symbols: ResolvedCommunitySymbol[];
+}
+
 // ─── Typed errors ────────────────────────────────────────────────────────────
 
 export class LoreError extends Error {
@@ -412,6 +508,13 @@ export class FileNotFoundError extends LoreError {
   constructor(message: string) {
     super(message, 'FILE_NOT_FOUND');
     this.name = 'FileNotFoundError';
+  }
+}
+
+export class CommunityNotFoundError extends LoreError {
+  constructor(message: string) {
+    super(message, 'COMMUNITY_NOT_FOUND');
+    this.name = 'CommunityNotFoundError';
   }
 }
 

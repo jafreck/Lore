@@ -171,6 +171,8 @@ describe('compiled CLI binary & real stdio MCP server', () => {
 
       const { tools } = await client.listTools();
       expect(tools.map((t) => t.name).sort()).toEqual([
+        'lore_communities',
+        'lore_community_members',
         'lore_inspect',
         'lore_overview',
         'lore_relations',

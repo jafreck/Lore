@@ -234,7 +234,7 @@ describe('batch pipeline and LoreIndex queries', () => {
     try {
       // 1. status()
       const status = lore.status();
-      expect(status.schemaVersion).toBe(1);
+      expect(status.schemaVersion).toBe(2);
       expect(status.files).toBe(6);
       expect(status.scipIndexedFiles).toBe(5);
       expect(status.coveragePercent).toBeCloseTo(83.3, 1);

@@ -14,6 +14,9 @@ import { buildFtsMatchQuery, buildSplitFtsMatchQuery } from '../db/tokenize.js';
 import {
   FileNotFoundError,
   SymbolNotFoundError,
+  type CommunityGraphOptions,
+  type CommunityGraphResult,
+  type CommunityResolution,
   type EdgeKind,
   type EdgeRecord,
   type FileGraphEdge,
@@ -42,6 +45,7 @@ import {
   type TraceResult,
   type TraceStep,
 } from '../types.js';
+import { queryCommunityGraph, queryResolveCommunity } from './communities.js';
 import {
   escapeLikePattern,
   mapEdge,
@@ -521,6 +525,16 @@ export class LoreIndex {
     }
 
     return { edges, externalEdgeCount };
+  }
+
+  communityGraph(options: CommunityGraphOptions = {}): CommunityGraphResult {
+    this.ensureFreshDb();
+    return queryCommunityGraph(this.db, options);
+  }
+
+  resolveCommunity(communityId: string): CommunityResolution {
+    this.ensureFreshDb();
+    return queryResolveCommunity(this.db, communityId);
   }
 
   /** Deterministic search across symbols (exact + FTS5 BM25 with identifier splitting) and/or files. */

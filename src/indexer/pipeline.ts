@@ -18,6 +18,7 @@ import {
   removeDbFiles,
   setMeta,
 } from '../db/schema.js';
+import { rebuildCommunities } from './communities.js';
 import { discoverUnits } from '../discovery/units.js';
 import { readSourceSnapshot, walkWorkspacePaths } from '../discovery/walker.js';
 import { ingestScipIndexes } from '../scip/ingest.js';
@@ -111,8 +112,10 @@ export async function indexCodebase(options: InternalIndexOptions): Promise<Inde
     });
 
     // Step 4: Bulk-rebuild symbols_fts, install incremental sync triggers,
+    // compute persisted hierarchical symbol communities,
     // reconcile precomputed unit statuses, write metadata, and atomically swap DB.
     rebuildAndEnableFts(db);
+    rebuildCommunities(db);
     const scipCountByUnit = new Map<string, number>();
     const unitScipRows = db.prepare(
       'SELECT unit_id, COUNT(*) AS c FROM files WHERE scip_indexed = 1 AND unit_id IS NOT NULL GROUP BY unit_id',

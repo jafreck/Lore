@@ -17,6 +17,7 @@ import { z } from 'zod';
 import type { LoreIndex } from '../query/lore-index.js';
 import {
   AmbiguousSymbolError,
+  CommunityNotFoundError,
   FileNotFoundError,
   SymbolNotFoundError,
   type EdgeKind,
@@ -51,7 +52,9 @@ const MCP_INSTRUCTIONS =
   '(3) Call `lore_inspect` on a symbol (or file) to get its definition, signature, docs, members, relationship summary, and optional source; ' +
   '(4) Traverse multi-hop callers, callees, references, implementations, types, or imports with `lore_relations`; ' +
   '(5) Trace execution paths between two symbols or expand call trees with `lore_trace`; ' +
-  '(6) Read exact source ranges with `lore_source`.';
+  '(6) Read exact source ranges with `lore_source`; ' +
+  '(7) Explore hierarchical symbol communities and drill down with `lore_communities`; ' +
+  '(8) Resolve any community ID to its constituent files, ranges, and symbols with `lore_community_members`.';
 
 type ToolContent = {
   content: Array<{ type: 'text'; text: string }>;
@@ -112,7 +115,7 @@ function runTool(fn: () => unknown): ToolContent {
         }],
       };
     }
-    if (error instanceof SymbolNotFoundError || error instanceof FileNotFoundError) {
+    if (error instanceof SymbolNotFoundError || error instanceof FileNotFoundError || error instanceof CommunityNotFoundError) {
       return {
         isError: true,
         content: [{ type: 'text', text: JSON.stringify({ error: error.code, message: error.message }) }],
@@ -341,6 +344,40 @@ export function createLoreMcpServer(lore: LoreIndex, version = LORE_VERSION): Mc
         contextLines: args.context_lines,
       });
     }),
+  );
+
+  server.registerTool(
+    'lore_communities',
+    {
+      description: 'Inspect hierarchical symbol communities at the root level or drill into direct children of a community by `parent_id`, including directed edges, SCC cycles, hub symbols, and sample files.',
+      inputSchema: {
+        parent_id: z.string().optional().describe('Community ID to drill into (omit for root-level communities).'),
+        max_nodes: z.number().int().min(1).max(200).optional().describe('Maximum community nodes to return (default 50).'),
+        max_edges: z.number().int().min(0).max(1000).optional().describe('Maximum directed inter-community edges to return (default 200).'),
+        entry_points: z.array(z.string()).optional().describe('Optional repo-relative entry point file paths to highlight owning communities.'),
+        include_declarations: z.boolean().optional().describe('Include bounded top-level symbol declarations when they fit under the byte budget (default false).'),
+      },
+      annotations: READ_ONLY_ANNOTATIONS,
+    },
+    async (args) => runTool(() => lore.communityGraph({
+      parentId: args.parent_id,
+      maxNodes: args.max_nodes,
+      maxEdges: args.max_edges,
+      entryPoints: args.entry_points,
+      includeDeclarations: args.include_declarations,
+    })),
+  );
+
+  server.registerTool(
+    'lore_community_members',
+    {
+      description: 'Resolve any community ID at any depth in the hierarchy to its constituent whole files, partial split-file line ranges, and top-level symbols.',
+      inputSchema: {
+        community_id: z.string().describe('Community ID (e.g. "c-a1b2c3d4e5f6") returned by `lore_communities`.'),
+      },
+      annotations: READ_ONLY_ANNOTATIONS,
+    },
+    async (args) => runTool(() => lore.resolveCommunity(args.community_id)),
   );
 
   return server;
