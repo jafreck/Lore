@@ -90,7 +90,7 @@ export const SCIP_INSTALL_SPECS: readonly ScipInstallSpec[] = Object.freeze([
     command: 'scip-go',
     languages: ['go'],
     method: 'github-tarball',
-    repo: 'sourcegraph/scip-go',
+    repo: 'scip-code/scip-go',
     assetName: (_tag, os, cpu) => {
       if (os === 'darwin' && cpu === 'arm64') return 'scip-go-darwin-arm64.tar.gz';
       if (os === 'linux' && cpu === 'x64') return 'scip-go-linux-amd64.tar.gz';
@@ -98,7 +98,7 @@ export const SCIP_INSTALL_SPECS: readonly ScipInstallSpec[] = Object.freeze([
       return null;
     },
     checksumAssetName: (asset) => `${asset}.sha256`,
-    manualInstructions: 'go install github.com/sourcegraph/scip-go/cmd/scip-go@latest',
+    manualInstructions: 'go install github.com/scip-code/scip-go/cmd/scip-go@latest',
   },
   {
     command: 'scip-clang',
