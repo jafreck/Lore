@@ -16,7 +16,7 @@ runs:
       if: contains(format(',{0},', inputs.languages), ',go,') || contains(format(',{0},', inputs.languages), ',polyglot,')
       uses: actions/setup-go@v7
       with:
-        go-version: '1.25'
+        go-version: '1.26'
 
     - name: Set up Python
       if: contains(format(',{0},', inputs.languages), ',python,') || contains(format(',{0},', inputs.languages), ',polyglot,')
@@ -98,7 +98,7 @@ runs:
               ;;
             go)
               if [ "${{ runner.os }}" = "Windows" ]; then
-                go install github.com/sourcegraph/scip-go/cmd/scip-go@latest
+                GOTOOLCHAIN=auto go install github.com/scip-code/scip-go/cmd/scip-go@latest
                 echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
               else
                 node dist/cli.js install-scip go
