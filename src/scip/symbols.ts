@@ -40,7 +40,7 @@ const SCIP_KIND_MAP: Readonly<Record<number, InferredSymbolKind>> = {
   8: 'constant',
   15: 'property', 41: 'property', 79: 'property', 81: 'property',
   60: 'variable', 61: 'variable', 77: 'variable', 82: 'variable',
-  29: 'module', 30: 'module', 35: 'module', 36: 'module', 64: 'module',
+  16: 'module', 29: 'module', 30: 'module', 35: 'module', 36: 'module', 64: 'module',
   27: 'parameter', 37: 'parameter', 38: 'parameter', 44: 'parameter', 52: 'parameter', 58: 'parameter',
   25: 'macro',
 };
@@ -213,6 +213,102 @@ export function extractMethodDescriptor(scipSymbol: string): string | null {
 // ─── Export visibility inference ─────────────────────────────────────────────
 
 export const C_HEADER_RE = /\.(?:h|hh|hpp|hxx|h\+\+|inl|ipp)$/iu;
+export const ADA_SPEC_RE = /\.ads$/iu;
+export const ADA_BODY_RE = /\.adb$/iu;
+
+/**
+ * Return the 0-based line number where the package-level `private` section begins
+ * in an Ada specification (`.ads`), or `null` when the spec has no private section.
+ */
+export function findAdaPrivateSectionLine(source: string): number | null {
+  const lines = source.split(/\r?\n/u);
+  let recordDepth = 0;
+  for (let i = 0; i < lines.length; i++) {
+    const code = lines[i]!.replace(/--.*$/u, '').trim();
+    if (!code) continue;
+    const lower = code.toLowerCase();
+    if (/\bend\s+record\b/u.test(lower)) {
+      if (recordDepth > 0) recordDepth--;
+      continue;
+    }
+    if (/\brecord\b/u.test(lower) && !/\bnull\s+record\b/u.test(lower)) {
+      recordDepth++;
+      continue;
+    }
+    if (recordDepth === 0 && lower === 'private') {
+      return i;
+    }
+  }
+  return null;
+}
+
+function stripErlangComments(source: string): string {
+  let out = '';
+  let inString = false;
+  let inQuotedAtom = false;
+  for (let i = 0; i < source.length; i++) {
+    const ch = source[i]!;
+    if (inString) {
+      out += ch;
+      if (ch === '\\' && i + 1 < source.length) {
+        out += source[++i]!;
+      } else if (ch === '"') {
+        inString = false;
+      }
+      continue;
+    }
+    if (inQuotedAtom) {
+      out += ch;
+      if (ch === '\\' && i + 1 < source.length) {
+        out += source[++i]!;
+      } else if (ch === "'") {
+        inQuotedAtom = false;
+      }
+      continue;
+    }
+    if (ch === '$' && i + 1 < source.length) {
+      out += ch + source[++i]!;
+      if (source[i] === '\\' && i + 1 < source.length) {
+        out += source[++i]!;
+      }
+      continue;
+    }
+    if (ch === '%') {
+      while (i < source.length && source[i] !== '\n') i++;
+      if (i < source.length) out += '\n';
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === "'") inQuotedAtom = true;
+    out += ch;
+  }
+  return out;
+}
+
+function parseErlangExportEntries(body: string, prefix: string, out: Set<string>): void {
+  const entryRe = /(?:'((?:[^'\\]|\\.)+)'|([a-z][A-Za-z0-9_@]*))\s*\/\s*(\d+)/gu;
+  for (let m = entryRe.exec(body); m; m = entryRe.exec(body)) {
+    const rawName = m[1] ? m[1].replace(/\\(.)/gu, '$1') : m[2];
+    const arity = m[3];
+    if (rawName && arity !== undefined) {
+      out.add(`${prefix}${rawName}/${arity}`);
+    }
+  }
+}
+
+function hasScipNamespace(scipId: string | undefined): boolean {
+  if (!scipId) return false;
+  let spaces = 0;
+  for (let i = 0; i < scipId.length; i++) {
+    if (scipId[i] === ' ' && (i === 0 || scipId[i - 1] !== ' ')) {
+      spaces++;
+      if (spaces === 4) {
+        return scipId.slice(i + 1).includes('/');
+      }
+    }
+  }
+  return false;
+}
 
 export function collectExplicitExports(language: string, source: string): ReadonlySet<string> {
   const exported = new Set<string>();
@@ -243,6 +339,16 @@ export function collectExplicitExports(language: string, source: string): Readon
         if (m[1]) exported.add(m[1]);
       }
     }
+  } else if (language === 'erlang') {
+    const cleaned = stripErlangComments(source);
+    const exportRe = /-\s*export\s*\(\s*\[([\s\S]*?)\]\s*\)\s*\./gu;
+    for (let m = exportRe.exec(cleaned); m; m = exportRe.exec(cleaned)) {
+      parseErlangExportEntries(m[1] ?? '', '', exported);
+    }
+    const exportTypeRe = /-\s*export_type\s*\(\s*\[([\s\S]*?)\]\s*\)\s*\./gu;
+    for (let m = exportTypeRe.exec(cleaned); m; m = exportTypeRe.exec(cleaned)) {
+      parseErlangExportEntries(m[1] ?? '', 'type:', exported);
+    }
   }
   return exported;
 }
@@ -256,8 +362,21 @@ export function inferIsExported(params: {
   signature: string | null;
   filePath: string;
   explicitExports: ReadonlySet<string>;
+  scipId?: string;
+  declaredInSpec?: boolean;
 }): boolean {
-  const { language, name, kind, hasParent, sourceLine, signature, filePath, explicitExports } = params;
+  const {
+    language,
+    name,
+    kind,
+    hasParent,
+    sourceLine,
+    signature,
+    filePath,
+    explicitExports,
+    scipId,
+    declaredInSpec,
+  } = params;
   if (!name || kind === 'parameter' || kind === 'module') return false;
   const line = sourceLine.trim();
   const combined = `${line}\n${signature ?? ''}`;
@@ -293,6 +412,33 @@ export function inferIsExported(params: {
       if (hasParent) return false;
       if (C_HEADER_RE.test(filePath)) return true;
       return !/\bstatic\b/u.test(combined);
+    case 'ada':
+      if (declaredInSpec === true) return !hasParent;
+      if (declaredInSpec === false && ADA_SPEC_RE.test(filePath)) return false;
+      if (ADA_SPEC_RE.test(filePath)) return !hasParent;
+      if (ADA_BODY_RE.test(filePath)) {
+        return !hasParent && Boolean(scipId) && !hasScipNamespace(scipId);
+      }
+      return !hasParent;
+    case 'erlang': {
+      if (filePath.endsWith('.hrl')) return !hasParent;
+      if (kind === 'method') return true; // Erlang -callback attributes define exported behaviour interfaces
+      if (kind === 'function') {
+        const arityMatch = scipId ? /\((\d+)\)\.$/u.exec(scipId) : null;
+        if (arityMatch?.[1]) {
+          return explicitExports.has(`${name}/${arityMatch[1]}`) || explicitExports.has(name);
+        }
+        return explicitExports.has(name);
+      }
+      if (kind === 'type_alias') {
+        const arityMatch = scipId ? /\/(\d+)`?#$/u.exec(scipId) : null;
+        if (arityMatch?.[1]) {
+          return explicitExports.has(`type:${name}/${arityMatch[1]}`) || explicitExports.has(name);
+        }
+        return explicitExports.has(name);
+      }
+      return false;
+    }
     case 'zig':
       return !hasParent && /\bpub\b/u.test(combined);
     default:

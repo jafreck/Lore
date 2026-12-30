@@ -13,6 +13,7 @@ export interface LanguageDescriptor {
 }
 
 export const LANGUAGES: readonly LanguageDescriptor[] = Object.freeze([
+  { id: 'ada',        ecosystem: 'ada',      extensions: ['.ads', '.adb', '.ada'], manifests: ['alire.toml', '.gpr'] },
   { id: 'bash',       ecosystem: 'bash',     extensions: ['.sh', '.bash', '.zsh'] },
   { id: 'c',          ecosystem: 'c-family', extensions: ['.c', '.h'], manifests: ['compile_commands.json', 'CMakeLists.txt', 'meson.build', 'Makefile'] },
   { id: 'cpp',        ecosystem: 'c-family', extensions: ['.cpp', '.cc', '.cxx', '.c++', '.C', '.h', '.hpp', '.hh', '.hxx', '.h++', '.inl', '.ipp'], manifests: ['compile_commands.json', 'CMakeLists.txt', 'meson.build', 'Makefile'] },
@@ -20,6 +21,7 @@ export const LANGUAGES: readonly LanguageDescriptor[] = Object.freeze([
   { id: 'dart',       ecosystem: 'dart',     extensions: ['.dart'], manifests: ['pubspec.yaml'] },
   { id: 'elixir',     ecosystem: 'elixir',   extensions: ['.ex', '.exs'], manifests: ['mix.exs'] },
   { id: 'elm',        ecosystem: 'elm',      extensions: ['.elm'], manifests: ['elm.json'] },
+  { id: 'erlang',     ecosystem: 'erlang',   extensions: ['.erl', '.hrl'], manifests: ['rebar.config', 'build_info.json', 'erlang.mk'] },
   { id: 'go',         ecosystem: 'go',       extensions: ['.go'], manifests: ['go.mod'] },
   { id: 'haskell',    ecosystem: 'haskell',  extensions: ['.hs'], manifests: ['stack.yaml', 'cabal.project'] },
   { id: 'java',       ecosystem: 'jvm',      extensions: ['.java'], manifests: ['settings.gradle.kts', 'settings.gradle', 'pom.xml', 'build.gradle.kts', 'build.gradle'] },
@@ -104,6 +106,8 @@ const SCIP_LANGUAGE_ALIASES: Readonly<Record<string, string>> = {
   'objective-c++': 'objc',
   shell: 'bash',
   sh: 'bash',
+  spark: 'ada',
+  erl: 'erlang',
 };
 
 /** Normalize a SCIP document language string or fall back to file extension, optionally constrained to `allowedLanguages`. */

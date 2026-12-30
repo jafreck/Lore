@@ -78,6 +78,18 @@ export const DEFAULT_SCIP_INDEXERS: readonly ScipIndexerSpec[] = Object.freeze([
     command: 'scip_dart',
     args: ['--output', '{output}', '.'],
   },
+  {
+    id: 'scip-ada',
+    languages: ['ada'],
+    command: 'scip_ada',
+    args: ['index', '--source-dir', '.', '--output', '{output}', '--quiet'],
+  },
+  {
+    id: 'scip-erlang',
+    languages: ['erlang'],
+    command: 'scip-erlang',
+    args: ['index', '--project', '.', '--output', '{output}'],
+  },
 ]);
 
 /** Directory where Lore stores managed SCIP binaries (`~/.lore/bin`). */

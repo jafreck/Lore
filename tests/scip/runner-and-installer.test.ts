@@ -527,10 +527,12 @@ describe('scip/installer', () => {
   const DEFAULT_TARBALL_PAYLOAD = Buffer.from('fake-scip-go-tarball');
   const DEFAULT_TARBALL_SHA256 = createHash('sha256').update(DEFAULT_TARBALL_PAYLOAD).digest('hex');
 
-  function makeTarExtractMock(files: Set<string>, binName = 'scip-go'): InstallerIO['execFile'] {
+  function makeTarExtractMock(files: Set<string>): InstallerIO['execFile'] {
     return async (cmd, args) => {
       if (cmd === 'tar') {
         const destIdx = args.indexOf('-C');
+        const tarPath = args[1] ?? '';
+        const binName = tarPath.includes('scip-erlang') ? 'scip-erlang' : 'scip-go';
         if (destIdx >= 0) files.add(join(args[destIdx + 1]!, binName));
       }
     };
@@ -547,7 +549,17 @@ describe('scip/installer', () => {
       chmodSync: () => {},
       unlinkSync: (p) => { files.delete(p); },
       downloadFile: async (_url, dest) => { files.add(dest); },
-      downloadText: async () => `${DEFAULT_TARBALL_SHA256}  scip-go-darwin-arm64.tar.gz\n`,
+      downloadText: async (url) => {
+        if (url.endsWith('SHA256SUMS.txt')) {
+          return [
+            `${DEFAULT_TARBALL_SHA256}  scip-erlang-v0.3.0-aarch64-apple-darwin.tar.gz`,
+            `${DEFAULT_TARBALL_SHA256}  scip-erlang-v0.3.0-x86_64-apple-darwin.tar.gz`,
+            `${DEFAULT_TARBALL_SHA256}  scip-erlang-v0.3.0-x86_64-unknown-linux-gnu.tar.gz`,
+            `${DEFAULT_TARBALL_SHA256}  scip-erlang-v0.3.0-aarch64-unknown-linux-gnu.tar.gz`,
+          ].join('\n');
+        }
+        return `${DEFAULT_TARBALL_SHA256}  scip-go-darwin-arm64.tar.gz\n`;
+      },
       getLatestReleaseTag: async () => 'v0.3.0',
       execFile: makeTarExtractMock(files),
       resolveExecutable: (cmd) => (cmd === 'npm' || cmd === 'dotnet' || cmd === 'cs' || cmd === 'dart' ? `/usr/bin/${cmd}` : null),
@@ -577,6 +589,8 @@ describe('scip/installer', () => {
     expect(byCmd.get('scip-dotnet')?.installed).toBe(true);
     expect(byCmd.get('scip-java')?.installed).toBe(true);
     expect(byCmd.get('scip_dart')?.installed).toBe(true);
+    expect(byCmd.get('scip_ada')?.installed).toBe(true);
+    expect(byCmd.get('scip-erlang')?.installed).toBe(true);
     expect(byCmd.get('rust-analyzer')?.installed).toBe(false);
     expect(byCmd.get('rust-analyzer')?.error).toContain('Manual install required');
 
@@ -1019,5 +1033,142 @@ describe('scip/installer', () => {
     } finally {
       await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
     }
+  });
+
+  it('installs scip-erlang with multi-line SHA256SUMS.txt and nested tarball extraction, and installs scip_ada with fallbacks', async () => {
+    // 1. scip_ada across supported platforms (linux-x64, darwin-arm64, win32-x64) + unsupported + no release
+    const downloadedAdaUrls: string[] = [];
+    for (const [os, cpu, expectedAsset, expectedBin] of [
+      ['linux', 'x64', 'scip-ada-v0.1.0-linux-x86_64', 'scip_ada'],
+      ['darwin', 'arm64', 'scip-ada-v0.1.0-macos-arm64', 'scip_ada'],
+      ['win32', 'x64', 'scip-ada-v0.1.0-windows-x86_64.exe', 'scip_ada.exe'],
+    ] as const) {
+      const [res] = await installScipIndexers({
+        languages: ['ada'],
+        io: makeMockIO({
+          getLatestReleaseTag: async () => 'v0.1.0',
+          getPlatformArch: () => ({ os, cpu }),
+          downloadFile: async (url) => { downloadedAdaUrls.push(url); },
+        }),
+      });
+      expect(res?.installed).toBe(true);
+      expect(res?.path).toBe(join('/tmp/lore-bin', expectedBin));
+      expect(downloadedAdaUrls.at(-1)).toBe(`https://github.com/jafreck/scip-ada/releases/download/v0.1.0/${expectedAsset}`);
+    }
+
+    const [adaUnsupported] = await installScipIndexers({
+      languages: ['ada'],
+      io: makeMockIO({
+        getLatestReleaseTag: async () => 'v0.1.0',
+        getPlatformArch: () => ({ os: 'darwin', cpu: 'x64' }),
+      }),
+    });
+    expect(adaUnsupported?.installed).toBe(false);
+    expect(adaUnsupported?.error).toContain('alr build');
+
+    const [adaNoRelease] = await installScipIndexers({
+      languages: ['ada'],
+      io: makeMockIO({ getLatestReleaseTag: async () => null }),
+    });
+    expect(adaNoRelease?.installed).toBe(false);
+    expect(adaNoRelease?.error).toContain('No GitHub releases found for jafreck/scip-ada');
+
+    // 2. scip-erlang across all 4 Unix targets + unsupported win32
+    for (const [os, cpu, expectedAsset] of [
+      ['darwin', 'arm64', 'scip-erlang-v0.1.0-aarch64-apple-darwin.tar.gz'],
+      ['darwin', 'x64', 'scip-erlang-v0.1.0-x86_64-apple-darwin.tar.gz'],
+      ['linux', 'x64', 'scip-erlang-v0.1.0-x86_64-unknown-linux-gnu.tar.gz'],
+      ['linux', 'arm64', 'scip-erlang-v0.1.0-aarch64-unknown-linux-gnu.tar.gz'],
+    ] as const) {
+      let dlUrl = '';
+      let shaUrl = '';
+      const files = new Set<string>();
+      const [res] = await installScipIndexers({
+        languages: ['erlang'],
+        io: makeMockIO({
+          getLatestReleaseTag: async () => 'v0.1.0',
+          getPlatformArch: () => ({ os, cpu }),
+          downloadFile: async (url, dest) => { dlUrl = url; files.add(dest); },
+          downloadText: async (url) => {
+            shaUrl = url;
+            return [
+              `${'1'.repeat(64)}  other-asset.tar.gz`,
+              `${DEFAULT_TARBALL_SHA256}  ${expectedAsset}`,
+              `${'2'.repeat(64)}  third-asset.tar.gz`,
+            ].join('\n');
+          },
+          execFile: async (cmd, args) => {
+            if (cmd === 'tar') {
+              const destIdx = args.indexOf('-C');
+              files.add(join(args[destIdx + 1]!, 'scip-erlang'));
+            }
+          },
+        }, files),
+      });
+      expect(res?.installed).toBe(true);
+      expect(dlUrl).toBe(`https://github.com/jafreck/scip-erlang/releases/download/v0.1.0/${expectedAsset}`);
+      expect(shaUrl).toBe('https://github.com/jafreck/scip-erlang/releases/download/v0.1.0/SHA256SUMS.txt');
+    }
+
+    // Missing matching asset entry in multi-line SHA256SUMS.txt rejects cleanly
+    const [erlMissingEntry] = await installScipIndexers({
+      languages: ['erlang'],
+      io: makeMockIO({
+        getLatestReleaseTag: async () => 'v0.1.0',
+        getPlatformArch: () => ({ os: 'darwin', cpu: 'arm64' }),
+        downloadText: async () => [
+          `${'1'.repeat(64)}  scip-erlang-v0.1.0-x86_64-unknown-linux-gnu.tar.gz`,
+          `${'2'.repeat(64)}  scip-erlang-v0.1.0-aarch64-unknown-linux-gnu.tar.gz`,
+        ].join('\n'),
+      }),
+    });
+    expect(erlMissingEntry?.installed).toBe(false);
+    expect(erlMissingEntry?.error).toContain('Malformed SHA-256 checksum from SHA256SUMS.txt');
+
+    // Unsupported platform for scip-erlang falls back to manual instructions
+    const [erlWin] = await installScipIndexers({
+      languages: ['erlang'],
+      io: makeMockIO({
+        getLatestReleaseTag: async () => 'v0.1.0',
+        getPlatformArch: () => ({ os: 'win32', cpu: 'x64' }),
+      }),
+    });
+    expect(erlWin?.installed).toBe(false);
+    expect(erlWin?.error).toContain('No prebuilt binary');
+
+    // 3. Real nested tarball extraction (`scip-erlang-v0.1.0-aarch64-apple-darwin/scip-erlang`)
+    const dir = fs.realpathSync(makeTmpDir());
+    const binDir = join(dir, 'bin-erl');
+    const nestedRoot = join(dir, 'tar-erl', 'scip-erlang-v0.1.0-aarch64-apple-darwin');
+    fs.mkdirSync(nestedRoot, { recursive: true });
+    fs.writeFileSync(join(nestedRoot, 'scip-erlang'), '#!/bin/sh\necho scip-erlang\n', { mode: 0o755 });
+    fs.writeFileSync(join(nestedRoot, 'README.md'), 'nested readme\n');
+    const nestedTar = join(dir, 'scip-erlang-v0.1.0-aarch64-apple-darwin.tar.gz');
+    await execFileCrossPlatform('tar', ['czf', nestedTar, '-C', join(dir, 'tar-erl'), 'scip-erlang-v0.1.0-aarch64-apple-darwin']);
+    const nestedBytes = fs.readFileSync(nestedTar);
+    const nestedSha = createHash('sha256').update(nestedBytes).digest('hex');
+
+    const defaultIO = createDefaultInstallerIO();
+    const [nestedRes] = await installScipIndexers({
+      languages: ['erlang'],
+      io: {
+        ...defaultIO,
+        getPlatformArch: () => ({ os: 'darwin', cpu: 'arm64' }),
+        resolveExecutable: () => null,
+        getLoreBinDir: () => binDir,
+        getLatestReleaseTag: async () => 'v0.1.0',
+        downloadFile: async (_url, dest) => {
+          fs.mkdirSync(join(dest, '..'), { recursive: true });
+          fs.writeFileSync(dest, nestedBytes);
+        },
+        downloadText: async () => [
+          `${'a'.repeat(64)}  scip-erlang-v0.1.0-x86_64-unknown-linux-gnu.tar.gz`,
+          `${nestedSha}  scip-erlang-v0.1.0-aarch64-apple-darwin.tar.gz`,
+        ].join('\n'),
+      },
+    });
+    expect(nestedRes?.installed).toBe(true);
+    expect(nestedRes?.path).toBe(join(binDir, 'scip-erlang'));
+    expect(fs.readdirSync(binDir)).toEqual(['scip-erlang']);
   });
 });

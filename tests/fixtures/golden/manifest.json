@@ -1,6 +1,17 @@
 {
   "schemaVersion": 1,
   "fixtures": {
+    "ada-demo": {
+      "languages": [
+        "ada"
+      ],
+      "indexer": "scip-ada",
+      "generator": "real",
+      "indexerVersion": "0.1.0-dev",
+      "scipFiles": [
+        "index.scip"
+      ]
+    },
     "c-demo": {
       "languages": [
         "c"
@@ -41,6 +52,17 @@
       "indexer": "scip-dart",
       "generator": "real",
       "indexerVersion": "1.7.0",
+      "scipFiles": [
+        "index.scip"
+      ]
+    },
+    "erlang-demo": {
+      "languages": [
+        "erlang"
+      ],
+      "indexer": "scip-erlang",
+      "generator": "real",
+      "indexerVersion": "0.1.0",
       "scipFiles": [
         "index.scip"
       ]

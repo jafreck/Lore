@@ -1,0 +1,3 @@
+name = "golden_ada"
+description = "Golden Ada fixture for Lore SCIP ingestion tests"
+version = "1.0.0"

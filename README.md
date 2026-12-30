@@ -76,9 +76,9 @@ Lore resolves indexer executables only from `~/.lore/bin`, `~/.lore/npm/node_mod
 
 ## Supported languages
 
-Lore walks every recognized source file in the repository (24 languages, respecting `.gitignore` by default) and discovers manifest-anchored project units for polyglot/monorepo repositories.
+Lore walks every recognized source file in the repository (26 languages, respecting `.gitignore` by default) and discovers manifest-anchored project units for polyglot/monorepo repositories.
 
-Built-in SCIP indexer specs cover 14 languages:
+Built-in SCIP indexer specs cover 16 languages across 12 indexers:
 
 | Ecosystem | Languages | Indexer | Manifest anchors |
 |---|---|---|---|
@@ -89,9 +89,11 @@ Built-in SCIP indexer specs cover 14 languages:
 | `jvm` | Java, Kotlin, Scala | `scip-java` | `settings.gradle*`, `pom.xml`, `build.gradle*`, `build.sbt` |
 | `c-family` | C, C++ | `scip-clang` | Existing `compile_commands.json` (`.`, `build/`, `builddir/`) |
 | `dotnet` | C# | `scip-dotnet` | `*.sln`, `*.csproj` |
-| `ruby` | Ruby | `scip-ruby` | `Gemfile` |
+| `ruby` | Ruby | `scip-ruby` | `Gemfile`, `*.gemspec` |
 | `php` | PHP | `scip-php` | `composer.json` |
 | `dart` | Dart | `scip-dart` | `pubspec.yaml` |
+| `ada` | Ada / SPARK | `scip_ada` | `alire.toml`, `*.gpr` |
+| `erlang` | Erlang | `scip-erlang` | `rebar.config`, `build_info.json`, `erlang.mk` |
 
 Any other language with a SCIP indexer (Swift, Zig, Elixir, OCaml, Bazel, custom compilers) works either by passing `--scip <file>` or by registering a custom `ScipIndexerSpec` in `indexCodebase({ indexers: [...] })`.
 

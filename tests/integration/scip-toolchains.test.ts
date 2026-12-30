@@ -24,6 +24,8 @@ const ALL_LANGS = [
   'ruby',
   'php',
   'dart',
+  'ada',
+  'erlang',
   'polyglot',
   'self',
 ] as const;
@@ -906,6 +908,137 @@ describe('real SCIP toolchain integration', () => {
       });
       expect(trace.found).toBe(true);
       expect(trace.steps.map((s) => s.symbol.name)).toEqual(['runAuth', 'verify', 'validateToken']);
+    } finally {
+      lore.close();
+    }
+  });
+
+  it.runIf(shouldRun('ada'))('indexes a multi-file Ada Alire project via real scip_ada', async () => {
+    assertExecutableAvailable('scip_ada');
+    const root = makeTmpDir('ada');
+    writeFiles(root, {
+      'alire.toml': 'name = "lore_ada_demo"\nversion = "0.1.0"\n',
+      'src/auth.ads': [
+        'package Auth is',
+        '   function Verify (Token : String) return Boolean;',
+        'end Auth;',
+        '',
+      ].join('\n'),
+      'src/auth.adb': [
+        'package body Auth is',
+        '   function Validate_Token (Token : String) return Boolean is',
+        '   begin',
+        "      return Token'Length > 0;",
+        '   end Validate_Token;',
+        '',
+        '   function Verify (Token : String) return Boolean is',
+        '   begin',
+        '      return Validate_Token (Token);',
+        '   end Verify;',
+        'end Auth;',
+        '',
+      ].join('\n'),
+      'src/entry.adb': [
+        'with Auth;',
+        'procedure Run_Auth is',
+        '   Ok : Boolean;',
+        'begin',
+        '   Ok := Auth.Verify ("tok");',
+        'end Run_Auth;',
+        '',
+      ].join('\n'),
+    });
+
+    const summary = await indexCodebase({ rootDir: root, runIndexers: true, strict: true, timeoutMs: 120_000 });
+    expect(summary.files).toBe(3);
+    expect(summary.scipIndexedFiles).toBe(3);
+    expect(summary.units.find((u) => u.ecosystem === 'ada')?.status).toBe('indexed');
+
+    const lore = openLore(summary.dbPath);
+    try {
+      assertIndexInvariants(summary.dbPath, lore);
+      const verify = lore.inspectSymbol({ name: 'Verify', path: 'src/auth.adb' });
+      expect(verify.symbol.isExported).toBe(true);
+      expect(verify.symbol.endLine).toBeGreaterThan(verify.symbol.startLine);
+
+      const validate = lore.inspectSymbol({ name: 'Validate_Token', path: 'src/auth.adb' });
+      expect(validate.symbol.isExported).toBe(false);
+
+      const trace = lore.trace({
+        from: { name: 'Run_Auth', path: 'src/entry.adb' },
+        to: { name: 'Validate_Token', path: 'src/auth.adb' },
+      });
+      expect(trace.found).toBe(true);
+      expect(trace.steps.map((s) => s.symbol.name)).toEqual(['Run_Auth', 'Verify', 'Validate_Token']);
+    } finally {
+      lore.close();
+    }
+  });
+
+  it.runIf(shouldRun('erlang'))('indexes a multi-file Erlang project via real scip-erlang', async () => {
+    assertExecutableAvailable('scip-erlang');
+    assertExecutableAvailable('elp');
+    const root = makeTmpDir('erlang');
+    writeFiles(root, {
+      'build_info.json': JSON.stringify({
+        apps: [
+          {
+            name: 'lore_erl_demo',
+            dir: '.',
+            src_dirs: ['src'],
+            include_dirs: ['include'],
+          },
+        ],
+        deps: [],
+      }, null, 2),
+      'include/auth.hrl': '-define(MIN_LEN, 1).\n',
+      'src/auth.erl': [
+        '-module(auth).',
+        '-include("auth.hrl").',
+        '-export([verify/1]).',
+        '',
+        'verify(Token) ->',
+        '    validate_token(Token).',
+        '',
+        'validate_token(Token) when is_binary(Token) ->',
+        '    byte_size(Token) >= ?MIN_LEN;',
+        'validate_token(_) ->',
+        '    false.',
+        '',
+      ].join('\n'),
+      'src/entry.erl': [
+        '-module(entry).',
+        '-export([run_auth/1]).',
+        '',
+        'run_auth(Token) ->',
+        '    auth:verify(Token).',
+        '',
+      ].join('\n'),
+    });
+
+    const summary = await indexCodebase({ rootDir: root, runIndexers: true, strict: true, timeoutMs: 120_000 });
+    expect(summary.files).toBe(3);
+    expect(summary.scipIndexedFiles).toBe(3);
+    expect(summary.units.find((u) => u.ecosystem === 'erlang')?.status).toBe('indexed');
+
+    const lore = openLore(summary.dbPath);
+    try {
+      assertIndexInvariants(summary.dbPath, lore);
+      const verify = lore.inspectSymbol({ name: 'verify', path: 'src/auth.erl' });
+      expect(verify.symbol.isExported).toBe(true);
+      expect(verify.symbol.endLine).toBeGreaterThan(verify.symbol.startLine);
+
+      const validate = lore.inspectSymbol({ name: 'validate_token', path: 'src/auth.erl' });
+      expect(validate.symbol.isExported).toBe(false);
+
+      expect(lore.inspectFile('src/auth.erl').imports.some((i) => i.targetFile === 'include/auth.hrl')).toBe(true);
+
+      const trace = lore.trace({
+        from: { name: 'run_auth', path: 'src/entry.erl' },
+        to: { name: 'validate_token', path: 'src/auth.erl' },
+      });
+      expect(trace.found).toBe(true);
+      expect(trace.steps.map((s) => s.symbol.name)).toEqual(['run_auth', 'verify', 'validate_token']);
     } finally {
       lore.close();
     }

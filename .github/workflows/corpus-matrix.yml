@@ -183,6 +183,14 @@ jobs:
           key: corpus-dart-${{ runner.os }}-${{ matrix.repo.id }}-${{ matrix.repo.rev }}
           restore-keys: corpus-dart-${{ runner.os }}-${{ matrix.repo.id }}-
 
+      - name: Cache Rebar3 packages
+        if: matrix.repo.ecosystem == 'erlang'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/rebar3
+          key: corpus-rebar3-${{ runner.os }}-${{ matrix.repo.id }}-${{ matrix.repo.rev }}
+          restore-keys: corpus-rebar3-${{ runner.os }}-${{ matrix.repo.id }}-
+
       - name: Set up SCIP toolchain and indexers
         uses: ./.github/actions/setup-scip-toolchain
         with:

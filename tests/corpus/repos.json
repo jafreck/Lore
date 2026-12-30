@@ -750,6 +750,96 @@
       }
     },
     {
+      "id": "sparknacl",
+      "tier": "standard",
+      "url": "https://github.com/rod-chapman/SPARKNaCl.git",
+      "rev": "8e3cc2e6a67826cbfb1e36559238e03cb024a706",
+      "languages": ["ada"],
+      "ecosystem": "ada",
+      "requiredIndexers": ["scip_ada"],
+      "indexOptions": {
+        "languages": ["ada"],
+        "timeoutMs": 300000,
+        "strict": true
+      },
+      "expectations": {
+        "minFiles": 110,
+        "minCoveragePercent": 95,
+        "minSymbols": 450,
+        "minEdges": 3500,
+        "minImports": 400,
+        "requiredEdgeKinds": ["call", "type_ref", "import"],
+        "probes": [
+          {
+            "type": "inspectSymbol",
+            "selector": { "name": "Sign", "path": "src/sparknacl-sign.adb" },
+            "expectKind": "function",
+            "expectFileContains": "sparknacl-sign.adb",
+            "expectExported": true,
+            "expectMultiline": true
+          },
+          {
+            "type": "trace",
+            "from": { "name": "Open", "path": "src/sparknacl-cryptobox.adb" },
+            "to": { "name": "BeforeNM", "path": "src/sparknacl-cryptobox.adb" },
+            "expectMinSteps": 2
+          },
+          {
+            "type": "search",
+            "query": "Byte_Seq",
+            "expectName": "Byte_Seq",
+            "expectFileContains": "src/sparknacl.ads"
+          }
+        ]
+      }
+    },
+    {
+      "id": "meck",
+      "tier": "standard",
+      "url": "https://github.com/eproxus/meck.git",
+      "rev": "aab8a5afabdbe2458271bd5e297734b91d466bf8",
+      "languages": ["erlang"],
+      "ecosystem": "erlang",
+      "requiredIndexers": ["scip-erlang"],
+      "indexOptions": {
+        "languages": ["erlang"],
+        "timeoutMs": 300000,
+        "strict": true
+      },
+      "expectations": {
+        "minFiles": 20,
+        "minCoveragePercent": 95,
+        "minSymbols": 400,
+        "minEdges": 3500,
+        "minImports": 40,
+        "requiredEdgeKinds": ["call", "type_ref", "implements"],
+        "probes": [
+          {
+            "type": "inspectSymbol",
+            "selector": { "name": "handle_call", "path": "src/meck_proc.erl" },
+            "expectKind": "function",
+            "expectFileContains": "meck_proc.erl",
+            "expectExported": true,
+            "expectMultiline": true
+          },
+          {
+            "type": "inspectSymbol",
+            "selector": { "name": "backup_original", "path": "src/meck_proc.erl" },
+            "expectKind": "function",
+            "expectFileContains": "meck_proc.erl",
+            "expectExported": false,
+            "expectMultiline": true
+          },
+          {
+            "type": "trace",
+            "from": { "name": "validate", "path": "src/meck.erl" },
+            "to": { "name": "validate", "path": "src/meck_proc.erl" },
+            "expectMinSteps": 2
+          }
+        ]
+      }
+    },
+    {
       "id": "postgres",
       "tier": "stress",
       "url": "https://github.com/postgres/postgres.git",

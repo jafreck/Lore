@@ -81,6 +81,70 @@ runs:
       shell: bash
       run: echo "$HOME/.pub-cache/bin" >> "$GITHUB_PATH"
 
+    - name: Resolve jafreck/scip-ada HEAD SHA
+      id: scip-ada-sha
+      if: contains(format(',{0},', inputs.languages), ',ada,')
+      shell: bash
+      run: |
+        sha="$(git ls-remote https://github.com/jafreck/scip-ada.git HEAD | awk '{print $1}')"
+        echo "sha=${sha:-main}" >> "$GITHUB_OUTPUT"
+
+    - name: Restore cached scip_ada binary
+      id: cache-scip-ada
+      if: contains(format(',{0},', inputs.languages), ',ada,')
+      uses: actions/cache/restore@v4
+      with:
+        path: ~/.lore/bin/scip_ada
+        key: scip-ada-${{ runner.os }}-${{ runner.arch }}-${{ steps.scip-ada-sha.outputs.sha }}
+
+    - name: Set up Alire (Ada)
+      if: contains(format(',{0},', inputs.languages), ',ada,') && steps.cache-scip-ada.outputs.cache-hit != 'true'
+      uses: alire-project/setup-alire@v6.0.0
+      with:
+        version: '2.1.1'
+
+    - name: Restore Node.js 22 after setup-alire
+      # alire-project/setup-alire@v6.0.0 internally invokes actions/setup-node with Node 20,
+      # which breaks native addons (better-sqlite3) compiled under Node 22.
+      if: contains(format(',{0},', inputs.languages), ',ada,') && steps.cache-scip-ada.outputs.cache-hit != 'true'
+      uses: actions/setup-node@v7.2.0
+      with:
+        node-version: '22'
+
+    - name: Set up Erlang/OTP and Rebar3
+      if: contains(format(',{0},', inputs.languages), ',erlang,')
+      uses: erlef/setup-beam@v1
+      with:
+        otp-version: '27.3'
+        rebar3-version: '3.24.0'
+
+    - name: Cache ELP binary
+      id: cache-elp
+      if: contains(format(',{0},', inputs.languages), ',erlang,')
+      uses: actions/cache@v4
+      with:
+        path: ~/.lore/bin/elp
+        key: elp-${{ runner.os }}-${{ runner.arch }}-2026-11-30-otp-27.3
+
+    - name: Install ELP (Erlang Language Platform)
+      if: contains(format(',{0},', inputs.languages), ',erlang,')
+      shell: bash
+      run: |
+        mkdir -p "$HOME/.lore/bin"
+        if [ ! -x "$HOME/.lore/bin/elp" ]; then
+          tmp_dir="$(mktemp -d)"
+          trap 'rm -rf "$tmp_dir"' EXIT
+          tarball="$tmp_dir/elp.tar.gz"
+          curl -fsSL --retry 5 --retry-delay 2 --retry-all-errors \
+            "https://github.com/WhatsApp/erlang-language-platform/releases/download/2026-11-30/elp-linux-x86_64-unknown-linux-gnu-otp-27.3.tar.gz" \
+            -o "$tarball"
+          echo "10b9d523e49033f7ac8e4c4a66c9d1043679175544900b75a9957ddd8324d3c6  $tarball" | sha256sum -c -
+          tar -xzf "$tarball" -C "$tmp_dir"
+          mv "$tmp_dir/elp" "$HOME/.lore/bin/elp"
+          chmod +x "$HOME/.lore/bin/elp"
+        fi
+        echo "$HOME/.lore/bin" >> "$GITHUB_PATH"
+
     - name: Install SCIP indexers
       shell: bash
       env:
@@ -147,6 +211,28 @@ runs:
             dart)
               node dist/cli.js install-scip dart
               ;;
+            ada)
+              mkdir -p "$HOME/.lore/bin"
+              if [ ! -x "$HOME/.lore/bin/scip_ada" ]; then
+                if ! node dist/cli.js install-scip ada; then
+                  tmp_dir="$(mktemp -d)"
+                  git clone --depth 1 https://github.com/jafreck/scip-ada.git "$tmp_dir/scip-ada"
+                  if [ "${{ runner.os }}" = "macOS" ]; then
+                    (cd "$tmp_dir/scip-ada" && alr build --release -- -XSTATIC_LINK=no)
+                  else
+                    (cd "$tmp_dir/scip-ada" && alr build --release)
+                  fi
+                  cp "$tmp_dir/scip-ada/bin/scip_ada" "$HOME/.lore/bin/scip_ada"
+                  chmod +x "$HOME/.lore/bin/scip_ada"
+                  rm -rf "$tmp_dir"
+                fi
+              fi
+              echo "$HOME/.lore/bin" >> "$GITHUB_PATH"
+              ;;
+            erlang)
+              node dist/cli.js install-scip erlang
+              echo "$HOME/.lore/bin" >> "$GITHUB_PATH"
+              ;;
             polyglot)
               node dist/cli.js install-scip typescript go python
               ;;
@@ -156,3 +242,10 @@ runs:
               ;;
           esac
         done
+
+    - name: Save scip_ada binary to cache
+      if: contains(format(',{0},', inputs.languages), ',ada,') && steps.cache-scip-ada.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: ~/.lore/bin/scip_ada
+        key: scip-ada-${{ runner.os }}-${{ runner.arch }}-${{ steps.scip-ada-sha.outputs.sha }}
