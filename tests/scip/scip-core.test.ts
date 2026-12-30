@@ -466,6 +466,191 @@ describe('scip/spans', () => {
       endLine: 4,
       endCharacter: 3,
     });
+
+    const kotlinSource = [
+      'class Auth {',
+      '  fun verify(token: String): Boolean {',
+      '    return token.isNotEmpty()',
+      '  }',
+      '}',
+    ].join('\n');
+    expect(recoverBraceSpan(kotlinSource, 'kotlin', 'method', 1, 6)).toEqual({
+      startLine: 1,
+      endLine: 3,
+      endCharacter: 3,
+    });
+
+    const scalaSource = [
+      'object Auth {',
+      '  def verify(token: String): Boolean = {',
+      '    token.nonEmpty',
+      '  }',
+      '}',
+    ].join('\n');
+    expect(recoverBraceSpan(scalaSource, 'scala', 'method', 1, 6)).toEqual({
+      startLine: 1,
+      endLine: 3,
+      endCharacter: 3,
+    });
+
+    const dartSource = [
+      'class Auth {',
+      '  bool verify(String token) {',
+      '    return token.isNotEmpty;',
+      '  }',
+      '}',
+    ].join('\n');
+    expect(recoverBraceSpan(dartSource, 'dart', 'method', 1, 7)).toEqual({
+      startLine: 1,
+      endLine: 3,
+      endCharacter: 3,
+    });
+
+    const swiftSource = [
+      'struct Auth {',
+      '  func verify(token: String) -> Bool {',
+      '    return !token.isEmpty',
+      '  }',
+      '}',
+    ].join('\n');
+    expect(recoverBraceSpan(swiftSource, 'swift', 'method', 1, 7)).toEqual({
+      startLine: 1,
+      endLine: 3,
+      endCharacter: 3,
+    });
+
+    const zigSource = [
+      'pub fn verify(token: []const u8) bool {',
+      '  return token.len > 0;',
+      '}',
+    ].join('\n');
+    expect(recoverBraceSpan(zigSource, 'zig', 'function', 0, 7)).toEqual({
+      startLine: 0,
+      endLine: 2,
+      endCharacter: 1,
+    });
+
+    const objcSource = [
+      '@implementation Auth',
+      '- (BOOL)verify:(NSString *)token {',
+      '  return token.length > 0;',
+      '}',
+      '@end',
+    ].join('\n');
+    expect(recoverBraceSpan(objcSource, 'objc', 'method', 1, 8)).toEqual({
+      startLine: 1,
+      endLine: 3,
+      endCharacter: 1,
+    });
+    // Objective-C @interface/@implementation classes end at @end, not `{}` — must not steal method braces
+    expect(recoverBraceSpan(objcSource, 'objc', 'class', 0, 16)).toBeNull();
+    expect(recoverBraceSpan('@interface Auth : NSObject\n- (void)hi;\n@end\n', 'objc', 'interface', 0, 11)).toBeNull();
+
+    // Kotlin & Scala single-expression `=` functions must NOT scan forward into the next function's `{}`
+    const kotlinExprSource = [
+      'fun verify(token: String): Boolean = token.isNotEmpty()',
+      'fun nextFn(): Int {',
+      '  return 1',
+      '}',
+    ].join('\n');
+    expect(recoverBraceSpan(kotlinExprSource, 'kotlin', 'function', 0, 4)).toBeNull();
+    expect(recoverBraceSpan(kotlinExprSource, 'kotlin', 'function', 1, 4)).toEqual({
+      startLine: 1,
+      endLine: 3,
+      endCharacter: 1,
+    });
+
+    const scalaExprSource = [
+      'object Auth {',
+      '  def verify(token: String): Boolean = token.nonEmpty',
+      '  def other(): Int = {',
+      '    42',
+      '  }',
+      '}',
+    ].join('\n');
+    expect(recoverBraceSpan(scalaExprSource, 'scala', 'method', 1, 6)).toBeNull();
+    expect(recoverBraceSpan(scalaExprSource, 'scala', 'method', 2, 6)).toEqual({
+      startLine: 2,
+      endLine: 4,
+      endCharacter: 3,
+    });
+
+    // Triple-quoted strings and nested block comments containing `}` must not prematurely close spans
+    const kotlinTripleQuote = [
+      'fun template(): String {',
+      '  val raw = """',
+      '    not a closing brace: }}}',
+      '  """',
+      '  /* outer /* nested } */ still comment */',
+      '  return raw',
+      '}',
+    ].join('\n');
+    expect(recoverBraceSpan(kotlinTripleQuote, 'kotlin', 'function', 0, 4)).toEqual({
+      startLine: 0,
+      endLine: 6,
+      endCharacter: 1,
+    });
+
+    const dartTripleSingle = [
+      'String tpl() {',
+      "  final s = '''",
+      '    } fake close',
+      "  ''';",
+      '  return s;',
+      '}',
+    ].join('\n');
+    expect(recoverBraceSpan(dartTripleSingle, 'dart', 'function', 0, 7)).toEqual({
+      startLine: 0,
+      endLine: 5,
+      endCharacter: 1,
+    });
+
+    const zigMultilineStr = [
+      'pub fn tpl() []const u8 {',
+      '  return',
+      '    \\\\ } fake close',
+      '    \\\\ second line',
+      '  ;',
+      '}',
+    ].join('\n');
+    expect(recoverBraceSpan(zigMultilineStr, 'zig', 'function', 0, 7)).toEqual({
+      startLine: 0,
+      endLine: 5,
+      endCharacter: 1,
+    });
+  });
+
+  it('rebases cross-OS POSIX and Windows file:// projectRoots into workspace subdirectories', () => {
+    const base = makeTmpDir();
+    const repo = join(base, 'polyglot-demo');
+    fs.mkdirSync(join(repo, 'ts', 'src'), { recursive: true });
+    fs.mkdirSync(join(repo, 'go'), { recursive: true });
+    fs.writeFileSync(join(repo, 'ts', 'src', 'client.ts'), 'export const x = 1;\n');
+    fs.writeFileSync(join(repo, 'go', 'server.go'), 'package p\n');
+    const canonicalRoot = fs.realpathSync(repo);
+
+    const posixIndex = buildScipIndex(
+      [{ relativePath: 'src/client.ts', language: 'typescript' }],
+      { projectRoot: 'file:///private/var/folders/xx/polyglot-demo/ts' },
+    );
+    const windowsIndex = buildScipIndex(
+      [{ relativePath: 'server.go', language: 'go' }],
+      { projectRoot: 'file:///D:/a/Lore/tests/fixtures/golden/polyglot-demo/go' },
+    );
+
+    const merged = mergeScipDocumentsWithUnits(
+      [
+        { index: posixIndex, fallbackProjectRoot: canonicalRoot },
+        { index: windowsIndex, fallbackProjectRoot: canonicalRoot },
+      ],
+      canonicalRoot,
+    );
+    expect(merged.map((m) => m.doc.relativePath)).toEqual(['go/server.go', 'ts/src/client.ts']);
+  });
+
+  it('classifies scip-python (module) term symbols as module instead of property', () => {
+    expect(inferSymbolKind('scip-python python pkg 0.1.0 app/__init__:', '(module) app', 0)).toBe('module');
+    expect(inferSymbolKind('scip-python python pkg 0.1.0 app/field:', 'int', 0)).toBe('property');
   });
 
   it('produces identical results with and without a shared SourcePositionConverter', () => {

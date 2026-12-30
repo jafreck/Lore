@@ -4,11 +4,29 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
+import { discoverUnits } from '../../src/discovery/units.js';
+import { walkWorkspace } from '../../src/discovery/walker.js';
 import { indexCodebase, openLore, resolveExecutable } from '../../src/index.js';
 import { assertIndexInvariants } from '../helpers/index-invariants.js';
 
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..');
-const ALL_LANGS = ['typescript', 'go', 'python', 'rust', 'c-cpp', 'java', 'dotnet', 'ruby', 'php', 'self'] as const;
+const ALL_LANGS = [
+  'typescript',
+  'go',
+  'python',
+  'rust',
+  'c-cpp',
+  'cpp',
+  'java',
+  'kotlin',
+  'scala',
+  'dotnet',
+  'ruby',
+  'php',
+  'dart',
+  'polyglot',
+  'self',
+] as const;
 type ToolchainLang = (typeof ALL_LANGS)[number];
 
 const requestedRaw = (process.env.LORE_SCIP_LANGUAGES ?? 'typescript').trim().toLowerCase();
@@ -19,6 +37,7 @@ const requestedLangs = new Set<string>(
 );
 
 function shouldRun(lang: ToolchainLang): boolean {
+  if (lang === 'c-cpp' && requestedLangs.has('c')) return true;
   return requestedLangs.has(lang);
 }
 
@@ -316,6 +335,93 @@ describe('real SCIP toolchain integration', () => {
     }
   });
 
+  it.runIf(shouldRun('cpp'))('indexes a multi-file C++ project with build/compile_commands.json and UTF-8 offsets via real scip-clang', async () => {
+    assertExecutableAvailable('scip-clang');
+    const clangxx = resolveExecutable('clang++') ?? resolveExecutable('c++') ?? 'clang++';
+    const root = makeTmpDir('cpp');
+    writeFiles(root, {
+      'include/greeter.hpp': [
+        '#pragma once',
+        '',
+        '// Café 🚀 greeting helper',
+        'namespace demo {',
+        'class Greeter {',
+        ' public:',
+        '  int greet(int seed) const;',
+        ' private:',
+        '  int format(int seed) const;',
+        '};',
+        '}  // namespace demo',
+        '',
+      ].join('\n'),
+      'src/greeter.cpp': [
+        '#include "greeter.hpp"',
+        '',
+        'namespace demo {',
+        '/* é🚀 */ int Greeter::greet(int seed) const {',
+        '  return format(seed);',
+        '}',
+        '',
+        'int Greeter::format(int seed) const {',
+        '  return seed + 1;',
+        '}',
+        '}  // namespace demo',
+        '',
+      ].join('\n'),
+      'src/main.cpp': [
+        '#include "greeter.hpp"',
+        '',
+        'int run_greeting(int seed) {',
+        '  demo::Greeter greeter;',
+        '  return greeter.greet(seed);',
+        '}',
+        '',
+      ].join('\n'),
+    });
+    const compdb = [
+      {
+        directory: root,
+        file: join(root, 'src/greeter.cpp'),
+        arguments: [clangxx, '-std=c++17', '-c', 'src/greeter.cpp', '-Iinclude', '-o', 'build/greeter.o'],
+      },
+      {
+        directory: root,
+        file: join(root, 'src/main.cpp'),
+        arguments: [clangxx, '-std=c++17', '-c', 'src/main.cpp', '-Iinclude', '-o', 'build/main.o'],
+      },
+    ];
+    writeFiles(root, { 'build/compile_commands.json': JSON.stringify(compdb, null, 2) });
+
+    const summary = await indexCodebase({ rootDir: root, runIndexers: true, timeoutMs: 120_000 });
+    expect(summary.files).toBe(3);
+    expect(summary.scipIndexedFiles).toBe(3);
+    const cppUnit = summary.units.find((u) => u.ecosystem === 'c-family');
+    expect(cppUnit?.status).toBe('indexed');
+    expect(cppUnit?.manifestPath).toBe('build/compile_commands.json');
+
+    const lore = openLore(summary.dbPath);
+    try {
+      assertIndexInvariants(summary.dbPath, lore);
+      const greeterClass = lore.inspectSymbol({ name: 'Greeter', path: 'include/greeter.hpp' });
+      expect(greeterClass.symbol.kind).toBe('class');
+
+      const greetMethod = lore.inspectSymbol({ name: 'greet', path: 'src/greeter.cpp' }, { includeSource: true });
+      expect(greetMethod.symbol.endLine).toBeGreaterThan(greetMethod.symbol.startLine);
+      expect(greetMethod.source?.content).toContain('Greeter::greet');
+      // Verify 1-based UTF-8 -> UTF-16 column normalization on line with `/* é🚀 */ ` (UTF-16 col 24 vs UTF-8 byte 27)
+      expect(greetMethod.symbol.startCol).toBe('/* é🚀 */ int Greeter::'.length + 1);
+
+      const trace = lore.trace({
+        from: { name: 'run_greeting', path: 'src/main.cpp' },
+        to: { name: 'format', path: 'src/greeter.cpp' },
+      });
+      expect(trace.found).toBe(true);
+      expect(trace.steps.map((s) => s.symbol.name)).toEqual(['run_greeting', 'greet', 'format']);
+    } finally {
+      lore.close();
+    }
+  });
+
   it.runIf(shouldRun('java'))('indexes a Maven Java project via real scip-java', async () => {
     assertExecutableAvailable('scip-java');
     const root = makeTmpDir('java');
@@ -375,6 +481,128 @@ describe('real SCIP toolchain integration', () => {
     }
   });
 
+  it.runIf(shouldRun('kotlin'))('indexes a multi-file Gradle Kotlin project via real scip-java', async () => {
+    assertExecutableAvailable('scip-java');
+    const root = makeTmpDir('kotlin');
+    writeFiles(root, {
+      'settings.gradle.kts': 'rootProject.name = "loredemo-kotlin"\n',
+      'build.gradle.kts': [
+        'plugins {',
+        '  kotlin("jvm") version "2.1.20"',
+        '}',
+        'repositories {',
+        '  mavenCentral()',
+        '}',
+        'java {',
+        '  sourceCompatibility = JavaVersion.VERSION_17',
+        '  targetCompatibility = JavaVersion.VERSION_17',
+        '}',
+        'tasks.withType<org.jetbrains.kotlin.gradle.tasks.KotlinCompile>().configureEach {',
+        '  compilerOptions {',
+        '    jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)',
+        '  }',
+        '}',
+        '',
+      ].join('\n'),
+      'src/main/kotlin/com/example/Auth.kt': [
+        'package com.example',
+        '',
+        'class JwtAuth {',
+        '  fun verify(token: String): Boolean {',
+        '    return validateToken(token)',
+        '  }',
+        '}',
+        '',
+        'fun validateToken(token: String): Boolean {',
+        '  return token.isNotEmpty()',
+        '}',
+        '',
+      ].join('\n'),
+      'src/main/kotlin/com/example/Entry.kt': [
+        'package com.example',
+        '',
+        'fun runAuth(token: String): Boolean {',
+        '  val auth = JwtAuth()',
+        '  return auth.verify(token)',
+        '}',
+        '',
+      ].join('\n'),
+    });
+
+    const summary = await indexCodebase({ rootDir: root, runIndexers: true, timeoutMs: 240_000 });
+    expect(summary.files).toBe(4); // 2 .kt source files + settings.gradle.kts + build.gradle.kts
+    expect(summary.scipIndexedFiles).toBe(2);
+    expect(summary.units.find((u) => u.ecosystem === 'jvm')?.status).toBe('indexed');
+
+    const lore = openLore(summary.dbPath);
+    try {
+      assertIndexInvariants(summary.dbPath, lore);
+      const trace = lore.trace({
+        from: { name: 'runAuth', path: 'src/main/kotlin/com/example/Entry.kt' },
+        to: { name: 'validateToken', path: 'src/main/kotlin/com/example/Auth.kt' },
+      });
+      expect(trace.found).toBe(true);
+      expect(trace.steps.map((s) => s.symbol.name)).toEqual(['runAuth', 'verify', 'validateToken']);
+    } finally {
+      lore.close();
+    }
+  });
+
+  it.runIf(shouldRun('scala'))('indexes a multi-file sbt Scala project via real scip-java', async () => {
+    assertExecutableAvailable('scip-java');
+    const root = makeTmpDir('scala');
+    writeFiles(root, {
+      'project/build.properties': 'sbt.version=1.10.7\n',
+      'build.sbt': [
+        'name := "loredemo-scala"',
+        'version := "0.1.0"',
+        'scalaVersion := "2.13.15"',
+        '',
+      ].join('\n'),
+      'src/main/scala/com/example/Auth.scala': [
+        'package com.example',
+        '',
+        'object Auth {',
+        '  def verify(token: String): Boolean = {',
+        '    validate(token)',
+        '  }',
+        '  def validate(token: String): Boolean = {',
+        '    token.nonEmpty',
+        '  }',
+        '}',
+        '',
+      ].join('\n'),
+      'src/main/scala/com/example/Entry.scala': [
+        'package com.example',
+        '',
+        'object Entry {',
+        '  def run(token: String): Boolean = {',
+        '    Auth.verify(token)',
+        '  }',
+        '}',
+        '',
+      ].join('\n'),
+    });
+
+    const summary = await indexCodebase({ rootDir: root, runIndexers: true, timeoutMs: 240_000 });
+    expect(summary.files).toBe(2);
+    expect(summary.scipIndexedFiles).toBe(2);
+    expect(summary.units.find((u) => u.ecosystem === 'jvm')?.status).toBe('indexed');
+
+    const lore = openLore(summary.dbPath);
+    try {
+      assertIndexInvariants(summary.dbPath, lore);
+      const trace = lore.trace({
+        from: { name: 'run', path: 'src/main/scala/com/example/Entry.scala' },
+        to: { name: 'validate', path: 'src/main/scala/com/example/Auth.scala' },
+      });
+      expect(trace.found).toBe(true);
+      expect(trace.steps.map((s) => s.symbol.name)).toEqual(['run', 'verify', 'validate']);
+    } finally {
+      lore.close();
+    }
+  });
+
   it.runIf(shouldRun('dotnet'))('indexes a C# .csproj project via real scip-dotnet', async () => {
     assertExecutableAvailable('scip-dotnet');
     const root = makeTmpDir('dotnet');
@@ -416,6 +644,93 @@ describe('real SCIP toolchain integration', () => {
       const trace = lore.trace({
         from: { name: 'Run', path: 'Entry.cs' },
         to: { name: 'Validate', path: 'Auth.cs' },
+      });
+      expect(trace.found).toBe(true);
+      expect(trace.steps.map((s) => s.symbol.name)).toEqual(['Run', 'Verify', 'Validate']);
+    } finally {
+      lore.close();
+    }
+  });
+
+  it.runIf(shouldRun('dotnet'))('consolidates a multi-project .NET .sln solution into a single unit with cross-project trace via real scip-dotnet', async () => {
+    assertExecutableAvailable('scip-dotnet');
+    const root = makeTmpDir('dotnet-sln');
+    writeFiles(root, {
+      'LoreSolution.sln': [
+        'Microsoft Visual Studio Solution File, Format Version 12.00',
+        '# Visual Studio Version 17',
+        'Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "Core", "src\\Core\\Core.csproj", "{11111111-1111-1111-1111-111111111111}"',
+        'EndProject',
+        'Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "App", "src\\App\\App.csproj", "{22222222-2222-2222-2222-222222222222}"',
+        'EndProject',
+        'Global',
+        '\tGlobalSection(SolutionConfigurationPlatforms) = preSolution',
+        '\t\tDebug|Any CPU = Debug|Any CPU',
+        '\t\tRelease|Any CPU = Release|Any CPU',
+        '\tEndGlobalSection',
+        '\tGlobalSection(ProjectConfigurationPlatforms) = postSolution',
+        '\t\t{11111111-1111-1111-1111-111111111111}.Debug|Any CPU.ActiveCfg = Debug|Any CPU',
+        '\t\t{11111111-1111-1111-1111-111111111111}.Debug|Any CPU.Build.0 = Debug|Any CPU',
+        '\t\t{22222222-2222-2222-2222-222222222222}.Debug|Any CPU.ActiveCfg = Debug|Any CPU',
+        '\t\t{22222222-2222-2222-2222-222222222222}.Debug|Any CPU.Build.0 = Debug|Any CPU',
+        '\tEndGlobalSection',
+        'EndGlobal',
+        '',
+      ].join('\n'),
+      'src/Core/Core.csproj': [
+        '<Project Sdk="Microsoft.NET.Sdk">',
+        '  <PropertyGroup>',
+        '    <TargetFramework>net8.0</TargetFramework>',
+        '    <Nullable>enable</Nullable>',
+        '  </PropertyGroup>',
+        '</Project>',
+        '',
+      ].join('\n'),
+      'src/Core/Auth.cs': [
+        'namespace LoreCore;',
+        'public static class Auth {',
+        '  public static bool Verify(string token) => Validate(token);',
+        '  private static bool Validate(string token) => token.Length > 0;',
+        '}',
+        '',
+      ].join('\n'),
+      'src/App/App.csproj': [
+        '<Project Sdk="Microsoft.NET.Sdk">',
+        '  <PropertyGroup>',
+        '    <TargetFramework>net8.0</TargetFramework>',
+        '    <Nullable>enable</Nullable>',
+        '  </PropertyGroup>',
+        '  <ItemGroup>',
+        '    <ProjectReference Include="..\\Core\\Core.csproj" />',
+        '  </ItemGroup>',
+        '</Project>',
+        '',
+      ].join('\n'),
+      'src/App/Entry.cs': [
+        'using LoreCore;',
+        'namespace LoreApp;',
+        'public static class Entry {',
+        '  public static bool Run(string token) => Auth.Verify(token);',
+        '}',
+        '',
+      ].join('\n'),
+    });
+
+    const summary = await indexCodebase({ rootDir: root, runIndexers: true, timeoutMs: 180_000 });
+    expect(summary.files).toBe(2);
+    expect(summary.scipIndexedFiles).toBe(2);
+    const dotnetUnits = summary.units.filter((u) => u.ecosystem === 'dotnet');
+    expect(dotnetUnits).toHaveLength(1);
+    expect(dotnetUnits[0]?.id).toBe('dotnet:.');
+    expect(dotnetUnits[0]?.manifestPath).toBe('LoreSolution.sln');
+    expect(dotnetUnits[0]?.status).toBe('indexed');
+
+    const lore = openLore(summary.dbPath);
+    try {
+      assertIndexInvariants(summary.dbPath, lore);
+      const trace = lore.trace({
+        from: { name: 'Run', path: 'src/App/Entry.cs' },
+        to: { name: 'Validate', path: 'src/Core/Auth.cs' },
       });
       expect(trace.found).toBe(true);
       expect(trace.steps.map((s) => s.symbol.name)).toEqual(['Run', 'Verify', 'Validate']);
@@ -537,6 +852,159 @@ describe('real SCIP toolchain integration', () => {
       expect(trace.steps.map((s) => s.symbol.name)).toEqual(['run', 'verify', 'validate']);
     } finally {
       lore.close();
+    }
+  });
+
+  it.runIf(shouldRun('dart'))('indexes a multi-file Dart package via real scip-dart', async () => {
+    assertExecutableAvailable('dart');
+    assertExecutableAvailable('scip_dart');
+    const root = makeTmpDir('dart');
+    writeFiles(root, {
+      'pubspec.yaml': [
+        'name: lore_demo',
+        'version: 0.1.0',
+        'environment:',
+        '  sdk: ">=3.0.0 <4.0.0"',
+        '',
+      ].join('\n'),
+      'lib/auth.dart': [
+        'class JwtAuth {',
+        '  bool verify(String token) {',
+        '    return validateToken(token);',
+        '  }',
+        '}',
+        '',
+        'bool validateToken(String token) {',
+        '  return token.isNotEmpty;',
+        '}',
+        '',
+      ].join('\n'),
+      'lib/entry.dart': [
+        "import 'package:lore_demo/auth.dart';",
+        '',
+        'bool runAuth(String token) {',
+        '  final auth = JwtAuth();',
+        '  return auth.verify(token);',
+        '}',
+        '',
+      ].join('\n'),
+    });
+    execFileSync('dart', ['pub', 'get'], { cwd: root, stdio: 'pipe' });
+
+    const summary = await indexCodebase({ rootDir: root, runIndexers: true, timeoutMs: 120_000 });
+    expect(summary.files).toBe(2);
+    expect(summary.scipIndexedFiles).toBe(2);
+    expect(summary.units.find((u) => u.ecosystem === 'dart')?.status).toBe('indexed');
+
+    const lore = openLore(summary.dbPath);
+    try {
+      assertIndexInvariants(summary.dbPath, lore);
+      const trace = lore.trace({
+        from: { name: 'runAuth', path: 'lib/entry.dart' },
+        to: { name: 'validateToken', path: 'lib/auth.dart' },
+      });
+      expect(trace.found).toBe(true);
+      expect(trace.steps.map((s) => s.symbol.name)).toEqual(['runAuth', 'verify', 'validateToken']);
+    } finally {
+      lore.close();
+    }
+  });
+
+  it.runIf(shouldRun('polyglot'))('indexes a polyglot TS + Go + Python workspace concurrently with strict mode and language filtering', async () => {
+    assertExecutableAvailable('scip-typescript');
+    assertExecutableAvailable('scip-go');
+    assertExecutableAvailable('scip-python');
+    const root = makeTmpDir('polyglot');
+    writeFiles(root, {
+      'packages/web/package.json': JSON.stringify({ name: '@demo/web', version: '1.0.0' }),
+      'packages/web/tsconfig.json': JSON.stringify({
+        compilerOptions: { target: 'ES2022', module: 'ESNext', strict: true },
+        include: ['src'],
+      }),
+      'packages/web/src/client.ts': [
+        'export function fetchStatus(host: string): string {',
+        '  return buildUrl(host);',
+        '}',
+        'function buildUrl(host: string): string {',
+        '  return `https://${host}/status`;',
+        '}',
+        '',
+      ].join('\n'),
+      'services/api/go.mod': 'module example.com/polyapi\n\ngo 1.22\n',
+      'services/api/handler.go': [
+        'package polyapi',
+        '',
+        'func HandleStatus(name string) string {',
+        '\treturn formatStatus(name)',
+        '}',
+        '',
+        'func formatStatus(name string) string {',
+        '\treturn "ok:" + name',
+        '}',
+        '',
+      ].join('\n'),
+      'tools/cli/pyproject.toml': '[project]\nname = "polycli"\nversion = "0.1.0"\n',
+      'tools/cli/app/__init__.py': '',
+      'tools/cli/app/runner.py': [
+        'def load_config(path: str) -> str:',
+        '    return path.strip()',
+        '',
+        'def run_cli(path: str) -> str:',
+        '    return load_config(path)',
+        '',
+      ].join('\n'),
+    });
+
+    const walked = walkWorkspace(root);
+    const discovered = discoverUnits(walked.canonicalRoot, walked.files);
+    expect(discovered.units.map((u) => u.id)).toEqual([
+      'js-ts:packages/web',
+      'go:services/api',
+      'python:tools/cli',
+    ]);
+
+    const summary = await indexCodebase({
+      rootDir: root,
+      runIndexers: true,
+      concurrency: 3,
+      strict: true,
+      timeoutMs: 120_000,
+    });
+    expect(summary.units).toHaveLength(3);
+    expect(summary.units.every((u) => u.status === 'indexed')).toBe(true);
+    expect(summary.scipIndexedFiles).toBeGreaterThanOrEqual(3);
+
+    const lore = openLore(summary.dbPath);
+    try {
+      assertIndexInvariants(summary.dbPath, lore);
+      expect(lore.trace({ from: { name: 'fetchStatus' }, to: { name: 'buildUrl' } }).found).toBe(true);
+      expect(lore.trace({ from: { name: 'HandleStatus' }, to: { name: 'formatStatus' } }).found).toBe(true);
+      expect(lore.trace({ from: { name: 'run_cli' }, to: { name: 'load_config' } }).found).toBe(true);
+    } finally {
+      lore.close();
+    }
+
+    // Verify --language filtering scopes discovery and indexing to the requested language only
+    const filteredDb = join(makeTmpDir('polyglot-go-only'), 'go-only.db');
+    const goSummary = await indexCodebase({
+      rootDir: root,
+      dbPath: filteredDb,
+      languages: ['go'],
+      runIndexers: true,
+      strict: true,
+      timeoutMs: 120_000,
+    });
+    expect(goSummary.files).toBe(1);
+    expect(goSummary.scipIndexedFiles).toBe(1);
+    expect(goSummary.units.map((u) => u.id)).toEqual(['go:services/api']);
+    expect(goSummary.units[0]?.status).toBe('indexed');
+
+    const goLore = openLore(goSummary.dbPath);
+    try {
+      assertIndexInvariants(goSummary.dbPath, goLore);
+      expect(goLore.overview().languages.map((l) => l.language)).toEqual(['go']);
+    } finally {
+      goLore.close();
     }
   });
 

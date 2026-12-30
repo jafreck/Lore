@@ -152,10 +152,10 @@ export const SCIP_INSTALL_SPECS: readonly ScipInstallSpec[] = Object.freeze([
     manualInstructions: 'See https://github.com/davidrjenni/scip-php',
   },
   {
-    command: 'scip-dart',
+    command: 'scip_dart',
     languages: ['dart'],
     method: 'manual',
-    manualInstructions: 'See https://github.com/sourcegraph/scip-dart',
+    manualInstructions: 'dart pub global activate scip_dart (https://github.com/scip-code/scip-dart)',
   },
 ]);
 

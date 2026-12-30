@@ -9,9 +9,10 @@
 import { execFile } from 'node:child_process';
 import * as fs from 'node:fs';
 import { tmpdir } from 'node:os';
-import { basename, delimiter, join, resolve } from 'node:path';
+import { basename, delimiter, dirname, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { findCompilationDatabase, type DiscoveredUnit } from '../discovery/units.js';
+import { isPathInside } from '../discovery/walker.js';
 import type { ScipIndexerSpec, UnitRecord } from '../types.js';
 import {
   buildIndexerRegistry,
@@ -76,9 +77,13 @@ export async function collectScipIndexes(options: CollectScipOptions): Promise<C
     options.signal?.throwIfAborted();
     const resolved = resolve(scipPath);
     const bytes = fs.readFileSync(resolved);
+    const scipDir = safeRealpath(dirname(resolved));
+    const fallbackProjectRoot = isPathInside(options.canonicalRoot, scipDir)
+      ? scipDir
+      : options.canonicalRoot;
     indexes.push({
       buffer: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength),
-      fallbackProjectRoot: options.canonicalRoot,
+      fallbackProjectRoot,
       source: resolved,
     });
   }
@@ -349,6 +354,10 @@ function deriveProjectName(canonicalRoot: string, unitRootPath: string): string 
   const raw = unitRootPath === '.' ? basename(canonicalRoot) : unitRootPath;
   const cleaned = raw.replace(/[^A-Za-z0-9._-]+/gu, '-').replace(/^-+|-+$/gu, '');
   return cleaned || 'project';
+}
+
+function safeRealpath(filePath: string): string {
+  try { return fs.realpathSync(filePath); } catch { return resolve(filePath); }
 }
 
 function needsInferredTsconfig(unitAbsRoot: string): boolean {

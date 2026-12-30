@@ -46,6 +46,7 @@ const COMPDB_CANDIDATES = [
 
 const C_FAMILY_WS = ['CMakeLists.txt', 'meson.build'] as const;
 const JVM_GRADLE_WS = ['settings.gradle.kts', 'settings.gradle'] as const;
+const DOTNET_SLN_WS = ['.sln', '.slnx'] as const;
 
 const ECOSYSTEM_MANIFESTS: ReadonlyMap<string, readonly string[]> = (() => {
   const map = new Map<string, string[]>();
@@ -182,6 +183,14 @@ function findOwningUnit(
     }
   }
 
+  // .NET: prefer enclosing solution (.sln / .slnx) root so multi-project solutions consolidate
+  if (ecosystem === 'dotnet') {
+    for (const dir of ancestors) {
+      const sln = findFirstManifest(dir, DOTNET_SLN_WS, cache);
+      if (sln) return { absRootPath: dir, manifest: sln };
+    }
+  }
+
   // C/C++: prefer nearest compdb within/below CMake/Meson root
   if (ecosystem === 'c-family') {
     const wsIdx = ancestors.findIndex((dir) => findFirstManifest(dir, C_FAMILY_WS, cache) !== null);
@@ -233,19 +242,27 @@ function findManifest(dir: string, pattern: string, cache: Cache): string | null
   if (pattern.startsWith('.')) {
     let entries = cache.dirEntries.get(dir);
     if (entries === undefined) {
-      try { entries = fs.readdirSync(dir); } catch { entries = null; }
+      try { entries = fs.readdirSync(dir).sort(); } catch { entries = null; }
       cache.dirEntries.set(dir, entries);
     }
-    const match = entries?.find((name) => name.endsWith(pattern));
-    return match ? join(dir, match) : null;
+    for (const name of entries ?? []) {
+      if (name.length <= pattern.length || !name.endsWith(pattern)) continue;
+      const full = join(dir, name);
+      if (isFileCached(full, cache)) return full;
+    }
+    return null;
   }
   const full = join(dir, pattern);
-  let ok = cache.isFile.get(full);
+  return isFileCached(full, cache) ? full : null;
+}
+
+function isFileCached(fullPath: string, cache: Cache): boolean {
+  let ok = cache.isFile.get(fullPath);
   if (ok === undefined) {
-    try { ok = fs.statSync(full).isFile(); } catch { ok = false; }
-    cache.isFile.set(full, ok);
+    try { ok = fs.statSync(fullPath).isFile(); } catch { ok = false; }
+    cache.isFile.set(fullPath, ok);
   }
-  return ok ? full : null;
+  return ok;
 }
 
 function hashFile(filePath: string): string | null {

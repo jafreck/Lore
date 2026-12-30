@@ -58,6 +58,7 @@ export const DEFAULT_SCIP_INDEXERS: readonly ScipIndexerSpec[] = Object.freeze([
     languages: ['csharp'],
     command: 'scip-dotnet',
     args: ['index', '--output', '{output}'],
+    env: { DOTNET_ROLL_FORWARD: 'Major' },
   },
   {
     id: 'scip-ruby',
@@ -74,8 +75,8 @@ export const DEFAULT_SCIP_INDEXERS: readonly ScipIndexerSpec[] = Object.freeze([
   {
     id: 'scip-dart',
     languages: ['dart'],
-    command: 'scip-dart',
-    args: ['index', '--output', '{output}'],
+    command: 'scip_dart',
+    args: ['--output', '{output}', '.'],
   },
 ]);
 
@@ -183,10 +184,17 @@ export function getTrustedBinDirs(): string[] {
   const home = homedir();
   const userToolDirs = [
     join(home, '.dotnet', 'tools'),
+    join(home, '.pub-cache', 'bin'),
+    join(home, '.composer', 'vendor', 'bin'),
+    join(home, '.config', 'composer', 'vendor', 'bin'),
     join(home, '.local', 'share', 'coursier', 'bin'),
     ...(process.platform === 'darwin' ? [join(home, 'Library', 'Application Support', 'Coursier', 'bin')] : []),
     ...(process.platform === 'win32'
-      ? [join(process.env.LOCALAPPDATA ?? join(home, 'AppData', 'Local'), 'Coursier', 'data', 'bin')]
+      ? [
+          join(process.env.LOCALAPPDATA ?? join(home, 'AppData', 'Local'), 'Coursier', 'data', 'bin'),
+          join(process.env.LOCALAPPDATA ?? join(home, 'AppData', 'Local'), 'Pub', 'Cache', 'bin'),
+          join(process.env.APPDATA ?? join(home, 'AppData', 'Roaming'), 'Composer', 'vendor', 'bin'),
+        ]
       : []),
   ];
   return deduplicateDirs([

@@ -256,6 +256,7 @@ export function ingestScipIndexes(
   canonicalDefs.clear();
 
   const symbolsByScip = new Map<string, IngestedSymbol>();
+  const moduleFileByScip = new Map<string, string>();
   const spansByFile = new Map<string, SymbolSpan[]>();
   const declLineByScip = new Map<string, string>();
   const explicitExportsByPath = new Map<string, ReadonlySet<string>>();
@@ -267,6 +268,7 @@ export function ingestScipIndexes(
     if (!language) continue;
 
     let source: string | null = null;
+    let fileLineCount = 0;
     let positions: SourcePositionConverter | null = null;
     let fileSpans: SymbolSpan[] | undefined;
 
@@ -274,36 +276,51 @@ export function ingestScipIndexes(
       const info = symbolInfoMap.get(scipId);
       const firstDoc = info?.documentation[0] ?? '';
       const kind = inferSymbolKind(scipId, firstDoc.toLowerCase(), info?.kind ?? 0);
-      if (kind === 'parameter' || kind === 'module') continue;
+      if (kind === 'module') {
+        moduleFileByScip.set(scipId, def.filePath);
+        continue;
+      }
+      if (kind === 'parameter') continue;
 
       if (source === null) {
         const row = selectFileSource.get(filePath) as { source: string } | undefined;
         source = row?.source ?? '';
+        fileLineCount = countLines(source);
         positions = new SourcePositionConverter(source);
       }
+
+      // 0-byte / 0-line files cannot contain valid 1-based symbol spans.
+      if (fileLineCount === 0) continue;
 
       const name = info?.displayName || extractSymbolName(scipId);
       const signature = extractSignatureFromDoc(firstDoc);
       const documentation = info?.documentation.slice(1).join('\n').trim() || null;
 
-      let startLine0 = def.startLine;
-      const startChar0 = def.startCharacter;
-      let endLine0 = def.endLine;
-      let endChar0 = def.endSpanCharacter;
+      const maxLine0 = fileLineCount - 1;
+      const selLine0 = clampInt(def.line, 0, maxLine0);
+      const selChar0 = Math.max(0, def.character);
+      let startLine0 = clampInt(def.startLine, 0, selLine0);
+      const startChar0 = startLine0 === def.startLine ? Math.max(0, def.startCharacter) : selChar0;
+      let endLine0 = clampInt(def.endLine, selLine0, maxLine0);
+      let endChar0 = endLine0 === def.endLine ? Math.max(0, def.endSpanCharacter) : selChar0;
 
       // Recover enclosing body span when SCIP indexer omitted enclosingRange
       if (endLine0 <= startLine0) {
-        const recovered = recoverBraceSpan(source, language, kind, def.line, def.character, positions!);
+        const recovered = recoverBraceSpan(source, language, kind, selLine0, selChar0, positions!);
         if (recovered && recovered.endLine > endLine0) {
-          startLine0 = recovered.startLine;
-          endLine0 = recovered.endLine;
-          endChar0 = recovered.endCharacter;
+          startLine0 = clampInt(recovered.startLine, 0, selLine0);
+          endLine0 = clampInt(recovered.endLine, selLine0, maxLine0);
+          endChar0 = Math.max(0, recovered.endCharacter);
         }
       }
 
-      // Prefer the declaration line (def.line) over enclosingRange start so decorators/attributes
+      if (startLine0 === endLine0 && endChar0 < startChar0) {
+        endChar0 = startChar0;
+      }
+
+      // Prefer the declaration line (selLine0) over enclosingRange start so decorators/attributes
       // or doc comments on startLine0 do not hide `export` / `pub` / `public`.
-      declLineByScip.set(scipId, getDeclarationContext(positions!, startLine0, def.line));
+      declLineByScip.set(scipId, getDeclarationContext(positions!, startLine0, selLine0));
 
       const id = computeSymbolId(scipId);
       const sym: IngestedSymbol = {
@@ -318,8 +335,8 @@ export function ingestScipIndexes(
         startCol: startChar0 + 1,
         endLine: endLine0 + 1,
         endCol: Math.max(1, endChar0 + 1),
-        selectionLine: def.line + 1,
-        selectionCol: def.character + 1,
+        selectionLine: selLine0 + 1,
+        selectionCol: selChar0 + 1,
         signature,
         documentation,
         isExported: false,
@@ -554,7 +571,11 @@ export function ingestScipIndexes(
     }
 
     // 5d. Reference & Import occurrences across every document
+    const selectFileLineCount = db.prepare('SELECT line_count FROM files WHERE path = ?');
     for (const { doc } of docs) {
+      const fileLineCount = (selectFileLineCount.get(doc.relativePath) as { line_count: number } | undefined)?.line_count ?? 0;
+      if (fileLineCount === 0) continue;
+
       const spanIndex = new SymbolSpanIndex(spansByFile.get(doc.relativePath) ?? []);
       const seenOccEdges = new Set<string>();
 
@@ -562,11 +583,12 @@ export function ingestScipIndexes(
         if (!occ.symbol || occ.symbol.startsWith('local ')) continue;
         if ((occ.symbolRoles & SymbolRole.Definition) !== 0) continue;
 
-        const line1 = (occ.range[0] ?? 0) + 1;
-        const col1 = (occ.range[1] ?? 0) + 1;
+        const line1 = clampInt((occ.range[0] ?? 0) + 1, 1, fileLineCount);
+        const col1 = Math.max(1, (occ.range[1] ?? 0) + 1);
         const isImport = (occ.symbolRoles & SymbolRole.Import) !== 0;
 
         const target = symbolsByScip.get(occ.symbol);
+        const targetModuleFile = target ? null : (moduleFileByScip.get(occ.symbol) ?? null);
         const extMeta = target ? null : resolveExternalTargetInfo(occ.symbol);
         const targetId = target?.id ?? computeSymbolId(occ.symbol);
         const targetName = target?.name ?? extMeta!.name;
@@ -574,6 +596,8 @@ export function ingestScipIndexes(
         if (isImport) {
           if (target) {
             addFileImport(doc.relativePath, target.filePath, target.filePath, null, line1);
+          } else if (targetModuleFile) {
+            addFileImport(doc.relativePath, targetModuleFile, targetModuleFile, null, line1);
           } else {
             const pkg = extractScipPackage(occ.symbol);
             addFileImport(doc.relativePath, null, pkg ?? targetName, pkg, line1);
@@ -646,6 +670,18 @@ function parseDefinitionOccurrence(
     endSpanCharacter = occ.enclosingRange[2] ?? endCharacter;
   }
 
+  // Ensure enclosingRange always contains the selection range (`startLine <= line <= endLine`).
+  // Some indexers (e.g. scip-typescript on multi-line typed arrow exports) emit enclosingRange
+  // starting on the RHS line after the declaration identifier.
+  if (startLine > line || (startLine === line && startCharacter > character)) {
+    startLine = line;
+    startCharacter = character;
+  }
+  if (endLine < line || (endLine === line && endSpanCharacter < endCharacter)) {
+    endLine = line;
+    endSpanCharacter = endCharacter;
+  }
+
   return {
     filePath,
     line,
@@ -685,6 +721,14 @@ function resolveParentSymbol(
     parent = extractParentScipSymbol(parent);
   }
   return null;
+}
+
+function clampInt(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return min;
+  const n = Math.trunc(value);
+  if (n < min) return min;
+  if (n > max) return max;
+  return n;
 }
 
 function getDeclarationContext(positions: SourcePositionConverter, startLine0: number, defLine0: number): string {
