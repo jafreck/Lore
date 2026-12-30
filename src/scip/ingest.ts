@@ -28,6 +28,8 @@ import {
 } from './scip_pb.js';
 import { SymbolSpanIndex, recoverBraceSpan, type SymbolSpan } from './spans.js';
 import {
+  ADA_BODY_RE,
+  ADA_SPEC_RE,
   C_HEADER_RE,
   classifyOccurrenceEdgeKind,
   collectExplicitExports,
@@ -38,6 +40,7 @@ import {
   extractScipPackage,
   extractSignatureFromDoc,
   extractSymbolName,
+  findAdaPrivateSectionLine,
   inferIsExported,
   inferSymbolKind,
 } from './symbols.js';
@@ -84,8 +87,8 @@ interface IngestedSymbol {
 const C_SOURCE_RE = /\.(?:c|cc|cpp|cxx|c\+\+|m|mm)$/iu;
 
 function definitionPriority(filePath: string): number {
-  if (C_SOURCE_RE.test(filePath)) return 0; // prefer concrete implementation over header
-  if (C_HEADER_RE.test(filePath)) return 2;
+  if (C_SOURCE_RE.test(filePath) || ADA_BODY_RE.test(filePath)) return 0; // prefer concrete implementation over header/spec
+  if (C_HEADER_RE.test(filePath) || ADA_SPEC_RE.test(filePath)) return 2;
   return 1;
 }
 
@@ -206,19 +209,31 @@ export function ingestScipIndexes(
   // 3. Collect merged SymbolInformation and canonical definitions
   const canonicalDefs = new Map<string, CanonicalDefinition>();
   const forwardDecls: Array<{ scipId: string; filePath: string; line: number; col: number; roles: number }> = [];
+  const adaSpecDeclsByFile = new Map<string, Array<{ scipId: string; line: number }>>();
+  const isSpecOrForward = (d: CanonicalDefinition, other: CanonicalDefinition): boolean =>
+    d.isForward || (ADA_SPEC_RE.test(d.filePath) && d.filePath !== other.filePath);
 
   for (const { doc } of docs) {
     for (const sym of doc.symbols) {
       recordSymbolInfo(sym);
     }
 
+    const isAdaSpec = ADA_SPEC_RE.test(doc.relativePath);
     for (const occ of doc.occurrences) {
       if ((occ.symbolRoles & SymbolRole.Definition) === 0) continue;
       if (!occ.symbol || occ.symbol.startsWith('local ')) continue;
       const def = parseDefinitionOccurrence(doc.relativePath, occ);
+      if (isAdaSpec) {
+        let list = adaSpecDeclsByFile.get(doc.relativePath);
+        if (!list) {
+          list = [];
+          adaSpecDeclsByFile.set(doc.relativePath, list);
+        }
+        list.push({ scipId: occ.symbol, line: def.line });
+      }
       const prev = canonicalDefs.get(occ.symbol);
       if (!prev || isBetterDefinition(def, prev)) {
-        if (prev && prev.isForward) {
+        if (prev && isSpecOrForward(prev, def)) {
           forwardDecls.push({
             scipId: occ.symbol,
             filePath: prev.filePath,
@@ -228,7 +243,7 @@ export function ingestScipIndexes(
           });
         }
         canonicalDefs.set(occ.symbol, def);
-      } else if (def.isForward) {
+      } else if (isSpecOrForward(def, prev)) {
         forwardDecls.push({
           scipId: occ.symbol,
           filePath: def.filePath,
@@ -239,6 +254,20 @@ export function ingestScipIndexes(
       }
     }
   }
+
+  // Classify public vs private Ada specification declarations before Pass 1
+  const adaSpecVisibility = new Map<string, boolean>();
+  for (const [specPath, entries] of adaSpecDeclsByFile) {
+    const row = selectFileSource.get(specPath) as { source: string } | undefined;
+    const privateLine = row ? findAdaPrivateSectionLine(row.source) : null;
+    for (const { scipId, line } of entries) {
+      const isPublic = privateLine === null || line < privateLine;
+      if (isPublic || !adaSpecVisibility.has(scipId)) {
+        adaSpecVisibility.set(scipId, isPublic);
+      }
+    }
+  }
+  adaSpecDeclsByFile.clear();
 
   // 4. Build canonical symbols in two passes so enclosingSymbol parents always
   //    resolve regardless of descriptor depth or lexicographical order, while
@@ -274,8 +303,9 @@ export function ingestScipIndexes(
 
     for (const { scipId, def } of fileDefs) {
       const info = symbolInfoMap.get(scipId);
+      const sigDocText = info?.signatureDocumentation?.text?.trim() ?? '';
       const firstDoc = info?.documentation[0] ?? '';
-      const kind = inferSymbolKind(scipId, firstDoc.toLowerCase(), info?.kind ?? 0);
+      const kind = inferSymbolKind(scipId, (sigDocText || firstDoc).toLowerCase(), info?.kind ?? 0);
       if (kind === 'module') {
         moduleFileByScip.set(scipId, def.filePath);
         continue;
@@ -293,8 +323,12 @@ export function ingestScipIndexes(
       if (fileLineCount === 0) continue;
 
       const name = info?.displayName || extractSymbolName(scipId);
-      const signature = extractSignatureFromDoc(firstDoc);
-      const documentation = info?.documentation.slice(1).join('\n').trim() || null;
+      const signature = sigDocText
+        ? extractSignatureFromDoc(sigDocText)
+        : extractSignatureFromDoc(firstDoc);
+      const documentation = sigDocText
+        ? (info?.documentation.join('\n').trim() || null)
+        : (info?.documentation.slice(1).join('\n').trim() || null);
 
       const maxLine0 = fileLineCount - 1;
       const selLine0 = clampInt(def.line, 0, maxLine0);
@@ -393,6 +427,8 @@ export function ingestScipIndexes(
       signature: sym.signature,
       filePath: sym.filePath,
       explicitExports: explicitExportsByPath.get(sym.filePath) ?? emptyExports,
+      scipId: sym.scipId,
+      declaredInSpec: adaSpecVisibility.get(sym.scipId),
     });
   }
   declLineByScip.clear();

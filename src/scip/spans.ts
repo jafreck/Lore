@@ -152,11 +152,13 @@ const TRIPLE_DOUBLE_QUOTE_LANGUAGES = new Set(['kotlin', 'scala', 'dart', 'swift
 const NESTED_BLOCK_COMMENT_LANGUAGES = new Set(['kotlin', 'scala', 'swift', 'rust']);
 const PYTHON_BLOCK_KINDS = new Set(['function', 'method', 'class']);
 const RUBY_BLOCK_KINDS = new Set(['function', 'method', 'class']);
+const ADA_SUBPROGRAM_KINDS = new Set(['function', 'method', 'constructor']);
+const ADA_RECORD_KINDS = new Set(['struct', 'class', 'interface', 'type_alias']);
 
 /**
- * Recover the closing-brace (or Python indentation / Ruby `end` block) line/column
- * when a SCIP indexer omits `enclosingRange`. Coordinates are 0-based (matching
- * normalized SCIP occurrences).
+ * Recover the closing-brace (or Python indentation / Ruby `end` / Ada `end` block)
+ * line/column when a SCIP indexer omits `enclosingRange`. Coordinates are 0-based
+ * (matching normalized SCIP occurrences).
  */
 export function recoverBraceSpan(
   source: string,
@@ -171,6 +173,9 @@ export function recoverBraceSpan(
   }
   if (language === 'ruby') {
     return RUBY_BLOCK_KINDS.has(kind) ? recoverRubySpan(source, defLine, positions) : null;
+  }
+  if (language === 'ada') {
+    return recoverAdaSpan(source, kind, defLine, defChar, positions);
   }
   if (!BRACE_LANGUAGES.has(language)) return null;
   const pos = positions ?? new SourcePositionConverter(source);
@@ -478,6 +483,321 @@ function countRubyEndTokens(code: string): number {
   const endRe = /(?<![.:@$])\bend\b/gu;
   for (let m = endRe.exec(code); m; m = endRe.exec(code)) count++;
   return count;
+}
+
+const ADA_NON_BLOCK_END_KEYWORDS = new Set(['if', 'loop', 'case', 'record', 'select']);
+const ADA_NON_BODY_AFTER_IS = new Set(['new', 'separate', 'abstract', 'null', 'with']);
+const ADA_BLOCK_DECL_KEYWORDS = new Set(['procedure', 'function', 'entry', 'package', 'task', 'protected']);
+
+interface AdaToken {
+  readonly kind: 'word' | 'punct';
+  readonly value: string;
+  readonly offset: number;
+  readonly endOffset: number;
+}
+
+function nextAdaToken(source: string, start: number, limit: number): AdaToken | null {
+  let i = start;
+  while (i < limit) {
+    const ch = source[i]!;
+    if (ch === ' ' || ch === '\t' || ch === '\r' || ch === '\n') {
+      i++;
+      continue;
+    }
+    if (ch === '-' && source[i + 1] === '-') {
+      const nl = source.indexOf('\n', i + 2);
+      i = nl < 0 || nl >= limit ? limit : nl + 1;
+      continue;
+    }
+    if (ch === '"') {
+      i++;
+      while (i < limit) {
+        if (source[i] === '"') {
+          if (source[i + 1] === '"') {
+            i += 2;
+            continue;
+          }
+          i++;
+          break;
+        }
+        if (source[i] === '\n') {
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
+    if (ch === "'") {
+      // Distinguish Ada character literal `'x'` from attribute tick `Foo'Range`
+      if (i + 2 < limit && source[i + 2] === "'" && source[i + 1] !== '\n') {
+        i += 3;
+      } else {
+        i++;
+      }
+      continue;
+    }
+    if (/[A-Za-z_]/u.test(ch)) {
+      const begin = i;
+      i++;
+      while (i < limit && /[A-Za-z0-9_]/u.test(source[i]!)) i++;
+      return { kind: 'word', value: source.slice(begin, i).toLowerCase(), offset: begin, endOffset: i };
+    }
+    if (ch === '(' || ch === ')' || ch === ';') {
+      return { kind: 'punct', value: ch, offset: i, endOffset: i + 1 };
+    }
+    i++;
+  }
+  return null;
+}
+
+function makeAdaSpan(pos: SourcePositionConverter, startLine: number, endOffset: number): RecoveredSpan | null {
+  const endLine = pos.lineOfOffset(endOffset);
+  if (endLine <= startLine) return null;
+  const endLineStart = pos.lineStart(endLine);
+  if (endLineStart === null) return null;
+  return { startLine, endLine, endCharacter: endOffset - endLineStart + 1 };
+}
+
+function recoverAdaSpan(
+  source: string,
+  kind: string,
+  defLine: number,
+  defChar: number,
+  positions?: SourcePositionConverter,
+): RecoveredSpan | null {
+  const isSubprogram = ADA_SUBPROGRAM_KINDS.has(kind);
+  const isRecord = ADA_RECORD_KINDS.has(kind);
+  if (!isSubprogram && !isRecord) return null;
+
+  const pos = positions ?? new SourcePositionConverter(source);
+  const startOffset = pos.toSourceOffset(defLine, defChar, PositionEncoding.UTF16CodeUnitOffsetFromLineStart);
+  if (startOffset === null) return null;
+
+  const lineLimit = pos.lineStart(defLine + MAX_SCAN_LINES) ?? source.length;
+  const scanEnd = Math.min(source.length, startOffset + MAX_SCAN_CHARS, lineLimit);
+
+  if (isRecord) {
+    return recoverAdaRecordSpan(source, pos, defLine, startOffset, scanEnd);
+  }
+
+  // Scan the subprogram signature (handling multi-line params, return types, and SPARK aspects)
+  // until we hit `;` (declaration/spec) or `is` (possible body or expression function).
+  let cursor = startOffset;
+  let parenDepth = 0;
+  let sawIs = false;
+  while (cursor < scanEnd) {
+    const tok = nextAdaToken(source, cursor, scanEnd);
+    if (!tok) return null;
+    cursor = tok.endOffset;
+    if (tok.kind === 'punct') {
+      if (tok.value === '(') parenDepth++;
+      else if (tok.value === ')' && parenDepth > 0) parenDepth--;
+      else if (tok.value === ';' && parenDepth === 0) {
+        return makeAdaSpan(pos, defLine, tok.offset);
+      }
+    } else if (parenDepth === 0 && tok.value === 'is') {
+      sawIs = true;
+      break;
+    } else if (parenDepth === 0 && tok.value === 'renames') {
+      return scanAdaToSemicolon(source, pos, defLine, cursor, scanEnd);
+    }
+  }
+  if (!sawIs) return null;
+
+  // Peek the first token after `is` to distinguish bodies from expression/null/abstract/separate/generic-instantiation forms
+  const afterIs = nextAdaToken(source, cursor, scanEnd);
+  if (!afterIs) return null;
+  if (
+    (afterIs.kind === 'punct' && afterIs.value === '(')
+    || (afterIs.kind === 'word' && ADA_NON_BODY_AFTER_IS.has(afterIs.value))
+  ) {
+    return scanAdaToSemicolon(source, pos, defLine, cursor, scanEnd);
+  }
+
+  // Track nested `end [Name];` blocks: each entry indicates whether its own `begin` has already been seen.
+  // `end if/loop/case/record/select` are ignored because they never close a subprogram/package/declare block.
+  const blockStack: Array<{ sawBegin: boolean }> = [{ sawBegin: false }];
+  let pendingDecl = false;
+  let pendingAccept = false;
+  let prevWord = '';
+  parenDepth = 0;
+
+  while (cursor < scanEnd) {
+    const tok = nextAdaToken(source, cursor, scanEnd);
+    if (!tok) return null;
+    cursor = tok.endOffset;
+
+    if (tok.kind === 'punct') {
+      if (tok.value === '(') parenDepth++;
+      else if (tok.value === ')' && parenDepth > 0) parenDepth--;
+      else if (tok.value === ';' && parenDepth === 0) {
+        pendingDecl = false;
+        pendingAccept = false;
+        prevWord = '';
+      }
+      continue;
+    }
+
+    if (parenDepth > 0) {
+      prevWord = tok.value;
+      continue;
+    }
+
+    const w = tok.value;
+    if (w === 'end') {
+      const next = nextAdaToken(source, cursor, scanEnd);
+      if (next && next.kind === 'word' && ADA_NON_BLOCK_END_KEYWORDS.has(next.value)) {
+        cursor = next.endOffset;
+        prevWord = next.value;
+        continue;
+      }
+      blockStack.pop();
+      if (blockStack.length === 0) {
+        return scanAdaToSemicolon(source, pos, defLine, cursor, scanEnd);
+      }
+      pendingDecl = false;
+      pendingAccept = false;
+      prevWord = 'end';
+      continue;
+    }
+
+    if (ADA_BLOCK_DECL_KEYWORDS.has(w) && prevWord !== 'access' && prevWord !== 'with' && prevWord !== 'end') {
+      pendingDecl = true;
+      prevWord = w;
+      continue;
+    }
+
+    if (w === 'renames') {
+      pendingDecl = false;
+      prevWord = w;
+      continue;
+    }
+
+    if (w === 'is' && pendingDecl) {
+      pendingDecl = false;
+      const peek = nextAdaToken(source, cursor, scanEnd);
+      if (
+        peek
+        && !(peek.kind === 'punct' && peek.value === '(')
+        && !(peek.kind === 'word' && ADA_NON_BODY_AFTER_IS.has(peek.value))
+      ) {
+        blockStack.push({ sawBegin: false });
+      }
+      prevWord = w;
+      continue;
+    }
+
+    if (w === 'declare') {
+      blockStack.push({ sawBegin: false });
+      prevWord = w;
+      continue;
+    }
+
+    if (w === 'accept') {
+      pendingAccept = true;
+      prevWord = w;
+      continue;
+    }
+
+    if (w === 'do' && pendingAccept) {
+      pendingAccept = false;
+      blockStack.push({ sawBegin: true });
+      prevWord = w;
+      continue;
+    }
+
+    if (w === 'begin') {
+      const top = blockStack[blockStack.length - 1];
+      if (top && !top.sawBegin) {
+        top.sawBegin = true;
+      } else {
+        blockStack.push({ sawBegin: true });
+      }
+      prevWord = w;
+      continue;
+    }
+
+    prevWord = w;
+  }
+
+  return null;
+}
+
+function recoverAdaRecordSpan(
+  source: string,
+  pos: SourcePositionConverter,
+  defLine: number,
+  startOffset: number,
+  scanEnd: number,
+): RecoveredSpan | null {
+  let cursor = startOffset;
+  let parenDepth = 0;
+  let recordDepth = 0;
+  let prevWord = '';
+
+  while (cursor < scanEnd) {
+    const tok = nextAdaToken(source, cursor, scanEnd);
+    if (!tok) return null;
+    cursor = tok.endOffset;
+
+    if (tok.kind === 'punct') {
+      if (tok.value === '(') parenDepth++;
+      else if (tok.value === ')' && parenDepth > 0) parenDepth--;
+      else if (tok.value === ';' && parenDepth === 0 && recordDepth === 0) {
+        return makeAdaSpan(pos, defLine, tok.offset);
+      }
+      continue;
+    }
+
+    if (parenDepth > 0) {
+      prevWord = tok.value;
+      continue;
+    }
+
+    if (tok.value === 'end') {
+      const next = nextAdaToken(source, cursor, scanEnd);
+      if (next && next.kind === 'word' && next.value === 'record') {
+        cursor = next.endOffset;
+        if (recordDepth > 0) {
+          recordDepth--;
+          if (recordDepth === 0) {
+            return scanAdaToSemicolon(source, pos, defLine, cursor, scanEnd);
+          }
+        }
+        prevWord = 'record';
+        continue;
+      }
+    } else if (tok.value === 'record' && prevWord !== 'null' && prevWord !== 'end') {
+      recordDepth++;
+    }
+    prevWord = tok.value;
+  }
+  return null;
+}
+
+function scanAdaToSemicolon(
+  source: string,
+  pos: SourcePositionConverter,
+  defLine: number,
+  start: number,
+  scanEnd: number,
+): RecoveredSpan | null {
+  let cursor = start;
+  let parenDepth = 0;
+  while (cursor < scanEnd) {
+    const tok = nextAdaToken(source, cursor, scanEnd);
+    if (!tok) return null;
+    cursor = tok.endOffset;
+    if (tok.kind === 'punct') {
+      if (tok.value === '(') parenDepth++;
+      else if (tok.value === ')' && parenDepth > 0) parenDepth--;
+      else if (tok.value === ';' && parenDepth === 0) {
+        return makeAdaSpan(pos, defLine, tok.offset);
+      }
+    }
+  }
+  return null;
 }
 
 function leadingIndent(line: string): number {

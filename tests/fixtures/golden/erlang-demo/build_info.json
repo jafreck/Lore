@@ -1,0 +1,11 @@
+{
+  "apps": [
+    {
+      "name": "golden_erlang",
+      "dir": ".",
+      "src_dirs": ["src"],
+      "include_dirs": ["include"]
+    }
+  ],
+  "deps": []
+}

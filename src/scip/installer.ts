@@ -17,13 +17,14 @@ import {
   lstatSync,
   mkdirSync,
   mkdtempSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
   unlinkSync,
 } from 'node:fs';
 import { arch, homedir, platform } from 'node:os';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import type { ReadableStream as WebReadableStream } from 'node:stream/web';
@@ -53,7 +54,8 @@ export interface ScipInstallResult {
 
 export interface InstallerIO {
   existsSync(p: string): boolean;
-  lstatSync?(p: string): { isFile(): boolean; isSymbolicLink(): boolean };
+  lstatSync?(p: string): { isFile(): boolean; isSymbolicLink(): boolean; isDirectory?(): boolean };
+  readdirSync?(p: string): string[];
   readFileSync(p: string): Buffer;
   mkdirSync(p: string, opts?: { recursive: boolean }): void;
   chmodSync(p: string, mode: number): void;
@@ -158,12 +160,41 @@ export const SCIP_INSTALL_SPECS: readonly ScipInstallSpec[] = Object.freeze([
     packageName: 'scip_dart',
     manualInstructions: 'dart pub global activate scip_dart (https://github.com/scip-code/scip-dart)',
   },
+  {
+    command: 'scip_ada',
+    languages: ['ada'],
+    method: 'github-binary',
+    repo: 'jafreck/scip-ada',
+    assetName: (tag, os, cpu) => {
+      if (os === 'linux' && cpu === 'x64') return `scip-ada-${tag}-linux-x86_64`;
+      if (os === 'darwin' && cpu === 'arm64') return `scip-ada-${tag}-macos-arm64`;
+      if (os === 'win32' && cpu === 'x64') return `scip-ada-${tag}-windows-x86_64.exe`;
+      return null;
+    },
+    manualInstructions: 'git clone https://github.com/jafreck/scip-ada && cd scip-ada && alr build',
+  },
+  {
+    command: 'scip-erlang',
+    languages: ['erlang'],
+    method: 'github-tarball',
+    repo: 'jafreck/scip-erlang',
+    assetName: (tag, os, cpu) => {
+      if (os === 'darwin' && cpu === 'arm64') return `scip-erlang-${tag}-aarch64-apple-darwin.tar.gz`;
+      if (os === 'darwin' && cpu === 'x64') return `scip-erlang-${tag}-x86_64-apple-darwin.tar.gz`;
+      if (os === 'linux' && cpu === 'x64') return `scip-erlang-${tag}-x86_64-unknown-linux-gnu.tar.gz`;
+      if (os === 'linux' && cpu === 'arm64') return `scip-erlang-${tag}-aarch64-unknown-linux-gnu.tar.gz`;
+      return null;
+    },
+    checksumAssetName: () => 'SHA256SUMS.txt',
+    manualInstructions: 'Download from https://github.com/jafreck/scip-erlang/releases or run `cargo install --git https://github.com/jafreck/scip-erlang` (requires ELP and Erlang/OTP on PATH)',
+  },
 ]);
 
 export function createDefaultInstallerIO(): InstallerIO {
   return {
     existsSync,
     lstatSync: (p) => lstatSync(p),
+    readdirSync: (p) => readdirSync(p),
     readFileSync: (p) => readFileSync(p),
     mkdirSync: (p, opts) => mkdirSync(p, opts),
     chmodSync,
@@ -277,9 +308,23 @@ export async function installScipIndexers(options: {
   return results;
 }
 
-function parseSha256Checksum(text: string): string | null {
-  const match = /^([0-9a-fA-F]{64})(?:[ \t]+\*?.+)?$/.exec(text.trim());
-  return match?.[1]?.toLowerCase() ?? null;
+function parseSha256Checksum(text: string, assetName?: string): string | null {
+  const lines = text.split(/\r?\n/u).map((l) => l.trim()).filter(Boolean);
+  if (lines.length === 0) return null;
+  if (lines.length === 1) {
+    const match = /^([0-9a-fA-F]{64})(?:[ \t]+\*?.+)?$/u.exec(lines[0]!);
+    return match?.[1]?.toLowerCase() ?? null;
+  }
+  if (!assetName) return null;
+  for (const line of lines) {
+    const match = /^([0-9a-fA-F]{64})[ \t]+\*?(.+)$/u.exec(line);
+    if (!match) continue;
+    const listedName = match[2]!.trim();
+    if (listedName === assetName || basename(listedName) === assetName) {
+      return match[1]!.toLowerCase();
+    }
+  }
+  return null;
 }
 
 async function verifyAssetChecksum(
@@ -295,13 +340,43 @@ async function verifyAssetChecksum(
   const checksumAsset = spec.checksumAssetName(asset);
   const checksumUrl = `https://github.com/${spec.repo}/releases/download/${tag}/${checksumAsset}`;
   const checksumText = await io.downloadText(checksumUrl);
-  const expected = parseSha256Checksum(checksumText);
+  const expected = parseSha256Checksum(checksumText, asset);
   if (!expected) {
     return `Malformed SHA-256 checksum from ${checksumAsset}`;
   }
   const actual = createHash('sha256').update(io.readFileSync(filePath)).digest('hex');
   if (actual !== expected) {
     return `SHA-256 checksum mismatch for ${asset}: expected ${expected}, got ${actual}`;
+  }
+  return null;
+}
+
+function locateExtractedBinary(
+  extractDir: string,
+  asset: string,
+  binName: string,
+  useIsolatedExtract: boolean,
+  io: InstallerIO,
+): string | null {
+  const direct = join(extractDir, binName);
+  if (io.existsSync(direct)) return direct;
+
+  const assetStem = asset.replace(/\.(?:tar\.gz|tgz)$/iu, '');
+  if (assetStem && assetStem !== asset) {
+    const nested = join(extractDir, assetStem, binName);
+    if (io.existsSync(nested)) return nested;
+  }
+
+  if (useIsolatedExtract && io.readdirSync) {
+    for (const entry of io.readdirSync(extractDir)) {
+      const subDir = join(extractDir, entry);
+      if (io.lstatSync) {
+        const st = io.lstatSync(subDir);
+        if (st.isSymbolicLink() || (st.isDirectory && !st.isDirectory())) continue;
+      }
+      const candidate = join(subDir, binName);
+      if (io.existsSync(candidate)) return candidate;
+    }
   }
   return null;
 }
@@ -346,13 +421,13 @@ async function installOne(spec: ScipInstallSpec, io: InstallerIO): Promise<ScipI
           const useIsolatedExtract = Boolean(io.mkdtempSync && io.renameSync && io.rmSync);
           const extractDir = useIsolatedExtract ? io.mkdtempSync!(join(binDir, '.lore-scip-extract-')) : binDir;
           const tarPath = join(extractDir, `${spec.command}.tar.gz`);
-          const extractedBin = join(extractDir, binName);
           try {
             await io.downloadFile(url, tarPath);
             const checksumError = await verifyAssetChecksum(spec, tag, asset, tarPath, io);
             if (checksumError) return fail(checksumError);
             await io.execFile('tar', ['xzf', tarPath, '-C', extractDir]);
-            if (!io.existsSync(extractedBin)) return fail(`Archive did not extract ${binName}`);
+            const extractedBin = locateExtractedBinary(extractDir, asset, binName, useIsolatedExtract, io);
+            if (!extractedBin) return fail(`Archive did not extract ${binName}`);
             if (io.lstatSync) {
               const st = io.lstatSync(extractedBin);
               if (st.isSymbolicLink() || !st.isFile()) {
@@ -360,8 +435,11 @@ async function installOne(spec: ScipInstallSpec, io: InstallerIO): Promise<ScipI
                 return fail(`Archive extracted non-regular file or symlink for ${binName}`);
               }
             }
-            if (useIsolatedExtract) {
-              io.renameSync!(extractedBin, destPath);
+            if (extractedBin !== destPath) {
+              if (!io.renameSync) {
+                return fail(`Archive extracted nested ${binName} without rename support`);
+              }
+              io.renameSync(extractedBin, destPath);
             }
           } finally {
             if (useIsolatedExtract) {

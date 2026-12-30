@@ -576,6 +576,96 @@ describe('golden real-SCIP ingestion', () => {
     });
   });
 
+  it('ingests a real scip_ada Ada index with .adb over .ads priority, visibility, span recovery, and cross-file trace', async () => {
+    await withGoldenIndex('ada-demo', { files: 3, languages: ['ada'] }, ({ summary, lore }) => {
+      expect(summary.symbols).toBeGreaterThanOrEqual(8);
+      expect(summary.imports).toBeGreaterThanOrEqual(2);
+
+      const verify = lore.inspectSymbol({ name: 'Verify' }, { includeSource: true });
+      expect(verify.symbol.kind).toBe('function');
+      expect(verify.symbol.filePath).toBe('src/auth.adb');
+      expect(verify.symbol.isExported).toBe(true);
+      expect(verify.symbol.startLine).toBe(7);
+      expect(verify.symbol.endLine).toBe(13);
+      expect(verify.symbol.signature).toContain('function Verify');
+      expect(verify.source?.content).toContain('Validate_Format (Token, Config.Min_Length)');
+
+      // Public spec declaration in .ads is preserved as an incoming reference edge
+      const incomingVerify = lore.relations({ symbol: { name: 'Verify' }, direction: 'incoming' });
+      expect(incomingVerify.edges.some((e) => e.sourceFile === 'src/auth.ads')).toBe(true);
+
+      // Private body-only helper and private-section spec constant are not exported
+      const validate = lore.inspectSymbol({ name: 'Validate_Format' });
+      expect(validate.symbol.filePath).toBe('src/auth.adb');
+      expect(validate.symbol.isExported).toBe(false);
+      expect(validate.symbol.endLine).toBeGreaterThan(validate.symbol.startLine);
+
+      expect(lore.inspectSymbol({ name: 'Internal_Salt' }).symbol.isExported).toBe(false);
+
+      const cfg = lore.inspectSymbol({ name: 'Auth_Config' });
+      expect(cfg.symbol.kind).toBe('struct');
+      expect(cfg.symbol.filePath).toBe('src/auth.ads');
+      expect(cfg.symbol.isExported).toBe(true);
+      expect(cfg.symbol.endLine).toBeGreaterThan(cfg.symbol.startLine);
+      expect(cfg.children.map((c) => c.name)).toContain('Min_Length');
+
+      expect(lore.inspectSymbol({ name: 'Token_Status' }).symbol.kind).toBe('enum');
+      expect(lore.inspectFile('src/main.adb').imports.some((i) => i.targetFile === 'src/auth.adb')).toBe(true);
+
+      const trace = lore.trace({ from: { name: 'Main' }, to: { name: 'Validate_Format' } });
+      expect(trace.found).toBe(true);
+      expect(trace.steps.map((s) => s.symbol.qualifiedName)).toEqual([
+        'Main',
+        'Verify',
+        'Validate_Format',
+      ]);
+    });
+  });
+
+  it('ingests a real scip-erlang Erlang index with -export/-export_type visibility, .hrl imports, and cross-file trace', async () => {
+    await withGoldenIndex('erlang-demo', { files: 3, languages: ['erlang'] }, ({ summary, lore }) => {
+      expect(summary.symbols).toBeGreaterThanOrEqual(8);
+      expect(summary.imports).toBeGreaterThanOrEqual(2);
+
+      const verify = lore.inspectSymbol({ name: 'verify' }, { includeSource: true });
+      expect(verify.symbol.kind).toBe('function');
+      expect(verify.symbol.filePath).toBe('src/auth.erl');
+      expect(verify.symbol.isExported).toBe(true);
+      expect(verify.symbol.endLine).toBeGreaterThan(verify.symbol.startLine);
+      expect(verify.symbol.signature).toContain('-spec verify');
+      expect(verify.source?.content).toContain('validate_format(Token, MinLen)');
+
+      const validate = lore.inspectSymbol({ name: 'validate_format' });
+      expect(validate.symbol.filePath).toBe('src/auth.erl');
+      expect(validate.symbol.isExported).toBe(false);
+      expect(validate.symbol.startLine).toBe(20);
+      expect(validate.symbol.endLine).toBe(23);
+
+      expect(lore.inspectSymbol({ name: 'token' }).symbol.isExported).toBe(true);
+      expect(lore.inspectSymbol({ name: 'MIN_TOKEN_LEN' }).symbol.kind).toBe('macro');
+      expect(lore.inspectSymbol({ name: 'MIN_TOKEN_LEN' }).symbol.isExported).toBe(true);
+
+      const cfg = lore.inspectSymbol({ name: 'auth_config' });
+      expect(cfg.symbol.kind).toBe('struct');
+      expect(cfg.symbol.filePath).toBe('include/auth.hrl');
+      expect(cfg.symbol.isExported).toBe(true);
+      expect(cfg.children.map((c) => c.name)).toContain('min_length');
+
+      expect(lore.inspectFile('src/auth.erl').imports.some((i) => i.targetFile === 'include/auth.hrl')).toBe(true);
+      expect(lore.inspectFile('src/main.erl').imports.some((i) => i.targetFile === 'src/auth.erl')).toBe(true);
+      expect(lore.inspectFile('src/main.erl').imports.some((i) => i.targetFile === 'include/auth.hrl')).toBe(true);
+
+      const trace = lore.trace({ from: { name: 'run' }, to: { name: 'validate_format' } });
+      expect(trace.found).toBe(true);
+      expect(trace.steps.map((s) => s.symbol.qualifiedName)).toEqual([
+        'run',
+        'handle_request',
+        'verify',
+        'validate_format',
+      ]);
+    });
+  });
+
   it('rebases and merges multiple real SCIP indexes in a polyglot workspace (TypeScript + Go)', async () => {
     await withGoldenIndex('polyglot-demo', { files: 2, languages: ['go', 'typescript'] }, ({ summary, lore }) => {
       expect(summary.units.map((u) => [u.id, u.status])).toEqual([

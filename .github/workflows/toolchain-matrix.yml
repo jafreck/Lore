@@ -24,6 +24,8 @@ on:
           - ruby
           - php
           - dart
+          - ada
+          - erlang
           - polyglot
   schedule:
     # Weekly Monday 09:00 UTC to catch upstream indexer CLI or release-asset drift
@@ -57,7 +59,7 @@ jobs:
                 ;;
             esac
           else
-            echo 'languages=["typescript","go","python","rust","c","cpp","java","kotlin","scala","dotnet","ruby","php","dart","polyglot"]' >> "$GITHUB_OUTPUT"
+            echo 'languages=["typescript","go","python","rust","c","cpp","java","kotlin","scala","dotnet","ruby","php","dart","ada","erlang","polyglot"]' >> "$GITHUB_OUTPUT"
             echo 'cross_os_languages=["typescript","go","python","dotnet"]' >> "$GITHUB_OUTPUT"
           fi
 

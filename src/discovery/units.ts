@@ -47,6 +47,7 @@ const COMPDB_CANDIDATES = [
 const C_FAMILY_WS = ['CMakeLists.txt', 'meson.build'] as const;
 const JVM_GRADLE_WS = ['settings.gradle.kts', 'settings.gradle'] as const;
 const DOTNET_SLN_WS = ['.sln', '.slnx'] as const;
+const ERLANG_WS = ['build_info.json', 'rebar.config'] as const;
 
 const ECOSYSTEM_MANIFESTS: ReadonlyMap<string, readonly string[]> = (() => {
   const map = new Map<string, string[]>();
@@ -188,6 +189,22 @@ function findOwningUnit(
     for (const dir of ancestors) {
       const sln = findFirstManifest(dir, DOTNET_SLN_WS, cache);
       if (sln) return { absRootPath: dir, manifest: sln };
+    }
+  }
+
+  // Ada: prefer enclosing Alire crate root so nested .gpr subprojects consolidate
+  if (ecosystem === 'ada') {
+    for (const dir of ancestors) {
+      const alire = findManifest(dir, 'alire.toml', cache);
+      if (alire) return { absRootPath: dir, manifest: alire };
+    }
+  }
+
+  // Erlang: prefer enclosing ELP build_info.json or Rebar3 umbrella rebar.config root
+  if (ecosystem === 'erlang') {
+    for (const dir of ancestors) {
+      const erlWs = findFirstManifest(dir, ERLANG_WS, cache);
+      if (erlWs) return { absRootPath: dir, manifest: erlWs };
     }
   }
 

@@ -24,6 +24,7 @@ import {
   extractScipPackage,
   extractSignatureFromDoc,
   extractSymbolName,
+  findAdaPrivateSectionLine,
   inferIsExported,
   inferSymbolKind,
 } from '../../src/scip/symbols.js';
@@ -715,5 +716,194 @@ describe('scip/spans', () => {
     const rbMethod = recoverBraceSpan(rubySource, 'ruby', 'method', 1, 6);
     expect(rbMethod).toEqual({ startLine: 1, endLine: 3, endCharacter: 5 });
     expect(recoverBraceSpan(rubySource, 'ruby', 'method', 1, 6, rbPos)).toEqual(rbMethod);
+  });
+
+  it('infers Ada and Erlang export visibility, File symbol kind, and recovers Ada block/record spans', () => {
+    // SCIP File kind (16) maps to module so .hrl headers resolve as file imports
+    expect(inferSymbolKind('scip-erlang hex app 1.0 headers/`auth.hrl`:', '', 16)).toBe('module');
+
+    // Erlang explicit export parsing (-export, -export_type, comments, quoted atoms, arity precision)
+    const erlSource = [
+      '-module(demo).',
+      '% -export([commented_out/1]).',
+      '-export([verify/2, \'weird-fn\'/1]).',
+      '-export_type([token/0]).',
+      'verify(A, B) -> {A, B}.',
+      'verify(A) -> A.',
+    ].join('\n');
+    const erlExports = collectExplicitExports('erlang', erlSource);
+    expect(erlExports.has('verify/2')).toBe(true);
+    expect(erlExports.has('weird-fn/1')).toBe(true);
+    expect(erlExports.has('type:token/0')).toBe(true);
+    expect(erlExports.has('commented_out/1')).toBe(false);
+
+    expect(inferIsExported({
+      language: 'erlang',
+      name: 'verify',
+      kind: 'function',
+      hasParent: false,
+      sourceLine: 'verify(A, B) -> {A, B}.',
+      signature: null,
+      filePath: 'src/demo.erl',
+      explicitExports: erlExports,
+      scipId: 'scip-erlang hex app 1.0 demo/verify(2).',
+    })).toBe(true);
+    expect(inferIsExported({
+      language: 'erlang',
+      name: 'verify',
+      kind: 'function',
+      hasParent: false,
+      sourceLine: 'verify(A) -> A.',
+      signature: null,
+      filePath: 'src/demo.erl',
+      explicitExports: erlExports,
+      scipId: 'scip-erlang hex app 1.0 demo/verify(1).',
+    })).toBe(false);
+    expect(inferIsExported({
+      language: 'erlang',
+      name: 'token',
+      kind: 'type_alias',
+      hasParent: false,
+      sourceLine: '-type token() :: binary().',
+      signature: null,
+      filePath: 'src/demo.erl',
+      explicitExports: erlExports,
+      scipId: 'scip-erlang hex app 1.0 demo/types/`token/0`#',
+    })).toBe(true);
+    expect(inferIsExported({
+      language: 'erlang',
+      name: 'handle_call',
+      kind: 'method',
+      hasParent: false,
+      sourceLine: '-callback handle_call(term()) -> ok.',
+      signature: null,
+      filePath: 'src/demo.erl',
+      explicitExports: erlExports,
+    })).toBe(true);
+    expect(inferIsExported({
+      language: 'erlang',
+      name: 'MIN_LEN',
+      kind: 'macro',
+      hasParent: false,
+      sourceLine: '-define(MIN_LEN, 4).',
+      signature: null,
+      filePath: 'include/demo.hrl',
+      explicitExports: new Set(),
+    })).toBe(true);
+    expect(inferIsExported({
+      language: 'erlang',
+      name: 'LOCAL_MACRO',
+      kind: 'macro',
+      hasParent: false,
+      sourceLine: '-define(LOCAL_MACRO, 1).',
+      signature: null,
+      filePath: 'src/demo.erl',
+      explicitExports: erlExports,
+    })).toBe(false);
+
+    // Ada private section detection & visibility
+    const adaSpec = [
+      'package Auth is',
+      '   type Public_Rec is record',
+      '      X : Integer;',
+      '   end record;',
+      '   type Opaque is private;',
+      '   function Verify (S : String) return Boolean;',
+      'private -- internal details',
+      '   Secret : constant Integer := 1;',
+      'end Auth;',
+    ].join('\n');
+    expect(findAdaPrivateSectionLine(adaSpec)).toBe(6);
+
+    expect(inferIsExported({
+      language: 'ada',
+      name: 'Verify',
+      kind: 'function',
+      hasParent: false,
+      sourceLine: 'function Verify (S : String) return Boolean is',
+      signature: null,
+      filePath: 'src/auth.adb',
+      explicitExports: new Set(),
+      scipId: 'scip-ada alire p 1.0 Auth/Verify().',
+      declaredInSpec: true,
+    })).toBe(true);
+    expect(inferIsExported({
+      language: 'ada',
+      name: 'Helper',
+      kind: 'function',
+      hasParent: false,
+      sourceLine: 'function Helper return Boolean is',
+      signature: null,
+      filePath: 'src/auth.adb',
+      explicitExports: new Set(),
+      scipId: 'scip-ada alire p 1.0 Auth/Helper().',
+    })).toBe(false);
+    expect(inferIsExported({
+      language: 'ada',
+      name: 'Main',
+      kind: 'function',
+      hasParent: false,
+      sourceLine: 'procedure Main is',
+      signature: null,
+      filePath: 'src/main.adb',
+      explicitExports: new Set(),
+      scipId: 'scip-ada alire p 1.0 Main().',
+    })).toBe(true);
+    expect(inferIsExported({
+      language: 'ada',
+      name: 'Secret',
+      kind: 'constant',
+      hasParent: false,
+      sourceLine: 'Secret : constant Integer := 1;',
+      signature: null,
+      filePath: 'src/auth.ads',
+      explicitExports: new Set(),
+      declaredInSpec: false,
+    })).toBe(false);
+
+    // Ada span recovery: subprogram body with nested subprogram, declare block, if/loop/case, strings & char/tick literals, expression function, record
+    const adaBody = [
+      'package body Auth is',
+      '   type Config is record',
+      '      Min : Positive;',
+      '   end record;',
+      '   function Quick (X : Integer) return Integer is',
+      '     (X + 1);',
+      '   function Verify (Token : String) return Boolean is',
+      '      function Inner (C : Character) return Boolean is',
+      '      begin',
+      "         return C /= ''''; -- end comment",
+      '      end Inner;',
+      '   begin',
+      '      declare',
+      '         Len : constant Natural := Token\'Length;',
+      '      begin',
+      '         if Len > 0 then',
+      '            for I in Token\'Range loop',
+      '               if Inner (Token (I)) then',
+      '                  return True;',
+      '               end if;',
+      '            end loop;',
+      '         end if;',
+      '      end;',
+      '      return False;',
+      '   end Verify;',
+      'end Auth;',
+    ].join('\n');
+    expect(recoverBraceSpan(adaBody, 'ada', 'struct', 1, 8)).toEqual({
+      startLine: 1,
+      endLine: 3,
+      endCharacter: 14,
+    });
+    expect(recoverBraceSpan(adaBody, 'ada', 'function', 4, 12)).toEqual({
+      startLine: 4,
+      endLine: 5,
+      endCharacter: 13,
+    });
+    expect(recoverBraceSpan(adaBody, 'ada', 'function', 6, 12)).toEqual({
+      startLine: 6,
+      endLine: 24,
+      endCharacter: 14,
+    });
   });
 });

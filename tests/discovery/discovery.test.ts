@@ -47,6 +47,11 @@ describe('discovery/languages', () => {
     expect(detectLanguage('include/angle.h', new Set(['rust']))).toBeNull();
     expect(detectLanguage('include/inline.inl')).toBe('cpp');
     expect(detectLanguage('include/detail.ipp')).toBe('cpp');
+    expect(detectLanguage('src/auth.ads')).toBe('ada');
+    expect(detectLanguage('src/auth.adb')).toBe('ada');
+    expect(detectLanguage('src/legacy.ada')).toBe('ada');
+    expect(detectLanguage('src/auth.erl')).toBe('erlang');
+    expect(detectLanguage('include/auth.hrl')).toBe('erlang');
     expect(detectLanguages('include/angle.h')).toEqual(['c', 'cpp', 'objc']);
     expect(detectLanguages('README')).toEqual([]);
     expect(detectLanguage('README')).toBeNull();
@@ -55,6 +60,9 @@ describe('discovery/languages', () => {
     expect(resolveLanguage('TypeScript', 'a.ts')).toBe('typescript');
     expect(resolveLanguage('c++', 'a.cc')).toBe('cpp');
     expect(resolveLanguage('golang', 'main.go')).toBe('go');
+    expect(resolveLanguage('spark', 'src/crypto.ads')).toBe('ada');
+    expect(resolveLanguage('erl', 'src/worker.erl')).toBe('erlang');
+    expect(resolveLanguage('Erlang', 'src/worker.erl')).toBe('erlang');
     expect(resolveLanguage('unknown-lang', 'mod.rs')).toBe('rust');
     expect(resolveLanguage('', 'script.py')).toBe('python');
     expect(resolveLanguage('', 'include/generated.h', new Set(['cpp']))).toBe('cpp');
@@ -365,5 +373,70 @@ describe('discovery/units', () => {
     // Enclosing outermost .sln consolidates nested sub-solutions
     expect(byId.get('dotnet:nested-sln')?.manifestPath).toBe('nested-sln/Outer.sln');
     expect(byId.get('dotnet:nested-sln')?.files).toEqual(['nested-sln/sub/Sub.cs']);
+  });
+
+  it('consolidates Ada Alire workspaces over nested .gpr files and Erlang umbrella rebar.config/build_info.json workspaces', () => {
+    const root = makeTmpDir();
+    writeFiles(root, {
+      // Alire crate with nested .gpr subprojects consolidates under alire.toml
+      'ada-crate/alire.toml': 'name = "demo"\nversion = "1.0.0"\n',
+      'ada-crate/demo.gpr': 'project Demo is end Demo;\n',
+      'ada-crate/src/core.ads': 'package Core is end Core;\n',
+      'ada-crate/tests/tests.gpr': 'project Tests is end Tests;\n',
+      'ada-crate/tests/run_tests.adb': 'procedure Run_Tests is begin null; end Run_Tests;\n',
+      // Standalone GPR project without alire.toml
+      'ada-gpr/app.gpr': 'project App is end App;\n',
+      'ada-gpr/main.adb': 'procedure Main is begin null; end Main;\n',
+      // Erlang umbrella Rebar3 workspace consolidates nested apps/*/rebar.config
+      'erl-umbrella/rebar.config': '{erl_opts, [debug_info]}.\n',
+      'erl-umbrella/apps/auth/rebar.config': '{deps, []}.\n',
+      'erl-umbrella/apps/auth/src/auth.erl': '-module(auth).\n',
+      'erl-umbrella/apps/api/src/api.erl': '-module(api).\n',
+      // Erlang ELP build_info.json workspace
+      'erl-elp/build_info.json': '{"apps": []}\n',
+      'erl-elp/apps/svc/erlang.mk': 'PROJECT = svc\n',
+      'erl-elp/apps/svc/src/svc.erl': '-module(svc).\n',
+      // Erlang erlang.mk standalone library
+      'erl-mk/erlang.mk': 'PROJECT = lib\n',
+      'erl-mk/src/lib.erl': '-module(lib).\n',
+      'erl-mk/include/lib.hrl': '-define(V, 1).\n',
+      // Sibling independent Rebar3 services without root rebar.config stay separate
+      'erl-siblings/svc_a/rebar.config': '{deps, []}.\n',
+      'erl-siblings/svc_a/src/a.erl': '-module(a).\n',
+      'erl-siblings/svc_b/rebar.config': '{deps, []}.\n',
+      'erl-siblings/svc_b/src/b.erl': '-module(b).\n',
+    });
+
+    const { canonicalRoot, files } = walkWorkspace(root);
+    const { units, fileToUnitId } = discoverUnits(canonicalRoot, files);
+    const byId = new Map(units.map((u) => [u.id, u]));
+
+    const alireUnit = byId.get('ada:ada-crate');
+    expect(alireUnit?.manifestPath).toBe('ada-crate/alire.toml');
+    expect(alireUnit?.files).toEqual([
+      'ada-crate/src/core.ads',
+      'ada-crate/tests/run_tests.adb',
+    ]);
+    expect(byId.has('ada:ada-crate/tests')).toBe(false);
+    expect(fileToUnitId.get('ada-crate/tests/run_tests.adb')).toBe('ada:ada-crate');
+
+    expect(byId.get('ada:ada-gpr')?.manifestPath).toBe('ada-gpr/app.gpr');
+
+    const umbrellaUnit = byId.get('erlang:erl-umbrella');
+    expect(umbrellaUnit?.manifestPath).toBe('erl-umbrella/rebar.config');
+    expect(umbrellaUnit?.files).toEqual([
+      'erl-umbrella/apps/api/src/api.erl',
+      'erl-umbrella/apps/auth/src/auth.erl',
+    ]);
+    expect(byId.has('erlang:erl-umbrella/apps/auth')).toBe(false);
+
+    expect(byId.get('erlang:erl-elp')?.manifestPath).toBe('erl-elp/build_info.json');
+    expect(byId.get('erlang:erl-elp')?.files).toEqual(['erl-elp/apps/svc/src/svc.erl']);
+
+    expect(byId.get('erlang:erl-mk')?.manifestPath).toBe('erl-mk/erlang.mk');
+    expect(byId.get('erlang:erl-mk')?.files).toEqual(['erl-mk/include/lib.hrl', 'erl-mk/src/lib.erl']);
+
+    expect(byId.get('erlang:erl-siblings/svc_a')?.manifestPath).toBe('erl-siblings/svc_a/rebar.config');
+    expect(byId.get('erlang:erl-siblings/svc_b')?.manifestPath).toBe('erl-siblings/svc_b/rebar.config');
   });
 });

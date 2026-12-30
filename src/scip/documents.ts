@@ -195,6 +195,7 @@ export function mergeSymbolInfo(a: SymbolInformation, b: SymbolInformation): Sym
     kind: a.kind || b.kind,
     enclosingSymbol: a.enclosingSymbol || b.enclosingSymbol,
     documentation: a.documentation.length >= b.documentation.length ? a.documentation : b.documentation,
+    signatureDocumentation: a.signatureDocumentation?.text ? a.signatureDocumentation : b.signatureDocumentation,
     relationships: [...relMap.values()],
   };
 }

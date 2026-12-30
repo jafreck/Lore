@@ -536,6 +536,24 @@ const FIXTURES = [
     },
   },
   {
+    name: 'ada-demo',
+    languages: ['ada'],
+    indexer: 'scip-ada',
+    scipFiles: ['index.scip'],
+    generate(workDir, env) {
+      return { generator: 'real', versionHint: runRegisteredIndexer('scip-ada', { cwd: workDir, env }) };
+    },
+  },
+  {
+    name: 'erlang-demo',
+    languages: ['erlang'],
+    indexer: 'scip-erlang',
+    scipFiles: ['index.scip'],
+    generate(workDir, env) {
+      return { generator: 'real', versionHint: runRegisteredIndexer('scip-erlang', { cwd: workDir, env }) };
+    },
+  },
+  {
     name: 'polyglot-demo',
     languages: ['go', 'typescript'],
     indexer: 'scip-typescript, scip-go',
