@@ -33,6 +33,7 @@ LORE_CORPUS_REPOS=once_cell cargo test -p lore --test golden pinned_repository -
 ```
 
 The second command expects a checkout at `.integration-repos/once_cell` at
-the exact revision in `tests/corpus/repos.json`. The live workflows supply
+the exact revision in `tests/corpus/repos.json`. Play Framework also needs
+full Git history and tags for sbt-dynver. The live workflows supply
 the external tools, pinned checkouts and preparation steps. Run the stress
 tier separately before cutover. Keep platform exclusions explicit.

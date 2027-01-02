@@ -97,6 +97,8 @@ jobs:
         with:
           repository: ${{ matrix.repo.repository }}
           ref: ${{ matrix.repo.rev }}
+          # Play's sbt-dynver requires a reachable release tag at the pinned revision.
+          fetch-depth: ${{ matrix.repo.id == 'playframework' && '0' || '1' }}
           path: .integration-repos/${{ matrix.repo.id }}
           persist-credentials: false
 
