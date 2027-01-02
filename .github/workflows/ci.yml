@@ -43,6 +43,28 @@ jobs:
       - run: npm run typecheck
       - run: npm test
 
+  python-binding-smoke:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: bindings/python
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.12'
+      - run: rustup update stable --no-self-update
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --release --all-targets -- -D warnings
+      - run: |
+          python -m venv .venv
+          .venv/bin/python -m pip install maturin==1.17.3
+          .venv/bin/maturin build --release --locked --out dist
+      - run: |
+          python -m venv target/consumer
+          target/consumer/bin/python -m pip install --no-deps dist/*-cp310-abi3-*.whl
+          target/consumer/bin/python -I -m unittest discover -s tests -v
+
   package-smoke:
     name: package-smoke (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

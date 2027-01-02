@@ -9,7 +9,7 @@
 
 **Simple, deterministic, SCIP-native code intelligence for AI agents and developers.**
 
-Lore builds a portable SQLite database from source files and [SCIP](https://github.com/sourcegraph/scip). Query it through a **Rust library** (synchronous by default, optional Tokio API), **[Node.js/TypeScript](#nodejs-and-typescript)** bindings, a **native CLI**, or a **seven-tool MCP server** over stdio or loopback Streamable HTTP. No service or checkout is needed to query a completed index. Node.js is optional for native Rust consumers.
+Lore builds a portable SQLite database from source files and [SCIP](https://github.com/sourcegraph/scip). Query it through a **Rust library** (synchronous by default, optional Tokio API), **[Node.js/TypeScript](#nodejs-and-typescript)** or **[Python](#python)** bindings, a **native CLI**, or a **seven-tool MCP server** over stdio or loopback Streamable HTTP. No service or checkout is needed to query a completed index. Node.js is optional for native Rust and Python consumers.
 
 See [the architecture guide](docs/architecture.md) for storage, indexing and query semantics.
 
@@ -227,6 +227,40 @@ Both support `status`, `overview`, `listFiles`, `listFileImports`, `fileGraph`, 
 `indexCodebase` runs live tools by default. **Use live tools only on trusted code.** Set `runIndexers: false` for zero subprocesses. Pass `signal: controller.signal` to request cooperative cancellation and await cleanup.
 
 `onProgress` callbacks run in order, one at a time. `indexCodebase` waits for returned promises before settling. A thrown error or rejected promise stops further callbacks, requests cancellation and rejects `indexCodebase` with the original cause. Native indexing continues while callbacks run, so cancellation cannot undo publication. See [the adapter design](docs/architecture.md#node-api-adapter).
+
+## Python
+
+Build the local `jafreck-lore` wheel with CPython 3.10+, stable Rust and a C compiler. The `abi3` wheel is platform-specific and has no Python runtime dependencies. From this checkout on POSIX:
+
+```sh
+cd bindings/python
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install maturin==1.17.3
+maturin build --release --locked --out dist
+python -m pip install dist/*-cp310-abi3-*.whl
+python -I -m unittest discover -s tests -v
+```
+
+```python
+from pathlib import Path
+from lore import Index, index_codebase
+
+root = Path("my-project")
+# Skip this step if you already have a database.
+result = index_codebase(root, scip_files=[root / "index.scip"],
+                        run_indexers=False, on_progress=lambda event: print(event.stage))
+with Index.open(result.db_path) as index, index.snapshot() as view:
+    for hit in view.search("verify", kind="method").symbols:
+        print(hit.file_path, hit.selection_line, view.source(hit, context_lines=2).content)
+    view.scan_symbols(lambda batch: print(len(batch)), batch_size=256)
+```
+
+`Index` reads the latest generation per call. A `Snapshot` pins one generation even after the index closes. Use `with` or call `close()` / `dispose()`. Both expose `status`, `overview`, `list_files`, `list_file_imports`, `file_graph`, `search`, `inspect_symbol`, `inspect_file`, `relations`, `trace`, `source`, `community_graph`, `resolve_community`, `symbol`, `symbols_by_id`, `resolve_symbol`, `file`, `callers`, `callees`, `shortest_path` and `call_tree`. Use `from_` for Python's reserved `from`. Pass a name, `{"name": ..., "path": ..., "kind": ...}`, `{"id": ...}` or a symbol record. Results are typed dataclasses. Missing lookups return `None`; omit limits for defaults or pass `None` for unbounded caps.
+
+`scan_symbols` and `scan_edges` deliver ordered batches synchronously. Return `False` to stop. Don't reuse the same snapshot during a scan; use a separate handle for other queries. `LoreError.code` identifies failures, with `AmbiguousSymbolError.candidates` and `IndexingError.failed_units` for details.
+
+**Live indexing is the default; use it only on trusted code.** `run_indexers=False` guarantees zero subprocesses. Pass `cancel=token` with a `lore.CancellationToken()` and call `token.cancel()` to request cooperative cancellation. Progress callbacks run synchronously; exceptions request cancellation and propagate. Publication cannot be undone. Native work releases the GIL. For asyncio use `await asyncio.to_thread(index.search, "verify", limit=5)` or offload `index_codebase` similarly. Cancelling the await alone doesn't stop a worker. See [adapter details](docs/architecture.md#python-adapter).
 
 ## MCP tools
 

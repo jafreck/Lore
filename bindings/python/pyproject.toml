@@ -1,0 +1,14 @@
+[build-system]
+requires = ["maturin==1.17.3"]
+build-backend = "maturin"
+
+[project]
+name = "jafreck-lore"
+dynamic = ["version"]
+description = "Native SCIP indexing and code intelligence with Lore"
+requires-python = ">=3.10"
+license = "MIT"
+
+[tool.maturin]
+python-source = "python"
+module-name = "lore._native"

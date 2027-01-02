@@ -3,8 +3,11 @@
 `lore` is synchronous by default. `lore-cli` owns argument parsing, terminal
 output, signal handling and optional first-run bootstrap. `lore-mcp` accepts an
 already-open `Index` and exposes read-only tools over caller-provided streams,
-stdio or loopback Streamable HTTP. Neither adapter has a separate indexing or
-graph implementation.
+stdio or loopback Streamable HTTP. `bindings/node` and `bindings/python`
+expose the library through Node-API and PyO3. Neither binding needs the CLI or
+MCP server. `bindings/adapter.rs` privately shares their Serde conversions,
+indexing options and dispatch to `Snapshot` methods. No adapter has a
+separate indexing or graph implementation.
 The core does not depend on the adapters. Only the
 optional `tokio` feature adds a runtime dependency to `lore`.
 
@@ -185,3 +188,31 @@ settling. A throw or rejection requests cancellation, skips later callbacks
 and rejects indexing with the original cause after the worker finishes.
 `runIndexers: false` bypasses all external tools.
 Cancellation racing the final atomic rename cannot roll it back.
+
+## Python adapter
+
+`bindings/python` is a standalone, unpublished Cargo workspace with a locked
+path dependency on `lore` and no Tokio feature. Maturin builds a mixed
+`lore` package with an `abi3` extension (`lore._native`, CPython 3.10+) and
+typed Python dataclasses. CI installs the built wheel in a clean environment
+before running the golden tests. No Python dependency or Node runtime is
+required to query a database or ingest precomputed SCIP.
+
+`Index.open` validates once, then acquires a new native snapshot per read.
+Explicit snapshots share a single connection protected by a mutex. PyO3
+detaches from Python for opens, queries, serialization, scans and indexing.
+`close()` drops the Python reference; in-flight operations retain their
+own handles. Ordinary reads on a pinned snapshot serialize. Scans take the
+connection out of the mutex for the duration of the scan, so a callback
+never runs under the lock. Concurrent or reentrant reads on that snapshot
+fail with `INVALID_ARGUMENT` rather than blocking. Batches are converted as
+they arrive; a visitor returning `False` stops the native scan.
+
+The Python layer maps camelCase fields to snake_case (`from` to `from_`).
+It preserves optional values and ordered lists, including missing ID slots.
+Native errors become `LoreError` subclasses with typed payloads. Progress
+callbacks run inline on the indexing thread with Python reattached. A callback
+exception stops delivery, cancels the token and is re-raised after cleanup.
+The final `indexed` callback runs **after** publication. Use `asyncio.to_thread`
+to move synchronous operations off an event loop; the extension starts no
+async runtime. Request cancellation explicitly through `CancellationToken`.

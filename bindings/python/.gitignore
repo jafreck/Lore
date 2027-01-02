@@ -1,0 +1,7 @@
+/target/
+/.venv/
+/dist/
+/.test-*/
+__pycache__/
+*.so
+*.pyd
