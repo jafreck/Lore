@@ -155,3 +155,33 @@ on reads and staging writes; interruptions map to `Error::Cancelled`. Builds
 also retain the synchronous pipeline's checkpoints. Neither a running callback
 nor arbitrary Rust work can be forcibly stopped. Check a captured token in
 long loops. To wait for cleanup, cancel explicitly **and await** the future.
+
+## Node-API adapter
+
+`bindings/node` is a standalone Cargo workspace with its own lockfile and a
+path dependency on `lore` without Tokio. The ESM entry point loads the host
+`dist/lore.node` with `createRequire`. `npm pack` builds this artifact alongside
+the compiled JS and declarations. It is a platform-specific package, not a
+universal binary; the CI smoke test installs its tarball in a separate consumer.
+
+napi-rs `AsyncTask` uses Node's shared libuv worker pool for opens, queries and
+indexing. No CLI or MCP server is involved. A job owns either a cloned `Index`
+or an `Arc<Mutex<Snapshot>>`; the latter serializes access to one connection.
+`close()` releases the JS handle immediately. Already submitted jobs retain
+their handles through completion, and a pinned snapshot outlives its index.
+The explicit synchronous facade uses the same Rust dispatch on the JS thread.
+
+TypeScript translates flat selectors and omits `undefined` fields. Rust
+deserializes options and serializes results through the core's camelCase
+Serde contracts. Rust encodes data and domain errors as JSON strings (on
+the worker for async calls), avoiding napi-rs's one-million-value conversion
+limit. The wrapper parses them on the JS thread; reader handles stay native.
+Callers receive ordinary values, including `null` for a missing lookup, and
+typed errors with codes and structured payloads.
+Indexing maps `AbortSignal` to the core cancellation token, not to an early
+promise rejection. A thread-safe queue delivers progress without blocking the
+worker. TypeScript awaits each callback in order and drains the queue before
+settling. A throw or rejection requests cancellation, skips later callbacks
+and rejects indexing with the original cause after the worker finishes.
+`runIndexers: false` bypasses all external tools.
+Cancellation racing the final atomic rename cannot roll it back.

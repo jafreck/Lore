@@ -25,6 +25,24 @@ jobs:
       - run: cargo clippy -p lore --features tokio --all-targets --locked -- -D warnings
       - run: cargo test -p lore --features tokio --locked
 
+  node-binding-smoke:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: bindings/node
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: actions/setup-node@v7.2.0
+        with:
+          node-version: '22'
+          package-manager-cache: false
+      - run: rustup update stable --no-self-update
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --release --all-targets -- -D warnings
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+
   package-smoke:
     name: package-smoke (${{ matrix.os }})
     runs-on: ${{ matrix.os }}

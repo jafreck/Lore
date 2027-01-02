@@ -9,7 +9,7 @@
 
 **Simple, deterministic, SCIP-native code intelligence for AI agents and developers.**
 
-Lore builds a portable SQLite database from source files and [SCIP](https://github.com/sourcegraph/scip). Query it through a synchronous **Rust library**, a **native CLI**, or a **seven-tool MCP server** over stdio or loopback Streamable HTTP. No service, Node.js installation, or checkout is needed to query a completed index.
+Lore builds a portable SQLite database from source files and [SCIP](https://github.com/sourcegraph/scip). Query it through a **Rust library** (synchronous by default, optional Tokio API), **[Node.js/TypeScript](#nodejs-and-typescript)** bindings, a **native CLI**, or a **seven-tool MCP server** over stdio or loopback Streamable HTTP. No service or checkout is needed to query a completed index. Node.js is optional for native Rust consumers.
 
 See [the architecture guide](docs/architecture.md) for storage, indexing and query semantics.
 
@@ -189,6 +189,44 @@ eprintln!("Listening at {}", http.url());
 lore_mcp::serve_stdio(index).await?;
 http.stop().await?;
 ```
+
+## Node.js and TypeScript
+
+Build the ESM package with Node.js 22+, stable Rust and a C compiler. From this checkout:
+
+```sh
+cd bindings/node
+npm ci
+npm run typecheck
+npm test  # builds the addon, tests golden data and installs a packed consumer
+npm pack
+```
+
+In your app, `npm install /path/to/jafreck-lore-0.13.0.tgz` using the tarball printed by `npm pack`. It contains JS, declarations and the native addon for the **build host**; match OS, architecture and libc. No npm release or cross-platform binary distribution is required for local use.
+
+```ts
+import { Index, indexCodebase } from '@jafreck/lore';
+
+// Skip indexing if you already have a Lore database.
+const { dbPath } = await indexCodebase({
+  rootDir: './my-project', scipFiles: ['./my-project/index.scip'],
+  runIndexers: false, onProgress: console.log,
+});
+using index = await Index.open(dbPath);
+using view = await index.snapshot();
+for (const hit of (await view.search({ query: 'verify', kind: 'method' })).symbols) {
+  const source = await view.source({ symbolId: hit.id, contextLines: 2 });
+  console.log(hit.filePath, hit.selectionLine, source.content);
+}
+```
+
+`Index.open` and reads return promises. Each index read sees the latest generation; `snapshot()` pins one for related reads. Use TypeScript `using` or call `close()` in `finally`. `openLore(dbPath)` and `Index.openSync(dbPath)` return a blocking `LoreIndex` with the same query methods and a synchronous `snapshot()`.
+
+Both support `status`, `overview`, `listFiles`, `listFileImports`, `fileGraph`, `search`, `inspectSymbol`, `inspectFile`, `relations`, `trace`, `source`, `communityGraph` and `resolveCommunity`, plus `symbol`, `symbolsById`, `resolveSymbol`, `file`, `callers`, `callees`, `shortestPath` and `callTree`. Select symbols by name, `{ name, path, kind }` or `{ id }`. Direct lookups use `null` for misses. Omit limits for defaults; `null` removes nullable caps. `LoreError.code` identifies failures, including `AmbiguousSymbolError.candidates` and `LoreIndexingError.failedUnits`.
+
+`indexCodebase` runs live tools by default. **Use live tools only on trusted code.** Set `runIndexers: false` for zero subprocesses. Pass `signal: controller.signal` to request cooperative cancellation and await cleanup.
+
+`onProgress` callbacks run in order, one at a time. `indexCodebase` waits for returned promises before settling. A thrown error or rejected promise stops further callbacks, requests cancellation and rejects `indexCodebase` with the original cause. Native indexing continues while callbacks run, so cancellation cannot undo publication. See [the adapter design](docs/architecture.md#node-api-adapter).
 
 ## MCP tools
 
