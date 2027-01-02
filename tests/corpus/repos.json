@@ -489,6 +489,17 @@
       "languages": ["scala"],
       "ecosystem": "jvm",
       "requiredIndexers": ["scip-java"],
+      "prepare": [
+        {
+          "command": "sbt",
+          "args": ["update"]
+        },
+        {
+          "command": "sbt",
+          "args": ["update"],
+          "cwd": "documentation"
+        }
+      ],
       "indexOptions": {
         "languages": ["scala"],
         "timeoutMs": 600000
