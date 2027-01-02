@@ -167,7 +167,7 @@ pub fn index_codebase(mut options: IndexOptions) -> Result<IndexResult> {
         indexes: inputs.len(),
     });
     options.check_cancelled()?;
-    let stage = storage::Staging::new(&target)?;
+    let stage = storage::Staging::new(&target, &options.cancel)?;
     let db = &stage.db;
     for unit in &units {
         db.prepare_cached("INSERT INTO units(id,root_path,ecosystem,manifest_path,manifest_hash,indexer,status,error)

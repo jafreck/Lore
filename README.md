@@ -149,6 +149,35 @@ fn calls(view: &Snapshot) -> lore::Result<()> {
 
 `scan_symbols` accepts a `SymbolFilter` and uses the same callback contract. For trusted builds, `Indexer::new(root)` enables live tools; `Indexer::precomputed(root)` never starts them. Pass a cloned `CancellationToken` to `.cancellation_token(...)` and call `cancel()` on another handle to request cancellation. `Progress` events carry typed counts. The lower-level `index_codebase(IndexOptions)` remains available. See [the external consumer](tests/consumer.rs) for custom tool registration and bulk lookup.
 
+### Optional Tokio API
+
+Enable `lore`'s `tokio` feature (`cargo add --path /path/to/Lore/crates/lore --features tokio`). Run these calls inside your application's Tokio runtime:
+
+```rust
+use lore::{Indexer, tokio::{AsyncIndex, index_codebase}};
+
+async fn example() -> lore::Result<()> {
+    // Skip this step to read an existing database. IndexOptions works too.
+    let build = index_codebase(
+        Indexer::precomputed("./my-project").scip_file("./my-project/index.scip")
+    ).await?;
+    let index = AsyncIndex::open(build.db_path).await?;
+    let overview = index.overview(Default::default()).await?;
+    let matches = index.search("verify").await?;
+    let callers = index.with_snapshot(|view| {
+        let symbol = view.resolve_symbol("JwtAuth::verify")?;
+        view.callers(&symbol)
+    }).await?;
+    println!("{} files, {} matches, {} calls",
+             overview.files, matches.symbols.len(), callers.edges.len());
+    Ok(())
+}
+```
+
+`with_snapshot` runs a **synchronous** closure on a blocking worker. Use any `Snapshot` operation, including scans. Capture owned inputs with `move` and return owned `Send + 'static` data. Each call pins one generation; separate calls may see different generations. Clones share four concurrent reads by default (`AsyncIndex::open_with_limit(path, n)` to change it). Opens and builds share four separate slots process-wide.
+
+For explicit cancellation use `index.with_snapshot_cancellable(token.clone(), |view| ...)` or set the indexer's `.cancellation_token(token.clone())`, call `token.cancel()` and await the result. Dropping a future requests cancellation only for that job, not other users of the token. SQLite checks periodically. Blocking code, callbacks and file I/O can continue until they cooperate, holding their slot; publication cannot be undone. See [architecture](docs/architecture.md#optional-tokio-adapter) for details.
+
 ### Embedding MCP
 
 Add `crates/lore-mcp` and Tokio to the host application. In an async function, pass an already-open index to either transport. `serve` also accepts caller-owned async streams.

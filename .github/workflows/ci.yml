@@ -22,6 +22,8 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+      - run: cargo clippy -p lore --features tokio --all-targets --locked -- -D warnings
+      - run: cargo test -p lore --features tokio --locked
 
   package-smoke:
     name: package-smoke (${{ matrix.os }})

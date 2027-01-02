@@ -34,8 +34,12 @@ pub enum Error {
         message: String,
         failed_units: Vec<UnitRecord>,
     },
-    #[error("Indexing cancelled")]
+    #[cfg_attr(not(feature = "tokio"), error("Indexing cancelled"))]
+    #[cfg_attr(feature = "tokio", error("Operation cancelled"))]
     Cancelled,
+    #[cfg(feature = "tokio")]
+    #[error("Blocking task failed: {0}")]
+    Task(String),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error("Storage error: {0}")]
@@ -55,6 +59,8 @@ impl Error {
             Self::Schema(_) => "SCHEMA_INCOMPATIBLE",
             Self::Indexing { .. } => "INDEXING_FAILED",
             Self::Cancelled => "CANCELLED",
+            #[cfg(feature = "tokio")]
+            Self::Task(_) => "TASK_ERROR",
             Self::Io(_) => "IO_ERROR",
             Self::Storage(_) => "STORAGE_ERROR",
             Self::Json(_) => "JSON_ERROR",
@@ -333,6 +339,10 @@ pub struct CancellationToken(Arc<CancellationState>);
 #[derive(Debug, Default)]
 struct CancellationState {
     cancelled: AtomicBool,
+    #[cfg(feature = "tokio")]
+    notify: ::tokio::sync::Notify,
+    #[cfg(feature = "tokio")]
+    parent: Option<CancellationToken>,
 }
 
 impl CancellationToken {
@@ -342,10 +352,35 @@ impl CancellationToken {
 
     pub fn cancel(&self) {
         self.0.cancelled.store(true, Ordering::Release);
+        #[cfg(feature = "tokio")]
+        self.0.notify.notify_waiters();
     }
 
     pub fn is_cancelled(&self) -> bool {
+        #[cfg(feature = "tokio")]
+        if let Some(parent) = &self.0.parent
+            && parent.is_cancelled()
+        {
+            return true;
+        }
         self.0.cancelled.load(Ordering::Acquire)
+    }
+
+    #[cfg(feature = "tokio")]
+    pub(crate) fn child(&self) -> Self {
+        Self(Arc::new(CancellationState {
+            parent: Some(self.clone()),
+            ..Default::default()
+        }))
+    }
+
+    #[cfg(feature = "tokio")]
+    pub(crate) async fn cancelled(&self) {
+        // Only caller-supplied tokens wait in the queue. Children poll both flags.
+        let notified = self.0.notify.notified();
+        if !self.is_cancelled() {
+            notified.await;
+        }
     }
 }
 

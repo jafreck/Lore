@@ -7,8 +7,18 @@ use std::path::{Path, PathBuf};
 
 impl From<rusqlite::Error> for Error {
     fn from(error: rusqlite::Error) -> Self {
+        #[cfg(feature = "tokio")]
+        if error.sqlite_error_code() == Some(rusqlite::ErrorCode::OperationInterrupted) {
+            return Self::Cancelled;
+        }
         Self::Storage(error.to_string())
     }
+}
+
+#[cfg(feature = "tokio")]
+pub(crate) fn interrupt_on_cancel(db: &mut Connection, token: CancellationToken) -> Result<()> {
+    db.progress_handler(1000, Some(move || token.is_cancelled()))?;
+    Ok(())
 }
 
 impl ToSql for SymbolId {
@@ -246,7 +256,7 @@ pub(crate) struct Staging {
 }
 
 impl Staging {
-    pub fn new(target: &Path) -> Result<Self> {
+    pub fn new(target: &Path, _cancel: &CancellationToken) -> Result<Self> {
         let dir = target
             .parent()
             .ok_or_else(|| Error::Invalid("Missing database directory".into()))?;
@@ -256,7 +266,13 @@ impl Staging {
             .suffix(".db")
             .tempfile_in(dir)?
             .into_temp_path();
-        let db = Connection::open(&path)?;
+        let mut stage = Self {
+            db: Connection::open(&path)?,
+            path,
+        };
+        let db = &mut stage.db;
+        #[cfg(feature = "tokio")]
+        interrupt_on_cancel(db, _cancel.clone())?;
         db.execute_batch(
             "PRAGMA foreign_keys=ON; PRAGMA recursive_triggers=ON;
                           PRAGMA journal_mode=DELETE; PRAGMA cache_size=-64000; BEGIN",
@@ -266,7 +282,7 @@ impl Staging {
             "PRAGMA user_version=2;
             INSERT INTO meta VALUES ('schema_version','2'), ('schema_format','lore-scip-v2')",
         )?;
-        Ok(Self { db, path })
+        Ok(stage)
     }
 
     pub fn publish(self, target: &Path, options: &IndexOptions) -> Result<()> {

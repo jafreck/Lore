@@ -1,10 +1,12 @@
 # Lore architecture
 
-`lore` is a synchronous Rust library. `lore-cli` owns argument parsing, terminal
+`lore` is synchronous by default. `lore-cli` owns argument parsing, terminal
 output, signal handling and optional first-run bootstrap. `lore-mcp` accepts an
 already-open `Index` and exposes read-only tools over caller-provided streams,
 stdio or loopback Streamable HTTP. Neither adapter has a separate indexing or
-graph implementation. The core does not depend on either adapter or on Tokio.
+graph implementation.
+The core does not depend on the adapters. Only the
+optional `tokio` feature adds a runtime dependency to `lore`.
 
 ## Writing one generation
 
@@ -126,3 +128,30 @@ MCP pins a snapshot per tool call. HTTP binds `127.0.0.1` only, validates
 Host and Origin, and bounds request size and session count. Deletion, idle
 eviction and shutdown close the corresponding event streams. Diagnostics
 never share the stdio protocol output.
+
+## Optional Tokio adapter
+
+`lore::tokio` uses the caller's Tokio runtime and `spawn_blocking`, not a new
+runtime, a connection pool or a second query implementation. A missing runtime
+or failed worker join returns `Error::Task`. Other errors retain their domain
+types. `AsyncIndex::open` validates through `Index::open`. `with_snapshot`
+opens one immutable generation on a worker, passes `&Snapshot` to the blocking
+closure, and drops the connection there. The result must be `Send + 'static`.
+`search` and `overview` are conveniences on top of that same path.
+
+Each open handle and all its clones share a semaphore (four reads by default,
+configurable with `open_with_limit`). Independent opens have independent read
+budgets. Opening and `lore::tokio::index_codebase` share a separate four-slot
+process-wide semaphore. This is not a per-destination write lock; coordinate
+builds targeting the same path. `Indexer::concurrency` still limits live tools
+within one build. Acquire a slot asynchronously **before** spawning. The
+worker owns it until it exits, even if the awaiting task is dropped.
+
+`with_snapshot_cancellable` and indexing accept the existing cancellation
+token. Cancellation wakes queued waiters. After admission each job checks both
+the caller's token and a private signal set on future drop. A connection-local
+SQLite progress handler checks cancellation roughly every 1,000 VM instructions
+on reads and staging writes; interruptions map to `Error::Cancelled`. Builds
+also retain the synchronous pipeline's checkpoints. Neither a running callback
+nor arbitrary Rust work can be forcibly stopped. Check a captured token in
+long loops. To wait for cleanup, cancel explicitly **and await** the future.

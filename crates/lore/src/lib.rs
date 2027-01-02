@@ -7,6 +7,8 @@ mod pipeline;
 mod query;
 mod runner;
 mod storage;
+#[cfg(feature = "tokio")]
+pub mod tokio;
 
 pub use community::*;
 pub use domain::*;
