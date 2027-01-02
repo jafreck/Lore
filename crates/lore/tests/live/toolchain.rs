@@ -75,6 +75,10 @@ fn installed_indexers() -> lore::Result<()> {
             copy_sources(&common::fixtures().join(name), &root)?;
             prepare(&root, name)?;
             let mut opts = IndexOptions::new(&root);
+            if *name == "php-demo" {
+                // Composer generates PHP autoloaders that aren't part of the golden sources.
+                opts.exclude.push("/vendor/".into());
+            }
             opts.strict = true;
             opts.timeout = Duration::from_secs(300);
             let summary = index_codebase(opts)?;
