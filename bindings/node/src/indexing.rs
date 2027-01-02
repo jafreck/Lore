@@ -11,7 +11,7 @@ use crate::{Worker, schedule};
 
 #[derive(Default)]
 #[napi]
-pub struct Cancellation(CancellationToken);
+pub struct Cancellation(pub(crate) CancellationToken);
 
 #[napi]
 impl Cancellation {

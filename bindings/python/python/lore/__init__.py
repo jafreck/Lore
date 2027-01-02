@@ -12,6 +12,7 @@ from ._convert import (
     AmbiguousSymbolError,
     CancelledError,
     IndexingError,
+    InvalidPartitionError,
     LoreError,
     SchemaError,
     call,
@@ -20,22 +21,42 @@ from ._convert import (
 )
 from ._native import CancellationToken
 from .models import (
+    Boundary,
+    BoundaryEdge,
     CommunityGraphResult,
     CommunityResolution,
+    Condensation,
+    CountsByKind,
+    Coverage,
+    Declaration,
+    DependencyEdge,
+    DependencyEvidence,
+    DependencyEvidenceResult,
+    DependencyGraph,
+    DependencyNode,
+    DependencyRequest,
     Direction,
     EdgeKind,
     EdgeRecord,
+    Endpoint,
     FileGraphResult,
     FileImportRecord,
     FileInspection,
     FileRecord,
+    Group,
     IndexResult,
+    Membership,
     OverviewResult,
+    PartitionDiagnostic,
+    PartitionReport,
     Path,
     Progress,
+    Projection,
     RelationsResult,
     ScipIndexerSpec,
+    Scope,
     SearchResult,
+    SourceRange,
     SourceResult,
     StatusResult,
     SymbolCandidate,
@@ -44,6 +65,7 @@ from .models import (
     SymbolRecord,
     SymbolRef,
     TraceResult,
+    VertexId,
 )
 
 if sys.version_info >= (3, 11):
@@ -56,28 +78,49 @@ else:
 
 __all__ = [
     "AmbiguousSymbolError",
+    "Boundary",
+    "BoundaryEdge",
     "CancellationToken",
     "CancelledError",
     "CommunityGraphResult",
     "CommunityResolution",
+    "Condensation",
+    "CountsByKind",
+    "Coverage",
+    "Declaration",
+    "DependencyEdge",
+    "DependencyEvidence",
+    "DependencyEvidenceResult",
+    "DependencyGraph",
+    "DependencyNode",
+    "DependencyRequest",
     "Direction",
     "EdgeKind",
     "EdgeRecord",
+    "Endpoint",
     "FileGraphResult",
     "FileImportRecord",
     "FileInspection",
     "FileRecord",
+    "Group",
     "Index",
     "IndexResult",
     "IndexingError",
+    "InvalidPartitionError",
     "LoreError",
+    "Membership",
     "OverviewResult",
+    "PartitionDiagnostic",
+    "PartitionReport",
     "Progress",
+    "Projection",
     "RelationsResult",
     "SchemaError",
     "ScipIndexerSpec",
+    "Scope",
     "SearchResult",
     "Snapshot",
+    "SourceRange",
     "SourceResult",
     "StatusResult",
     "SymbolCandidate",
@@ -86,6 +129,7 @@ __all__ = [
     "SymbolRecord",
     "SymbolRef",
     "TraceResult",
+    "VertexId",
     "index_codebase",
     "models",
 ]
@@ -143,15 +187,27 @@ class _Reader(Generic[_Handle]):
         handle = self._get()
         return call(handle.snapshot) if isinstance(handle, _native.Index) else handle
 
-    def _query_json(self, operation: str, args: object) -> object:
-        raw = call(self._view().query, operation, encode(args))
+    def _query_json(self, operation: str, args: object, cancel: CancellationToken | None) -> object:
+        raw = call(self._view().query, operation, encode(args), cancel)
         return json.loads(raw)
 
-    def _query(self, operation: str, model: type[_Result], args: object = None) -> _Result:
-        return decoder(model)(self._query_json(operation, args))
+    def _query(
+        self,
+        operation: str,
+        model: type[_Result],
+        args: object = None,
+        cancel: CancellationToken | None = None,
+    ) -> _Result:
+        return decoder(model)(self._query_json(operation, args, cancel))
 
-    def _query_optional(self, operation: str, model: type[_Result], args: object) -> _Result | None:
-        value = self._query_json(operation, args)
+    def _query_optional(
+        self,
+        operation: str,
+        model: type[_Result],
+        args: object,
+        cancel: CancellationToken | None = None,
+    ) -> _Result | None:
+        value = self._query_json(operation, args, cancel)
         return None if value is None else decoder(model)(value)
 
     def status(self) -> StatusResult:
@@ -417,7 +473,8 @@ class _Reader(Generic[_Handle]):
         row: type[_Row],
         visit: Callable[[list[_Row]], bool | None],
         batch_size: int,
-        options: dict[str, object],
+        options: object,
+        cancel: CancellationToken | None,
     ) -> None:
         if not callable(visit):
             raise LoreError("visit must be callable")
@@ -426,7 +483,7 @@ class _Reader(Generic[_Handle]):
         def deliver(batch: str) -> bool:
             return visit([read(item) for item in json.loads(batch)]) is not False
 
-        call(self._view().scan, operation, encode([options, batch_size]), deliver)
+        call(self._view().scan, operation, encode([options, batch_size]), deliver, cancel)
 
     def scan_symbols(
         self,
@@ -438,6 +495,7 @@ class _Reader(Generic[_Handle]):
         path_prefix: Path | None = None,
         kinds: Sequence[SymbolKind] = (),
         exported_only: bool = False,
+        cancel: CancellationToken | None = None,
     ) -> None:
         """Visit batches in definition order. Return False to stop early."""
         self._scan(
@@ -452,6 +510,7 @@ class _Reader(Generic[_Handle]):
                 "kinds": kinds,
                 "exportedOnly": exported_only,
             },
+            cancel,
         )
 
     def scan_edges(
@@ -466,6 +525,7 @@ class _Reader(Generic[_Handle]):
         source: str | None = None,
         target: str | None = None,
         include_external: bool = True,
+        cancel: CancellationToken | None = None,
     ) -> None:
         """Visit stored edges in source order. Return False to stop early."""
         self._scan(
@@ -482,11 +542,97 @@ class _Reader(Generic[_Handle]):
                 "target": target,
                 "includeExternal": include_external,
             },
+            cancel,
         )
 
 
 class Snapshot(_Reader[_native.Snapshot]):
     """One pinned generation. A scan needs exclusive use until its visitor returns."""
+
+    def snapshot_fingerprint(self, *, cancel: CancellationToken | None = None) -> str:
+        return self._query("snapshotFingerprint", str, cancel=cancel)
+
+    def resolve_scope(self, scope: Scope, *, cancel: CancellationToken | None = None) -> Membership:
+        return self._query("resolveScope", Membership, scope, cancel)
+
+    def resolve_communities(
+        self, ids: Sequence[str], *, cancel: CancellationToken | None = None
+    ) -> dict[str, Membership]:
+        """Expand each community without truncating to a symbol preview."""
+        return self._query("resolveCommunities", dict[str, Membership], ids, cancel)
+
+    def declarations(
+        self, scope: Scope, *, top_level: bool = False, cancel: CancellationToken | None = None
+    ) -> list[Declaration]:
+        return self._query("declarations", list[Declaration], [scope, top_level], cancel)
+
+    def validate_partition(
+        self, groups: Sequence[Group], *, cancel: CancellationToken | None = None
+    ) -> list[PartitionDiagnostic]:
+        """Collect ownership problems without constructing a graph."""
+        return self._query("validatePartition", list[PartitionDiagnostic], groups, cancel)
+
+    def resolve_partition(
+        self, groups: Sequence[Group], *, cancel: CancellationToken | None = None
+    ) -> PartitionReport:
+        """Return owned membership and coverage, or raise InvalidPartitionError."""
+        return self._query("resolvePartition", PartitionReport, groups, cancel)
+
+    def owner_of(
+        self, groups: Sequence[Group], *, symbol_id: str, cancel: CancellationToken | None = None
+    ) -> str | None:
+        return self._query_optional("ownerOf", str, [groups, symbol_id], cancel)
+
+    def owner_at(
+        self,
+        groups: Sequence[Group],
+        *,
+        path: Path,
+        line: int,
+        cancel: CancellationToken | None = None,
+    ) -> str | None:
+        return self._query_optional("ownerAt", str, [groups, path, line], cancel)
+
+    def dependency_graph(
+        self, request: DependencyRequest, *, cancel: CancellationToken | None = None
+    ) -> DependencyGraph:
+        """Aggregate user → dependency occurrences. Empty kinds selects every stored kind."""
+        return self._query("dependencyGraph", DependencyGraph, request, cancel)
+
+    def dependency_evidence(
+        self,
+        request: DependencyRequest,
+        *,
+        from_: Endpoint | str,
+        to: Endpoint | str,
+        limit: int = 256,
+        cancel: CancellationToken | None = None,
+    ) -> DependencyEvidenceResult:
+        """Explain a directed pair. Check truncated or scan to consume all occurrences."""
+        pair = {"from": from_, "to": to}
+        return self._query(
+            "dependencyEvidence", DependencyEvidenceResult, [[request, pair], limit], cancel
+        )
+
+    def scan_dependency_evidence(
+        self,
+        request: DependencyRequest,
+        visit: Callable[[list[DependencyEvidence]], bool | None],
+        *,
+        from_: Endpoint | str,
+        to: Endpoint | str,
+        batch_size: int = 1024,
+        cancel: CancellationToken | None = None,
+    ) -> None:
+        """Visit ordered batches of original occurrences. Return False to stop."""
+        self._scan(
+            "evidence",
+            DependencyEvidence,
+            visit,
+            batch_size,
+            [request, {"from": from_, "to": to}],
+            cancel,
+        )
 
 
 class Index(_Reader[_native.Index]):

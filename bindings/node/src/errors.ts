@@ -1,7 +1,7 @@
-import type { SymbolCandidate, UnitRecord } from './types.js';
+import type { PartitionDiagnostic, SymbolCandidate, UnitRecord } from './types.js';
 
 export type LoreErrorCode =
-  | 'INVALID_ARGUMENT' | 'CANCELLED' | 'SYMBOL_NOT_FOUND' | 'AMBIGUOUS_SYMBOL'
+  | 'INVALID_ARGUMENT' | 'INVALID_PARTITION' | 'CANCELLED' | 'SYMBOL_NOT_FOUND' | 'AMBIGUOUS_SYMBOL'
   | 'FILE_NOT_FOUND' | 'COMMUNITY_NOT_FOUND' | 'SCHEMA_INCOMPATIBLE'
   | 'INDEXING_FAILED' | 'IO_ERROR' | 'STORAGE_ERROR' | 'JSON_ERROR';
 
@@ -17,6 +17,15 @@ export class LoreError extends Error {
 
 export class SymbolNotFoundError extends LoreError {
   constructor(message: string) { super(message, 'SYMBOL_NOT_FOUND'); }
+}
+
+export class InvalidPartitionError extends LoreError {
+  readonly diagnostics: readonly PartitionDiagnostic[];
+
+  constructor(message: string, diagnostics: readonly PartitionDiagnostic[]) {
+    super(message, 'INVALID_PARTITION');
+    this.diagnostics = diagnostics;
+  }
 }
 
 export class AmbiguousSymbolError extends LoreError {

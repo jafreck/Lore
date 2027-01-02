@@ -81,14 +81,7 @@ impl AsyncIndex {
         blocking(&self.permits, cancel, move |token| {
             let mut view = index.snapshot()?;
             storage::interrupt_on_cancel(&mut view.db, token.clone())?;
-            if token.is_cancelled() {
-                return Err(Error::Cancelled);
-            }
-            let result = query(&view)?;
-            if token.is_cancelled() {
-                return Err(Error::Cancelled);
-            }
-            Ok(result)
+            view.with_cancellation(token, query)
         })
         .await
     }

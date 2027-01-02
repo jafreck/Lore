@@ -132,6 +132,95 @@ Host and Origin, and bounds request size and session count. Deletion, idle
 eviction and shutdown close the corresponding event streams. Diagnostics
 never share the stdio protocol output.
 
+## Source ownership and dependencies
+
+`analysis` is a synchronous read path over the same schema. `Scope` unions
+repository-relative files, directory subtrees (component matches), inclusive
+1-based line ranges, symbol IDs and community IDs. Use `Scope::all()` explicitly;
+an empty selection does not widen a query. Absolute paths and escapes are invalid.
+`Partition` retains the input sequence until names have been checked. IDs are
+opaque, nonblank and case-sensitive. A `ResolvedPartition` borrows its snapshot;
+the graph, evidence batches and reports own their data. Different partitions
+can be compared on the same open generation. With Tokio return owned results
+from `with_snapshot` or `with_snapshot_cancellable`.
+
+The catalog reads file metadata and declaration spans and parent links in
+two statements, without source or documentation blobs. Same-file ancestry
+stops at missing parents, cycles and file boundaries. Community selection uses
+one recursive bulk query for descendant leaf memberships, not a preview.
+Selecting all of a file through a community includes its module sites and
+zero-symbol files. Partial memberships follow the actual top-level symbols
+and their descendants, not a bounding box. A symbol selector owns its same-file
+subtree only. Two unrelated declarations on one line can have distinct owners;
+line-only lookup reports `ambiguousSite` when it cannot choose.
+
+Within each group whole files subsume slices, adjacent intervals merge, and
+each touched top-level declaration must fit fully. Across groups, explicit
+intervals are checked by a sorted sweep and declaration ownership by ID.
+`INVALID_PARTITION` includes diagnostics with codes, selectors, affected
+groups, symbols and bounds where applicable. Incomplete coverage is not an
+error. Membership distinguishes whole files, partial ranges, declaration IDs,
+recognized files, SCIP coverage and unique source lines. Coverage is for
+the ownership map, independent of the edge filter: unassigned files and
+declarations, uncovered lines and files without SCIP are separate lists.
+
+Projection defines vertex identity, not selection. Built-ins are symbol,
+file-local top-level declaration, file, directory (first `depth` directory
+components, nearest existing directory for shallow paths, `.` at root),
+unit (unknown is unassigned) and community (roots or the immediate children
+of one parent, never a level number). A custom projection uses a partition.
+Optional analysis scope selects **touching** occurrences, including incoming
+uses. Endpoints outside that selection are `outsideScope`; a known definition
+without an owner is `unassigned`; a missing target definition is `external`.
+Only a source inside the selection can contribute an external occurrence.
+Boundary evidence retains original endpoint identities.
+
+Each stored `edges` row counts once, including same-line and same-file uses.
+Omitted or empty kinds mean all; duplicates have no effect. SCIP `import`
+counts do not include `file_imports`, clustering weights or synthetic links.
+Explicit site ownership takes precedence over same-file source identity;
+module-level uses may have no source symbol, and missing sites stay missing.
+The target always follows the definition. `A -> B` means A uses B. Sum
+inter-vertex weights, node internal counts and boundary pair weights to
+recover `total`. Node incoming/outgoing boundary counts and external totals
+are **subtotals**, not additional occurrences. Each weight is the sum of
+checked per-kind counts. Node rejects analysis numbers outside the exact
+JavaScript safe integer range.
+
+IDs and paths use binary UTF-8 order, kind maps use `EdgeKind` declaration
+order, and diagnostics sort by code, groups, selector, symbol and ranges.
+Evidence sorts by source path, line, UTF-16 column, source ID, target ID,
+kind text, roles, target name and SCIP ID (null first). Identical rows retain
+multiplicity. A second pass filters a directed pair using the same classifier;
+select the same vertex twice for internal evidence, or use an explicit
+boundary selector. The graph retains the catalog only during construction,
+not the raw edges. Memory scales with files, declarations, ownership intervals
+and distinct projected pairs. Evidence uses bounded batches plus SQLite sort
+space. There is no per-group or per-edge query. Repeated evidence requests
+repeat the scan. No persistent cache or schema migration is required.
+
+Reachability walks one direction without building transitive closure.
+Iterative strongly connected components include isolated vertices. Only
+multi-vertex components are cycles. Condensation edges and dependency-first
+order refer to zero-based component indices; members, components and equally
+ready ties use vertex order. Bindings request optional reverse impact and
+forward dependencies alongside the native graph. Group strings are shorthand;
+other vertices use tagged IDs. A scan reserves its snapshot until completion
+and reentrant reads fail promptly. Native cancellation checks occur during
+catalog construction, aggregation, batch delivery and condensation.
+
+`snapshot_fingerprint()` streams SHA-256 over `snapshot-v1`, table and row
+markers, and typed null, big-endian integer or length-prefixed UTF-8 fields
+in canonical fact order. It includes units, file hashes and coverage,
+definitions, parentage, coordinates, raw edge multiplicity, file imports,
+community hierarchy, members and weights. It excludes absolute checkout
+root, DB path, row IDs, timestamps and build duration. `analysis_fingerprint()`
+hashes a separate `analysis-v1` ordered JSON tuple: projection (null for a
+partition), normalized ownership, scope, kinds and aggregate graph with
+the fingerprint field empty. A location-only change may affect just the
+snapshot fingerprint. Compare both when tracking evidence. Neither digest
+authenticates the data or checks the live filesystem.
+
 ## Optional Tokio adapter
 
 `lore::tokio` uses the caller's Tokio runtime and `spawn_blocking`, not a new
@@ -173,6 +262,14 @@ or an `Arc<Mutex<Snapshot>>`; the latter serializes access to one connection.
 `close()` releases the JS handle immediately. Already submitted jobs retain
 their handles through completion, and a pinned snapshot outlives its index.
 The explicit synchronous facade uses the same Rust dispatch on the JS thread.
+
+Batch scans use a dedicated cursor thread with bounded request/response
+channels. An async read of the next batch uses the worker pool; no pool
+worker waits for a JS visitor. The cursor temporarily takes the pinned
+connection out of its mutex and restores it before signaling completion.
+Returning `false`, throwing, aborting or closing stops delivery. Group
+memberships cross the shared bridge as sorted pairs so numeric-looking
+IDs retain native order in a JS `Map` and a Python mapping.
 
 TypeScript translates flat selectors and omits `undefined` fields. Rust
 deserializes options and serializes results through the core's camelCase

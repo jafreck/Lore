@@ -147,18 +147,25 @@ impl Snapshot {
         if batch_size == 0 {
             return Err(Error::Invalid("batch_size must be positive".into()));
         }
+        self.check_cancelled()?;
         let mut statement = self.db.prepare(sql)?;
         let mut rows = statement.query(params_from_iter(params))?;
         let mut batch = Vec::new();
         while let Some(row) = rows.next()? {
             batch.push(decode(row)?);
-            if batch.len() == batch_size && visit(std::mem::take(&mut batch))?.is_break() {
-                return Ok(());
+            if batch.len() == batch_size {
+                self.check_cancelled()?;
+                let flow = visit(std::mem::take(&mut batch))?;
+                self.check_cancelled()?;
+                if flow.is_break() {
+                    return Ok(());
+                }
             }
         }
         if !batch.is_empty() {
+            self.check_cancelled()?;
             let _ = visit(batch)?;
         }
-        Ok(())
+        self.check_cancelled()
     }
 }

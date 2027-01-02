@@ -70,8 +70,26 @@ async fn pinned_snapshot_survives_replacement() -> lore::Result<()> {
         reader
             .with_snapshot(move |view| {
                 let before = view.status()?.symbols;
+                let options = lore::DependencyOptions::default().kinds([lore::EdgeKind::Call]);
+                let graph = view.dependency_graph(&lore::Projection::File, &options)?;
+                let digest = view.snapshot_fingerprint()?;
                 started.send(()).unwrap();
                 wait.recv_timeout(Duration::from_secs(10)).unwrap();
+                assert_eq!(view.snapshot_fingerprint()?, digest);
+                let edge = &graph.edges()[0];
+                let mut count = 0;
+                view.scan_dependency_evidence(
+                    &lore::Projection::File,
+                    &options,
+                    &lore::Endpoint::Vertex(edge.from.clone()),
+                    &lore::Endpoint::Vertex(edge.to.clone()),
+                    1,
+                    |batch| {
+                        count += batch.len();
+                        Ok(std::ops::ControlFlow::Continue(()))
+                    },
+                )?;
+                assert_eq!(count, 1);
                 Ok((before, view.status()?.symbols))
             })
             .await
@@ -80,6 +98,10 @@ async fn pinned_snapshot_survives_replacement() -> lore::Result<()> {
     index_codebase(Indexer::precomputed(dir.path()).db_path(path)).await?;
     resume.send(()).unwrap();
     assert_eq!(index.with_snapshot(Snapshot::status).await?.symbols, 0);
+    let replacement = index
+        .with_snapshot(|view| view.dependency_graph(&lore::Projection::File, &Default::default()))
+        .await?;
+    assert_eq!(replacement.total().weight, 0);
     assert_eq!(task.await.unwrap()?, (build.symbols, build.symbols));
     Ok(())
 }

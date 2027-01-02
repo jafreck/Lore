@@ -7,6 +7,8 @@ mod read;
 #[cfg(test)]
 mod tests;
 mod tree;
+pub(crate) use entities::local_roots;
+pub(crate) use read::SUBTREE;
 
 use crate::{Result, SymbolId, SymbolKind};
 use serde::{Deserialize, Serialize};
@@ -188,7 +190,7 @@ impl CommunityLineRange {
     }
 }
 
-fn merge_ranges(
+pub(crate) fn merge_ranges(
     mut spans: Vec<CommunityLineRange>,
     lines: usize,
 ) -> (Vec<CommunityLineRange>, usize) {

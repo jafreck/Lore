@@ -79,6 +79,7 @@ pub struct Index {
 #[derive(Debug)]
 pub struct Snapshot {
     pub(crate) db: Connection,
+    pub(crate) cancel: CancellationToken,
 }
 
 macro_rules! queries {
@@ -115,7 +116,10 @@ impl Index {
             uri.as_str(),
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI,
         )?;
-        let snapshot = Snapshot { db };
+        let snapshot = Snapshot {
+            db,
+            cancel: CancellationToken::new(),
+        };
         snapshot.validate().map_err(|err| {
             Error::Schema(format!(
                 "Incompatible Lore database ({}): {err}",
@@ -151,6 +155,31 @@ impl Index {
 }
 
 impl Snapshot {
+    pub fn cancellation_token(&self) -> &CancellationToken {
+        &self.cancel
+    }
+
+    /// Cooperatively cancel one analysis without invalidating this pinned reader.
+    pub fn with_cancellation<T>(
+        &mut self,
+        token: CancellationToken,
+        work: impl FnOnce(&Self) -> Result<T>,
+    ) -> Result<T> {
+        let previous = std::mem::replace(&mut self.cancel, token);
+        let result = self.check_cancelled().and_then(|()| work(self));
+        let status = self.check_cancelled();
+        self.cancel = previous;
+        status.and(result)
+    }
+
+    pub(crate) fn check_cancelled(&self) -> Result<()> {
+        if self.cancel.is_cancelled() {
+            Err(Error::Cancelled)
+        } else {
+            Ok(())
+        }
+    }
+
     fn validate(&self) -> Result<()> {
         let mut check = self
             .db

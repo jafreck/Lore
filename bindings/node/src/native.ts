@@ -1,21 +1,28 @@
 import { createRequire } from 'node:module';
 import {
-  AmbiguousSymbolError, CommunityNotFoundError, FileNotFoundError, LoreError,
+  AmbiguousSymbolError, CommunityNotFoundError, FileNotFoundError, InvalidPartitionError, LoreError,
   LoreIndexingError, LoreSchemaError, SymbolNotFoundError, type LoreErrorCode,
 } from './errors.js';
-import type { IndexResult, SymbolCandidate, UnitRecord } from './types.js';
+import type { IndexResult, PartitionDiagnostic, SymbolCandidate, UnitRecord } from './types.js';
 
 type Failure = { message: string } & (
   | { code: 'AMBIGUOUS_SYMBOL'; candidates: SymbolCandidate[] }
   | { code: 'INDEXING_FAILED'; failedUnits: UnitRecord[] }
-  | { code: Exclude<LoreErrorCode, 'AMBIGUOUS_SYMBOL' | 'INDEXING_FAILED'> }
+  | { code: 'INVALID_PARTITION'; diagnostics: PartitionDiagnostic[] }
+  | { code: Exclude<LoreErrorCode, 'AMBIGUOUS_SYMBOL' | 'INDEXING_FAILED' | 'INVALID_PARTITION'> }
 );
 type Outcome<T> = { value: T extends Reader ? T : string; error?: never } | { error: string };
 
 export interface Reader {
-  query<T>(operation: string, args: unknown): Promise<Outcome<T>>;
+  query<T>(operation: string, args: unknown, token?: Cancellation): Promise<Outcome<T>>;
   querySync<T>(operation: string, args: unknown): Outcome<T>;
+  scan<T>(operation: string, args: unknown, size: number, token: Cancellation): Scan<T>;
   close(): void;
+}
+
+interface Scan<T> {
+  next(stop: boolean): Promise<Outcome<T[] | null>>;
+  nextSync(stop: boolean): Outcome<T[] | null>;
 }
 
 interface Cancellation { cancel(): void }
@@ -27,16 +34,24 @@ export const native: {
   buildIndex(input: unknown, token: Cancellation, progress?: (message: string | null) => void): Promise<Outcome<IndexResult>>;
 } = createRequire(import.meta.url)('./lore.node');
 
-export function unwrap<T>(result: Outcome<T>): T {
+function exactInteger(_: string, value: unknown): unknown {
+  if (typeof value === 'number' && !Number.isSafeInteger(value)) {
+    invalid('Analysis result exceeds the safe integer range');
+  }
+  return value;
+}
+
+export function unwrap<T>(result: Outcome<T>, exact = false): T {
   if (result.error === undefined) {
     const { value } = result;
-    return typeof value === 'string' ? JSON.parse(value) : value as T;
+    return typeof value === 'string' ? JSON.parse(value, exact ? exactInteger : undefined) : value as T;
   }
-  const error: Failure = JSON.parse(result.error);
+  const error: Failure = JSON.parse(result.error, exactInteger);
   const { message, code } = error;
   switch (code) {
     case 'AMBIGUOUS_SYMBOL': throw new AmbiguousSymbolError(message, error.candidates);
     case 'INDEXING_FAILED': throw new LoreIndexingError(message, error.failedUnits);
+    case 'INVALID_PARTITION': throw new InvalidPartitionError(message, error.diagnostics);
     case 'SYMBOL_NOT_FOUND': throw new SymbolNotFoundError(message);
     case 'FILE_NOT_FOUND': throw new FileNotFoundError(message);
     case 'COMMUNITY_NOT_FOUND': throw new CommunityNotFoundError(message);
