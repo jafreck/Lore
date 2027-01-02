@@ -12,6 +12,19 @@ inputs:
 runs:
   using: composite
   steps:
+    - name: Build the native installer
+      shell: bash
+      run: |
+        rustup update stable --no-self-update
+        cargo build --locked -p lore-cli
+
+    - name: Set up Node.js for npm-based external indexers
+      if: contains(inputs.languages, 'typescript') || contains(inputs.languages, 'javascript') || contains(inputs.languages, 'python') || contains(inputs.languages, 'polyglot')
+      uses: actions/setup-node@v7.2.0
+      with:
+        node-version: '22'
+        package-manager-cache: false
+
     - name: Set up Go
       if: contains(format(',{0},', inputs.languages), ',go,') || contains(format(',{0},', inputs.languages), ',polyglot,')
       uses: actions/setup-go@v7
@@ -94,31 +107,31 @@ runs:
         for lang in "${LANGS[@]}"; do
           case "$lang" in
             typescript|javascript)
-              node dist/cli.js install-scip typescript
+              target/debug/lore install-scip typescript
               ;;
             go)
               if [ "${{ runner.os }}" = "Windows" ]; then
                 GOTOOLCHAIN=auto go install github.com/scip-code/scip-go/cmd/scip-go@latest
                 echo "$(go env GOPATH)/bin" >> "$GITHUB_PATH"
               else
-                node dist/cli.js install-scip go
+                target/debug/lore install-scip go
               fi
               ;;
             python)
-              node dist/cli.js install-scip python
+              target/debug/lore install-scip python
               ;;
             rust)
               rustup component add rust-analyzer
               ;;
             c|c-cpp)
-              node dist/cli.js install-scip c
+              target/debug/lore install-scip c
               ;;
             cpp)
-              node dist/cli.js install-scip cpp
+              target/debug/lore install-scip cpp
               ;;
             java|kotlin)
               if [ "$has_scala" = false ]; then
-                node dist/cli.js install-scip "$lang"
+                target/debug/lore install-scip "$lang"
               fi
               ;;
             scala)
@@ -127,10 +140,10 @@ runs:
               "$HOME/.local/bin/cs" bootstrap -f -o "$HOME/.lore/bin/scip-java" com.sourcegraph:scip-java_2.13:0.12.1 --main com.sourcegraph.scip_java.ScipJava
               ;;
             dotnet|csharp)
-              node dist/cli.js install-scip csharp
+              target/debug/lore install-scip csharp
               ;;
             ruby)
-              node dist/cli.js install-scip ruby
+              target/debug/lore install-scip ruby
               ;;
             php)
               # davidrjenni/scip-php requires its own standalone vendor/ dir (cannot run from
@@ -145,10 +158,10 @@ runs:
               echo "$HOME/.lore/bin" >> "$GITHUB_PATH"
               ;;
             dart)
-              node dist/cli.js install-scip dart
+              target/debug/lore install-scip dart
               ;;
             polyglot)
-              node dist/cli.js install-scip typescript go python
+              target/debug/lore install-scip typescript go python
               ;;
             *)
               echo "Unsupported toolchain language: $lang" >&2

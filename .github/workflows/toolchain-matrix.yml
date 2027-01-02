@@ -72,11 +72,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
 
-      - name: Set up Node.js, install dependencies, and build
-        uses: ./.github/actions/setup-node
-        with:
-          build: 'true'
-
       - name: Set up SCIP toolchain and indexer
         uses: ./.github/actions/setup-scip-toolchain
         with:
@@ -86,7 +81,7 @@ jobs:
       - name: Run real SCIP toolchain integration test (${{ matrix.language }})
         env:
           LORE_SCIP_LANGUAGES: ${{ matrix.language }}
-        run: npm run test:scip-smoke
+        run: cargo test --locked -p lore --test golden installed_indexers -- --ignored --nocapture
 
   toolchain-cross-os:
     name: scip-${{ matrix.language }} (${{ matrix.os }})
@@ -106,11 +101,6 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
 
-      - name: Set up Node.js, install dependencies, and build
-        uses: ./.github/actions/setup-node
-        with:
-          build: 'true'
-
       - name: Set up SCIP toolchain and indexer
         uses: ./.github/actions/setup-scip-toolchain
         with:
@@ -121,4 +111,4 @@ jobs:
         shell: bash
         env:
           LORE_SCIP_LANGUAGES: ${{ matrix.language }}
-        run: npm run test:scip-smoke
+        run: cargo test --locked -p lore --test golden installed_indexers -- --ignored --nocapture

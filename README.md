@@ -3,43 +3,40 @@
 # Lore
 
 [![CI](https://github.com/jafreck/Lore/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jafreck/Lore/actions/workflows/ci.yml)
-[![coverage](https://img.shields.io/badge/coverage-%E2%89%A590%25%20lines-brightgreen)](vitest.config.ts)
-[![npm version](https://img.shields.io/npm/v/@jafreck/lore)](https://www.npmjs.com/package/@jafreck/lore)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Node.js](https://img.shields.io/badge/node-%3E%3D22.23.4-brightgreen)](https://nodejs.org)
 
 </div>
 
 **Simple, deterministic, SCIP-native code intelligence for AI agents and developers.**
 
-Lore batch-indexes an entire codebase via [SCIP](https://github.com/sourcegraph/scip) into a portable SQLite database and exposes exact, deterministic answers about any symbol, where it is defined, and how it relates to other symbols — through both a **TypeScript library API** and a **7-tool MCP server** (stdio or loopback Streamable HTTP).
+Lore builds a portable SQLite database from source files and [SCIP](https://github.com/sourcegraph/scip). Query it through a synchronous **Rust library**, a **native CLI**, or a **seven-tool MCP server** over stdio or loopback Streamable HTTP. No service, Node.js installation, or checkout is needed to query a completed index.
 
-See [docs/architecture.md](docs/architecture.md) for the schema, indexing pipeline, and incremental-readiness design.
+See [the architecture guide](docs/architecture.md) for storage, indexing and query semantics.
 
 ## Prerequisites & installation
 
-- Node.js 22.23.4 or newer.
-- SCIP indexers for the languages you want structural coverage for (installable via `lore install-scip`, or bring your own `.scip` files with `--scip`).
+Extract the host archive from a native GitHub release and put `lore` (`lore.exe` on Windows) on `PATH`. To install from this checkout, use stable Rust 1.100+ and a C compiler for bundled SQLite with FTS5:
 
 ```bash
-npm install @jafreck/lore
+cargo install --locked --path crates/lore-cli
 ```
 
 ## Quick start
 
 ```bash
 # 1. Check or install SCIP indexers (stored in ~/.lore/bin or ~/.lore/npm)
-npx @jafreck/lore install-scip --list
-npx @jafreck/lore install-scip typescript python go
+lore install-scip --list
+lore install-scip typescript python go
 
 # 2. Index a codebase (writes atomically to ./.lore/lore.db by default)
-npx @jafreck/lore index ./my-project
+lore index ./my-project
 
 # 3. Inspect coverage and unit status
-npx @jafreck/lore status --db ./my-project/.lore/lore.db
+lore status --db ./my-project/.lore/lore.db
+lore search verify --db ./my-project/.lore/lore.db --json
 
 # 4. Serve the MCP server over stdio (or --http for loopback Streamable HTTP)
-npx @jafreck/lore mcp --db ./my-project/.lore/lore.db
+lore mcp --db ./my-project/.lore/lore.db
 ```
 
 ## CLI
@@ -69,10 +66,12 @@ By default, `lore index` invokes installed SCIP indexers (`scip-typescript`, `ru
 For untrusted checkouts—or any language/build system that already produces a `.scip` file—pass `--scip` with `--no-run-indexers` so zero subprocesses are spawned:
 
 ```bash
-npx @jafreck/lore index ./my-project --scip ./index.scip --no-run-indexers
+lore index ./my-project --scip ./index.scip --no-run-indexers
 ```
 
-Lore resolves indexer executables only from `~/.lore/bin`, `~/.lore/npm/node_modules/.bin`, standard user tool dirs (`~/.dotnet/tools`, Coursier), Lore's own package directory, and `PATH`—never from the indexed repository's `node_modules/.bin`.
+The default database is `.lore/lore.db`. Existing `lore-scip-v2` indexes remain readable. If an index is incompatible, run `lore index <root>` with the same inputs and output path. Neither queries nor the MCP server migrate or rebuild it.
+
+Lore resolves tools from `~/.lore/bin`, `~/.lore/npm/node_modules/.bin`, standard user tool directories and `PATH`, never the target repository's `node_modules/.bin`. Live tools need their language runtimes. The TypeScript and Python indexers also need Node and npm. GitHub binary installation needs `curl` and, for Go, `tar`. Use `rustup component add rust-analyzer` for Rust, Coursier and a JDK for JVM projects, the .NET SDK for C#, Composer and a standalone `scip-php` installation for PHP, and Dart's `pub` for Dart. For Scala/sbt use the Scala-capable `com.sourcegraph:scip-java_2.13:0.12.1` rather than the newer Java/Kotlin-only tool.
 
 ## Supported languages
 
@@ -88,88 +87,53 @@ Built-in SCIP indexer specs cover 14 languages:
 | `rust` | Rust | `rust-analyzer scip` | `Cargo.toml` (workspace-aware) |
 | `jvm` | Java, Kotlin, Scala | `scip-java` | `settings.gradle*`, `pom.xml`, `build.gradle*`, `build.sbt` |
 | `c-family` | C, C++ | `scip-clang` | Existing `compile_commands.json` (`.`, `build/`, `builddir/`) |
-| `dotnet` | C# | `scip-dotnet` | `*.sln`, `*.csproj` |
-| `ruby` | Ruby | `scip-ruby` | `Gemfile` |
+| `dotnet` | C# | `scip-dotnet` | `*.sln`, `*.slnx`, `*.csproj` |
+| `ruby` | Ruby | `scip-ruby` | `Gemfile`, `*.gemspec` |
 | `php` | PHP | `scip-php` | `composer.json` |
-| `dart` | Dart | `scip-dart` | `pubspec.yaml` |
+| `dart` | Dart | `scip_dart` | `pubspec.yaml` |
 
-Any other language with a SCIP indexer (Swift, Zig, Elixir, OCaml, Bazel, custom compilers) works either by passing `--scip <file>` or by registering a custom `ScipIndexerSpec` in `indexCodebase({ indexers: [...] })`.
+For Bash, Elixir, Elm, Haskell, Julia, Lua, Objective-C, OCaml, Swift and Zig, use `--scip <file>` or register a `ScipIndexerSpec`. Without SCIP, recognized files still have persisted source snapshots.
 
 For C/C++, Lore reads an existing `compile_commands.json` and never executes project build systems (`cmake`, `meson`, `make`).
 
-## TypeScript library API
+## Rust library API
 
-Lore exports two clean entry points:
+Use `cargo add --path /path/to/Lore/crates/lore` in your application. The core has no MCP or async runtime dependency.
 
-- **`@jafreck/lore`** — `indexCodebase()`, `openLore()`, `LoreIndex`, `installScipIndexers()`, `listScipInstallStatus()`, `DEFAULT_SCIP_INDEXERS`, and all domain types/errors. Imports no MCP code.
-- **`@jafreck/lore/mcp`** — `createLoreMcpServer()`, `LoreHttpServer`, `startLoreHttpServer()`. Read-only serving layer over `LoreIndex`.
+```rust
+use lore::{Error, Index, IndexOptions, SearchOptions, SymbolRef, index_codebase};
 
-```ts
-import { indexCodebase, openLore } from '@jafreck/lore';
-
-// 1. Batch-index the codebase
-const summary = await indexCodebase({
-  rootDir: './my-project',
-  dbPath: './my-project/.lore/lore.db',
-  include: ['src/**'],
-  exclude: ['**/generated/**'],
-  languages: ['typescript'],
-  respectGitignore: true,
-});
-
-// 2. Open read-only and query deterministically
-const lore = openLore(summary.dbPath);
-try {
-  const map = lore.overview();
-  const communities = lore.communityGraph();
-  const members = communities.nodes[0] ? lore.resolveCommunity(communities.nodes[0].id) : null;
-  const files = lore.listFiles({ language: 'typescript', pathPrefix: 'src/' });
-  const graph = lore.fileGraph({ pathPrefix: 'src/', scope: 'internal' });
-  const imports = lore.listFileImports({ pathPrefix: 'src/' });
-  const hits = lore.search({ query: 'verifyToken', kind: 'method' });
-
-  const detail = lore.inspectSymbol(
-    { name: 'AuthService.verifyToken' },
-    { includeSource: true },
-  );
-
-  const callers = lore.relations({
-    symbol: { id: detail.symbol.id },
-    direction: 'incoming',
-    kinds: ['call', 'reference'],
-    depth: 3,
-  });
-
-  const path = lore.trace({
-    from: { name: 'handleRequest', path: 'src/http.ts' },
-    to: { id: detail.symbol.id },
-    includeSource: true,
-  });
-
-  const snippet = lore.source({ symbolId: detail.symbol.id, contextLines: 2 });
-  const file = lore.inspectFile('src/auth.ts');
-  const status = lore.status();
-} finally {
-  lore.close();
+fn main() -> lore::Result<()> {
+    let mut options = IndexOptions::new("./my-project");
+    options.run_indexers = false;
+    options.scip_files.push("./my-project/index.scip".into());
+    let result = index_codebase(options)?;
+    let index = Index::open(result.db_path)?;
+    let view = index.snapshot()?; // pin one generation for both queries
+    for hit in view.search(SearchOptions::new("verify"))?.symbols {
+        println!("{}:{}", hit.file_path, hit.selection_line);
+    }
+    match view.inspect_symbol(SymbolRef::named("verify"), Default::default()) {
+        Ok(info) => println!("{:?}", info.symbol),
+        Err(Error::Ambiguous { candidates, .. }) => println!("{candidates:?}"),
+        Err(error) => return Err(error),
+    }
+    Ok(())
 }
 ```
 
-### Embedding the MCP server programmatically
+`Index` and `Snapshot` also provide `status`, `overview`, `list_files`, `list_file_imports`, `file_graph`, `inspect_file`, `relations`, `trace`, `source`, `community_graph` and `resolve_community`. Set `SearchOptions.limit` or `RelationsOptions.limit` to `None` for unbounded results. See [the external consumer](tests/consumer.rs) for custom indexer registration and typed errors.
 
-```ts
-import { openLore } from '@jafreck/lore';
-import { createLoreMcpServer, startLoreHttpServer } from '@jafreck/lore/mcp';
-import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
+### Embedding MCP
 
-const lore = openLore('./my-project/.lore/lore.db');
+Add `crates/lore-mcp` and Tokio to the host application. In an async function, pass an already-open index to either transport. `serve` also accepts caller-owned async streams.
 
-// Stdio
-const server = createLoreMcpServer(lore);
-await server.connect(new StdioServerTransport());
-
-// Or minimal loopback Streamable HTTP on 127.0.0.1
-const httpServer = await startLoreHttpServer(lore, { port: 0 });
-console.log(httpServer.url); // http://127.0.0.1:<port>/mcp
+```rust
+let index = lore::Index::open(".lore/lore.db")?;
+let http = lore_mcp::HttpServer::start(index.clone(), Default::default()).await?;
+eprintln!("Listening at {}", http.url());
+lore_mcp::serve_stdio(index).await?;
+http.stop().await?;
 ```
 
 ## MCP tools
@@ -194,8 +158,8 @@ Ambiguous symbol names return `{ ambiguous: true, candidates: [...] }` with exac
 {
   "mcpServers": {
     "lore": {
-      "command": "npx",
-      "args": ["@jafreck/lore", "mcp", "--db", "/path/to/lore.db"]
+      "command": "lore",
+      "args": ["mcp", "--db", "/path/to/lore.db"]
     }
   }
 }
@@ -204,19 +168,18 @@ Ambiguous symbol names return `{ ambiguous: true, candidates: [...] }` with exac
 For Streamable HTTP (`127.0.0.1`), run:
 
 ```bash
-npx @jafreck/lore mcp --db /path/to/lore.db --http --port 4321
+lore mcp --db /path/to/lore.db --http --port 4321
 ```
+
+Connect the client to `http://127.0.0.1:4321/mcp`. HTTP defaults to a 4 MiB request limit, 32 sessions and a 30-minute idle timeout.
 
 ## Build & test
 
-Use Node 22:
-
 ```bash
-npm ci
-npm run build
-npm run typecheck
-npm test
-npm run coverage
+cargo build --workspace --locked
+cargo test --workspace --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+bash scripts/package-smoke.sh
 ```
 
 ## License
