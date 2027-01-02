@@ -1,4 +1,7 @@
-use lore::{Error, Index, Snapshot, SymbolRef};
+use lore::{
+    Error, Index, SearchOptions, SearchResult, SearchTarget, Snapshot, SymbolRef, Target,
+    TraceOptions,
+};
 use serde_json::{Value, from_value, json};
 
 use Kind::*;
@@ -349,15 +352,21 @@ pub(super) fn call(index: Index, params: &Value) -> Result<Value, String> {
     Ok(result)
 }
 
-fn selector(id: &Value, name: &Value, path: &Value, kind: &Value) -> Option<SymbolRef> {
+fn selector(
+    id: &Value,
+    name: &Value,
+    path: &Value,
+    kind: Option<&str>,
+) -> lore::Result<Option<SymbolRef>> {
     if let Some(id) = id.as_str().filter(|s| !s.is_empty()) {
-        return Some(SymbolRef::Id { id: id.into() });
+        return Ok(Some(SymbolRef::Id { id: id.into() }));
     }
-    Some(SymbolRef::Name {
-        name: name.as_str().filter(|s| !s.is_empty())?.to_owned(),
-        path: path.as_str().map(str::to_owned),
-        kind: kind.as_str().map(str::to_owned),
-    })
+    name.as_str()
+        .filter(|s| !s.is_empty())
+        .map(|name| {
+            SymbolRef::from_name_filter(name.to_owned(), path.as_str().map(str::to_owned), kind)
+        })
+        .transpose()
 }
 
 fn execute(snapshot: &Snapshot, name: &str, mut args: Value) -> lore::Result<Value> {
@@ -365,13 +374,27 @@ fn execute(snapshot: &Snapshot, name: &str, mut args: Value) -> lore::Result<Val
         &args["symbolId"],
         &args["name"],
         &args["path"],
-        &args["kind"],
-    );
+        args["kind"].as_str(),
+    )?;
     match name {
         "lore_overview" => Ok(json!(snapshot.overview(from_value(args)?)?)),
         "lore_search" => {
             let full = args["includeDocs"] == true;
-            let mut result = json!(snapshot.search(from_value(args)?)?);
+            let kind = args["kind"].take();
+            let mut options = from_value::<SearchOptions>(args)?;
+            match kind
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(str::parse)
+                .transpose()
+            {
+                Ok(kind) => options.kind = kind,
+                Err(_) if options.target == SearchTarget::Symbols => {
+                    return Ok(json!(SearchResult::default()));
+                }
+                Err(_) => options.target = SearchTarget::Files,
+            }
+            let mut result = json!(snapshot.search(options)?);
             if !full {
                 for symbol in result["symbols"].as_array_mut().unwrap() {
                     symbol.as_object_mut().unwrap().retain(|k, _| {
@@ -396,7 +419,10 @@ fn execute(snapshot: &Snapshot, name: &str, mut args: Value) -> lore::Result<Val
         }
         "lore_inspect" => {
             if let Some(id) = args["communityId"].as_str() {
-                if symbol.is_some() || args["path"].is_string() || args["kind"].is_string() {
+                if symbol.is_some()
+                    || args["path"].is_string()
+                    || args["kind"].as_str().is_some_and(|s| !s.is_empty())
+                {
                     return Err(Error::Invalid("Cannot combine `community_id` with `symbol_id`, `name`, `path`, or `kind` in lore_inspect.".into()));
                 }
                 return Ok(json!(
@@ -418,42 +444,41 @@ fn execute(snapshot: &Snapshot, name: &str, mut args: Value) -> lore::Result<Val
             })?;
             Ok(json!(snapshot.inspect_file(path)?))
         }
-        "lore_relations" => {
-            if symbol.is_none() {
-                args["file"] = args["path"].take();
+        "lore_relations" | "lore_source" => {
+            let target = symbol
+                .map(Target::Symbol)
+                .or_else(|| {
+                    args["path"]
+                        .as_str()
+                        .filter(|s| !s.is_empty())
+                        .map(|s| Target::File(s.to_owned()))
+                })
+                .ok_or_else(|| match name {
+                    "lore_source" => Error::FileNotFound(
+                        "Either `symbol`, `symbolId`, or `path` must be provided to source()"
+                            .into(),
+                    ),
+                    _ => Error::SymbolNotFound(
+                        "Either `symbol` or `file` must be provided to relations()".into(),
+                    ),
+                })?;
+            args["target"] = json!(target);
+            if name == "lore_source" {
+                return Ok(json!(snapshot.source(from_value(args)?)?));
             }
-            args["symbol"] = json!(symbol);
             let mut result = json!(snapshot.relations(from_value(args)?)?);
             compact_edges(&mut result["edges"]);
             Ok(result)
         }
         "lore_trace" => {
-            let from = selector(
-                &args["fromId"],
-                &args["fromName"],
-                &args["fromPath"],
-                &Value::Null,
-            )
-            .ok_or_else(|| {
-                Error::SymbolNotFound("Provide `from_id` or `from_name` to lore_trace.".into())
-            })?;
-            let to = selector(
-                &args["toId"],
-                &args["toName"],
-                &args["toPath"],
-                &Value::Null,
-            );
+            let from = selector(&args["fromId"], &args["fromName"], &args["fromPath"], None)?
+                .ok_or_else(|| {
+                    Error::SymbolNotFound("Provide `from_id` or `from_name` to lore_trace.".into())
+                })?;
+            let to = selector(&args["toId"], &args["toName"], &args["toPath"], None)?;
             args["from"] = json!(from);
             args["to"] = json!(to);
-            Ok(json!(snapshot.trace(from_value(args)?)?))
-        }
-        "lore_source" => {
-            if symbol.is_some() {
-                args["path"] = Value::Null;
-                args["symbolId"] = Value::Null;
-            }
-            args["symbol"] = json!(symbol);
-            Ok(json!(snapshot.source(from_value(args)?)?))
+            Ok(json!(snapshot.trace(from_value::<TraceOptions>(args)?)?))
         }
         "lore_communities" => {
             let graph = snapshot.community_graph(from_value(args)?)?;

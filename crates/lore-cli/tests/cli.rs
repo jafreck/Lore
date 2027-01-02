@@ -85,12 +85,33 @@ fn compiled_commands_defaults_flags_and_exit_codes() {
     let hit = &search["symbols"][0];
     assert_eq!(hit["name"], "validateFormat");
     assert!(hit["scipId"].is_string());
+    let no_hits = data(root, &["search", "run", "--kind", "module", "--json"], 0);
+    assert_eq!(no_hits, json!({"symbols": [], "files": []}));
+    let filtered = data(
+        root,
+        &[
+            "search", "auth", "--target", "both", "--kind", "module", "--json",
+        ],
+        0,
+    );
+    assert_eq!(filtered["symbols"], json!([]));
+    assert_eq!(filtered["files"][0]["path"], "src/auth.ts");
+    let missing = data(root, &["inspect", "run", "--kind", "module", "--json"], 1);
+    assert_eq!(missing["error"], "SYMBOL_NOT_FOUND");
+    assert_eq!(
+        missing["message"],
+        "No symbol found matching \"run\" (kind: module)"
+    );
+    let unfiltered = data(root, &["inspect", "run", "--kind", "", "--json"], 0);
+    assert_eq!(unfiltered["symbol"]["name"], "run");
     let inspection = data(
         root,
         &[
             "inspect",
             "--symbol-id",
             hit["id"].as_str().unwrap(),
+            "--kind",
+            "module",
             "--include-source",
             "--max-preview",
             "0",
@@ -113,6 +134,8 @@ fn compiled_commands_defaults_flags_and_exit_codes() {
             "relations",
             "--path",
             "src/main.ts",
+            "--kind",
+            "module",
             "--direction",
             "outgoing",
             "--kinds",

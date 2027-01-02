@@ -9,7 +9,7 @@ use std::{
     io,
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::{Arc, atomic::Ordering},
+    sync::Arc,
     time::Duration,
 };
 
@@ -167,7 +167,7 @@ async fn build(options: IndexOptions, summary: Summary) -> Result<ExitCode> {
     let result = tokio::select! {
         biased;
         signal = signal() => {
-            cancel.store(true, Ordering::Relaxed);
+            cancel.cancel();
             // The writer must reap its children and remove staging files before exit.
             let _ = task.await;
             let (name, code) = signal?;

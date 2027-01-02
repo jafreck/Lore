@@ -8,8 +8,13 @@ graph implementation. The core does not depend on either adapter or on Tokio.
 
 ## Writing one generation
 
-`index_codebase(IndexOptions)` in `crates/lore/src/pipeline.rs` coordinates a
-batch build. No migration or background writer runs on the query path.
+`Indexer::run` delegates to `index_codebase(IndexOptions)` in
+`crates/lore/src/pipeline.rs`. `Indexer::precomputed(root)` disables all
+subprocesses; `Indexer::new(root)` permits live tools on trusted code.
+`Progress` callbacks run on the indexing thread. A cloneable `CancellationToken`
+signals cooperative cancellation; the writer checks it during work and before
+publication. `Progress::Indexed` is emitted only after a successful swap.
+No migration or background writer runs on the query path.
 
 1. **Discover.** Walk the canonical root, apply nested `.gitignore` rules,
    includes, exclusions, language filters and the size limit (2 MiB by default).
@@ -73,18 +78,42 @@ format and versions. A missing or incompatible database is never initialized
 by a reader. Rebuild incompatible data explicitly with `lore index`. Only
 `lore mcp --root` can bootstrap a **missing** database before opening it.
 
-Each operation obtains an immutable `Snapshot` of the current generation.
+Each `Index` operation obtains an immutable `Snapshot` of the current generation.
+`Index` is `Send + Sync`; `Snapshot` is `Send` and owns one read-only connection.
 Use `index.snapshot()` to group multiple queries. The open file pins a generation
 across a concurrent POSIX rename; the next request opens the replacement.
 On Windows, close outstanding snapshots before replacing the file. Query
 source comes from `files.source`, not the working tree.
 
-Symbol resolution accepts an ID or a name with optional path and kind. Qualified
+`symbol` and `file` read definitions or metadata directly, returning `None`
+on a miss. `symbols_by_id` left-joins chunks of input IDs against the symbol
+index, keeping one slot per input position. `Snapshot::scan_symbols` and
+`scan_edges` use a single statement each. Filters run in SQL: language,
+unit and path prefix refer to the definition or source file. Symbols sort by
+file, selection position and ID; edges by source file, position and edge ID.
+The visitor receives owned batches of up to the requested positive size and
+can stop with `ControlFlow::Break` or an error. No SQLite row or statement
+borrows escape the snapshot.
+
+`resolve_symbol` accepts an ID or a name with optional path and `SymbolKind`. Qualified
 names accept `.` or `::`. Ambiguity carries ordered candidates; the CLI exits
 1 and MCP returns candidates as a normal result. Search combines exact hits
 with BM25-ranked prefix queries. Relations traverse unique edges by hop;
 trace follows calls for shortest paths or bounded forward trees. The file
 graph can select outgoing, internal or touching edges.
+
+`RelationsOptions` and `SourceOptions` require exactly one `Target::Symbol`
+or `Target::File`. For file relations with no kinds or only `import`, Lore
+reads `file_imports` and exposes `EdgeEndpoint::File` or an unresolved
+`EdgeEndpoint::Specifier`. Stored SCIP edges, including SCIP import uses,
+have `EdgeEndpoint::Symbol` targets, even when unresolved. The adapters
+retain the flat `sourceId` and `targetId` string representation. In Rust,
+`None` removes a result or depth cap; constructors and omitted fields keep
+bounded defaults. Search, relations and trace reject zero caps with
+`Error::Invalid`, including hop, node and source snippet limits. CLI and MCP
+retain their own defaults and validation. Their free-form `kind` filters
+apply only to symbols selected by name or search: empty means no filter,
+and unknown kinds match no symbols without excluding files.
 
 Communities are computed at build time. Top-level entities absorb nested
 references, and files without symbols retain membership. Deterministic

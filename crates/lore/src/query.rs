@@ -1,6 +1,7 @@
 //! Read-only operations on a single index generation.
 
 mod files;
+mod scan;
 mod selector;
 mod source;
 mod symbols;
@@ -9,20 +10,28 @@ mod traversal;
 use std::collections::BTreeMap;
 use std::ops::Deref;
 
+pub use scan::{EdgeFilter, SymbolFilter};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     EdgeKind, EdgeRecord, FileImportRecord, FileRecord, SymbolCandidate, SymbolId, SymbolKind,
-    SymbolRecord, SymbolRef, UnitRecord,
+    SymbolRecord, SymbolRef, Target, UnitRecord,
 };
+
+fn require_positive(name: &str, value: Option<usize>) -> crate::Result<()> {
+    if value == Some(0) {
+        return Err(crate::Error::Invalid(format!("{name} must be positive")));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct OverviewOptions {
     pub language: Option<String>,
     pub unit: Option<String>,
-    pub max_hubs: usize,
-    pub max_directories: usize,
+    pub max_hubs: Option<usize>,
+    pub max_directories: Option<usize>,
     /// Omit to descend two levels when a single root directory has nested files.
     pub directory_depth: Option<usize>,
 }
@@ -32,8 +41,8 @@ impl Default for OverviewOptions {
         Self {
             language: None,
             unit: None,
-            max_hubs: 15,
-            max_directories: 20,
+            max_hubs: Some(15),
+            max_directories: Some(20),
             directory_depth: None,
         }
     }
@@ -162,12 +171,12 @@ pub enum SearchTarget {
 pub struct SearchOptions {
     pub query: String,
     pub target: SearchTarget,
-    pub kind: Option<String>,
+    pub kind: Option<SymbolKind>,
     pub language: Option<String>,
     pub unit: Option<String>,
     pub path_prefix: Option<String>,
     pub exported_only: bool,
-    /// Maximum per category. `None` requests all matches.
+    /// Positive maximum per category. `None` requests all matches.
     pub limit: Option<usize>,
 }
 
@@ -177,6 +186,53 @@ impl SearchOptions {
             query: query.into(),
             ..Self::default()
         }
+    }
+
+    pub fn target(mut self, target: SearchTarget) -> Self {
+        self.target = target;
+        self
+    }
+
+    pub fn kind(mut self, kind: SymbolKind) -> Self {
+        self.kind = Some(kind);
+        self
+    }
+
+    pub fn language(mut self, language: impl Into<String>) -> Self {
+        self.language = Some(language.into());
+        self
+    }
+
+    pub fn unit(mut self, unit: impl Into<String>) -> Self {
+        self.unit = Some(unit.into());
+        self
+    }
+
+    pub fn path_prefix(mut self, path: impl Into<String>) -> Self {
+        self.path_prefix = Some(path.into());
+        self
+    }
+
+    pub fn exported_only(mut self, exported_only: bool) -> Self {
+        self.exported_only = exported_only;
+        self
+    }
+
+    pub fn limit(mut self, limit: impl Into<Option<usize>>) -> Self {
+        self.limit = limit.into();
+        self
+    }
+}
+
+impl From<&str> for SearchOptions {
+    fn from(query: &str) -> Self {
+        Self::new(query)
+    }
+}
+
+impl From<String> for SearchOptions {
+    fn from(query: String) -> Self {
+        Self::new(query)
     }
 }
 
@@ -220,14 +276,14 @@ pub struct SearchResult {
 #[serde(default, rename_all = "camelCase")]
 pub struct InspectSymbolOptions {
     pub include_source: bool,
-    pub max_preview: usize,
+    pub max_preview: Option<usize>,
 }
 
 impl Default for InspectSymbolOptions {
     fn default() -> Self {
         Self {
             include_source: false,
-            max_preview: 10,
+            max_preview: Some(10),
         }
     }
 }
@@ -281,29 +337,74 @@ pub enum Direction {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(default, rename_all = "camelCase")]
+#[serde(rename_all = "camelCase")]
 pub struct RelationsOptions {
-    pub symbol: Option<SymbolRef>,
-    pub file: Option<String>,
+    pub target: Target,
+    #[serde(default)]
     pub direction: Direction,
+    #[serde(default)]
     pub kinds: Vec<EdgeKind>,
-    pub depth: usize,
+    /// Positive hop count, or `None` for unlimited depth.
+    #[serde(default = "relation_depth")]
+    pub depth: Option<usize>,
+    #[serde(default)]
     pub include_external: bool,
-    /// Maximum edges. `None` requests all reachable edges within `depth`.
+    /// Positive maximum edges. `None` requests all reachable edges within `depth`.
+    #[serde(default = "relation_limit")]
     pub limit: Option<usize>,
 }
 
-impl Default for RelationsOptions {
-    fn default() -> Self {
+fn relation_depth() -> Option<usize> {
+    Some(1)
+}
+
+fn relation_limit() -> Option<usize> {
+    Some(200)
+}
+
+impl RelationsOptions {
+    pub fn new(target: Target) -> Self {
         Self {
-            symbol: None,
-            file: None,
+            target,
             direction: Direction::Incoming,
             kinds: Vec::new(),
-            depth: 1,
+            depth: relation_depth(),
             include_external: false,
-            limit: Some(200),
+            limit: relation_limit(),
         }
+    }
+
+    pub fn symbol(symbol: impl Into<SymbolRef>) -> Self {
+        Self::new(Target::Symbol(symbol.into()))
+    }
+
+    pub fn file(path: impl Into<String>) -> Self {
+        Self::new(Target::File(path.into()))
+    }
+
+    pub fn direction(mut self, direction: Direction) -> Self {
+        self.direction = direction;
+        self
+    }
+
+    pub fn kinds(mut self, kinds: impl IntoIterator<Item = EdgeKind>) -> Self {
+        self.kinds = kinds.into_iter().collect();
+        self
+    }
+
+    pub fn depth(mut self, depth: impl Into<Option<usize>>) -> Self {
+        self.depth = depth.into();
+        self
+    }
+
+    pub fn include_external(mut self, include_external: bool) -> Self {
+        self.include_external = include_external;
+        self
+    }
+
+    pub fn limit(mut self, limit: impl Into<Option<usize>>) -> Self {
+        self.limit = limit.into();
+        self
     }
 }
 
@@ -330,29 +431,29 @@ pub struct TraceOptions {
     pub from: SymbolRef,
     pub to: Option<SymbolRef>,
     #[serde(default = "trace_depth")]
-    pub max_depth: usize,
+    pub max_depth: Option<usize>,
     #[serde(default = "trace_nodes")]
-    pub max_nodes: usize,
+    pub max_nodes: Option<usize>,
     #[serde(default)]
     pub include_source: bool,
     #[serde(default = "trace_lines")]
-    pub max_source_lines: usize,
+    pub max_source_lines: Option<usize>,
 }
 
-fn trace_depth() -> usize {
-    5
+fn trace_depth() -> Option<usize> {
+    Some(5)
 }
-fn trace_nodes() -> usize {
-    50
+fn trace_nodes() -> Option<usize> {
+    Some(50)
 }
-fn trace_lines() -> usize {
-    40
+fn trace_lines() -> Option<usize> {
+    Some(40)
 }
 
 impl TraceOptions {
-    pub fn new(from: SymbolRef) -> Self {
+    pub fn new(from: impl Into<SymbolRef>) -> Self {
         Self {
-            from,
+            from: from.into(),
             to: None,
             max_depth: trace_depth(),
             max_nodes: trace_nodes(),
@@ -361,6 +462,63 @@ impl TraceOptions {
         }
     }
 }
+
+/// A point-to-point trace. Pass to [`crate::Snapshot::trace`] or [`crate::Index::trace`].
+#[derive(Debug, Clone)]
+pub struct ShortestPath(TraceOptions);
+
+impl ShortestPath {
+    pub fn new(from: impl Into<SymbolRef>, to: impl Into<SymbolRef>) -> Self {
+        Self(TraceOptions {
+            to: Some(to.into()),
+            ..TraceOptions::new(from)
+        })
+    }
+}
+
+/// A forward call tree. Unlike a shortest path, this can be capped by node count.
+#[derive(Debug, Clone)]
+pub struct CallTree(TraceOptions);
+
+impl CallTree {
+    pub fn new(from: impl Into<SymbolRef>) -> Self {
+        Self(TraceOptions::new(from))
+    }
+
+    /// Limit the tree to a positive number of nodes (`None` for all).
+    pub fn max_nodes(mut self, limit: impl Into<Option<usize>>) -> Self {
+        self.0.max_nodes = limit.into();
+        self
+    }
+}
+
+macro_rules! trace_builder {
+    ($builder:ident) => {
+        impl $builder {
+            /// Limit traversal to a positive number of hops (`None` for unlimited).
+            pub fn max_depth(mut self, depth: impl Into<Option<usize>>) -> Self {
+                self.0.max_depth = depth.into();
+                self
+            }
+
+            /// Include up to `lines` source lines per step (positive or `None` for all).
+            pub fn with_source(mut self, lines: impl Into<Option<usize>>) -> Self {
+                self.0.include_source = true;
+                self.0.max_source_lines = lines.into();
+                self
+            }
+        }
+
+        impl From<$builder> for TraceOptions {
+            fn from(value: $builder) -> Self {
+                value.0
+            }
+        }
+    };
+}
+
+trace_builder!(ShortestPath);
+trace_builder!(CallTree);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -391,15 +549,45 @@ pub struct TraceResult {
     pub truncated: bool,
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
-#[serde(default, rename_all = "camelCase")]
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SourceOptions {
-    pub symbol: Option<SymbolRef>,
-    pub symbol_id: Option<SymbolId>,
-    pub path: Option<String>,
+    pub target: Target,
     pub start_line: Option<usize>,
     pub end_line: Option<usize>,
+    #[serde(default)]
     pub context_lines: usize,
+}
+
+impl SourceOptions {
+    pub fn new(target: Target) -> Self {
+        Self {
+            target,
+            start_line: None,
+            end_line: None,
+            context_lines: 0,
+        }
+    }
+
+    pub fn symbol(symbol: impl Into<SymbolRef>) -> Self {
+        Self::new(Target::Symbol(symbol.into()))
+    }
+
+    pub fn file(path: impl Into<String>) -> Self {
+        Self::new(Target::File(path.into()))
+    }
+
+    pub fn lines(mut self, range: std::ops::RangeInclusive<usize>) -> Self {
+        let (start, end) = range.into_inner();
+        self.start_line = Some(start);
+        self.end_line = Some(end);
+        self
+    }
+
+    pub fn context_lines(mut self, lines: usize) -> Self {
+        self.context_lines = lines;
+        self
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]

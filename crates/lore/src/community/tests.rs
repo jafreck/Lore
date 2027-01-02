@@ -160,16 +160,16 @@ fn split_file_rolls_up_nested_calls_and_keeps_disjoint_ranges_when_capped() -> R
             {"start":1,"end":90}, {"start":92,"end":95}
         ])
     );
-    for limit in [0, 2, usize::MAX] {
+    for limit in [Some(0), Some(2), None] {
         let result = snapshot.resolve_community(
             id,
             ResolveCommunityOptions {
-                max_symbols: Some(limit),
+                max_symbols: limit,
                 ..Default::default()
             },
         )?;
-        assert_eq!(result.symbols.len(), limit.min(3));
-        assert_eq!(result.truncated_symbols, limit < 3);
+        assert_eq!(result.symbols.len(), limit.unwrap_or(3));
+        assert_eq!(result.truncated_symbols, limit.is_some());
         assert_eq!(result.partial_files, full.partial_files);
     }
     let omit =

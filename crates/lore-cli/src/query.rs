@@ -3,7 +3,7 @@ use clap::{Args, Subcommand};
 use lore::{
     CommunityGraphOptions, Direction, EdgeKind, Error, Index, InspectSymbolOptions,
     OverviewOptions, RelationsOptions, ResolveCommunityOptions, Result, SearchOptions,
-    SearchTarget, Snapshot, SourceOptions, SymbolRef, TraceOptions,
+    SearchResult, SearchTarget, Snapshot, SourceOptions, SymbolRef, Target, TraceOptions,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -162,20 +162,17 @@ pub struct Selector {
 }
 
 impl Selector {
-    fn split(self) -> (Option<SymbolRef>, Option<String>) {
+    fn target(self) -> Result<Option<Target>> {
         if let Some(id) = self.symbol_id {
-            (Some(SymbolRef::Id { id: id.into() }), None)
+            Ok(Some(Target::Symbol(SymbolRef::Id { id: id.into() })))
         } else if let Some(name) = self.name {
-            (
-                Some(SymbolRef::Name {
-                    name,
-                    path: self.path,
-                    kind: self.kind,
-                }),
-                None,
-            )
+            Ok(Some(Target::Symbol(SymbolRef::from_name_filter(
+                name,
+                self.path,
+                self.kind.as_deref(),
+            )?)))
         } else {
-            (None, self.path)
+            Ok(self.path.filter(|s| !s.is_empty()).map(Target::File))
         }
     }
 }
@@ -248,14 +245,22 @@ impl Command {
             }),
             Self::Overview {out, language, unit, max_hubs, max_directories, directory_depth} => out.run(|db| {
                 out.emit(db.overview(OverviewOptions {
-                    language, unit, max_hubs, max_directories, directory_depth: directory_depth.map(usize::from)
+                    language, unit, max_hubs:Some(max_hubs), max_directories:Some(max_directories), directory_depth: directory_depth.map(usize::from)
                 })?, print::overview)
             }),
             Self::Search {out, query, target, kind, language, unit, path_prefix, exported_only, limit} => out.run(|db| {
-                let target = match target.as_str() {
+                let mut target = match target.as_str() {
                     "both" => SearchTarget::Both,
                     "files" => SearchTarget::Files,
                     _ => SearchTarget::Symbols,
+                };
+                let kind = match kind.as_deref().filter(|s| !s.is_empty()).map(str::parse).transpose() {
+                    Ok(kind) => kind,
+                    Err(_) if target == SearchTarget::Symbols => return out.emit(SearchResult::default(), print::search),
+                    Err(_) => {
+                        target = SearchTarget::Files;
+                        None
+                    }
                 };
                 out.emit(db.search(SearchOptions {
                     query:query.join(" "), target, kind, language, unit, path_prefix, exported_only, limit:Some(limit)
@@ -264,7 +269,7 @@ impl Command {
             Self::Inspect {out, mut selector, target, community_id, no_symbols, max_symbols, include_source, max_preview} => out.run(|db| {
                 if let Some(id) = community_id {
                     return out.emit(db.resolve_community(&id, ResolveCommunityOptions {
-                        include_symbols:Some(!no_symbols), max_symbols
+                        include_symbols:Some(!no_symbols), max_symbols:max_symbols.or(ResolveCommunityOptions::default().max_symbols)
                     })?, print::community);
                 }
                 if let Some(target) = target {
@@ -272,7 +277,7 @@ impl Command {
                         if target.contains(['/', '\\']) {
                             return out.emit(db.inspect_file(&target)?, print::file);
                         }
-                        if selector.kind.is_none() {
+                        if selector.kind.as_deref().is_none_or(str::is_empty) {
                             match db.inspect_file(&target) {
                                 Ok(file) => return out.emit(file, print::file),
                                 Err(Error::FileNotFound(_)) => {}
@@ -282,40 +287,48 @@ impl Command {
                     }
                     selector.name = Some(target);
                 }
-                match selector.split() {
-                    (Some(symbol), _) => out.emit(db.inspect_symbol(symbol, InspectSymbolOptions {
-                        include_source, max_preview
+                match selector.target()? {
+                    Some(Target::Symbol(symbol)) => out.emit(db.inspect_symbol(symbol, InspectSymbolOptions {
+                        include_source, max_preview:Some(max_preview)
                     })?, print::symbol),
-                    (_, Some(path)) => out.emit(db.inspect_file(&path)?, print::file),
-                    _ => Err(Error::SymbolNotFound("Provide a symbol name, file path, --symbol-id, --name, --path, or --community-id to lore inspect.".into())),
+                    Some(Target::File(path)) => out.emit(db.inspect_file(&path)?, print::file),
+                    None => Err(Error::SymbolNotFound("Provide a symbol name, file path, --symbol-id, --name, --path, or --community-id to lore inspect.".into())),
                 }
             }),
             Self::Relations {out, selector, direction, kinds, depth, include_external, limit} => out.run(|db| {
-                let (symbol, file) = selector.split();
+                let target = selector.target()?.ok_or_else(|| Error::SymbolNotFound(
+                    "Either `symbol` or `file` must be provided to relations()".into()))?;
                 let direction = match direction.as_str() {
                     "outgoing" => Direction::Outgoing,
                     "both" => Direction::Both,
                     _ => Direction::Incoming,
                 };
                 out.emit(db.relations(RelationsOptions {
-                    symbol, file, direction, kinds, depth, include_external, limit:Some(limit)
+                    target, direction, kinds, depth:Some(depth), include_external, limit:Some(limit)
                 })?, print::relations)
             }),
             Self::Trace {out, from_id, from_name, from_path, to_id, to_name, to_path, max_depth, max_nodes, include_source, max_source_lines} => out.run(|db| {
-                let endpoint = |symbol_id, name, path| Selector {symbol_id, name, path, kind:None}.split().0;
+                let endpoint = |id: Option<String>, name: Option<String>, path| {
+                    id.map(|id| SymbolRef::Id { id: id.into() })
+                        .or_else(|| name.map(|name| SymbolRef::Name { name, path, kind: None }))
+                };
                 let from = endpoint(from_id, from_name, from_path)
                     .ok_or_else(|| Error::SymbolNotFound("Provide --from-id or --from-name to lore trace.".into()))?;
                 let to = endpoint(to_id, to_name, to_path);
-                out.emit(db.trace(TraceOptions {from, to, max_depth, max_nodes, include_source, max_source_lines})?, print::trace)
+                out.emit(db.trace(TraceOptions {from, to, max_depth:Some(max_depth), max_nodes:Some(max_nodes), include_source, max_source_lines:Some(max_source_lines)})?, print::trace)
             }),
             Self::Source {out, selector, start_line, end_line, context_lines} => out.run(|db| {
-                let (symbol, path) = selector.split();
+                let target = selector.target()?.ok_or_else(|| Error::FileNotFound(
+                    "Either `symbol`, `symbolId`, or `path` must be provided to source()".into()))?;
                 out.emit(db.source(SourceOptions {
-                    symbol, path, start_line, end_line, context_lines, ..Default::default()
+                    target, start_line, end_line, context_lines
                 })?, print::source)
             }),
             Self::Communities {out, parent_id, max_nodes, max_edges} => out.run(|db| {
-                let graph = db.community_graph(CommunityGraphOptions {parent_id, max_nodes, max_edges})?;
+                let defaults = CommunityGraphOptions::default();
+                let graph = db.community_graph(CommunityGraphOptions {
+                    parent_id, max_nodes:max_nodes.or(defaults.max_nodes), max_edges:max_edges.or(defaults.max_edges)
+                })?;
                 if let Some(id) = &graph.parent_id && graph.totals.nodes == 0 {
                     return out.emit(db.resolve_community(id, Default::default())?, print::community);
                 }

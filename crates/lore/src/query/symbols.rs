@@ -1,13 +1,13 @@
 use std::collections::HashSet;
 
-use rusqlite::{OptionalExtension, params_from_iter};
+use rusqlite::params_from_iter;
 
 use super::selector::*;
 use super::{
     InspectSymbolOptions, ListFilesOptions, ScoredSymbol, SearchOptions, SearchResult,
     SearchTarget, SymbolCounts, SymbolInspection, SymbolPreview,
 };
-use crate::{EdgeKind, EdgeRecord, Result, Snapshot, SymbolRef};
+use crate::{EdgeKind, EdgeRecord, Result, Snapshot, SymbolKind, SymbolRef};
 
 fn fts_queries(query: &str) -> Vec<String> {
     let expression = |input: &str, op: &str| {
@@ -33,9 +33,11 @@ fn fts_queries(query: &str) -> Vec<String> {
 }
 
 impl Snapshot {
-    pub fn search(&self, options: SearchOptions) -> Result<SearchResult> {
+    pub fn search(&self, options: impl Into<SearchOptions>) -> Result<SearchResult> {
+        let options = options.into();
         let query = options.query.trim();
-        let limit = options.limit.unwrap_or(usize::MAX).max(1);
+        let limit = options.limit;
+        super::require_positive("limit", limit)?;
         let mut result = SearchResult::default();
         if options.target != SearchTarget::Files {
             result.symbols = self.search_symbols(&options, query, limit)?;
@@ -58,7 +60,7 @@ impl Snapshot {
         &self,
         options: &SearchOptions,
         query: &str,
-        limit: usize,
+        limit: Option<usize>,
     ) -> Result<Vec<ScoredSymbol>> {
         let mut filter = self.file_filter(
             options.language.as_deref(),
@@ -67,7 +69,7 @@ impl Snapshot {
             "f",
             "s.file_path",
         )?;
-        filter.equals("s.kind", options.kind.as_deref());
+        filter.equals("s.kind", options.kind.map(SymbolKind::as_str));
         if options.exported_only {
             filter.clauses.push("s.is_exported = 1".to_owned());
         }
@@ -106,7 +108,7 @@ impl Snapshot {
                 })
             },
         )?;
-        if results.len() == limit {
+        if Some(results.len()) == limit {
             return Ok(results);
         }
 
@@ -130,7 +132,7 @@ impl Snapshot {
                     let strength = (-row.get::<_, f64>("rank")?).max(0.0);
                     let score = (strength / (1.0 + strength) * 990.0).round() / 10.0;
                     results.push(ScoredSymbol { symbol, score });
-                    if results.len() == limit {
+                    if Some(results.len()) == limit {
                         return Ok(results);
                     }
                 }
@@ -145,9 +147,9 @@ impl Snapshot {
         id: &str,
         kinds: &[EdgeKind],
         include_external: bool,
-        limit: usize,
+        limit: Option<usize>,
     ) -> Result<Vec<EdgeRecord>> {
-        if limit == 0 {
+        if limit == Some(0) {
             return Ok(Vec::new());
         }
         let mut filter = Filter::default();
@@ -170,16 +172,12 @@ impl Snapshot {
 
     pub fn inspect_symbol(
         &self,
-        selector: SymbolRef,
+        selector: impl Into<SymbolRef>,
         options: InspectSymbolOptions,
     ) -> Result<SymbolInspection> {
-        let record = self.resolve_symbol(&selector)?;
+        let record = self.resolve_symbol(selector)?;
         let parent = if let Some(id) = &record.parent_id {
-            self.db
-                .query_row("SELECT * FROM symbols WHERE id = ?", [id], symbol)
-                .optional()?
-                .as_ref()
-                .map(candidate)
+            self.symbol(id)?.as_ref().map(candidate)
         } else {
             None
         };
@@ -224,7 +222,7 @@ impl Snapshot {
         };
         let source = options
             .include_source
-            .then(|| self.read_range(Some(&record), None, None, None, 0))
+            .then(|| self.read_range(&record.file_path, Some(&record), None, None, 0))
             .transpose()?;
         Ok(SymbolInspection {
             symbol: record,

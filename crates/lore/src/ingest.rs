@@ -294,7 +294,10 @@ pub(crate) fn ingest(
     let mut infos = Infos::new();
     let files = documents::prepare(db, root, indexes, options, &mut infos)?;
     let (defs, forwards) = definitions(&files);
+    options.check_cancelled()?;
     let catalog = Catalog::build(db, &files, &infos, defs)?;
+    options.check_cancelled()?;
     catalog.write_symbols(db)?;
+    options.check_cancelled()?;
     edges::write(db, &catalog, &files, forwards)
 }

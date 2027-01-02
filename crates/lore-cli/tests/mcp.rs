@@ -44,10 +44,35 @@ async fn exercise(client: &Peer<RoleClient>) {
     assert_eq!(hit["name"], "validateFormat");
     assert!(hit.get("scipId").is_none());
     assert!(hit.get("documentation").is_none());
+    let no_hits = call(
+        client,
+        "lore_search",
+        json!({"query":"run","kind":"module"}),
+    )
+    .await;
+    assert_eq!(no_hits, json!({"symbols": [], "files": []}));
+    let filtered = call(
+        client,
+        "lore_search",
+        json!({"query":"auth","target":"both","kind":"module"}),
+    )
+    .await;
+    assert_eq!(filtered["symbols"], json!([]));
+    assert_eq!(filtered["files"][0]["path"], "src/auth.ts");
+    let missing = client
+        .call_tool(request(
+            "lore_inspect",
+            json!({"name":"run","kind":"module"}),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(missing.is_error, Some(true));
+    let error: Value = serde_json::from_str(&missing.content[0].as_text().unwrap().text).unwrap();
+    assert_eq!(error["error"], "SYMBOL_NOT_FOUND");
     let full = call(
         client,
         "lore_search",
-        json!({"query":"validateFormat","include_docs":true}),
+        json!({"query":"validateFormat","kind":"","include_docs":true}),
     )
     .await;
     assert!(full["symbols"][0]["scipId"].is_string());
@@ -70,7 +95,7 @@ async fn exercise(client: &Peer<RoleClient>) {
     let edges = call(
         client,
         "lore_relations",
-        json!({"symbol_id": hit["id"], "kinds":["call"], "depth":3}),
+        json!({"symbol_id": hit["id"], "kind":"module", "kinds":["call"], "depth":3}),
     )
     .await;
     let edges = edges["edges"].as_array().unwrap();
@@ -90,7 +115,7 @@ async fn exercise(client: &Peer<RoleClient>) {
     let source = call(
         client,
         "lore_source",
-        json!({"path":"src/main.ts","start_line":4,"end_line":4}),
+        json!({"path":"src/main.ts","kind":"module","start_line":4,"end_line":4}),
     )
     .await;
     assert_eq!(source["content"], "  return auth.verify(token);");

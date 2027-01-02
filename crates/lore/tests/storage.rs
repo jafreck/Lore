@@ -1,8 +1,7 @@
-use lore::{Error, Index, IndexOptions, SourceOptions, index_codebase};
-use std::{
-    fs,
-    sync::{Arc, atomic::Ordering},
+use lore::{
+    CancellationToken, Error, Index, IndexOptions, Indexer, Progress, SourceOptions, index_codebase,
 };
+use std::fs;
 
 #[test]
 fn read_only_open_rejects_missing_and_foreign_files_without_writes() -> lore::Result<()> {
@@ -35,21 +34,22 @@ fn strict_failure_and_cancellation_preserve_previous_generation() -> lore::Resul
         matches!(index_codebase(options.clone()),Err(Error::Indexing{failed_units,..}) if failed_units.len()==1)
     );
     options.strict = false;
-    let signal = options.cancel.clone();
-    options.on_progress = Some(Arc::new(move |msg| {
-        if msg.starts_with("Finalizing") {
-            signal.store(true, Ordering::Relaxed);
-        }
-    }));
-    assert!(matches!(index_codebase(options), Err(Error::Cancelled)));
+    let token = CancellationToken::new();
+    let signal = token.clone();
+    let build = Indexer::from(options)
+        .cancellation_token(token.clone())
+        .on_progress(move |event| {
+            if matches!(event, Progress::Finalizing { .. }) {
+                signal.cancel();
+            }
+        });
+    assert!(matches!(build.run(), Err(Error::Cancelled)));
+    assert!(token.is_cancelled());
     assert_eq!(fs::read_dir(result.db_path.parent().unwrap())?.count(), 1);
     assert_eq!(fs::read(&result.db_path)?, original);
     let index = Index::open(result.db_path)?;
     fs::remove_file(source)?;
-    let saved = index.source(SourceOptions {
-        path: Some("x.ts".into()),
-        ..Default::default()
-    })?;
+    let saved = index.source(SourceOptions::file("x.ts"))?;
     assert_eq!(saved.content, "const x = 1;");
     Ok(())
 }

@@ -153,7 +153,7 @@ pub enum SymbolRef {
     Name {
         name: String,
         path: Option<String>,
-        kind: Option<String>,
+        kind: Option<SymbolKind>,
     },
 }
 
@@ -165,6 +165,56 @@ impl SymbolRef {
             kind: None,
         }
     }
+}
+
+impl From<SymbolId> for SymbolRef {
+    fn from(id: SymbolId) -> Self {
+        Self::Id { id }
+    }
+}
+
+impl From<&SymbolId> for SymbolRef {
+    fn from(id: &SymbolId) -> Self {
+        id.clone().into()
+    }
+}
+
+impl From<&SymbolRef> for SymbolRef {
+    fn from(selector: &SymbolRef) -> Self {
+        selector.clone()
+    }
+}
+
+impl From<&str> for SymbolRef {
+    fn from(name: &str) -> Self {
+        Self::named(name)
+    }
+}
+
+impl From<String> for SymbolRef {
+    fn from(name: String) -> Self {
+        Self::named(name)
+    }
+}
+
+impl From<&SymbolRecord> for SymbolRef {
+    fn from(record: &SymbolRecord) -> Self {
+        (&record.id).into()
+    }
+}
+
+impl From<&SymbolCandidate> for SymbolRef {
+    fn from(candidate: &SymbolCandidate) -> Self {
+        (&candidate.id).into()
+    }
+}
+
+/// A symbol name (optionally qualified), symbol ID, or a file, never both.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Target {
+    Symbol(SymbolRef),
+    File(String),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -226,14 +276,35 @@ pub struct SymbolCandidate {
     pub line: usize,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+/// File-import relations use paths and unresolved specifiers rather than symbol IDs.
+/// The CLI and MCP protocols represent all three as strings.
+#[derive(Clone, Debug, Hash, Serialize, PartialEq, Eq)]
+#[serde(untagged)]
+pub enum EdgeEndpoint {
+    Symbol(SymbolId),
+    File(String),
+    Specifier(String),
+}
+
+impl EdgeEndpoint {
+    pub fn symbol_id(&self) -> Option<&SymbolId> {
+        match self {
+            Self::Symbol(id) => Some(id),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct EdgeRecord {
     pub kind: EdgeKind,
-    pub source_id: Option<SymbolId>,
+    #[serde(rename = "sourceId")]
+    pub source: Option<EdgeEndpoint>,
     pub source_name: Option<String>,
     pub source_file: String,
-    pub target_id: SymbolId,
+    #[serde(rename = "targetId")]
+    pub target: EdgeEndpoint,
     pub target_name: String,
     pub target_file: Option<String>,
     pub target_scip_id: Option<String>,
@@ -255,7 +326,93 @@ pub struct FileImportRecord {
     pub line: Option<usize>,
 }
 
-pub type Progress = Arc<dyn Fn(&str) + Send + Sync>;
+/// Clone to request cancellation from another thread. Cancellation is permanent.
+#[derive(Clone, Debug, Default)]
+pub struct CancellationToken(Arc<CancellationState>);
+
+#[derive(Debug, Default)]
+struct CancellationState {
+    cancelled: AtomicBool,
+}
+
+impl CancellationToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn cancel(&self) {
+        self.0.cancelled.store(true, Ordering::Release);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.cancelled.load(Ordering::Acquire)
+    }
+}
+
+/// Milestones emitted synchronously by the indexing thread.
+#[derive(Clone, Copy, Debug, Serialize, PartialEq, Eq)]
+#[serde(
+    tag = "stage",
+    rename_all = "snake_case",
+    rename_all_fields = "camelCase"
+)]
+#[non_exhaustive]
+pub enum Progress {
+    Discovered {
+        files: usize,
+        units: usize,
+    },
+    Loading {
+        indexes: usize,
+    },
+    Running {
+        units: usize,
+    },
+    Ingesting {
+        indexes: usize,
+    },
+    Finalizing {
+        symbols: usize,
+        edges: usize,
+    },
+    Indexed {
+        files: usize,
+        scip_indexed_files: usize,
+        symbols: usize,
+        duration_ms: u64,
+    },
+}
+
+impl fmt::Display for Progress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Discovered { files, units } => {
+                write!(f, "Discovered {files} files across {units} units")
+            }
+            Self::Loading { indexes } => write!(f, "Loading {indexes} precomputed SCIP indexes..."),
+            Self::Running { units } => write!(f, "Running SCIP indexers for {units} units..."),
+            Self::Ingesting { indexes } => write!(
+                f,
+                "Collected {indexes} SCIP indexes; ingesting into SQLite..."
+            ),
+            Self::Finalizing { symbols, edges } => write!(
+                f,
+                "Finalizing database ({symbols} symbols, {edges} edges)..."
+            ),
+            Self::Indexed {
+                files,
+                scip_indexed_files,
+                symbols,
+                duration_ms,
+            } => write!(
+                f,
+                "Indexed {files} files ({scip_indexed_files} SCIP-indexed, {symbols} symbols) in {duration_ms}ms"
+            ),
+        }
+    }
+}
+
+pub type ProgressCallback = Arc<dyn Fn(Progress) + Send + Sync>;
 
 #[derive(Clone)]
 pub struct IndexOptions {
@@ -272,8 +429,8 @@ pub struct IndexOptions {
     pub concurrency: usize,
     pub timeout: Duration,
     pub strict: bool,
-    pub cancel: Arc<AtomicBool>,
-    pub on_progress: Option<Progress>,
+    pub cancel: CancellationToken,
+    pub on_progress: Option<ProgressCallback>,
 }
 
 impl IndexOptions {
@@ -293,22 +450,22 @@ impl IndexOptions {
             concurrency: 4,
             timeout: Duration::from_secs(120),
             strict: false,
-            cancel: Arc::default(),
+            cancel: CancellationToken::new(),
             on_progress: None,
         }
     }
 
     pub(crate) fn check_cancelled(&self) -> Result<()> {
-        if self.cancel.load(Ordering::Relaxed) {
+        if self.cancel.is_cancelled() {
             Err(Error::Cancelled)
         } else {
             Ok(())
         }
     }
 
-    pub(crate) fn progress(&self, message: &str) {
+    pub(crate) fn progress(&self, event: Progress) {
         if let Some(emit) = &self.on_progress {
-            emit(message);
+            emit(event);
         }
     }
 }

@@ -10,7 +10,7 @@ mod storage;
 
 pub use community::*;
 pub use domain::*;
-pub use pipeline::index_codebase;
+pub use pipeline::{Indexer, index_codebase};
 pub use query::*;
 pub use runner::*;
 pub use storage::{Index, Snapshot};

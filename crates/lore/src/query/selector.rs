@@ -3,8 +3,8 @@ use std::path::{Component, Path, PathBuf};
 use rusqlite::{OptionalExtension, Params, Row, params_from_iter};
 
 use crate::{
-    EdgeKind, EdgeRecord, Error, FileImportRecord, FileRecord, Result, Snapshot, SymbolCandidate,
-    SymbolRecord, SymbolRef,
+    EdgeEndpoint, EdgeKind, EdgeRecord, Error, FileImportRecord, FileRecord, Result, Snapshot,
+    SymbolCandidate, SymbolId, SymbolKind, SymbolRecord, SymbolRef,
 };
 
 pub(super) const FILE_COLUMNS: &str =
@@ -76,10 +76,10 @@ pub(super) fn candidate(symbol: &SymbolRecord) -> SymbolCandidate {
 pub(super) fn edge(row: &Row<'_>) -> rusqlite::Result<EdgeRecord> {
     Ok(EdgeRecord {
         kind: row.get(0)?,
-        source_id: row.get(1)?,
+        source: row.get::<_, Option<SymbolId>>(1)?.map(EdgeEndpoint::Symbol),
         source_name: row.get(2)?,
         source_file: row.get(3)?,
-        target_id: row.get(4)?,
+        target: EdgeEndpoint::Symbol(row.get(4)?),
         target_name: row.get(5)?,
         target_file: row.get(6)?,
         target_scip_id: row.get(7)?,
@@ -158,10 +158,14 @@ impl Filter {
     }
 
     pub fn kinds(&mut self, kinds: &[EdgeKind]) {
-        if !kinds.is_empty() {
-            let placeholders = vec!["?"; kinds.len()].join(",");
-            self.clauses.push(format!("e.kind IN ({placeholders})"));
-            self.params.extend(kinds.iter().map(ToString::to_string));
+        self.one_of("e.kind", kinds);
+    }
+
+    pub fn one_of(&mut self, column: &str, values: &[impl ToString]) {
+        if !values.is_empty() {
+            let placeholders = vec!["?"; values.len()].join(",");
+            self.clauses.push(format!("{column} IN ({placeholders})"));
+            self.params.extend(values.iter().map(ToString::to_string));
         }
     }
 
@@ -174,15 +178,39 @@ impl Filter {
     }
 }
 
-pub(super) fn sql_limit(limit: usize) -> String {
-    match i64::try_from(limit) {
-        Ok(n) => format!("LIMIT {n}"),
-        Err(_) => String::new(),
+pub(super) fn sql_limit(limit: Option<usize>) -> String {
+    match limit.and_then(|n| i64::try_from(n).ok()) {
+        Some(n) => format!("LIMIT {n}"),
+        None => String::new(),
     }
 }
 
 pub(super) fn missing_file(input: &str) -> Error {
     Error::FileNotFound(format!("File not found in index: \"{input}\""))
+}
+
+fn missing_symbol(name: &str, path: Option<&str>, kind: Option<&str>) -> Error {
+    let path_hint = path.map(|p| format!(" in \"{p}\"")).unwrap_or_default();
+    let kind_hint = kind.map(|k| format!(" (kind: {k})")).unwrap_or_default();
+    Error::SymbolNotFound(format!(
+        "No symbol found matching \"{name}\"{path_hint}{kind_hint}"
+    ))
+}
+
+impl SymbolRef {
+    /// Convert a free-form name filter to a typed selector. An unknown kind
+    /// cannot match a definition; an empty kind imposes no restriction.
+    pub fn from_name_filter(
+        name: String,
+        path: Option<String>,
+        kind: Option<&str>,
+    ) -> Result<Self> {
+        let kind = kind.filter(|s| !s.is_empty());
+        let kind = kind.map(str::parse).transpose().map_err(|_| {
+            missing_symbol(name.trim(), path.as_deref().filter(|s| !s.is_empty()), kind)
+        })?;
+        Ok(Self::Name { name, path, kind })
+    }
 }
 
 impl Snapshot {
@@ -239,21 +267,27 @@ impl Snapshot {
         Ok(filter)
     }
 
-    pub(super) fn resolve_symbol(&self, selector: &SymbolRef) -> Result<SymbolRecord> {
-        let (name, path, kind) = match selector {
+    /// Fetch one definition without loading its relationships.
+    pub fn symbol(&self, id: &SymbolId) -> Result<Option<SymbolRecord>> {
+        Ok(self
+            .db
+            .query_row("SELECT * FROM symbols WHERE id = ?", [id], symbol)
+            .optional()?)
+    }
+
+    /// Resolve an ID or exact name, preserving ambiguous candidates in [`Error::Ambiguous`].
+    pub fn resolve_symbol(&self, selector: impl Into<SymbolRef>) -> Result<SymbolRecord> {
+        let selector = selector.into();
+        let (name, path, kind) = match &selector {
             SymbolRef::Id { id } => {
-                return self
-                    .db
-                    .query_row("SELECT * FROM symbols WHERE id = ?", [id], symbol)
-                    .optional()?
-                    .ok_or_else(|| {
-                        Error::SymbolNotFound(format!("No symbol found with id \"{id}\""))
-                    });
+                return self.symbol(id)?.ok_or_else(|| {
+                    Error::SymbolNotFound(format!("No symbol found with id \"{id}\""))
+                });
             }
             SymbolRef::Name { name, path, kind } => (
                 name.trim(),
                 path.as_deref().filter(|s| !s.is_empty()),
-                kind.as_deref().filter(|s| !s.is_empty()),
+                kind.map(SymbolKind::as_str),
             ),
         };
         if name.is_empty() {
@@ -287,13 +321,7 @@ impl Snapshot {
             matches = find("name = ?", &[name])?;
         }
         match matches.len() {
-            0 => {
-                let path_hint = path.map(|p| format!(" in \"{p}\"")).unwrap_or_default();
-                let kind_hint = kind.map(|k| format!(" (kind: {k})")).unwrap_or_default();
-                Err(Error::SymbolNotFound(format!(
-                    "No symbol found matching \"{name}\"{path_hint}{kind_hint}"
-                )))
-            }
+            0 => Err(missing_symbol(name, path, kind)),
             1 => Ok(matches.remove(0)),
             count => Err(Error::Ambiguous {
                 message: format!(

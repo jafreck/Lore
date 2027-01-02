@@ -1,26 +1,41 @@
 use std::collections::{HashMap, HashSet, VecDeque, hash_map::Entry};
 
-use rusqlite::{OptionalExtension, Statement};
+use rusqlite::Statement;
 
 use super::selector::*;
 use super::{
-    Direction, RelationsAnchor, RelationsOptions, RelationsResult, TraceMode, TraceOptions,
-    TraceResult, TraceStep,
+    CallTree, Direction, RelationsAnchor, RelationsOptions, RelationsResult, ShortestPath,
+    TraceMode, TraceOptions, TraceResult, TraceStep,
 };
-use crate::{EdgeKind, EdgeRecord, Error, Result, Snapshot, SymbolId};
+use crate::{EdgeEndpoint, EdgeKind, EdgeRecord, Result, Snapshot, SymbolId, SymbolRef, Target};
 
 #[derive(Default)]
 struct Walk {
     edges: Vec<EdgeRecord>,
-    depth_used: usize,
     truncated: bool,
+}
+
+impl Walk {
+    fn merge(mut self, mut outgoing: Self, limit: Option<usize>) -> Self {
+        // Claim the incoming half first. Only distinct outgoing edges spend the
+        // remaining budget; give any slack back to incoming in BFS order.
+        let cap = limit.unwrap_or(usize::MAX);
+        let extra = self.edges.split_off(cap.div_ceil(2).min(self.edges.len()));
+        let mut seen: HashSet<_> = self.edges.iter().map(edge_key).collect();
+        let mut keep = |edge: &EdgeRecord| seen.insert(edge_key(edge)) && seen.len() <= cap;
+        outgoing.edges.retain(&mut keep);
+        self.edges.extend(extra.into_iter().filter(keep));
+        self.edges.extend(outgoing.edges);
+        self.truncated |= outgoing.truncated || seen.len() > cap;
+        self
+    }
 }
 
 fn edge_key(e: &EdgeRecord) -> impl std::hash::Hash + Eq + use<> {
     (
         e.kind,
-        e.source_id.clone(),
-        e.target_id.clone(),
+        e.source.clone(),
+        e.target.clone(),
         e.source_file.clone(),
         e.line,
         e.col,
@@ -28,55 +43,43 @@ fn edge_key(e: &EdgeRecord) -> impl std::hash::Hash + Eq + use<> {
 }
 
 impl Snapshot {
+    /// Direct incoming call sites, using the usual relations limit.
+    pub fn callers(&self, symbol: impl Into<SymbolRef>) -> Result<RelationsResult> {
+        self.relations(RelationsOptions::symbol(symbol).kinds([EdgeKind::Call]))
+    }
+
+    /// Direct outgoing calls to indexed symbols, using the usual relations limit.
+    pub fn callees(&self, symbol: impl Into<SymbolRef>) -> Result<RelationsResult> {
+        self.relations(
+            RelationsOptions::symbol(symbol)
+                .kinds([EdgeKind::Call])
+                .direction(Direction::Outgoing),
+        )
+    }
+
     pub fn relations(&self, options: RelationsOptions) -> Result<RelationsResult> {
-        let anchor = if let Some(selector) = &options.symbol {
-            RelationsAnchor::Symbol {
+        super::require_positive("limit", options.limit)?;
+        super::require_positive("depth", options.depth)?;
+        let anchor = match &options.target {
+            Target::Symbol(selector) => RelationsAnchor::Symbol {
                 symbol: candidate(&self.resolve_symbol(selector)?),
-            }
-        } else if let Some(input) = options.file.as_deref().filter(|s| !s.is_empty()) {
-            let path = self
-                .db
-                .query_row(
-                    "SELECT path FROM files WHERE path = ?",
-                    [self.query_path(input)?],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .ok_or_else(|| missing_file(input))?;
-            RelationsAnchor::File { path }
-        } else {
-            return Err(Error::SymbolNotFound(
-                "Either `symbol` or `file` must be provided to relations()".into(),
-            ));
+            },
+            Target::File(input) => RelationsAnchor::File {
+                path: self.file(input)?.ok_or_else(|| missing_file(input))?.path,
+            },
         };
-        let limit = options.limit.unwrap_or(usize::MAX).max(1);
-        let walk = |incoming, budget| self.walk(&anchor, &options, incoming, budget);
+        let walk = |incoming| self.walk(&anchor, &options, incoming);
         let result = match options.direction {
-            Direction::Incoming => walk(true, limit)?,
-            Direction::Outgoing => walk(false, limit)?,
-            Direction::Both => {
-                // Reserve half for each direction, then let either side use the other's slack.
-                let mut incoming = walk(true, limit.div_ceil(2))?;
-                let outgoing = walk(false, limit - incoming.edges.len())?;
-                if incoming.truncated && incoming.edges.len() + outgoing.edges.len() < limit {
-                    incoming = walk(true, limit - outgoing.edges.len())?;
-                }
-                let mut seen: HashSet<_> = incoming.edges.iter().map(edge_key).collect();
-                incoming.edges.extend(
-                    outgoing
-                        .edges
-                        .into_iter()
-                        .filter(|e| seen.insert(edge_key(e))),
-                );
-                incoming.depth_used = incoming.depth_used.max(outgoing.depth_used);
-                incoming.truncated |= outgoing.truncated;
-                incoming
-            }
+            Direction::Incoming => walk(true)?,
+            Direction::Outgoing => walk(false)?,
+            // Either direction can overlap the other completely. Walk each
+            // only once, up to the overall cap, before dividing the budget.
+            Direction::Both => walk(true)?.merge(walk(false)?, options.limit),
         };
         Ok(RelationsResult {
             anchor,
             direction: options.direction,
-            depth_used: result.depth_used,
+            depth_used: result.edges.iter().filter_map(|e| e.hop).max().unwrap_or(0),
             edges: result.edges,
             truncated: result.truncated,
         })
@@ -87,13 +90,13 @@ impl Snapshot {
         anchor: &RelationsAnchor,
         options: &RelationsOptions,
         incoming: bool,
-        limit: usize,
     ) -> Result<Walk> {
+        let limit = options.limit;
         let (seed, by_file) = match anchor {
             RelationsAnchor::File { path } => (path.clone(), true),
             RelationsAnchor::Symbol { symbol } => (symbol.id.to_string(), false),
         };
-        let imports = by_file && (options.kinds.is_empty() || options.kinds == [EdgeKind::Import]);
+        let imports = by_file && options.kinds.iter().all(|&kind| kind == EdgeKind::Import);
         let column = match (by_file, incoming) {
             (true, true) => "tgt.file_path",
             (true, false) => "e.source_file",
@@ -105,12 +108,9 @@ impl Snapshot {
         let mut seen = HashSet::new();
         let mut result = Walk::default();
         while let Some((id, hop)) = queue.pop_front() {
-            let remaining = limit - result.edges.len();
-            if remaining == 0 {
-                result.truncated = true;
-                break;
-            }
-            let fetch = remaining.saturating_add(1);
+            let remaining = limit.map(|n| n - result.edges.len());
+            // Even at the cap, probe one edge: a queued vertex may be a leaf.
+            let fetch = remaining.map(|n| n.saturating_add(1));
             let edges = if imports {
                 self.import_edges(&id, incoming, options.include_external, fetch)?
             } else {
@@ -120,24 +120,30 @@ impl Snapshot {
                 if !seen.insert(edge_key(&edge)) {
                     continue;
                 }
-                if result.edges.len() == limit {
+                if Some(result.edges.len()) == limit {
                     result.truncated = true;
                     return Ok(result);
                 }
                 let next: Option<&str> = match (by_file, incoming) {
                     (true, true) => Some(&edge.source_file),
                     (true, false) => edge.target_file.as_deref(),
-                    (false, true) => edge.source_id.as_deref(),
-                    (false, false) => (!edge.target_is_external).then_some(&edge.target_id),
+                    (false, true) => edge
+                        .source
+                        .as_ref()
+                        .and_then(EdgeEndpoint::symbol_id)
+                        .map(AsRef::as_ref),
+                    (false, false) if !edge.target_is_external => {
+                        edge.target.symbol_id().map(AsRef::as_ref)
+                    }
+                    (false, false) => None,
                 };
-                if hop < options.depth
+                if options.depth.is_none_or(|depth| hop < depth)
                     && let Some(next) = next.filter(|s| !s.is_empty())
                     && visited.insert(next.to_owned())
                 {
                     queue.push_back((next.to_owned(), hop + 1));
                 }
                 edge.hop = Some(hop);
-                result.depth_used = hop;
                 result.edges.push(edge);
             }
         }
@@ -149,7 +155,7 @@ impl Snapshot {
         path: &str,
         incoming: bool,
         include_external: bool,
-        limit: usize,
+        limit: Option<usize>,
     ) -> Result<Vec<EdgeRecord>> {
         let clause = if incoming {
             "target_file = ? ORDER BY source_file"
@@ -168,14 +174,13 @@ impl Snapshot {
                 let item = import(row)?;
                 Ok(EdgeRecord {
                     kind: EdgeKind::Import,
-                    source_id: Some(item.source_file.as_str().into()),
+                    source: Some(EdgeEndpoint::File(item.source_file.clone())),
                     source_name: Some(item.source_file.clone()),
                     source_file: item.source_file,
-                    target_id: item
-                        .target_file
-                        .as_deref()
-                        .unwrap_or(&item.raw_specifier)
-                        .into(),
+                    target: match &item.target_file {
+                        Some(path) => EdgeEndpoint::File(path.clone()),
+                        None => EdgeEndpoint::Specifier(item.raw_specifier.clone()),
+                    },
                     target_name: item
                         .target_file
                         .clone()
@@ -193,11 +198,26 @@ impl Snapshot {
         )
     }
 
-    pub fn trace(&self, options: TraceOptions) -> Result<TraceResult> {
-        let from = candidate(&self.resolve_symbol(&options.from)?);
+    pub fn shortest_path(
+        &self,
+        from: impl Into<SymbolRef>,
+        to: impl Into<SymbolRef>,
+    ) -> Result<TraceResult> {
+        self.trace(ShortestPath::new(from, to))
+    }
+
+    pub fn call_tree(&self, from: impl Into<SymbolRef>) -> Result<TraceResult> {
+        self.trace(CallTree::new(from))
+    }
+
+    pub fn trace(&self, options: impl Into<TraceOptions>) -> Result<TraceResult> {
+        let options = options.into();
+        super::require_positive("max_depth", options.max_depth)?;
+        super::require_positive("max_nodes", options.max_nodes)?;
+        super::require_positive("max_source_lines", options.max_source_lines)?;
+        let from = candidate(&self.resolve_symbol(options.from)?);
         let to = options
             .to
-            .as_ref()
             .map(|s| self.resolve_symbol(s).map(|sym| candidate(&sym)))
             .transpose()?;
         let mut stmt = self.db.prepare(
@@ -212,12 +232,12 @@ impl Snapshot {
             call_file: None,
             call_line: None,
         };
-        let depth = options.max_depth.max(1);
+        let depth = options.max_depth;
         let (mode, nodes, truncated) = if let Some(target) = &to {
             let path = shortest(&mut stmt, root, &target.id, depth)?;
             (TraceMode::ShortestPath, path, false)
         } else {
-            let (nodes, truncated) = tree(&mut stmt, root, depth, options.max_nodes.max(1))?;
+            let (nodes, truncated) = tree(&mut stmt, root, depth, options.max_nodes)?;
             (TraceMode::CallTree, nodes, truncated)
         };
         let mut cache = HashMap::new();
@@ -278,7 +298,7 @@ fn shortest(
     stmt: &mut Statement<'_>,
     root: Node,
     target: &SymbolId,
-    max_depth: usize,
+    max_depth: Option<usize>,
 ) -> Result<Vec<Node>> {
     // The append-only BFS queue doubles as a predecessor table.
     let mut seen = HashSet::from([root.id.clone()]);
@@ -296,7 +316,7 @@ fn shortest(
             path.reverse();
             return Ok(path);
         }
-        if node.depth < max_depth {
+        if max_depth.is_none_or(|depth| node.depth < depth) {
             for next in callees(stmt, node)? {
                 if seen.insert(next.id.clone()) {
                     queue.push((next, Some(cursor)));
@@ -311,8 +331,8 @@ fn shortest(
 fn tree(
     stmt: &mut Statement<'_>,
     root: Node,
-    max_depth: usize,
-    max_nodes: usize,
+    max_depth: Option<usize>,
+    max_nodes: Option<usize>,
 ) -> Result<(Vec<Node>, bool)> {
     let mut stack = vec![root];
     let mut seen = HashSet::new();
@@ -321,10 +341,10 @@ fn tree(
         if !seen.insert(node.id.clone()) {
             continue;
         }
-        if nodes.len() == max_nodes {
+        if Some(nodes.len()) == max_nodes {
             return Ok((nodes, true));
         }
-        if node.depth < max_depth {
+        if max_depth.is_none_or(|depth| node.depth < depth) {
             stack.extend(callees(stmt, &node)?.into_iter().rev());
         }
         nodes.push(node);

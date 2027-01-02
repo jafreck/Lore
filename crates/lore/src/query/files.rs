@@ -27,7 +27,7 @@ impl Snapshot {
                         COUNT(e.id) AS incoming_count
                  FROM symbols s JOIN files f ON f.path = s.file_path JOIN edges e ON e.target_id = s.id
                  WHERE {predicate} GROUP BY s.id ORDER BY incoming_count DESC, s.qualified_name {}",
-                sql_limit(options.max_hubs.max(1))
+                sql_limit(options.max_hubs.map(|n| n.max(1)))
             ),
             params(),
             |r| Ok(Hub {
@@ -91,14 +91,14 @@ impl Snapshot {
     }
 
     pub fn list_files(&self, options: ListFilesOptions) -> Result<Vec<FileRecord>> {
-        self.query_files(options, "", usize::MAX)
+        self.query_files(options, "", None)
     }
 
     pub(super) fn query_files(
         &self,
         options: ListFilesOptions,
         query: &str,
-        limit: usize,
+        limit: Option<usize>,
     ) -> Result<Vec<FileRecord>> {
         let mut filter = self.file_filter(
             options.language.as_deref(),
@@ -161,16 +161,20 @@ impl Snapshot {
         )
     }
 
-    pub fn inspect_file(&self, input: &str) -> Result<super::FileInspection> {
-        let file = self
+    /// Read only file metadata, normalizing paths as for [`Self::inspect_file`].
+    pub fn file(&self, input: &str) -> Result<Option<FileRecord>> {
+        Ok(self
             .db
             .query_row(
                 &format!("SELECT {FILE_COLUMNS} FROM files WHERE path = ?"),
                 [self.query_path(input)?],
                 file,
             )
-            .optional()?
-            .ok_or_else(|| missing_file(input))?;
+            .optional()?)
+    }
+
+    pub fn inspect_file(&self, input: &str) -> Result<super::FileInspection> {
+        let file = self.file(input)?.ok_or_else(|| missing_file(input))?;
         let imports = self.rows(
             &format!("SELECT {IMPORT_COLUMNS} FROM file_imports WHERE source_file = ? ORDER BY line, raw_specifier"),
             [&file.path], import,
@@ -339,6 +343,8 @@ fn directories(files: &[(String, usize)], options: &OverviewOptions) -> Vec<Dire
             .then(b.files.cmp(&a.files))
             .then_with(|| crate::path_order(&a.directory, &b.directory))
     });
-    directories.truncate(options.max_directories.max(1));
+    if let Some(n) = options.max_directories {
+        directories.truncate(n.max(1));
+    }
     directories
 }

@@ -98,23 +98,24 @@ For C/C++, Lore reads an existing `compile_commands.json` and never executes pro
 
 ## Rust library API
 
-Use `cargo add --path /path/to/Lore/crates/lore` in your application. The core has no MCP or async runtime dependency.
+Use `cargo add --path /path/to/Lore/crates/lore` in your application. The default build has no MCP or async runtime dependency.
 
 ```rust
-use lore::{Error, Index, IndexOptions, SearchOptions, SymbolRef, index_codebase};
+use lore::{Error, Index, Indexer, SearchOptions, SourceOptions, SymbolKind};
 
 fn main() -> lore::Result<()> {
-    let mut options = IndexOptions::new("./my-project");
-    options.run_indexers = false;
-    options.scip_files.push("./my-project/index.scip".into());
-    let result = index_codebase(options)?;
+    let result = Indexer::precomputed("./my-project") // no subprocesses
+        .scip_file("./my-project/index.scip")
+        .on_progress(|event| eprintln!("{event}"))
+        .run()?;
     let index = Index::open(result.db_path)?;
-    let view = index.snapshot()?; // pin one generation for both queries
-    for hit in view.search(SearchOptions::new("verify"))?.symbols {
-        println!("{}:{}", hit.file_path, hit.selection_line);
+    let view = index.snapshot()?; // pin one generation
+    for hit in view.search(SearchOptions::new("verify").kind(SymbolKind::Method))?.symbols {
+        let source = view.source(SourceOptions::symbol(&hit.id).context_lines(2))?;
+        println!("{}:{}\n{}", hit.file_path, hit.selection_line, source.content);
     }
-    match view.inspect_symbol(SymbolRef::named("verify"), Default::default()) {
-        Ok(info) => println!("{:?}", info.symbol),
+    match view.resolve_symbol("verify") {
+        Ok(symbol) => println!("{:?}", view.callers(&symbol)?.edges),
         Err(Error::Ambiguous { candidates, .. }) => println!("{candidates:?}"),
         Err(error) => return Err(error),
     }
@@ -122,7 +123,31 @@ fn main() -> lore::Result<()> {
 }
 ```
 
-`Index` and `Snapshot` also provide `status`, `overview`, `list_files`, `list_file_imports`, `file_graph`, `inspect_file`, `relations`, `trace`, `source`, `community_graph` and `resolve_community`. Set `SearchOptions.limit` or `RelationsOptions.limit` to `None` for unbounded results. See [the external consumer](tests/consumer.rs) for custom indexer registration and typed errors.
+For an existing database start at `Index::open`. Share an `Index` across threads; move a `Snapshot` to one worker for a consistent multi-query request. Both support:
+
+- `search("verify")`, `symbol(&id)`, `file("src/main.ts")` and `symbols_by_id(&ids)`. Direct lookups return `Option` for misses; bulk results preserve input order and duplicates. `resolve_symbol` accepts a name, `SymbolId` or `SymbolRef::Name { name, path, kind }` and reports missing or ambiguous matches as errors.
+- `callers("verify")`, `callees("run")`, `shortest_path("run", "check")`, `call_tree("run")`. Customize with `trace(ShortestPath::new("run", "check").max_depth(8))` or `trace(CallTree::new("run").max_nodes(25).with_source(10))`.
+- `relations(RelationsOptions::symbol("run").direction(Direction::Outgoing).limit(None))`, `relations(RelationsOptions::file("src/main.ts"))` and `source(SourceOptions::file("src/main.ts").lines(1..=20))`. Search, relations and trace caps default to bounded values. Pass `None` for unlimited results or depth; zero limits, depths, node counts or snippet lengths return `Error::Invalid`.
+- `status`, `overview`, `list_files`, `list_file_imports`, `file_graph`, `inspect_symbol`, `inspect_file`, `community_graph` and `resolve_community`.
+
+For larger analyses, stream owned batches on a **pinned snapshot** instead of issuing a query per record:
+
+```rust
+use lore::{EdgeFilter, EdgeKind, Snapshot};
+use std::ops::ControlFlow;
+
+fn calls(view: &Snapshot) -> lore::Result<()> {
+    let filter = EdgeFilter { kinds: vec![EdgeKind::Call], ..Default::default() };
+    view.scan_edges(filter, 512, |batch| {
+        for edge in batch {
+            println!("{} -> {}", edge.source_file, edge.target_name);
+        }
+        Ok(ControlFlow::Continue(())) // or Break(()) to stop early
+    })
+}
+```
+
+`scan_symbols` accepts a `SymbolFilter` and uses the same callback contract. For trusted builds, `Indexer::new(root)` enables live tools; `Indexer::precomputed(root)` never starts them. Pass a cloned `CancellationToken` to `.cancellation_token(...)` and call `cancel()` on another handle to request cancellation. `Progress` events carry typed counts. The lower-level `index_codebase(IndexOptions)` remains available. See [the external consumer](tests/consumer.rs) for custom tool registration and bulk lookup.
 
 ### Embedding MCP
 

@@ -308,7 +308,6 @@ fn fixed_output_preserves_original_even_when_no_new_file_was_written() {
 #[cfg(unix)]
 #[test]
 fn cancellation_and_timeout_stop_descendants_and_restore_output() {
-    use std::sync::atomic::Ordering;
     for cancel in [true, false] {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
@@ -334,7 +333,7 @@ fn cancellation_and_timeout_stop_descendants_and_restore_output() {
                         }
                         thread::sleep(Duration::from_millis(10));
                     }
-                    options.cancel.store(true, Ordering::Relaxed);
+                    options.cancel.cancel();
                 });
             }
             let result = collect(&root, &mut units, &options);

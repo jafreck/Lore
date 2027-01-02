@@ -55,8 +55,7 @@ impl Snapshot {
     /// Return one level of the persisted hierarchy, including directed edges between siblings.
     pub fn community_graph(&self, options: CommunityGraphOptions) -> Result<CommunityGraphResult> {
         let parent_id = options.parent_id;
-        let max_nodes = options.max_nodes.unwrap_or(50).max(1);
-        let max_edges = options.max_edges.unwrap_or(200);
+        let max_nodes = options.max_nodes.map(|n| n.max(1));
         let mut totals = CommunityGraphTotals::default();
         let mut level = 0;
         let mut crumbs = Vec::new();
@@ -91,7 +90,7 @@ impl Snapshot {
                 totals.symbols += row.get::<_, usize>("symbol_count")?;
                 totals.lines += row.get::<_, usize>("total_lines")?;
             }
-            if nodes.len() < max_nodes {
+            if Some(nodes.len()) != max_nodes {
                 nodes.push(node(row)?);
             }
         }
@@ -109,7 +108,7 @@ impl Snapshot {
             let from: String = row.get(0)?;
             let to: String = row.get(1)?;
             if visible.contains(from.as_str()) && visible.contains(to.as_str()) {
-                if edges.len() < max_edges {
+                if Some(edges.len()) != options.max_edges {
                     edges.push(CommunityGraphEdge {
                         from,
                         to,
@@ -126,7 +125,7 @@ impl Snapshot {
             scope: crumbs,
             nodes,
             edges,
-            truncated_nodes: totals.nodes > max_nodes,
+            truncated_nodes: max_nodes.is_some_and(|n| totals.nodes > n),
             truncated_edges,
             totals,
         })
@@ -141,8 +140,8 @@ impl Snapshot {
         let mut stmt = self.db.prepare("SELECT * FROM communities WHERE id = ?")?;
         let head = node(stmt.query([id])?.next()?.ok_or_else(|| missing(id))?)?;
         let include = options.include_symbols.unwrap_or(true);
-        let limit = options.max_symbols.unwrap_or(200);
-        let details = if include && limit > 0 {
+        let limit = options.max_symbols;
+        let details = if include && limit != Some(0) {
             "s.name, s.kind, s.signature"
         } else {
             "NULL, NULL, NULL"
@@ -187,7 +186,7 @@ impl Snapshot {
             if !include {
                 continue;
             }
-            if symbols.len() == limit {
+            if Some(symbols.len()) == limit {
                 truncated_symbols = true;
             } else {
                 symbols.push(ResolvedCommunitySymbol {

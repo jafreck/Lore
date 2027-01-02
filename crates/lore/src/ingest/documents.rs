@@ -204,6 +204,7 @@ pub(super) fn prepare(
         }
         let project = project_root(root, &input.root, &index.metadata.project_root);
         for mut doc in index.documents {
+            options.check_cancelled()?;
             let Some(path) = relative(root, &project, &doc.relative_path) else {
                 continue;
             };
@@ -225,6 +226,7 @@ pub(super) fn prepare(
     let mut mark = db.prepare("UPDATE files SET scip_indexed = 1 WHERE path = ?")?;
     let mut files = Vec::with_capacity(groups.len());
     for (path, group) in groups {
+        options.check_cancelled()?;
         let mut doc = union(group.docs);
         let read = |row: &rusqlite::Row| Ok((row.get::<_, String>(0)?, row.get::<_, usize>(1)?));
         let (language, lines) = if let Some(row) = select.query_row([&path], read).optional()? {

@@ -25,15 +25,25 @@ pub enum CommunityNodeKind {
     SymbolSlice,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct CommunityGraphOptions {
     /// `None` selects the roots. Otherwise return this node's immediate children.
     pub parent_id: Option<String>,
-    /// Defaults to 50; at least one node is allowed.
+    /// Defaults to 50; `None` includes every node.
     pub max_nodes: Option<usize>,
-    /// Defaults to 200. Only edges between visible nodes are eligible.
+    /// Defaults to 200; `None` includes all edges between visible nodes.
     pub max_edges: Option<usize>,
+}
+
+impl Default for CommunityGraphOptions {
+    fn default() -> Self {
+        Self {
+            parent_id: None,
+            max_nodes: Some(50),
+            max_edges: Some(200),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
@@ -92,13 +102,22 @@ pub struct CommunityGraphResult {
     pub truncated_edges: bool,
 }
 
-#[derive(Clone, Debug, Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct ResolveCommunityOptions {
     /// Defaults to true. Omitting symbols never truncates the file ranges.
     pub include_symbols: Option<bool>,
-    /// Defaults to 200. Use `usize::MAX` for an unbounded result.
+    /// Defaults to 200; `None` includes every symbol.
     pub max_symbols: Option<usize>,
+}
+
+impl Default for ResolveCommunityOptions {
+    fn default() -> Self {
+        Self {
+            include_symbols: Some(true),
+            max_symbols: Some(200),
+        }
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]

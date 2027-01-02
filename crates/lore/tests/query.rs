@@ -1,6 +1,7 @@
 use lore::*;
 use rusqlite::Connection;
 use serde_json::json;
+use std::ops::ControlFlow;
 use std::path::Path;
 use tempfile::{NamedTempFile, TempPath};
 
@@ -79,13 +80,11 @@ fn golden_qualified_lookup_ambiguity_and_persisted_ranges() -> Result<()> {
         hit.source.unwrap().content,
         "  verify(token: string): boolean {\n    return validateFormat(token) && MAX_RETRIES > 0;\n  }"
     );
-    let src = index.source(SourceOptions {
-        symbol_id: Some(hit.symbol.id.clone()),
-        start_line: Some(9),
-        end_line: Some(9),
-        context_lines: 1,
-        ..Default::default()
-    })?;
+    let src = index.source(
+        SourceOptions::symbol(&hit.symbol.id)
+            .lines(9..=9)
+            .context_lines(1),
+    )?;
     assert_eq!((src.start_line, src.end_line), (8, 10));
     assert_eq!(src.symbol.unwrap().id, hit.symbol.id);
 
@@ -96,12 +95,12 @@ fn golden_qualified_lookup_ambiguity_and_persisted_ranges() -> Result<()> {
         serde_json::to_value(&search)?["symbols"][0]["qualifiedName"],
         "JwtAuth.verify"
     );
-    let filtered = index.search(SearchOptions {
-        path_prefix: Some("src/auth.ts".into()),
-        kind: Some("method".into()),
-        language: Some("typescript".into()),
-        ..SearchOptions::new("JwtAuth::verify")
-    })?;
+    let filtered = index.search(
+        SearchOptions::new("JwtAuth::verify")
+            .path_prefix("src/auth.ts")
+            .kind(SymbolKind::Method)
+            .language("typescript"),
+    )?;
     assert_eq!(filtered.symbols[0].id, hit.symbol.id);
     assert!(
         filtered
@@ -116,11 +115,7 @@ fn golden_qualified_lookup_ambiguity_and_persisted_ranges() -> Result<()> {
     assert_eq!((class.symbol.start_line, class.symbol.end_line), (7, 11));
     assert_eq!(class.children[0].id, hit.symbol.id);
     assert_eq!(class.preview.supertypes[0].target_name, "AuthProvider");
-    let mut trace = TraceOptions::new(SymbolRef::named("run"));
-    trace.to = Some(SymbolRef::named("validateFormat"));
-    trace.include_source = true;
-    trace.max_source_lines = 1;
-    let trace = index.trace(trace)?;
+    let trace = index.trace(ShortestPath::new("run", "validateFormat").with_source(1))?;
     assert_eq!(
         trace
             .steps
@@ -134,6 +129,109 @@ fn golden_qualified_lookup_ambiguity_and_persisted_ranges() -> Result<()> {
         Some("  verify(token: string): boolean {")
     );
     assert_eq!(trace.steps[3].call_line, Some(9));
+    Ok(())
+}
+
+#[test]
+fn golden_snapshot_lookup_and_streaming() -> Result<()> {
+    fn shareable<T: Send + Sync>() {}
+    fn movable<T: Send>() {}
+    shareable::<Index>();
+    movable::<Snapshot>();
+
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/golden/ts-demo");
+    let path = database_path();
+    let build = Indexer::precomputed(&root)
+        .db_path(&path)
+        .scip_file(root.join("index.scip"))
+        .strict(true)
+        .run()?;
+    let index = Index::open(build.db_path)?;
+    let view = index.snapshot()?;
+    let verify = view.resolve_symbol("JwtAuth.verify")?;
+    assert_eq!(view.file("./src\\auth.ts")?.unwrap().path, verify.file_path);
+    assert_eq!(index.file("missing.ts")?, None);
+    assert_eq!(index.symbol(&verify.id)?.as_ref(), Some(&verify));
+    assert!(matches!(
+        view.resolve_symbol("verify"),
+        Err(Error::Ambiguous { .. })
+    ));
+    let caller = index.callers(&verify)?.edges.remove(0);
+    let caller_id = caller.source.unwrap();
+    let handle = view.resolve_symbol(caller_id.symbol_id().unwrap())?;
+    assert_eq!(handle.name, "handleRequest");
+    assert_eq!(
+        view.callees(&handle.id)?.edges[0].target.symbol_id(),
+        Some(&verify.id)
+    );
+    assert_eq!(view.shortest_path("run", &verify)?.steps.len(), 3);
+    assert!(index.call_tree(&handle)?.found);
+    assert!(view.trace(CallTree::new(&handle).max_nodes(1))?.truncated);
+    assert!(
+        !view
+            .trace(ShortestPath::new("run", &verify).max_depth(1))?
+            .found
+    );
+
+    let mut ids = vec![verify.id.clone(); 1025];
+    ids[1] = "missing".into();
+    ids[1024] = handle.id.clone();
+    let records = view.symbols_by_id(&ids)?;
+    assert_eq!(records.len(), ids.len());
+    assert_eq!(records[0].as_ref(), Some(&verify));
+    assert_eq!(records[1], None);
+    assert_eq!(records[1023], records[0]);
+    assert_eq!(records[1024].as_ref(), Some(&handle));
+    assert!(index.symbols_by_id(&[])?.is_empty());
+
+    let mut symbols = Vec::new();
+    view.scan_symbols(
+        SymbolFilter {
+            path_prefix: Some("src".into()),
+            language: Some("typescript".into()),
+            kinds: vec![SymbolKind::Function],
+            exported_only: true,
+            ..Default::default()
+        },
+        2,
+        |batch| {
+            symbols.push(batch.into_iter().map(|s| s.name).collect::<Vec<_>>());
+            Ok(ControlFlow::Continue(()))
+        },
+    )?;
+    assert_eq!(symbols[0], ["validateFormat", "handleRequest"]);
+    assert_eq!(symbols[1], ["run"]);
+    let mut edges = Vec::new();
+    view.scan_edges(
+        EdgeFilter {
+            kinds: vec![EdgeKind::Call],
+            target: Some(verify.id.clone()),
+            include_external: false,
+            ..Default::default()
+        },
+        4,
+        |batch| {
+            edges.extend(batch);
+            Ok(ControlFlow::Continue(()))
+        },
+    )?;
+    assert_eq!(edges.len(), 1);
+    assert_eq!(edges[0].source, Some(caller_id));
+    assert_eq!(edges[0].hop, None);
+    let mut seen = 0;
+    view.scan_edges(Default::default(), 3, |batch| {
+        seen += batch.len();
+        Ok(ControlFlow::Break(()))
+    })?;
+    assert_eq!(seen, 3);
+    assert!(matches!(
+        view.scan_symbols(Default::default(), 0, |_| unreachable!()),
+        Err(Error::Invalid(_))
+    ));
+    assert!(matches!(
+        view.scan_symbols(Default::default(), 100, |_| Err(Error::Cancelled)),
+        Err(Error::Cancelled)
+    ));
     Ok(())
 }
 
@@ -225,13 +323,25 @@ fn graph_scopes_imports_and_exact_prefix_boundaries() -> Result<()> {
     })?;
     assert_eq!(imports.len(), 2);
     assert_eq!(imports[0].external_package.as_deref(), Some("lib"));
-    let rel = index.relations(RelationsOptions {
-        file: Some("src_other/entry.ts".into()),
-        direction: Direction::Outgoing,
-        include_external: true,
-        depth: 2,
-        ..Default::default()
-    })?;
+    let file_relations = RelationsOptions::file("src_other/entry.ts")
+        .direction(Direction::Outgoing)
+        .include_external(true)
+        .depth(2);
+    let rel = index.relations(file_relations.clone())?;
+    let repeated = index.relations(file_relations.kinds([EdgeKind::Import, EdgeKind::Import]))?;
+    assert_eq!(repeated.edges, rel.edges);
+    assert_eq!(
+        rel.edges[0].target,
+        EdgeEndpoint::File("src/my_pkg/a.ts".into())
+    );
+    assert_eq!(
+        rel.edges[1].target,
+        EdgeEndpoint::Specifier("lib/mod".into())
+    );
+    assert!(rel.edges[1].target.symbol_id().is_none());
+    let wire = serde_json::to_value(&rel.edges[1])?;
+    assert_eq!(wire["sourceId"], "src/my_pkg/a.ts");
+    assert_eq!(wire["targetId"], "lib/mod");
     assert_eq!(
         rel.edges
             .iter()
@@ -243,12 +353,11 @@ fn graph_scopes_imports_and_exact_prefix_boundaries() -> Result<()> {
             ("src/my_pkg/b.ts", Some(2))
         ]
     );
-    let file_calls = index.relations(RelationsOptions {
-        file: Some("src/my_pkg/a.ts".into()),
-        direction: Direction::Both,
-        kinds: vec![EdgeKind::Call],
-        ..Default::default()
-    })?;
+    let file_calls = index.relations(
+        RelationsOptions::file("src/my_pkg/a.ts")
+            .direction(Direction::Both)
+            .kinds([EdgeKind::Call]),
+    )?;
     assert_eq!(file_calls.edges.len(), 4);
     assert!(!file_calls.edges.iter().any(|e| e.target_is_external));
     Ok(())
@@ -283,7 +392,7 @@ fn recursive_diamond_shortest_path_tree_and_both_budget() -> Result<()> {
     opts.to = Some(SymbolRef::named("iso"));
     assert!(!index.trace(opts.clone())?.found);
     opts.to = None;
-    opts.max_nodes = 5;
+    opts.max_nodes = Some(5);
     let tree = index.trace(opts)?;
     assert!(tree.truncated);
     assert_eq!(
@@ -293,17 +402,15 @@ fn recursive_diamond_shortest_path_tree_and_both_budget() -> Result<()> {
             .collect::<Vec<_>>(),
         ["a", "b", "c", "d", "sink"]
     );
-    let mut rel = RelationsOptions {
-        symbol: Some(SymbolRef::named("sink")),
-        direction: Direction::Both,
-        limit: Some(2),
-        ..Default::default()
-    };
+    let mut rel = RelationsOptions::symbol("sink")
+        .direction(Direction::Both)
+        .limit(2);
     let sink = index.relations(rel.clone())?;
     assert_eq!(sink.edges.len(), 2);
     assert!(!sink.truncated);
-    rel.symbol = Some(SymbolRef::named("d"));
+    rel.target = Target::Symbol("d".into());
     assert!(index.relations(rel.clone())?.truncated);
+    let exact = index.relations(rel.clone().limit(4))?;
     rel.limit = None;
     let both = index.relations(rel)?;
     assert_eq!(
@@ -319,6 +426,41 @@ fn recursive_diamond_shortest_path_tree_and_both_budget() -> Result<()> {
         ]
     );
     assert!(!both.truncated);
+    assert_eq!(exact.edges, both.edges);
+    assert!(!exact.truncated);
+
+    let file = RelationsOptions::file("g.ts").kinds([EdgeKind::Call]);
+    let all = index.relations(file.clone())?;
+    assert_eq!(all.edges.len(), 10);
+    let file = file.direction(Direction::Both);
+    for limit in [10, 11] {
+        let result = index.relations(file.clone().limit(limit))?;
+        assert_eq!(result.edges, all.edges);
+        assert!(!result.truncated);
+    }
+    let capped = index.relations(file.limit(9))?;
+    assert_eq!(capped.edges, all.edges[..9]);
+    assert!(capped.truncated);
+
+    let cycle = RelationsOptions::symbol("a")
+        .direction(Direction::Both)
+        .depth(2);
+    let tight = index.relations(cycle.clone().limit(2))?;
+    assert_eq!(tight.depth_used, 1);
+    assert!(tight.truncated);
+    let odd = index.relations(cycle.limit(3))?;
+    assert_eq!(
+        odd.edges
+            .iter()
+            .map(|e| (e.line, e.col, e.hop))
+            .collect::<Vec<_>>(),
+        [
+            (Some(2), Some(2), Some(1)),
+            (Some(1), Some(1), Some(2)),
+            (Some(1), Some(2), Some(1)),
+        ]
+    );
+    assert!(odd.truncated);
     Ok(())
 }
 
@@ -347,11 +489,13 @@ fn unbounded_search_rank_ties_and_deep_traversal() -> Result<()> {
         ["n0", "n1", "n2"]
     );
     assert!(ranked.symbols[1].score < 100.0 && ranked.symbols[1].score > ranked.symbols[2].score);
-    let bounded = index.search(serde_json::from_value(json!({"query":"handleItem"}))?)?;
+    let bounded = index.search(serde_json::from_value::<SearchOptions>(
+        json!({"query":"handleItem"}),
+    )?)?;
     assert_eq!(bounded.symbols.len(), 20);
     assert_eq!(bounded.symbols[0].id.as_ref(), "n3");
     assert_eq!(bounded.symbols[1].id.as_ref(), "n4");
-    let all = index.search(serde_json::from_value(
+    let all = index.search(serde_json::from_value::<SearchOptions>(
         json!({"query":"handleItem", "limit":null}),
     )?)?;
     assert_eq!(all.symbols.len(), 219);
@@ -366,22 +510,44 @@ fn unbounded_search_rank_ties_and_deep_traversal() -> Result<()> {
     ] {
         index.search(SearchOptions::new(term))?;
     }
-    let mut rel = RelationsOptions {
-        symbol: Some(SymbolRef::named("needle")),
-        depth: 300,
-        direction: Direction::Outgoing,
-        ..Default::default()
-    };
+    let mut rel = RelationsOptions::symbol("needle")
+        .depth(None)
+        .direction(Direction::Outgoing);
     let bounded = index.relations(rel.clone())?;
     assert_eq!((bounded.edges.len(), bounded.truncated), (200, true));
+    let exact = index.relations(rel.clone().limit(220))?;
+    assert_eq!((exact.edges.len(), exact.truncated), (220, false));
     rel.limit = None;
     let deep = index.relations(rel)?;
     assert_eq!((deep.depth_used, deep.truncated), (220, false));
     let mut path = TraceOptions::new(SymbolRef::named("needle"));
     path.to = Some(SymbolRef::Id { id: "n220".into() });
-    path.max_depth = 220;
+    path.max_depth = None;
     assert_eq!(index.trace(path)?.steps.len(), 221);
     Ok(())
+}
+
+#[test]
+fn query_builders_reject_zero_caps() {
+    let (_path, index) = fixture("");
+    let view = index.snapshot().unwrap();
+    assert!(matches!(
+        view.search(SearchOptions::new("run").limit(0)),
+        Err(Error::Invalid(_))
+    ));
+    for options in [
+        RelationsOptions::symbol("run").limit(0),
+        RelationsOptions::symbol("run").depth(0),
+    ] {
+        assert!(matches!(view.relations(options), Err(Error::Invalid(_))));
+    }
+    for options in [
+        TraceOptions::from(ShortestPath::new("run", "check").max_depth(0)),
+        CallTree::new("run").max_nodes(0).into(),
+        CallTree::new("run").with_source(0).into(),
+    ] {
+        assert!(matches!(view.trace(options), Err(Error::Invalid(_))));
+    }
 }
 
 #[test]
@@ -394,14 +560,8 @@ fn empty_index_and_missing_selectors() -> Result<()> {
         index.file_graph(Default::default())?,
         FileGraphResult::default()
     );
-    assert_eq!(
-        index.relations(Default::default()).unwrap_err().to_string(),
-        "Either `symbol` or `file` must be provided to relations()"
-    );
-    assert_eq!(
-        index.source(Default::default()).unwrap_err().to_string(),
-        "Either `symbol`, `symbolId`, or `path` must be provided to source()"
-    );
+    assert!(serde_json::from_value::<RelationsOptions>(json!({})).is_err());
+    assert!(serde_json::from_value::<SourceOptions>(json!({})).is_err());
     assert!(matches!(
         index.trace(TraceOptions::new(SymbolRef::Id { id: "missing".into() })),
         Err(Error::SymbolNotFound(message)) if message == "No symbol found with id \"missing\""
@@ -417,17 +577,13 @@ fn missing_checkout_crlf_unicode_empty_and_errors() -> Result<()> {
          ('missing/α.ts','ts','',10,3,'one'||char(13,10)||'🦀'||char(13,10)||'three'||char(10));",
     );
     let options = SourceOptions {
-        path: Some(format!("{}/missing/α.ts", env!("CARGO_MANIFEST_DIR"))),
         start_line: Some(2),
         end_line: Some(1),
         context_lines: 1,
-        ..Default::default()
+        ..SourceOptions::file(format!("{}/missing/α.ts", env!("CARGO_MANIFEST_DIR")))
     };
     assert_eq!(index.source(options)?.content, "one\n🦀\nthree");
-    let empty = index.source(SourceOptions {
-        path: Some("empty.ts".into()),
-        ..Default::default()
-    })?;
+    let empty = index.source(SourceOptions::file("empty.ts"))?;
     assert_eq!(
         (empty.start_line, empty.end_line, empty.total_lines),
         (1, 0, 0)
@@ -439,7 +595,7 @@ fn missing_checkout_crlf_unicode_empty_and_errors() -> Result<()> {
     let bad = SymbolRef::Name {
         name: " foo ".into(),
         path: Some("missing/α.ts".into()),
-        kind: Some("class".into()),
+        kind: Some(SymbolKind::Class),
     };
     assert_eq!(
         index

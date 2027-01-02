@@ -1,14 +1,115 @@
 use crate::{
-    Error, IndexOptions, IndexResult, Result, UnitRecord, UnitStatus, community, discovery, ingest,
-    runner, storage,
+    CancellationToken, Error, IndexOptions, IndexResult, Progress, Result, ScipIndexerSpec,
+    UnitRecord, UnitStatus, community, discovery, ingest, runner, storage,
 };
 use protobuf::Message;
 use rusqlite::{Connection, params};
 use std::{
     fs,
     path::{Path, PathBuf},
-    time::Instant,
+    sync::Arc,
+    time::{Duration, Instant},
 };
+
+/// Configure one batch build. Use [`Self::precomputed`] for untrusted workspaces.
+#[must_use]
+#[derive(Clone)]
+pub struct Indexer(IndexOptions);
+
+impl From<IndexOptions> for Indexer {
+    fn from(options: IndexOptions) -> Self {
+        Self(options)
+    }
+}
+
+impl From<Indexer> for IndexOptions {
+    fn from(indexer: Indexer) -> Self {
+        indexer.0
+    }
+}
+
+impl Indexer {
+    /// Allow live indexers and language toolchains. Only use on trusted code.
+    pub fn new(root: impl Into<PathBuf>) -> Self {
+        Self(IndexOptions::new(root))
+    }
+
+    /// Never spawn processes, even when custom indexers are registered.
+    pub fn precomputed(root: impl Into<PathBuf>) -> Self {
+        let mut indexer = Self::new(root);
+        indexer.0.run_indexers = false;
+        indexer
+    }
+
+    pub fn db_path(mut self, path: impl Into<PathBuf>) -> Self {
+        self.0.db_path = Some(path.into());
+        self
+    }
+
+    pub fn scip_file(mut self, path: impl Into<PathBuf>) -> Self {
+        self.0.scip_files.push(path.into());
+        self
+    }
+
+    pub fn indexer(mut self, spec: ScipIndexerSpec) -> Self {
+        self.0.indexers.push(spec);
+        self
+    }
+
+    pub fn include(mut self, glob: impl Into<String>) -> Self {
+        self.0.include.push(glob.into());
+        self
+    }
+
+    pub fn exclude(mut self, glob: impl Into<String>) -> Self {
+        self.0.exclude.push(glob.into());
+        self
+    }
+
+    pub fn language(mut self, language: impl Into<String>) -> Self {
+        self.0.languages.push(language.into());
+        self
+    }
+
+    pub fn respect_gitignore(mut self, respect: bool) -> Self {
+        self.0.respect_gitignore = respect;
+        self
+    }
+
+    pub fn max_file_bytes(mut self, bytes: usize) -> Self {
+        self.0.max_file_bytes = bytes;
+        self
+    }
+
+    pub fn strict(mut self, strict: bool) -> Self {
+        self.0.strict = strict;
+        self
+    }
+
+    pub fn concurrency(mut self, concurrency: usize) -> Self {
+        self.0.concurrency = concurrency;
+        self
+    }
+
+    pub fn timeout(mut self, timeout: Duration) -> Self {
+        self.0.timeout = timeout;
+        self
+    }
+
+    pub fn cancellation_token(mut self, token: CancellationToken) -> Self {
+        self.0.cancel = token;
+        self
+    }
+
+    pub fn on_progress(mut self, emit: impl Fn(Progress) + Send + Sync + 'static) -> Self {
+        self.0.on_progress = Some(Arc::new(emit));
+        self
+    }
+
+    pub fn run(self) -> Result<IndexResult> {
+        index_codebase(self.0)
+    }
+}
 
 pub(crate) struct ScipInput {
     pub index: scip::types::Index,
@@ -44,32 +145,28 @@ pub fn index_codebase(mut options: IndexOptions) -> Result<IndexResult> {
         .filter(|s| !s.is_empty())
         .collect();
     let discovery::Workspace { mut units, files } = discovery::discover(&root, &options)?;
-    options.progress(&format!(
-        "Discovered {} files across {} units",
-        files.len(),
-        units.len()
-    ));
+    options.progress(Progress::Discovered {
+        files: files.len(),
+        units: units.len(),
+    });
+    options.check_cancelled()?;
     if !options.scip_files.is_empty() {
-        options.progress(&format!(
-            "Loading {} precomputed SCIP indexes...",
-            options.scip_files.len()
-        ));
+        options.progress(Progress::Loading {
+            indexes: options.scip_files.len(),
+        });
     }
     if options.run_indexers && !units.is_empty() {
-        options.progress(&format!(
-            "Running SCIP indexers for {} units...",
-            units.len()
-        ));
+        options.progress(Progress::Running { units: units.len() });
     }
     let inputs = runner::collect(&root, &mut units, &options)?;
     options.check_cancelled()?;
     if options.strict && options.scip_files.is_empty() {
         require_coverage(&units)?;
     }
-    options.progress(&format!(
-        "Collected {} SCIP indexes; ingesting into SQLite...",
-        inputs.len()
-    ));
+    options.progress(Progress::Ingesting {
+        indexes: inputs.len(),
+    });
+    options.check_cancelled()?;
     let stage = storage::Staging::new(&target)?;
     let db = &stage.db;
     for unit in &units {
@@ -89,6 +186,7 @@ pub fn index_codebase(mut options: IndexOptions) -> Result<IndexResult> {
     }
     db.execute("INSERT INTO symbols_fts(symbols_fts) VALUES('rebuild')", [])?;
     db.execute_batch(include_str!("fts.sql"))?;
+    options.check_cancelled()?;
     community::rebuild(db)?;
     db.execute(
         "INSERT INTO meta VALUES ('lore_version',?), ('root_dir',?),
@@ -99,16 +197,19 @@ pub fn index_codebase(mut options: IndexOptions) -> Result<IndexResult> {
         db.execute("INSERT INTO meta VALUES ('git_head',?)", [head])?;
     }
     let counts = storage::counts(db)?;
-    options.progress(&format!(
-        "Finalizing database ({} symbols, {} edges)...",
-        counts.symbols, counts.edges
-    ));
+    options.progress(Progress::Finalizing {
+        symbols: counts.symbols,
+        edges: counts.edges,
+    });
+    options.check_cancelled()?;
     stage.publish(&target, &options)?;
     let duration_ms = started.elapsed().as_millis() as u64;
-    options.progress(&format!(
-        "Indexed {} files ({} SCIP-indexed, {} symbols) in {duration_ms}ms",
-        counts.files, counts.covered, counts.symbols
-    ));
+    options.progress(Progress::Indexed {
+        files: counts.files,
+        scip_indexed_files: counts.covered,
+        symbols: counts.symbols,
+        duration_ms,
+    });
     Ok(IndexResult {
         db_path: target,
         root_dir: root,

@@ -130,13 +130,12 @@ fn real_scip_fixtures() -> lore::Result<()> {
             let mut contents = BTreeMap::new();
             for file in snap.list_files(Default::default())? {
                 let inspection = snap.inspect_file(&file.path)?;
-                let relations = snap.relations(lore::RelationsOptions {
-                    file: Some(file.path.clone()),
-                    direction: lore::Direction::Outgoing,
-                    include_external: true,
-                    limit: None,
-                    ..Default::default()
-                })?;
+                let relations = snap.relations(
+                    lore::RelationsOptions::file(&file.path)
+                        .direction(lore::Direction::Outgoing)
+                        .include_external(true)
+                        .limit(None),
+                )?;
                 contents.insert(file.path, serde_json::to_value((inspection, relations))?);
             }
             Ok((
