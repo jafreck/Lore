@@ -2,8 +2,7 @@ name: CI
 
 on:
   push:
-    branches:
-      - main
+    branches: [main]
   pull_request:
 
 permissions:
@@ -16,109 +15,58 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - run: rustup update stable --no-self-update
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+
+  package-smoke:
+    name: package-smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
         os: [ubuntu-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7.0.1
-
-      - name: Set up Node.js and install dependencies
-        uses: ./.github/actions/setup-node
-
-      - name: Typecheck source and tests
-        run: npm run typecheck
-
-      - name: Build
-        run: npm run build
-
-      - name: Coverage
-        run: npm run coverage
-
-  ci-macos:
-    name: ci (macos-latest)
-    runs-on: macos-latest
-    # Best-effort on PRs due to macOS runner capacity constraints.
-    continue-on-error: ${{ github.event_name == 'pull_request' }}
-    steps:
-      - uses: actions/checkout@v7.0.1
-
-      - name: Set up Node.js and install dependencies
-        uses: ./.github/actions/setup-node
-
-      - name: Typecheck source and tests
-        run: npm run typecheck
-
-      - name: Build
-        run: npm run build
-
-      - name: Coverage
-        run: npm run coverage
+      - run: rustup update stable --no-self-update
+      - shell: bash
+        run: bash scripts/package-smoke.sh
 
   scip-smoke:
-    # Keep job name stable so main branch protection required status checks match
-    name: scip-smoke (${{ matrix.os }} - ${{ matrix.check_label }})
+    name: scip-smoke (${{ matrix.os }} - ${{ matrix.languages }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - os: ubuntu-latest
-            check_label: typescript,go
-            languages: typescript,go,self
-            install_args: typescript go
-            setup_go: true
+            languages: typescript,go
           - os: windows-latest
-            check_label: typescript
-            languages: typescript,self
-            install_args: typescript
-            setup_go: false
+            languages: typescript
     steps:
       - uses: actions/checkout@v7.0.1
-
-      - name: Set up Node.js, install dependencies, and build
-        uses: ./.github/actions/setup-node
+      - uses: ./.github/actions/setup-scip-toolchain
         with:
-          build: 'true'
-
-      - name: Set up Go
-        if: matrix.setup_go
-        uses: actions/setup-go@v7
-        with:
-          go-version: '1.22'
-
-      - name: Install SCIP indexers via lore install-scip
-        env:
-          GITHUB_TOKEN: ${{ github.token }}
-        run: node dist/cli.js install-scip ${{ matrix.install_args }}
-
-      - name: Run real SCIP smoke tests
+          languages: ${{ matrix.languages }}
+          github-token: ${{ github.token }}
+      - run: cargo test --locked -p lore --test golden installed_indexers -- --ignored --nocapture
         env:
           LORE_SCIP_LANGUAGES: ${{ matrix.languages }}
-        run: npm run test:scip-smoke
-
-  package-smoke:
-    name: package-smoke (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    steps:
-      - uses: actions/checkout@v7.0.1
-
-      - name: Set up Node.js, install dependencies, and build
-        uses: ./.github/actions/setup-node
-        with:
-          build: 'true'
-
-      - name: Run packaged npm tarball smoke test
-        run: npm run test:package-smoke
 
   release-toolchain-gate:
-    name: release-toolchain-gate
-    if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/')
+    if: github.event_name == 'pull_request' && (startsWith(github.head_ref, 'release/') || startsWith(github.head_ref, 'rewrite/'))
     uses: ./.github/workflows/toolchain-matrix.yml
 
+  rewrite-stress-gate:
+    if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'rewrite/')
+    uses: ./.github/workflows/corpus-matrix.yml
+    with:
+      tier: stress
+
   release-corpus-gate:
-    name: release-corpus-gate
     if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'release/')
     uses: ./.github/workflows/corpus-matrix.yml
     with:

@@ -1,86 +1,99 @@
-# Lore Architecture
+# Lore architecture
 
-Lore is a deterministic, SCIP-native code-intelligence engine backed by a portable SQLite database.
+`lore` is a synchronous Rust library. `lore-cli` owns argument parsing, terminal
+output, signal handling and optional first-run bootstrap. `lore-mcp` accepts an
+already-open `Index` and exposes read-only tools over caller-provided streams,
+stdio or loopback Streamable HTTP. Neither adapter has a separate indexing or
+graph implementation. The core does not depend on either adapter or on Tokio.
 
-## Design principles
+## Writing one generation
 
-1. **SCIP-native identity**: Every non-local SCIP symbol maps deterministically to a 20-hex-character SHA-256 ID (`computeSymbolId(scipId)`). The full SCIP symbol string is stored once in `symbols.scip_id`. Edges reference `source_id` / `target_id` without fragile auto-increment integer IDs.
-2. **Portable repo-relative POSIX paths**: `files.path` is always canonical repo-relative POSIX (`src/auth/verify.ts`). Databases are portable across checkouts; incoming absolute paths are normalized against `meta.root_dir`.
-3. **1-based coordinates everywhere**: All line and column numbers in SQLite, TypeScript results, and MCP responses are 1-based. SCIP's 0-based ranges (UTF-8, UTF-16, or UTF-32) are normalized to 1-based UTF-16 character coordinates once at ingestion.
-4. **Atomic batch builds**: `indexCodebase()` writes a fresh SQLite database to a sibling staging file (`.lore-staging-*.db`), runs `ANALYZE`, checkpoints WAL, switches to `DELETE` journal mode, and atomically replaces the target file with `fs.renameSync`.
-5. **Strict layer isolation** (enforced by Biome `noRestrictedImports`):
-   - `src/types.ts` — zero internal imports
-   - `src/db/**` — SQLite schema, FTS5 tokenizer, and shared line-range helpers only
-   - `src/discovery/**` — languages, `.gitignore`-aware walker, manifest-anchored unit discovery
-   - `src/scip/**` — SCIP protobuf bindings, registry, runner, installer, position normalization, document merge, symbol parsing, span index, ingestion
-   - `src/indexer/**` — 4-step batch pipeline orchestrator
-   - `src/query/**` — read-only `LoreIndex`, selectors, graph traversal
-   - `src/server/**` — read-only MCP stdio & loopback Streamable HTTP adapters over `LoreIndex`
+`index_codebase(IndexOptions)` in `crates/lore/src/pipeline.rs` coordinates a
+batch build. No migration or background writer runs on the query path.
 
-## Batch indexing pipeline
+1. **Discover.** Walk the canonical root, apply nested `.gitignore` rules,
+   includes, exclusions, language filters and the size limit (2 MiB by default).
+   Canonical files are visited at their real paths, not again through symlinks.
+   Ownership is `ecosystem:relative/root` (`.` for the repository). Cargo
+   workspaces, Gradle settings, Maven modules, .NET solutions and CMake/Meson
+   roots take precedence over nested project files. Prefer a closer existing
+   compilation database inside a C-family workspace. Never generate one.
+2. **Collect.** Load precomputed indexes in argument order. For trusted live
+   builds, bounded worker threads run registered indexers at unit roots.
+   Each unit has a result slot, so completion order cannot change the merged
+   input. Commands use argument vectors, optional environment/cwd overrides,
+   and `{output}`, `{projectName}` and `{compdb}` substitutions. Fixed-output
+   tools serialize access to their working directory and preserve the original
+   `index.scip` by rename. A timeout or cancellation terminates the process
+   group on POSIX or the job on Windows. `run_indexers = false` skips all
+   process launches. Optional Git metadata is read from files.
+3. **Ingest.** Insert units and snapshot source one file at a time. Skip binary
+   or oversized files. Resolve relocated SCIP project roots, merge documents,
+   prefer typed ranges to legacy integer ranges and convert UTF-8/16/32 offsets
+   to **1-based lines and UTF-16 columns**. Embedded document text is subject
+   to the same filters. Choose canonical definitions before resolving references.
+   Recover enclosing spans when tools only give selection ranges. A symbol's ID
+   is the first 20 lowercase hex digits of SHA-256 over its exact non-local
+   SCIP string. File paths are repo-relative POSIX paths.
+4. **Publish.** Reconcile precomputed coverage. In strict mode any non-indexed
+   unit aborts the build with structured diagnostics. Otherwise partial coverage
+   is reported per unit. Bulk rebuild FTS5 before enabling sync triggers, derive
+   the hierarchical communities, write metadata and run `ANALYZE`. The writer
+   uses a transaction on a unique sibling temporary file with DELETE journaling.
+   Commit, close and check cancellation before atomically persisting the file.
+   On failure, dropping the staging guard removes the temporary database and
+   leaves the published generation intact.
 
-`indexCodebase()` executes four linear steps:
+## Portable storage
 
-```
-1. Discover   -> walkWorkspacePaths() + discoverUnits()
-2. Collect    -> collectScipIndexes() (precomputed .scip files and/or per-unit SCIP indexers)
-3. Ingest     -> stream files via readSourceSnapshot() into SQLite + ingestScipIndexes()
-                 (decode protobuf, rebase/merge docs, normalize positions, load source per file,
-                 recover brace spans, extract symbols + FTS tokens, build unified edges & file_imports)
-4. Finalize   -> bulk-rebuild symbols_fts & install incremental sync triggers (rebuildAndEnableFts),
-                 compute deterministic hierarchical symbol communities (rebuildCommunities),
-                 reconcile unit statuses (throwing LoreIndexingError when strict: true and any unit is not indexed),
-                 write meta, atomic swap
-```
+The schema remains `lore-scip-v2`, SQLite `user_version = 2`. See
+[`schema.sql`](../crates/lore/src/schema.sql) and [`fts.sql`](../crates/lore/src/fts.sql).
 
-### Workspace discovery & project units
-
-- `walkWorkspacePaths()` recursively walks `rootDir` with zero external dependencies, respecting nested `.gitignore` files by default (`respectGitignore: true`), optional `include` globs, `exclude` globs, and `languages` filters, skipping standard VCS/build directories (`.git`, `node_modules`, `.lore`, `__pycache__`, etc.), rejecting symlinks that escape `canonicalRoot`, and filtering oversized files without reading full file bodies into RAM. Step 3 then streams each file one at a time via `readSourceSnapshot()` (skipping binary/oversized files and computing SHA-256 content hashes) directly into SQLite, and `ingestScipIndexes()` loads `files.source` from SQLite on demand per file. (`walkWorkspace()` wraps `walkWorkspacePaths()` + `readSourceSnapshot()` when in-memory snapshots are desired.)
-- `discoverUnits()` groups discovered files into manifest-anchored project units (`${ecosystem}:${rootPath}`), consolidating Rust Cargo workspaces, Gradle/Maven multi-module workspaces, and C/C++ build roots.
-- Recognized files without SCIP coverage are still stored in `files` with `scip_indexed = 0` so full-repo file search, source reads, and coverage reporting work uniformly.
-
-### SCIP collection & execution trust
-
-- Lore does not bundle language-specific SCIP indexers; `resolveExecutable()` searches `~/.lore/bin`, `~/.lore/npm/node_modules/.bin`, standard user tool dirs (`~/.dotnet/tools`, Coursier), Lore's own hoisted `node_modules/.bin`, and `PATH`—never the indexed repository's `node_modules/.bin`.
-- `lore install-scip` installs SCIP indexers on demand into `~/.lore/bin` or `~/.lore/npm`, verifying SHA-256 checksums for tarball releases and extracting archives in an isolated temporary directory while rejecting symlinks.
-- Indexer output always writes to an OS private temporary directory (`fs.mkdtempSync`), never polluting the repository. Custom and built-in `ScipIndexerSpec` entries support declarative `inferTsconfig`, optional `env` overrides, and optional `cwd`.
-- Lore never executes C/C++ build systems (`cmake`, `meson`, `make`); `scip-clang` only reads an existing `compile_commands.json` under `.`, `build/`, or `builddir/`.
-- Note that running SCIP indexers (`runIndexers: true`, the default) invokes language toolchains (`rust-analyzer`, `scip-java`, `scip-dotnet`, `scip-typescript`, etc.) that may execute workspace build scripts or compiler plugins; only run indexers on trusted repositories. Passing `runIndexers: false` (`--no-run-indexers`) guarantees zero subprocesses are spawned.
-
-### SCIP ingestion primitives
-
-- **Position normalization** (`src/scip/positions.ts`): Converts UTF-8 byte offsets (including `scip-clang`'s unspecified encoding) and UTF-32 code points into UTF-16 columns with an ASCII fast path.
-- **Document merge** (`src/scip/documents.ts`): Rebases `Document.relativePath` against each index's `metadata.projectRoot` (with relocation fallback) and deterministically unions duplicate documents.
-- **Span index & brace recovery** (`src/scip/spans.ts`): Builds an $O(n \log n)$ sweep-line `SymbolSpanIndex` per file for narrowest-enclosing-symbol caller attribution, and recovers closing-brace body spans when indexers (`scip-clang`, `scip-go`) omit `enclosingRange`.
-- **Virtual dispatch** (`src/scip/ingest.ts`): Materializes `overrides` edges between concrete methods and matching interface methods from SCIP `isImplementation` type relationships.
-
-## SQLite schema (`lore-scip-v2`)
-
-| Table | Role |
+| Table | Purpose |
 |---|---|
-| `meta` | Key-value metadata: `schema_version`, `schema_format`, `lore_version`, `root_dir`, `indexed_at`, `git_head`. |
-| `units` | Manifest-anchored project units (`id`, `root_path`, `ecosystem`, `manifest_path`, `manifest_hash`, `indexer`, `status`, `error`). |
-| `files` | Every discovered source file (`path PRIMARY KEY`, `language`, `unit_id`, `hash`, `mtime_ms`, `size_bytes`, `line_count`, `source`, `scip_indexed`). |
-| `symbols` | Canonical symbol definitions (`id PRIMARY KEY`, `scip_id UNIQUE`, `file_path`, `name`, `qualified_name`, split identifier `tokens`, `kind`, `parent_id`, 1-based spans & selection, `signature`, `documentation`, `is_exported`). |
-| `edges` | Unified directed relationships (`kind`, `source_id`, `source_file`, `target_id`, `target_name`, `target_scip_id`, 1-based `line`/`col`, `roles`). Kinds: `call`, `reference`, `type_ref`, `implements`, `extends`, `overrides`, `import`. Queries derive live `target_is_external` via `LEFT JOIN symbols`. |
-| `file_imports` | File-to-file internal imports and external package dependencies derived from SCIP import and cross-file occurrences. |
-| `symbols_fts` | External-content FTS5 virtual table (`content='symbols', content_rowid='rowid'`) over `name`, `qualified_name`, `tokens`, `signature`, and `documentation`, bulk-rebuilt after batch ingest (`rebuildAndEnableFts`) and kept in sync via `AFTER INSERT`/`DELETE`/`UPDATE` triggers on `symbols`. |
-| `communities` | Hierarchical symbol-community nodes (`id` content-addressed `c-<16hex>`, `parent_id`, bottom-up height `level` with leaves at `0`, `label`, `kind`, `hub_symbols_json`, `sample_files_json`, `symbol_count`, `file_count`, additive `total_lines`, `has_children`). |
-| `community_members` | Normalized leaf-only membership mapping (`community_id`, nullable `symbol_id` for zero-symbol files, `file_path`). |
-| `community_edges` | Directed inter-community edges scoped by nullable `parent_id` (`NULL` at root) with integer SCIP edge `weight`. |
+| `meta` | Version, format, canonical root, timestamp and optional Git HEAD |
+| `units` | Manifest, hash, chosen indexer, status and diagnostics |
+| `files` | Source, language, ownership, hash, size, line count and SCIP coverage |
+| `symbols` | Stable identity, selection and enclosing ranges, parent, docs, signature, visibility |
+| `symbols_fts` | External-content FTS5 over names, identifier tokens, signatures and docs |
+| `edges` | Call sites, references, type references, implementations, inheritance, overrides and imports |
+| `file_imports` | Importing file, raw specifier, resolved file or external package |
+| `communities` | Hierarchy, labels, counts, hubs, samples and drill-down state |
+| `community_members` | Leaf ownership of top-level symbols or files without symbols |
+| `community_edges` | Directed weights between siblings, scoped by parent |
 
-## Read-only querying & MCP serving
+`edges.target_id` deliberately has no foreign key. A `LEFT JOIN` at query
+time determines whether a target is external. Unresolved symbols and calls
+remain visible without synthetic definitions.
 
-- `openLore(dbPath)` opens SQLite in strict read-only mode (`{ readonly: true, fileMustExist: true }`, with a 64 MiB page cache), asserts schema compatibility synchronously, and returns a `LoreIndex` with `overview`, `listFiles`, `listFileImports`, `fileGraph`, `communityGraph`, `resolveCommunity`, `search`, `inspectSymbol`, `inspectFile`, `relations`, `trace`, `source`, `status`, and `close`. On POSIX systems, queries automatically detect file-identity changes and reopen the handle after an atomic DB swap.
-- `createLoreMcpServer(lore)` registers 7 orthogonal Zod-validated tools directly onto `@modelcontextprotocol/sdk`'s `McpServer` (`lore_communities` for graph drill-down, auto-resolving leaf members, and `lore_inspect` supporting `community_id` resolution alongside symbols and files).
-- `LoreHttpServer` hosts multi-session Streamable HTTP bound strictly to `127.0.0.1` with `Host` header validation (DNS rebinding protection), 4 MiB body limits, session caps (default 32), idle session eviction (default 30 minutes), and graceful shutdown.
+## Reading and serving
 
-## Incremental indexing seam (future)
+`Index::open` checks an existing file read-only, including required tables,
+format and versions. A missing or incompatible database is never initialized
+by a reader. Rebuild incompatible data explicitly with `lore index`. Only
+`lore mcp --root` can bootstrap a **missing** database before opening it.
 
-Although v2 focuses on batch indexing, the schema requires zero structural changes to add unit-level or file-level incremental indexing later:
+Each operation obtains an immutable `Snapshot` of the current generation.
+Use `index.snapshot()` to group multiple queries. The open file pins a generation
+across a concurrent POSIX rename; the next request opens the replacement.
+On Windows, close outstanding snapshots before replacing the file. Query
+source comes from `files.source`, not the working tree.
 
-1. Diff workspace file `mtime_ms`/SHA-256 `hash` and unit `manifest_hash` against SQLite to identify added, modified, and deleted paths and their owning `unit_id`s.
-2. Re-run SCIP indexers only for dirty units (or per-file incremental providers where supported).
-3. In a single `BEGIN IMMEDIATE` WAL transaction: `DELETE FROM files WHERE unit_id IN (...)` (or `WHERE path IN (...)`) cascades cleanly to `symbols`, outgoing `edges`, `file_imports`, and—via `AFTER DELETE` triggers on `symbols`—automatically updates `symbols_fts` in $O(\log N)$ time by `rowid`.
-4. Because `edges.target_id` is the deterministic hash of the SCIP symbol string (not an auto-increment integer) and read queries derive `target_is_external` dynamically via `LEFT JOIN symbols`, incoming edges from unchanged units stay valid and accurate without overlay tables, generation views, or repair triggers.
-5. Before committing the write transaction, call `rebuildCommunities(db)` to refresh the global `communities`, `community_members`, and `community_edges` tables from the updated graph.
+Symbol resolution accepts an ID or a name with optional path and kind. Qualified
+names accept `.` or `::`. Ambiguity carries ordered candidates; the CLI exits
+1 and MCP returns candidates as a normal result. Search combines exact hits
+with BM25-ranked prefix queries. Relations traverse unique edges by hop;
+trace follows calls for shortest paths or bounded forward trees. The file
+graph can select outgoing, internal or touching edges.
+
+Communities are computed at build time. Top-level entities absorb nested
+references, and files without symbols retain membership. Deterministic
+Louvain grouping uses undirected weights for clustering but keeps directed
+weights for navigation. Reading a scope returns child nodes, breadcrumbs
+and edges. Resolving a node aggregates descendant ownership, merging intervals
+for files split across leaves rather than counting whole files twice.
+
+MCP pins a snapshot per tool call. HTTP binds `127.0.0.1` only, validates
+Host and Origin, and bounds request size and session count. Deletion, idle
+eviction and shutdown close the corresponding event streams. Diagnostics
+never share the stdio protocol output.

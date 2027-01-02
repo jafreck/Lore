@@ -6,14 +6,9 @@ on:
       - main
   pull_request:
     paths:
-      - 'src/discovery/**'
-      - 'src/scip/**'
-      - 'src/indexer/**'
-      - 'src/db/**'
-      - 'src/types.ts'
+      - 'crates/lore/**'
+      - 'Cargo.*'
       - 'tests/corpus/**'
-      - 'tests/helpers/index-invariants.ts'
-      - 'vitest.corpus.config.ts'
       - '.github/actions/setup-scip-toolchain/**'
       - '.github/workflows/corpus-matrix.yml'
   schedule:
@@ -53,7 +48,7 @@ on:
         type: boolean
 
 concurrency:
-  group: corpus-matrix-${{ inputs.from_release_gate && 'release-gate' || github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  group: corpus-matrix-${{ inputs.tier || 'standard' }}-${{ inputs.from_release_gate && 'release-gate' || github.event_name }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
@@ -76,34 +71,14 @@ jobs:
           INPUT_REPO: ${{ inputs.repo || 'all' }}
           INPUT_TIER: ${{ inputs.tier || 'standard' }}
         run: |
-          node --input-type=module -e '
-            import fs from "node:fs";
-            const manifest = JSON.parse(fs.readFileSync("tests/corpus/repos.json", "utf8"));
-            const repoInput = (process.env.INPUT_REPO || "all").trim().toLowerCase();
-            const tierInput = (process.env.INPUT_TIER || "standard").trim().toLowerCase();
-
-            let selected;
-            if (repoInput && repoInput !== "all") {
-              const ids = new Set(repoInput.split(",").map((s) => s.trim()).filter(Boolean));
-              selected = manifest.repos.filter((r) => ids.has(r.id.toLowerCase()));
-              if (selected.length === 0) {
-                console.error(`Unknown repo(s): ${repoInput}`);
-                process.exit(1);
-              }
-            } else {
-              selected = manifest.repos.filter((r) => r.tier === tierInput);
-            }
-
-            const entries = selected.map((r) => ({
-              id: r.id,
-              rev: r.rev,
-              tier: r.tier,
-              ecosystem: r.ecosystem,
-              languages: r.languages.join(","),
-              requiredIndexers: r.requiredIndexers.join(","),
-            }));
-            fs.appendFileSync(process.env.GITHUB_OUTPUT, `matrix=${JSON.stringify(entries)}\n`);
-          '
+          matrix=$(jq -ce --arg ids "$INPUT_REPO" --arg tier "$INPUT_TIER" '
+            [.repos[] | select(if $ids == "all" then .tier == $tier
+              else .id as $id | $ids | split(",") | index($id) != null end)
+              | {id, rev, ecosystem, languages: (.languages | join(",")),
+                 repository: (.url | ltrimstr("https://github.com/") | rtrimstr(".git"))}]
+            | if length == 0 then error("No matching corpus cases") else . end
+          ' tests/corpus/repos.json)
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
 
   corpus:
     name: corpus (${{ matrix.repo.id }})
@@ -117,16 +92,15 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
 
-      - name: Set up Node.js, install dependencies, and build
-        uses: ./.github/actions/setup-node
+      - name: Check out the pinned corpus revision
+        uses: actions/checkout@v7.0.1
         with:
-          build: 'true'
-
-      - name: Cache pinned corpus repository checkout
-        uses: actions/cache@v4
-        with:
+          repository: ${{ matrix.repo.repository }}
+          ref: ${{ matrix.repo.rev }}
+          # Play's sbt-dynver requires a reachable release tag at the pinned revision.
+          fetch-depth: ${{ matrix.repo.id == 'playframework' && '0' || '1' }}
           path: .integration-repos/${{ matrix.repo.id }}
-          key: corpus-repo-${{ runner.os }}-${{ matrix.repo.id }}-${{ matrix.repo.rev }}
+          persist-credentials: false
 
       - name: Cache Go module cache
         if: contains(format(',{0},', matrix.repo.languages), ',go,')
@@ -202,14 +176,14 @@ jobs:
       - name: Run real-repo corpus suite (${{ matrix.repo.id }})
         env:
           LORE_CORPUS_REPOS: ${{ matrix.repo.id }}
-          LORE_CORPUS_REPORT: corpus-report-${{ matrix.repo.id }}.json
+          LORE_CORPUS_REPORT: ${{ runner.temp }}/corpus-report-${{ matrix.repo.id }}.json
           DOTNET_ROLL_FORWARD: Major
-        run: npm run test:corpus
+        run: cargo test --locked -p lore --test golden pinned_repository -- --ignored --nocapture
 
       - name: Upload corpus telemetry report
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: corpus-report-${{ matrix.repo.id }}
-          path: corpus-report-${{ matrix.repo.id }}.*
-          if-no-files-found: warn
+          path: ${{ runner.temp }}/corpus-report-${{ matrix.repo.id }}.json
+          if-no-files-found: error

@@ -1,16 +1,14 @@
-name: Publish
+name: Native release assets
 
 on:
   release:
-    types:
-      - published
+    types: [published]
 
 permissions:
   contents: read
 
 jobs:
-  verify:
-    name: verify (${{ matrix.os }})
+  package:
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -18,57 +16,40 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - uses: actions/checkout@v7.0.1
-
-      - name: Set up Node.js and install dependencies
-        uses: ./.github/actions/setup-node
-
-      - name: Typecheck source and tests
-        run: npm run typecheck
-
-      - name: Build
-        run: npm run build
-
-      - name: Coverage
-        run: npm run coverage
-
-  package-smoke:
-    name: package-smoke (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest]
-    steps:
-      - uses: actions/checkout@v7.0.1
-
-      - name: Set up Node.js, install dependencies, and build
-        uses: ./.github/actions/setup-node
+      - run: rustup update stable --no-self-update
+      - run: cargo test --workspace --locked
+      - run: cargo build --locked --release -p lore-cli
+      - name: Package host binary
+        shell: bash
+        run: |
+          test "$GITHUB_REF_NAME" = "v$(cargo pkgid -p lore | sed 's/.*[#@]//')"
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          mkdir assets
+          binary=lore
+          if [[ "$RUNNER_OS" == Windows ]]; then binary=lore.exe; fi
+          tar -czf "assets/lore-$host.tar.gz" LICENSE README.md -C target/release "$binary"
+      - name: Verify and collect Cargo archives
+        if: runner.os == 'Linux'
+        run: |
+          bash scripts/package-smoke.sh
+          cp target/package/*.crate assets/
+      - uses: actions/upload-artifact@v4
         with:
-          build: 'true'
+          name: lore-${{ matrix.os }}
+          path: assets/
 
-      - name: Run packaged npm tarball smoke test
-        run: npm run test:package-smoke
-
-  publish:
-    name: publish
-    needs: [verify, package-smoke]
+  upload:
+    needs: package
     runs-on: ubuntu-latest
-    environment: npm
+    environment: release
     permissions:
-      contents: read
-      id-token: write        # Required for npm trusted publishing (OIDC provenance)
+      contents: write
     steps:
-      - uses: actions/checkout@v7.0.1
-
-      - name: Set up Node.js, install dependencies, and build
-        uses: ./.github/actions/setup-node
+      - uses: actions/download-artifact@v4
         with:
-          registry-url: 'https://registry.npmjs.org'
-          update-npm: 'always'
-          build: 'true'
-
-      - name: Dry-run publish
-        run: npm publish --dry-run
-
-      - name: Publish to npm
-        run: npm publish --provenance --access public
+          pattern: lore-*
+          merge-multiple: true
+          path: assets
+      - run: gh release upload "$GITHUB_REF_NAME" assets/* --repo "$GITHUB_REPOSITORY"
+        env:
+          GH_TOKEN: ${{ github.token }}
