@@ -3,6 +3,11 @@ use crate::{Error, Snapshot};
 use rusqlite::{Connection, OptionalExtension, Row};
 use std::collections::HashSet;
 
+pub(crate) const SUBTREE: &str = "WITH RECURSIVE subtree(root, id) AS (
+    SELECT value, value FROM json_each(?1)
+    UNION SELECT st.root, c.id FROM communities c JOIN subtree st ON c.parent_id = st.id
+)";
+
 fn missing(id: &str) -> Error {
     Error::CommunityNotFound(format!("Community not found: {id}"))
 }
@@ -147,9 +152,7 @@ impl Snapshot {
             "NULL, NULL, NULL"
         };
         let mut stmt = self.db.prepare(&format!(
-            "WITH RECURSIVE subtree(id) AS (
-                SELECT ?1 UNION SELECT c.id FROM communities c JOIN subtree st ON c.parent_id = st.id
-             ), members AS (
+            "{SUBTREE}, members AS (
                 SELECT cm.symbol_id, cm.file_path FROM community_members cm
                 JOIN subtree st ON st.id = cm.community_id
              ), totals AS (
@@ -162,7 +165,7 @@ impl Snapshot {
              LEFT JOIN symbols s ON s.id = m.symbol_id
              ORDER BY m.file_path, s.start_line, m.symbol_id"
         ))?;
-        let mut rows = stmt.query([id])?;
+        let mut rows = stmt.query([serde_json::to_string(&[id])?])?;
         let mut files: Vec<FileOwnership> = Vec::new();
         let mut symbols = Vec::new();
         let mut truncated_symbols = false;

@@ -3,10 +3,12 @@ import { cpSync, mkdirSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
+import { runInNewContext } from 'node:vm';
 import {
-  AmbiguousSymbolError, Index, LoreError, LoreIndexingError, LoreSchemaError,
+  AmbiguousSymbolError, Index, InvalidPartitionError, LoreError, LoreIndexingError, LoreSchemaError,
   indexCodebase, openLore,
 } from '@jafreck/lore';
+import { unwrap } from '../dist/native.js';
 
 const rootDir = resolve('../../tests/fixtures/golden/ts-demo');
 const scipFiles = [join(rootDir, 'index.scip')];
@@ -16,6 +18,171 @@ function fixture(t) {
   t.after(() => rmSync(dir, { recursive: true }));
   return { rootDir, scipFiles, dbPath: join(dir, 'lore.db'), runIndexers: false };
 }
+
+const app = { id: 'app', scope: { files: ['src/main.ts'] } };
+const auth = { id: 'auth', scope: { ranges: [{ path: 'src/auth.ts', start: 1, end: 11 }] } };
+const format = { id: 'format', scope: { ranges: [{ path: 'src/auth.ts', start: 13, end: 15 }] } };
+const calls = (...groups) => ({ projection: { type: 'partition', groups }, kinds: ['call'] });
+
+test('ownership and coverage can change without changing the pinned facts', async t => {
+  const opts = fixture(t);
+  await indexCodebase(opts);
+  const index = await Index.open(opts.dbPath);
+  const view = await index.snapshot();
+  index.close();
+  t.after(() => view.close());
+  const fingerprint = await view.snapshotFingerprint();
+  const community = 'c-52bde164ffc0e1bc';
+  const merged = { id: 'auth', scope: { communities: [community] } };
+  const memberships = await view.resolveCommunities([community]);
+  assert.deepEqual(memberships[community], await view.resolveScope(merged.scope));
+  const top = await view.declarations(merged.scope, { topLevel: true });
+  assert.deepEqual(top.map(d => d.name), ['AuthProvider', 'MAX_RETRIES', 'JwtAuth', 'validateFormat']);
+  const jwt = top[2].id;
+  const target = top[3].id;
+  assert.equal(await view.ownerOf([app, auth], jwt), 'auth');
+  assert.equal(await view.ownerOf([app, auth], target), null);
+  assert.equal(await view.ownerAt([app, auth, format], 'src/auth.ts', 14), 'format');
+  const report = await view.resolvePartition([app, auth]);
+  assert.deepEqual(report.groups.get('auth'), await view.resolveScope(auth.scope));
+  assert.deepEqual(report.coverage.unassignedSymbols, [target]);
+  const partial = await view.dependencyGraph(calls(app, auth));
+  assert.equal(partial.nodes[1].outgoingBoundary.weight, 1);
+  assert.equal(partial.external.weight, 0);
+  assert.deepEqual(partial.boundaries[0].to, { type: 'unassigned' });
+  const proof = await view.dependencyEvidence(calls(app, auth), { from: 'auth', to: { type: 'unassigned' } });
+  assert.equal(proof.items[0].target.id, target);
+  const files = { projection: { type: 'file' } };
+  const refs = await view.dependencyGraph(files);
+  assert.deepEqual(refs.external, { weight: 7, byKind: { reference: 7 } });
+  const external = await view.dependencyEvidence(files, {
+    from: { type: 'file', id: 'src/auth.ts' }, to: { type: 'external' },
+  });
+  assert.equal(external.items.length, 3);
+  assert.ok(external.items.every(e => e.target === null));
+  const split = await view.dependencyGraph(calls(app, auth, format));
+  const combined = await view.dependencyGraph(calls(app, merged));
+  assert.equal(combined.nodes[1].internal.weight, 1);
+  assert.equal(split.nodes[1].internal.weight, 0);
+  assert.notEqual(split.analysisFingerprint, combined.analysisFingerprint);
+  assert.equal(await view.snapshotFingerprint(), fingerprint);
+  const cut = { path: 'src/auth.ts', start: 7, end: 10 };
+  const invalid = [{ id: 'part', scope: { ranges: [cut] } }];
+  const diagnostics = await view.validatePartition(invalid);
+  assert.ok(diagnostics.some(d => d.code === 'cutDeclaration' && d.symbolId === jwt
+    && d.actual.end === 10 && d.expected.start === 7 && d.expected.end === 11));
+  await assert.rejects(view.scanDependencyEvidence(calls(...invalid), { from: 'part', to: 'part' }, assert.fail),
+    e => e instanceof InvalidPartitionError && e.code === 'INVALID_PARTITION');
+  await assert.rejects(view.dependencyGraph({ ...calls(app, auth), impact: 'missing' }), { code: 'INVALID_ARGUMENT' });
+});
+
+test('ordered group names preserve numeric and prototype-like strings', async t => {
+  const opts = fixture(t);
+  await indexCodebase(opts);
+  const index = openLore(opts.dbPath);
+  t.after(() => index.close());
+  const { groups } = index.resolvePartition([
+    { id: '2', scope: app.scope },
+    { id: '10', scope: format.scope },
+    { id: 'constructor', scope: { ranges: [{ path: 'src/auth.ts', start: 1, end: 6 }] } },
+    { id: '__proto__', scope: { ranges: [{ path: 'src/auth.ts', start: 7, end: 11 }] } },
+  ]);
+  assert.deepEqual([...groups.keys()], ['10', '2', '__proto__', 'constructor']);
+  assert.equal(groups.get('__proto__').sourceLines, 5);
+  assert.equal(groups.get('constructor').sourceLines, 6);
+});
+
+test('empty files can own isolated vertices without any SCIP symbols', async t => {
+  const opts = fixture(t);
+  const rootDir = dirname(opts.dbPath);
+  writeFileSync(join(rootDir, 'empty.ts'), '');
+  await indexCodebase({ ...opts, rootDir, scipFiles: [] });
+  const index = openLore(opts.dbPath);
+  t.after(() => index.close());
+  const graph = index.dependencyGraph(calls({ id: 'empty', scope: { files: ['empty.ts'] } }));
+  assert.deepEqual(graph.condensation.components, [[{ type: 'group', id: 'empty' }]]);
+  assert.deepEqual(graph.coverage.unindexedFiles, ['empty.ts']);
+  index.scanSymbols({}, assert.fail);
+});
+
+test('bounded scans preserve positions, backpressure and explicit evidence truncation', async t => {
+  const opts = fixture(t);
+  await indexCodebase(opts);
+  const index = await Index.open(opts.dbPath);
+  const view = await index.snapshot();
+  t.after(() => { view.close(); index.close(); });
+  const request = calls({ id: 'all', scope: { all: true } });
+  const pair = { from: 'all', to: 'all' };
+  const proof = await view.dependencyEvidence(request, pair, { limit: 2 });
+  assert.equal(proof.truncated, true);
+  const batches = [];
+  let active = false;
+  await view.scanDependencyEvidence(request, pair, async batch => {
+    assert.equal(active, false);
+    active = true;
+    await assert.rejects(view.status(), /busy/);
+    await delay(1);
+    batches.push(batch);
+    active = false;
+  }, { batchSize: 2 });
+  assert.deepEqual(batches.map(b => b.length), [2, 1]);
+  assert.deepEqual(batches[0], proof.items);
+  const positions = batches.flat().map(e => [e.sourceFile, e.line, e.col]);
+  assert.deepEqual(positions, [['src/auth.ts', 9, 12], ['src/main.ts', 4, 15], ['src/main.ts', 9, 10]]);
+  const raw = [];
+  await view.scanEdges({ kinds: ['call'] }, batch => { raw.push(...batch); }, { batchSize: 1 });
+  assert.deepEqual(raw.map(e => [e.sourceFile, e.line, e.col]), positions);
+  // More scans than default libuv workers, each awaiting work on that same pool.
+  await Promise.all(Array.from({ length: 6 }, () => index.scanSymbols({}, async batch => {
+    assert.equal(batch.length, (await index.status()).symbols);
+  })));
+  await assert.rejects(view.scanEdges({}, assert.fail, { batchSize: 0 }), { code: 'INVALID_ARGUMENT' });
+  await assert.rejects(view.dependencyEvidence(request, pair, { limit: 0 }), { code: 'INVALID_ARGUMENT' });
+});
+
+test('scan failure, early stop, cancellation and close release the pinned view', async t => {
+  const opts = fixture(t);
+  await indexCodebase(opts);
+  const index = await Index.open(opts.dbPath);
+  const view = await index.snapshot();
+  index.close();
+  t.after(() => view.close());
+  const failure = new Error('visitor failure');
+  await assert.rejects(view.scanEdges({}, async () => { throw failure; }), e => e === failure);
+  let count = 0;
+  await view.scanSymbols({}, batch => { count += batch.length; return false; }, { batchSize: 2 });
+  assert.equal(count, 2);
+  const controller = new AbortController();
+  const { signal } = controller;
+  await assert.rejects(view.scanSymbols({}, () => {
+    controller.abort();
+    return new Promise(() => {});
+  }, { signal }), { code: 'CANCELLED' });
+  await assert.rejects(view.scanEdges({}, assert.fail, { signal }), { code: 'CANCELLED' });
+  const pending = new AbortController();
+  const read = view.dependencyGraph(calls(app, auth), { signal: pending.signal });
+  pending.abort();
+  await assert.rejects(read, { code: 'CANCELLED' });
+  assert.equal((await view.status()).symbols, 8);
+  await assert.rejects(view.scanEdges({}, () => view.close()), { code: 'CANCELLED' });
+  await assert.rejects(view.scanEdges({}, assert.fail), /Closed/);
+  const sync = openLore(opts.dbPath);
+  const pinned = sync.snapshot();
+  sync.close();
+  t.after(() => pinned.close());
+  assert.throws(() => pinned.scanSymbols({}, () => {
+    assert.throws(() => pinned.status(), /busy/);
+    throw failure;
+  }), e => e === failure);
+  const foreign = runInNewContext('async () => { throw new Error("foreign rejection"); }');
+  assert.throws(() => pinned.scanEdges({}, foreign), { code: 'INVALID_ARGUMENT' });
+  assert.equal(pinned.status().symbols, 8);
+});
+
+test('analysis JSON decoding rejects nested counts that JavaScript would round', () => {
+  assert.throws(() => unwrap({ value: '{"total":{"weight":9007199254740993}}' }, true),
+    { code: 'INVALID_ARGUMENT' });
+});
 
 test('golden ts-demo uses the native query and indexing APIs', async t => {
   const opts = fixture(t);

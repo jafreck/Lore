@@ -2,7 +2,7 @@
 
 mod files;
 mod scan;
-mod selector;
+pub(crate) mod selector;
 mod source;
 mod symbols;
 mod traversal;

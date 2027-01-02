@@ -14,6 +14,8 @@ pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
+    #[error("Invalid source partition: {0:?}")]
+    InvalidPartition(Vec<crate::PartitionDiagnostic>),
     #[error("{0}")]
     Invalid(String),
     #[error("{0}")]
@@ -51,6 +53,7 @@ pub enum Error {
 impl Error {
     pub fn code(&self) -> &'static str {
         match self {
+            Self::InvalidPartition(_) => "INVALID_PARTITION",
             Self::Invalid(_) => "INVALID_ARGUMENT",
             Self::SymbolNotFound(_) => "SYMBOL_NOT_FOUND",
             Self::Ambiguous { .. } => "AMBIGUOUS_SYMBOL",

@@ -54,24 +54,51 @@ impl Snapshot {
     }
 }
 
+fn run<T>(
+    view: &mut lore::Snapshot,
+    cancel: Option<&CancellationToken>,
+    work: impl FnOnce(&lore::Snapshot) -> Result<T>,
+) -> Result<T> {
+    match cancel {
+        Some(token) => view.with_cancellation(token.0.clone(), work),
+        None => work(view),
+    }
+}
+
 #[pymethods]
 impl Snapshot {
-    fn query(&self, py: Python<'_>, operation: &str, args: &str) -> PyResult<String> {
+    fn query(
+        &self,
+        py: Python<'_>,
+        operation: &str,
+        args: &str,
+        cancel: Option<&CancellationToken>,
+    ) -> PyResult<String> {
         py.detach(|| {
             let input = parse(args).map_err(native_error)?;
-            let view = self.lock()?;
-            adapter::query(view.as_ref().ok_or_else(busy)?, operation, input).map_err(native_error)
+            let mut view = self.lock()?;
+            run(view.as_mut().ok_or_else(busy)?, cancel, |view| {
+                adapter::query(view, operation, input)
+            })
+            .map_err(native_error)
         })
     }
 
-    fn scan(&self, py: Python<'_>, operation: &str, args: &str, visit: Py<PyAny>) -> PyResult<()> {
+    fn scan(
+        &self,
+        py: Python<'_>,
+        operation: &str,
+        args: &str,
+        visit: Py<PyAny>,
+        cancel: Option<&CancellationToken>,
+    ) -> PyResult<()> {
         py.detach(|| {
             let (filter, size) = parse(args).map_err(native_error)?;
             // Never hold a lock across Python callbacks. Reentrant requests on
             // this connection fail promptly instead of deadlocking.
-            let view = self.lock()?.take().ok_or_else(busy)?;
+            let mut view = self.lock()?.take().ok_or_else(busy)?;
             let mut failure = None;
-            let mut deliver = |batch: String| {
+            let deliver = |batch: String| {
                 let result = Python::attach(|py| visit.call1(py, (batch,))?.extract::<bool>(py));
                 Ok(match result {
                     Ok(true) => ControlFlow::Continue(()),
@@ -82,15 +109,9 @@ impl Snapshot {
                     }
                 })
             };
-            let result = match operation {
-                "symbols" => adapter::decode(filter).and_then(|opts| {
-                    view.scan_symbols(opts, size, |batch| deliver(adapter::data(batch)?))
-                }),
-                "edges" => adapter::decode(filter).and_then(|opts| {
-                    view.scan_edges(opts, size, |batch| deliver(adapter::data(batch)?))
-                }),
-                _ => Err(Error::Invalid("Unknown scan".into())),
-            };
+            let result = run(&mut view, cancel, |view| {
+                adapter::scan(view, operation, filter, size, deliver)
+            });
             *self.lock()? = Some(view);
             if let Some(err) = failure {
                 return Err(err);

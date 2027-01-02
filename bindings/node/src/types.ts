@@ -460,3 +460,190 @@ export interface CommunityResolution extends CommunityGraphNode {
   symbols: ResolvedCommunitySymbol[];
   truncatedSymbols: boolean;
 }
+
+/** Inclusive, one-based lines of a repository-relative file. */
+export interface SourceRange {
+  readonly path: string;
+  readonly start: number;
+  readonly end: number;
+}
+
+/** Union of selections. Use `{ all: true }` to select the full snapshot. */
+export interface Scope {
+  readonly all?: boolean;
+  readonly files?: readonly string[];
+  readonly directories?: readonly string[];
+  readonly ranges?: readonly SourceRange[];
+  readonly symbols?: readonly string[];
+  readonly communities?: readonly string[];
+}
+
+export type Partition = readonly { readonly id: string; readonly scope: Scope }[];
+
+export interface Declaration {
+  readonly id: string;
+  readonly parentId: string | null;
+  readonly topLevelId: string;
+  readonly name: string;
+  readonly kind: SymbolKind;
+  readonly path: string;
+  readonly startLine: number;
+  readonly startCol: number;
+  readonly endLine: number;
+  readonly endCol: number;
+}
+
+export interface PartitionDiagnostic {
+  readonly code: string;
+  readonly groups: readonly string[];
+  readonly selector: string;
+  readonly symbolId: string | null;
+  readonly actual: SourceRange | null;
+  readonly expected: SourceRange | null;
+}
+
+export interface Membership {
+  readonly files: readonly string[];
+  readonly ranges: readonly SourceRange[];
+  readonly symbols: readonly string[];
+  readonly recognizedFiles: number;
+  readonly scipIndexedFiles: number;
+  readonly sourceLines: number;
+}
+
+export interface Coverage {
+  readonly unassignedFiles: readonly string[];
+  readonly unassignedSymbols: readonly string[];
+  readonly uncovered: readonly SourceRange[];
+  readonly unindexedFiles: readonly string[];
+}
+
+export interface PartitionReport {
+  /** Preserves native group order even for integer-like names. */
+  readonly groups: ReadonlyMap<string, Membership>;
+  readonly coverage: Coverage;
+}
+
+export type Projection =
+  | { readonly type: 'partition'; readonly groups: Partition }
+  | { readonly type: 'symbol' | 'topLevel' | 'file' | 'unit' }
+  | { readonly type: 'directory'; readonly depth: number }
+  | { readonly type: 'community'; readonly parentId?: string };
+
+export interface VertexId {
+  readonly type: 'group' | 'symbol' | 'topLevel' | 'file' | 'unit' | 'directory' | 'community';
+  readonly id: string;
+}
+export type Boundary = { readonly type: 'unassigned' | 'outsideScope' | 'external' };
+export type Endpoint = VertexId | Boundary;
+
+/** Strings are shorthand for group vertices only. */
+export interface DependencyPair {
+  readonly from: Endpoint | string;
+  readonly to: Endpoint | string;
+}
+
+export interface DependencyRequest {
+  readonly projection: Projection;
+  /** Omitted or empty selects every stored edge kind. */
+  readonly kinds?: readonly EdgeKind[];
+  /** Select occurrences touching this scope, not just outgoing edges. */
+  readonly scope?: Scope;
+  /** Request transitive dependents of this vertex. Strings select groups. */
+  readonly impact?: VertexId | string;
+  /** Request transitive dependencies of this vertex. Strings select groups. */
+  readonly dependenciesOf?: VertexId | string;
+}
+
+export interface CountsByKind {
+  readonly weight: number;
+  readonly byKind: Readonly<Partial<Record<EdgeKind, number>>>;
+}
+
+export interface DependencyNode {
+  readonly id: VertexId;
+  readonly internal: CountsByKind;
+  readonly incomingBoundary: CountsByKind;
+  readonly outgoingBoundary: CountsByKind;
+  readonly external: CountsByKind;
+  readonly dependencies: readonly VertexId[];
+  readonly dependents: readonly VertexId[];
+}
+
+export interface DependencyEdge extends CountsByKind {
+  readonly from: VertexId;
+  readonly to: VertexId;
+}
+
+export interface BoundaryEdge extends CountsByKind {
+  readonly from: Endpoint;
+  readonly to: Endpoint;
+}
+
+/** Edges and dependency-first order use zero-based indices into components. */
+export interface Condensation {
+  readonly components: readonly (readonly VertexId[])[];
+  readonly edges: readonly (readonly [number, number])[];
+  readonly dependencyOrder: readonly number[];
+}
+
+/** Owned report; counts outside the safe integer range reject rather than round. */
+export interface DependencyGraph {
+  readonly nodes: readonly DependencyNode[];
+  readonly edges: readonly DependencyEdge[];
+  readonly boundaries: readonly BoundaryEdge[];
+  readonly total: CountsByKind;
+  readonly external: CountsByKind;
+  readonly coverage: Coverage;
+  readonly analysisFingerprint: string;
+  readonly condensation: Condensation;
+  readonly cycles: readonly (readonly VertexId[])[];
+  readonly impact: readonly VertexId[] | null;
+  readonly dependencies: readonly VertexId[] | null;
+}
+
+export interface DependencyEvidence {
+  readonly from: Endpoint;
+  readonly to: Endpoint;
+  readonly sourceId: string | null;
+  readonly sourceFile: string;
+  readonly line: number | null;
+  readonly col: number | null;
+  readonly kind: EdgeKind;
+  readonly roles: number;
+  readonly targetId: string;
+  readonly targetName: string;
+  readonly targetScipId: string | null;
+  readonly target: Declaration | null;
+}
+
+export interface EvidenceResult {
+  readonly items: readonly DependencyEvidence[];
+  readonly truncated: boolean;
+}
+
+export interface ReadOptions { signal?: AbortSignal }
+export interface DeclarationOptions extends ReadOptions { topLevel?: boolean }
+export interface EvidenceOptions extends ReadOptions {
+  /** Maximum occurrences to return (default 256). For all occurrences use scanDependencyEvidence. */
+  limit?: number;
+}
+export interface ScanOptions extends ReadOptions {
+  /** Maximum records per callback (default 256). */
+  batchSize?: number;
+}
+export interface SymbolFilter extends ListFilesOptions {
+  kinds?: readonly SymbolKind[];
+  exportedOnly?: boolean;
+}
+/** File filters apply to the source; external targets are included by default. */
+export interface EdgeFilter extends ListFilesOptions {
+  kinds?: readonly EdgeKind[];
+  source?: string;
+  target?: string;
+  includeExternal?: boolean;
+}
+
+/** Return false to stop. Async readers await each visitor before requesting another batch. */
+export type BatchVisitor<T, Async extends boolean = true> =
+  (batch: T[]) => boolean | void | (Async extends true ? Promise<boolean | void> : never);

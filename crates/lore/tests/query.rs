@@ -260,6 +260,28 @@ fn graph_scopes_imports_and_exact_prefix_boundaries() -> Result<()> {
          ('src/my_pkg/a.ts',NULL,'lib/mod','lib',2),
          ('src_other/entry.ts','src/my_pkg/a.ts','../src/my_pkg/a',NULL,3);"
     );
+    let view = index.snapshot()?;
+    let graph = view.dependency_graph(&Projection::File, &Default::default())?;
+    assert_eq!(graph.total().weight, 7);
+    assert_eq!(graph.total().by_kind[&EdgeKind::Import], 1);
+    assert_eq!(graph.external().weight, 1);
+    let a = VertexId::File("src/my_pkg/a.ts".into());
+    let b = VertexId::File("src/my_pkg/b.ts".into());
+    assert_eq!(graph.node(&a)?.internal.weight, 1);
+    let mut sites = Vec::new();
+    view.scan_dependency_evidence(
+        &Projection::File,
+        &Default::default(),
+        &Endpoint::Vertex(a),
+        &Endpoint::Vertex(b),
+        2,
+        |batch| {
+            sites.extend(batch);
+            Ok(ControlFlow::Continue(()))
+        },
+    )?;
+    assert_eq!(sites.len(), 3);
+    assert!(sites.iter().all(|e| e.source_id.is_none()));
     let overview = index.overview(OverviewOptions {
         unit: Some("unit".into()),
         language: Some("ts".into()),
@@ -462,6 +484,138 @@ fn recursive_diamond_shortest_path_tree_and_both_budget() -> Result<()> {
     );
     assert!(odd.truncated);
     Ok(())
+}
+
+#[test]
+fn symbolic_same_line_owners_diamond_cycles_and_missing_sites() -> Result<()> {
+    let (_path,index)=fixture(
+        "INSERT INTO files(path,language,hash,size_bytes,line_count,source) VALUES ('one.ts','ts','',1,1,'x');
+         WITH ids(id) AS (VALUES ('a'),('b'),('c'),('d'),('e'),('isolated'))
+         INSERT INTO symbols(id,scip_id,file_path,name,qualified_name,kind,
+             start_line,start_col,end_line,end_col,selection_line,selection_col)
+           SELECT id,id,'one.ts',id,id,'function',1,1,1,1,1,1 FROM ids;
+         WITH pairs(a,b) AS (VALUES ('a','b'),('a','c'),('b','d'),('c','d'),('d','e'),('e','d'),('a','b'))
+         INSERT INTO edges(source_id,target_id,kind,source_file,target_name)
+           SELECT a,b,'call','one.ts',b FROM pairs;"
+    );
+    let view = index.snapshot()?;
+    let partition = ["a", "b", "c", "d", "e", "isolated"]
+        .into_iter()
+        .fold(Partition::new(), |p, id| {
+            p.group(id, Scope::new().symbol(id))
+        });
+    let resolved = view.resolve_partition(&partition)?;
+    assert!(
+        matches!(resolved.owner_at("one.ts",1),Err(Error::InvalidPartition(d)) if d[0].code=="ambiguousSite")
+    );
+    let graph = resolved.dependency_graph(&Default::default())?;
+    let id = |s: &str| VertexId::Group(s.try_into().unwrap());
+    assert_eq!(graph.direct_dependencies(&id("a"))?, [id("b"), id("c")]);
+    assert_eq!(
+        graph.dependencies_of("a")?,
+        [id("b"), id("c"), id("d"), id("e")]
+    );
+    assert_eq!(
+        graph.dependents_of("d")?,
+        [id("a"), id("b"), id("c"), id("e")]
+    );
+    assert_eq!(graph.cyclic_components(), [vec![id("d"), id("e")]]);
+    let dag = graph.condensation();
+    assert_eq!(dag.components.len(), 5);
+    for (a, b) in dag.edges {
+        let position = |i| dag.dependency_order.iter().position(|&n| n == i).unwrap();
+        assert!(position(b) < position(a));
+    }
+    let mut n = 0;
+    resolved.scan_dependency_evidence(
+        &Default::default(),
+        &Endpoint::group("a")?,
+        &Endpoint::group("b")?,
+        10,
+        |batch| {
+            for e in batch {
+                assert_eq!((e.line, e.col), (None, None));
+                n += 1;
+            }
+            Ok(ControlFlow::Continue(()))
+        },
+    )?;
+    assert_eq!(n, 2);
+    Ok(())
+}
+
+#[test]
+fn deep_dependency_chain_and_no_transitive_closure() -> Result<()> {
+    let (_path,index)=fixture(
+        "INSERT INTO files(path,language,hash,size_bytes,line_count,source) VALUES ('chain.ts','ts','',1,1,'g');
+         WITH RECURSIVE ids(i) AS (SELECT 0 UNION ALL SELECT i+1 FROM ids WHERE i<10000)
+         INSERT INTO symbols(id,scip_id,file_path,name,qualified_name,kind,
+             start_line,start_col,end_line,end_col,selection_line,selection_col)
+           SELECT i,i,'chain.ts',i,i,'function',1,1,1,1,1,1 FROM ids;
+         INSERT INTO edges(source_id,target_id,kind,source_file,target_name,line)
+           SELECT id,id+1,'call','chain.ts',id+1,1 FROM symbols WHERE id!='10000';"
+    );
+    let graph = index
+        .snapshot()?
+        .dependency_graph(&Projection::Symbol, &Default::default())?;
+    let order = graph.dependency_order();
+    assert_eq!(order.len(), 10001);
+    assert_eq!(order[0], [VertexId::Symbol("10000".into())]);
+    assert_eq!(graph.transitive_dependents(&order[0][0])?.len(), 10000);
+    Ok(())
+}
+
+fn repeated_calls(n: usize) -> Result<()> {
+    let (_path,index)=fixture(&format!(
+        "INSERT INTO files(path,language,hash,size_bytes,line_count,source) VALUES ('one.ts','ts','',1,2,'x');
+         WITH ids(id,i) AS (VALUES ('a',1),('b',2))
+         INSERT INTO symbols(id,scip_id,file_path,name,qualified_name,kind,
+             start_line,start_col,end_line,end_col,selection_line,selection_col)
+           SELECT id,id,'one.ts',id,id,'function',i,1,i,1,i,1 FROM ids;
+         WITH RECURSIVE ids(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM ids WHERE i<{n})
+         INSERT INTO edges(source_id,target_id,kind,source_file,target_name,line,col,roles)
+           SELECT 'a','b','call','one.ts','b',1,1,8 FROM ids;"
+    ));
+    let view = index.snapshot()?;
+    let started = std::time::Instant::now();
+    let resolved = view.resolve_partition(
+        &Partition::new()
+            .group("a", Scope::new().lines("one.ts", 1..=1))
+            .group("b", Scope::new().lines("one.ts", 2..=2)),
+    )?;
+    let graph = resolved.dependency_graph(&Default::default())?;
+    assert_eq!((graph.nodes().len(), graph.edges().len()), (2, 1));
+    assert_eq!(graph.edges()[0].counts.weight, n as u64);
+    let aggregated = started.elapsed();
+    let mut seen = 0;
+    resolved.scan_dependency_evidence(
+        &Default::default(),
+        &Endpoint::group("a")?,
+        &Endpoint::group("b")?,
+        128,
+        |batch| {
+            assert!(batch.len() <= 128);
+            assert!(batch.iter().all(|e| e.roles == 8 && e.col == Some(1)));
+            seen += batch.len();
+            Ok(ControlFlow::Continue(()))
+        },
+    )?;
+    assert_eq!(seen, n);
+    eprintln!(
+        "{n} occurrences: graph {aggregated:?}, graph plus evidence {:?}",
+        started.elapsed()
+    );
+    Ok(())
+}
+
+#[test]
+fn repeated_5001() -> Result<()> {
+    repeated_calls(5001)
+}
+
+#[test]
+fn repeated_50001() -> Result<()> {
+    repeated_calls(50001)
 }
 
 #[test]

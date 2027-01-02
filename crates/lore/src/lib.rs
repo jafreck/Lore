@@ -1,4 +1,5 @@
 //! Batch indexing and read-only queries over portable SCIP snapshots.
+pub mod analysis;
 mod community;
 mod discovery;
 mod domain;
@@ -10,6 +11,7 @@ mod storage;
 #[cfg(feature = "tokio")]
 pub mod tokio;
 
+pub use analysis::*;
 pub use community::*;
 pub use domain::*;
 pub use pipeline::{Indexer, index_codebase};

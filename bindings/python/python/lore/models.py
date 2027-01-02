@@ -1,6 +1,7 @@
 """Typed Lore values. Stored paths are POSIX strings; positions are 1-based."""
 
-from dataclasses import dataclass, field
+from collections.abc import Mapping
+from dataclasses import KW_ONLY, dataclass, field
 from os import PathLike
 from typing import Literal, TypedDict
 
@@ -397,3 +398,190 @@ class CommunityResolution(CommunityGraphNode):
     partial_files: list[ResolvedCommunityFile]
     symbols: list[ResolvedCommunitySymbol]
     truncated_symbols: bool
+
+
+@dataclass(frozen=True, slots=True)
+class SourceRange:
+    """Inclusive, one-based lines within one stored file."""
+
+    path: str
+    start: int
+    end: int
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class Scope:
+    """Union of selections. Use Scope(all=True) for the entire snapshot."""
+
+    all: bool = False
+    files: tuple[str, ...] = ()
+    directories: tuple[str, ...] = ()
+    ranges: tuple[SourceRange, ...] = ()
+    symbols: tuple[str, ...] = ()
+    communities: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class Group:
+    id: str
+    scope: Scope
+
+
+@dataclass(frozen=True, slots=True)
+class Projection:
+    """Supply groups for partition, depth for directory, optional parent_id for community."""
+
+    type: Literal["partition", "symbol", "topLevel", "file", "directory", "unit", "community"]
+    _: KW_ONLY
+    groups: tuple[Group, ...] | None = None
+    depth: int | None = None
+    parent_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class VertexId:
+    type: Literal["group", "symbol", "topLevel", "file", "directory", "unit", "community"]
+    id: str
+
+
+@dataclass(frozen=True, slots=True)
+class Boundary:
+    type: Literal["unassigned", "outsideScope", "external"]
+
+
+Endpoint = VertexId | Boundary
+
+
+@dataclass(frozen=True, slots=True)
+class DependencyRequest:
+    """Reuse for graph and evidence. String selectors denote group IDs."""
+
+    projection: Projection
+    _: KW_ONLY
+    kinds: tuple[EdgeKind, ...] = ()
+    scope: Scope | None = None
+    impact: VertexId | str | None = None
+    dependencies_of: VertexId | str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Declaration:
+    id: str
+    parent_id: str | None
+    top_level_id: str
+    path: str
+    name: str
+    kind: SymbolKind
+    start_line: int
+    start_col: int
+    end_line: int
+    end_col: int
+
+
+@dataclass(frozen=True, slots=True)
+class PartitionDiagnostic:
+    code: str
+    groups: tuple[str, ...]
+    selector: str
+    symbol_id: str | None
+    actual: SourceRange | None
+    expected: SourceRange | None
+
+
+@dataclass(frozen=True, slots=True)
+class Membership:
+    files: tuple[str, ...]
+    ranges: tuple[SourceRange, ...]
+    symbols: tuple[str, ...]
+    recognized_files: int
+    scip_indexed_files: int
+    source_lines: int
+
+
+@dataclass(frozen=True, slots=True)
+class Coverage:
+    unassigned_files: tuple[str, ...]
+    unassigned_symbols: tuple[str, ...]
+    uncovered: tuple[SourceRange, ...]
+    unindexed_files: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class PartitionReport:
+    groups: Mapping[str, Membership]
+    coverage: Coverage
+
+
+@dataclass(frozen=True, slots=True)
+class CountsByKind:
+    weight: int
+    by_kind: Mapping[EdgeKind, int]
+
+
+@dataclass(frozen=True, slots=True)
+class DependencyNode:
+    id: VertexId
+    internal: CountsByKind
+    incoming_boundary: CountsByKind
+    outgoing_boundary: CountsByKind
+    external: CountsByKind
+    dependencies: tuple[VertexId, ...]
+    dependents: tuple[VertexId, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class DependencyEdge(CountsByKind):
+    from_: VertexId
+    to: VertexId
+
+
+@dataclass(frozen=True, slots=True)
+class BoundaryEdge(CountsByKind):
+    from_: Endpoint
+    to: Endpoint
+
+
+@dataclass(frozen=True, slots=True)
+class Condensation:
+    """Edges and dependency-first order index the strongly connected components."""
+
+    components: tuple[tuple[VertexId, ...], ...]
+    edges: tuple[tuple[int, int], ...]
+    dependency_order: tuple[int, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class DependencyGraph:
+    nodes: tuple[DependencyNode, ...]
+    edges: tuple[DependencyEdge, ...]
+    boundaries: tuple[BoundaryEdge, ...]
+    total: CountsByKind
+    external: CountsByKind
+    coverage: Coverage
+    analysis_fingerprint: str
+    condensation: Condensation
+    cycles: tuple[tuple[VertexId, ...], ...]
+    impact: tuple[VertexId, ...] | None
+    dependencies: tuple[VertexId, ...] | None
+
+
+@dataclass(frozen=True, slots=True)
+class DependencyEvidence:
+    from_: Endpoint
+    to: Endpoint
+    source_id: str | None
+    source_file: str
+    line: int | None
+    col: int | None
+    kind: EdgeKind
+    roles: int
+    target_id: str
+    target_name: str
+    target_scip_id: str | None
+    target: Declaration | None
+
+
+@dataclass(frozen=True, slots=True)
+class DependencyEvidenceResult:
+    items: tuple[DependencyEvidence, ...]
+    truncated: bool

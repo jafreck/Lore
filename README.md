@@ -149,6 +149,61 @@ fn calls(view: &Snapshot) -> lore::Result<()> {
 
 `scan_symbols` accepts a `SymbolFilter` and uses the same callback contract. For trusted builds, `Indexer::new(root)` enables live tools; `Indexer::precomputed(root)` never starts them. Pass a cloned `CancellationToken` to `.cancellation_token(...)` and call `cancel()` on another handle to request cancellation. `Progress` events carry typed counts. The lower-level `index_codebase(IndexOptions)` remains available. See [the external consumer](tests/consumer.rs) for custom tool registration and bulk lookup.
 
+### Source ownership and dependencies
+
+Pin a snapshot, choose groups, then ask which groups use which others. This
+example uses [ts-demo](tests/fixtures/golden/ts-demo) with its precomputed
+SCIP index. No database changes, reindexing or checkout are needed for analysis.
+
+```rust
+use lore::{DependencyOptions, EdgeKind, Endpoint, Partition, Scope};
+use std::ops::ControlFlow;
+
+fn analyze(view: &lore::Snapshot) -> lore::Result<()> {
+    let groups = Partition::new()
+        .group("app", Scope::new().file("src/main.ts"))
+        .group("auth", Scope::new().lines("src/auth.ts", 1..=11))
+        .group("format", Scope::new().lines("src/auth.ts", 13..=15));
+    let resolved = view.resolve_partition(&groups)?;
+    let calls = DependencyOptions::default().kinds([EdgeKind::Call]);
+    let graph = resolved.dependency_graph(&calls)?;
+    println!("{:?}", graph.dependency_order()); // format, auth, app
+    println!("{:?}", graph.dependents_of("format")?); // app and auth
+    println!("{:?}", graph.coverage().uncovered); // blank line 12
+    resolved.scan_dependency_evidence(&calls, &Endpoint::group("auth")?,
+        &Endpoint::group("format")?, 128, |batch| {
+            for call in batch { println!("{}:{:?}", call.source_file, call.line); }
+            Ok(ControlFlow::Continue(()))
+        })?;
+
+    // Move format into app. The main-file community owns all of main.ts.
+    let moved = Partition::new()
+        .group("app", Scope::new().community("c-dd7769298424c6f4")
+            .lines("src/auth.ts", 13..=15))
+        .group("auth", Scope::new().lines("src/auth.ts", 1..=11));
+    let next = view.resolve_partition(&moved)?.dependency_graph(&calls)?;
+    assert!(graph.cyclic_components().is_empty());
+    assert_eq!(next.cyclic_components().len(), 1); // app <-> auth
+    Ok(())
+}
+```
+
+The first graph counts `app -> auth`, `auth -> format` (same file, line 9,
+UTF-16 column 12) and one internal `app` call. Moving `format` into `auth`
+instead makes the same-file call internal. For a layer check, look for an
+edge from a lower layer to a forbidden upper layer and scan that pair for
+the original sites. Check coverage before treating a missing edge as evidence
+of independence. Scheduling, exceptions and cycle-breaking belong to the caller.
+
+`validate_partition` collects structured diagnostics; `resolve_partition`
+rejects conflicts, unknown selectors and cuts through top-level declarations.
+Partial ownership is valid. Use `owner_of`, `owner_at`, `members` and `coverage`
+to inspect it. For built-ins use `view.dependency_graph(&Projection::File, &calls)`
+or project to symbols, file-local top-level declarations, directory depth,
+units or community cuts. `resolve_scope`, `resolve_communities` and `declarations`
+provide uncapped bulk reads. See [analysis semantics](docs/architecture.md#source-ownership-and-dependencies)
+for boundaries, ordering, fingerprints and costs.
+
 ### Optional Tokio API
 
 Enable `lore`'s `tokio` feature (`cargo add --path /path/to/Lore/crates/lore --features tokio`). Run these calls inside your application's Tokio runtime:
@@ -222,6 +277,27 @@ for (const hit of (await view.search({ query: 'verify', kind: 'method' })).symbo
 
 `Index.open` and reads return promises. Each index read sees the latest generation; `snapshot()` pins one for related reads. Use TypeScript `using` or call `close()` in `finally`. `openLore(dbPath)` and `Index.openSync(dbPath)` return a blocking `LoreIndex` with the same query methods and a synchronous `snapshot()`.
 
+On a pinned `ts-demo` snapshot:
+
+```ts
+const groups = [
+  { id: 'app', scope: { files: ['src/main.ts'] } },
+  { id: 'auth', scope: { ranges: [{ path: 'src/auth.ts', start: 1, end: 11 }] } },
+  { id: 'format', scope: { ranges: [{ path: 'src/auth.ts', start: 13, end: 15 }] } },
+] as const;
+const request = { projection: { type: 'partition', groups }, kinds: ['call'], impact: 'format' } as const;
+const graph = await view.dependencyGraph(request);
+console.log(graph.impact, graph.cycles, graph.condensation.dependencyOrder);
+const pair = { from: 'auth', to: 'format' };
+const proof = await view.dependencyEvidence(request, pair);
+await view.scanDependencyEvidence(request, pair, batch => console.log(batch), { batchSize: 128 });
+```
+
+`validatePartition` and `InvalidPartitionError.diagnostics` report conflicts.
+`resolvePartition().groups` is a map in native order. `scanSymbols`, `scanEdges`
+and `scanDependencyEvidence` accept batch visitors and an optional `signal`.
+Async visitors are awaited before the next batch. Return `false` to stop.
+
 Both support `status`, `overview`, `listFiles`, `listFileImports`, `fileGraph`, `search`, `inspectSymbol`, `inspectFile`, `relations`, `trace`, `source`, `communityGraph` and `resolveCommunity`, plus `symbol`, `symbolsById`, `resolveSymbol`, `file`, `callers`, `callees`, `shortestPath` and `callTree`. Select symbols by name, `{ name, path, kind }` or `{ id }`. Direct lookups use `null` for misses. Omit limits for defaults; `null` removes nullable caps. `LoreError.code` identifies failures, including `AmbiguousSymbolError.candidates` and `LoreIndexingError.failedUnits`.
 
 `indexCodebase` runs live tools by default. **Use live tools only on trusted code.** Set `runIndexers: false` for zero subprocesses. Pass `signal: controller.signal` to request cooperative cancellation and await cleanup.
@@ -259,6 +335,27 @@ with Index.open(result.db_path) as index, index.snapshot() as view:
 `Index` reads the latest generation per call. A `Snapshot` pins one generation even after the index closes. Use `with` or call `close()` / `dispose()`. Both expose `status`, `overview`, `list_files`, `list_file_imports`, `file_graph`, `search`, `inspect_symbol`, `inspect_file`, `relations`, `trace`, `source`, `community_graph`, `resolve_community`, `symbol`, `symbols_by_id`, `resolve_symbol`, `file`, `callers`, `callees`, `shortest_path` and `call_tree`. Use `from_` for Python's reserved `from`. Pass a name, `{"name": ..., "path": ..., "kind": ...}`, `{"id": ...}` or a symbol record. Results are typed dataclasses. Missing lookups return `None`; omit limits for defaults or pass `None` for unbounded caps.
 
 `scan_symbols` and `scan_edges` deliver ordered batches synchronously. Return `False` to stop. Don't reuse the same snapshot during a scan; use a separate handle for other queries. `LoreError.code` identifies failures, with `AmbiguousSymbolError.candidates` and `IndexingError.failed_units` for details.
+
+```python
+import lore
+
+groups = (
+    lore.Group("app", lore.Scope(files=("src/main.ts",))),
+    lore.Group("auth", lore.Scope(ranges=(lore.SourceRange("src/auth.ts", 1, 11),))),
+    lore.Group("format", lore.Scope(ranges=(lore.SourceRange("src/auth.ts", 13, 15),))),
+)
+request = lore.DependencyRequest(lore.Projection("partition", groups=groups),
+                                 kinds=("call",), impact="format")
+with index.snapshot() as view:
+    graph = view.dependency_graph(request)
+    print(graph.impact, graph.cycles, graph.condensation.dependency_order)
+    proof = view.dependency_evidence(request, from_="auth", to="format")
+    view.scan_dependency_evidence(request, print, from_="auth", to="format")
+```
+
+Use `validate_partition` or inspect `InvalidPartitionError.diagnostics`.
+Both bindings default to 256 items for a single evidence response; check
+`truncated` or scan for all occurrences. Reuse the same request and snapshot.
 
 **Live indexing is the default; use it only on trusted code.** `run_indexers=False` guarantees zero subprocesses. Pass `cancel=token` with a `lore.CancellationToken()` and call `token.cancel()` to request cooperative cancellation. Progress callbacks run synchronously; exceptions request cancellation and propagate. Publication cannot be undone. Native work releases the GIL. For asyncio use `await asyncio.to_thread(index.search, "verify", limit=5)` or offload `index_codebase` similarly. Cancelling the await alone doesn't stop a worker. See [adapter details](docs/architecture.md#python-adapter).
 

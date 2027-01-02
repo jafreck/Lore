@@ -60,7 +60,10 @@ fn clique(db: &Connection, members: &[String], count: usize) -> Result<()> {
 fn build(db: Connection) -> Result<Snapshot> {
     rebuild(&db)?;
     db.execute_batch("COMMIT; PRAGMA query_only=ON")?;
-    Ok(Snapshot { db })
+    Ok(Snapshot {
+        db,
+        cancel: Default::default(),
+    })
 }
 
 fn children(snapshot: &Snapshot, id: &str) -> Result<CommunityGraphResult> {
@@ -143,6 +146,17 @@ fn split_file_rolls_up_nested_calls_and_keeps_disjoint_ranges_when_capped() -> R
     assert_eq!(root.nodes[0].id, "c-0aead96fb7e37ba7");
     assert_eq!(root.nodes[1].id, "c-ad71c93765382ec0");
     let id = &root.nodes[0].id;
+    let bulk = snapshot
+        .resolve_communities(&root.nodes.iter().map(|n| n.id.clone()).collect::<Vec<_>>())?;
+    assert_eq!(bulk[id].source_lines, 94);
+    assert_eq!(bulk[id].ranges.len(), 2);
+    assert!(bulk[id].symbols.contains(&"OrderSvc.run".into()));
+    assert!(!bulk[id].symbols.contains(&"AuthSvc".into()));
+    let projection = crate::Projection::Community { parent_id: None };
+    let graph = snapshot.dependency_graph(&projection, &Default::default())?;
+    assert_eq!(graph.external().weight, 1);
+    assert_eq!(graph.total().weight, 5);
+    assert!(graph.edges().is_empty());
     let full = snapshot.resolve_community(id, Default::default())?;
     assert_eq!(full.kind, CommunityNodeKind::SymbolSlice);
     assert_eq!(
@@ -205,7 +219,10 @@ fn oriented_weights_are_scoped_to_the_lowest_common_ancestor() -> Result<()> {
     }
     edge(&db, "d0_s0_0", "d1_s0_0", "reference", 3)?;
     edge(&db, "d1_s2_0", "d2_s0_0", "reference", 1)?;
-    let snapshot = Snapshot { db };
+    let snapshot = Snapshot {
+        db,
+        cancel: Default::default(),
+    };
     rebuild(&snapshot.db)?;
     let first = snapshot.community_graph(Default::default())?;
     let snapshot = build(snapshot.db)?;
@@ -484,6 +501,16 @@ fn cross_file_parents_preserve_methods_but_not_nested_locals() -> Result<()> {
     let root = snapshot.community_graph(Default::default())?;
     assert_eq!(root.nodes.len(), 2);
     assert_eq!(root.totals.symbols, 6);
+    let members = snapshot.resolve_scope(&crate::Scope::new().symbol("Foo.a"))?;
+    assert_eq!(
+        members.symbols,
+        [SymbolId::from("Foo.a"), SymbolId::from("Foo.a.inner")]
+    );
+    let decls = snapshot.declarations(&crate::Scope::new().file("cpp/foo.cpp"), true)?;
+    assert_eq!(decls.len(), 2);
+    let graph = snapshot.dependency_graph(&crate::Projection::TopLevel, &Default::default())?;
+    assert_eq!(graph.edges().len(), 2);
+    assert_eq!(graph.total().weight, 2);
     for node in root.nodes {
         let result = snapshot.resolve_community(&node.id, Default::default())?;
         assert_eq!(result.symbols.len(), 3);

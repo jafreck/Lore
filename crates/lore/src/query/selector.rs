@@ -105,7 +105,7 @@ fn lexical_absolute(path: &Path) -> PathBuf {
     result
 }
 
-fn normalize(input: &str, root: Option<&str>) -> String {
+pub(crate) fn normalize(input: &str, root: Option<&str>) -> String {
     let input = input.trim();
     let path = Path::new(input);
     if let Some(root) = root.filter(|r| !r.is_empty() && path.is_absolute()) {

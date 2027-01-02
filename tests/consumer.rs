@@ -1,6 +1,7 @@
 //! Compiled outside the workspace against the unpacked library crate.
 use lore::{
-    EdgeFilter, EdgeKind, Error, Index, Indexer, ScipIndexerSpec, SearchOptions, SymbolKind,
+    DependencyOptions, EdgeFilter, EdgeKind, Endpoint, Error, Index, Indexer, Partition,
+    ScipIndexerSpec, Scope, SearchOptions, SymbolKind, VertexId,
 };
 use std::{env, fs, ops::ControlFlow, path::PathBuf};
 
@@ -55,11 +56,50 @@ fn main() -> lore::Result<()> {
             Ok(ControlFlow::Continue(()))
         },
     )?;
-    assert!(!calls.is_empty());
+    assert_eq!(calls.len(), 3);
     assert!(view.symbols_by_id(&calls)?.iter().all(Option::is_some));
     match view.resolve_symbol("verify") {
         Err(Error::Ambiguous { candidates, .. }) => assert_eq!(candidates.len(), 2),
         other => panic!("expected ambiguity, got {other:?}"),
     }
+    let groups = Partition::new()
+        .group("app", Scope::new().file("src/main.ts"))
+        .group("auth", Scope::new().lines("src/auth.ts", 1..=11))
+        .group("format", Scope::new().lines("src/auth.ts", 13..=15));
+    let resolved = view.resolve_partition(&groups)?;
+    let options = DependencyOptions::default().kinds([EdgeKind::Call]);
+    let graph = resolved.dependency_graph(&options)?;
+    let id = |s: &str| VertexId::Group(s.try_into().unwrap());
+    assert_eq!(graph.total().weight, 3);
+    assert_eq!(graph.node(&id("app"))?.internal.weight, 1);
+    assert_eq!(graph.dependents_of("format")?, [id("app"), id("auth")]);
+    assert!(graph.cyclic_components().is_empty());
+    assert_eq!(
+        graph.dependency_order(),
+        [vec![id("format")], vec![id("auth")], vec![id("app")]]
+    );
+    let mut sites = Vec::new();
+    resolved.scan_dependency_evidence(
+        &options,
+        &Endpoint::group("auth")?,
+        &Endpoint::group("format")?,
+        32,
+        |batch| {
+            sites.extend(batch);
+            Ok(ControlFlow::Continue(()))
+        },
+    )?;
+    assert_eq!(sites.len(), 1);
+    assert_eq!(
+        sites[0].source_id,
+        Some(view.resolve_symbol("JwtAuth.verify")?.id)
+    );
+    assert_eq!(
+        sites[0].target_id,
+        view.resolve_symbol("validateFormat")?.id
+    );
+    assert_eq!((sites[0].line, sites[0].col), (Some(9), Some(12)));
+    let conflict = groups.group("duplicate", Scope::new().symbol(hits.symbols[0].id.clone()));
+    assert!(!view.validate_partition(&conflict)?.is_empty());
     Ok(())
 }

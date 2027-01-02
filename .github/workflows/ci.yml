@@ -58,11 +58,13 @@ jobs:
       - run: cargo clippy --locked --release --all-targets -- -D warnings
       - run: |
           python -m venv .venv
-          .venv/bin/python -m pip install maturin==1.17.3
+          .venv/bin/python -m pip install maturin==1.17.3 mypy==2.5.0
+          .venv/bin/mypy --strict --python-version 3.10 python/lore
           .venv/bin/maturin build --release --locked --out dist
       - run: |
           python -m venv target/consumer
           target/consumer/bin/python -m pip install --no-deps dist/*-cp310-abi3-*.whl
+          .venv/bin/mypy --strict --python-version 3.10 --python-executable target/consumer/bin/python tests/test_analysis.py
           target/consumer/bin/python -I -m unittest discover -s tests -v
 
   package-smoke:

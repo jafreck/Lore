@@ -99,6 +99,34 @@ struct Symbol {
     exported: bool,
 }
 
+/// Parent indices have already been restricted to the declaration's own file.
+pub(crate) fn local_roots(parents: &[Option<usize>]) -> Vec<usize> {
+    let mut roots = vec![usize::MAX; parents.len()];
+    let mut seen = HashSet::new();
+    for i in 0..parents.len() {
+        if roots[i] != usize::MAX {
+            continue;
+        }
+        let mut root = i;
+        seen.clear();
+        seen.insert(i);
+        while let Some(parent) = parents[root] {
+            if !seen.insert(parent) {
+                break;
+            }
+            if roots[parent] != usize::MAX {
+                root = roots[parent];
+                break;
+            }
+            root = parent;
+        }
+        for &index in &seen {
+            roots[index] = root;
+        }
+    }
+    roots
+}
+
 impl EntityGraph {
     pub fn load(db: &Connection) -> Result<Self> {
         let mut graph = Self::default();
@@ -154,27 +182,20 @@ impl EntityGraph {
             .enumerate()
             .map(|(i, symbol)| (symbol.id.as_str(), i))
             .collect();
-        let mut roots = vec![usize::MAX; symbols.len()];
+        let parents: Vec<_> = symbols
+            .iter()
+            .map(|s| {
+                s.parent
+                    .as_deref()
+                    .and_then(|p| indices.get(p))
+                    .copied()
+                    .filter(|&p| symbols[p].file == s.file)
+            })
+            .collect();
+        let roots = local_roots(&parents);
         let mut top = vec![None; symbols.len()];
         let mut cross_file = Vec::new();
-        let mut seen = HashSet::new();
         for (i, symbol) in symbols.iter().enumerate() {
-            if roots[i] == usize::MAX {
-                let mut root = i;
-                seen.clear();
-                seen.insert(i);
-                while let Some(&parent) =
-                    symbols[root].parent.as_deref().and_then(|p| indices.get(p))
-                {
-                    if symbols[parent].file != symbol.file || !seen.insert(parent) {
-                        break;
-                    }
-                    root = parent;
-                }
-                for &index in &seen {
-                    roots[index] = root;
-                }
-            }
             if roots[i] != i {
                 continue;
             }
